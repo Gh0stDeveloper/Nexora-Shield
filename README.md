@@ -13,6 +13,10 @@ A modular toolkit for APK inspection, tamper detection, integrity checks, runtim
 
 </div>
 
+## Release status
+
+**Phase O is OPEN — NO-GO until Phase O closes.** Stable publication of `v1.0.0` remains blocked until Phase O closes; see [Phase O](docs/PHASE-O.md) and the [Phase O.0 baseline](docs/PHASE-O0-BASELINE.md).
+
 ## Overview
 
 Nexora Shield is a defensive application-protection project built with Rust and Android tooling. It brings together APK/DEX processing, protected data, runtime security signals, integrity verification, build diversification, and optional remote verification contracts.
