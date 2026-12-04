@@ -498,6 +498,7 @@ mod tests {
             dex_units: 1,
             packed_dex_units: 0,
             native_sha256: BTreeMap::new(),
+            foreign_libraries: Vec::new(),
             diversity: None,
         }));
         let native_libraries = Box::leak(Box::new(BTreeMap::new()));

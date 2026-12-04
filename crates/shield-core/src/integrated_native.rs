@@ -8,7 +8,12 @@
 //! therefore checks that the packaged `.so` bytes match the frozen
 //! plan (commitment marker once, each entry's shipped bytes once),
 //! which is an *integrity* check on the shipped bytes, not a secrecy
-//! claim. String entries ship obfuscated (keyless digest-pad XOR), so
+//! claim. Entries whose shipped bytes are shorter than
+//! `MIN_IDENTIFYING_ENTRY_LEN` are exempt from the per-entry count: a
+//! 2-5 byte pattern occurs by chance all over any compiled library, so
+//! counting it proves nothing — the fingerprint marker still binds
+//! them, since it hashes the whole image including every entry
+//! (round 5). String entries ship obfuscated (keyless digest-pad XOR), so
 //! the check expects their obfuscated form; other entries ship as
 //! planned plaintext (VM programs already carry a per-build opcode
 //! permutation).
@@ -63,7 +68,7 @@ pub struct NativeBuild {
     pub directory: PathBuf,
     pub source_sha256: String,
     pub versions: BTreeMap<String, String>,
-    /// ABI (`"arm64-v8a"`, `"x86_64"`) to SHA-256 of the built library
+    /// ABI (`"arm64-v8a"`, `"armeabi-v7a"`, `"x86_64"`, `"x86"`) to SHA-256 of the built library
     /// file. The executor's native verification re-hashes the files on
     /// disk; this map is what it compares against, and it must agree
     /// with the runtime staging hashes for the same bytes.
@@ -142,7 +147,7 @@ impl NativeToolchain {
             let compiler = inputs
                 .ndk_directory
                 .join("toolchains/llvm/prebuilt/linux-x86_64/bin")
-                .join(format!("{}24-clang", abi.target()));
+                .join(format!("{}24-clang", abi.clang_prefix()));
             if !compiler.is_file() {
                 return Err(refuse(&format!(
                     "pinned Android cross compiler for {} is unavailable on this host; native shield cannot be built here",
@@ -312,7 +317,12 @@ fn compile_with(
     };
     let mut libraries = BTreeMap::new();
     for abi in abis {
-        let bytes = session.build_abi(abi.target(), abi.name(), abi.linker_env())?;
+        let bytes = session.build_abi(
+            abi.target(),
+            abi.name(),
+            abi.linker_env(),
+            abi.clang_prefix(),
+        )?;
         let out = layout.library_dir(&directory, *abi);
         fs::create_dir_all(&out)?;
         // Packaged under the discreet name; see
@@ -367,7 +377,13 @@ struct BuildSession<'a> {
     configuration_sha256: &'a str,
 }
 impl BuildSession<'_> {
-    fn build_abi(&self, target: &str, abi: &str, linker: &str) -> Result<Vec<u8>> {
+    fn build_abi(
+        &self,
+        target: &str,
+        abi: &str,
+        linker: &str,
+        clang_prefix: &str,
+    ) -> Result<Vec<u8>> {
         if verify_configuration(self.config, self.image)? != self.configuration_sha256 {
             return Err(refuse(
                 "private runtime configuration changed before ABI compilation",
@@ -378,7 +394,7 @@ impl BuildSession<'_> {
             .inputs
             .ndk_directory
             .join("toolchains/llvm/prebuilt/linux-x86_64/bin")
-            .join(format!("{target}24-clang"));
+            .join(format!("{clang_prefix}24-clang"));
         if !compiler.is_file() {
             return Err(refuse(
                 "pinned Android cross compiler is unavailable on this host",
@@ -477,18 +493,26 @@ fn compiler_versions(inputs: &NativeBuildInputs, work: &Path) -> Result<BTreeMap
     );
     Ok(v)
 }
+/// Minimum shipped length for the per-entry occurrence check in
+/// `verify_library` (round 5). Below this length a byte pattern
+/// cannot identify content: a 2-5 byte constant occurs thousands of
+/// times in any compiled library by chance, so requiring exactly one
+/// occurrence rejects correct builds.
+const MIN_IDENTIFYING_ENTRY_LEN: usize = 8;
+
 /// Verify a built runtime library against the frozen runtime image:
-/// the right ELF machine for `abi`, the frozen commitment marker
-/// exactly once, the required JNI entry points, and no host linkage
-/// (`libc.so.6`).
+/// the right ELF class and machine for `abi`, the frozen commitment
+/// marker exactly once, the required JNI entry points, and no host
+/// linkage (`libc.so.6`). The 32-bit ABIs ship ELFCLASS32 libraries
+/// (round 5): the class check follows `AndroidAbi::elf_class`, it is
+/// not hard-coded to 64-bit.
 /// # Errors
-/// Rejects an unsupported ABI, a wrong ELF machine, a missing or
+/// Rejects an unsupported ABI, a wrong ELF class or machine, a missing or
 /// duplicated commitment marker, missing JNI entry points, and any
 /// host-linked library.
 pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<()> {
-    let machine = AndroidAbi::from_name(abi)
-        .map(AndroidAbi::elf_machine)
-        .ok_or_else(|| refuse("unsupported runtime ABI"))?;
+    let abi = AndroidAbi::from_name(abi).ok_or_else(|| refuse("unsupported runtime ABI"))?;
+    let machine = abi.elf_machine();
     let marker = format!(
         "NEXORA_RUNTIME_V1:{}",
         image
@@ -496,7 +520,9 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
             .map_err(|_| refuse("invalid runtime image fingerprint"))?
     );
     if bytes.len() < 20
-        || &bytes[..6] != b"\x7fELF\x02\x01"
+        || &bytes[..4] != b"\x7fELF"
+        || bytes[4] != abi.elf_class()
+        || bytes[5] != 1
         || u16::from_le_bytes([bytes[18], bytes[19]]) != machine
         || occurrences(bytes, marker.as_bytes()) != 1
         || image
@@ -511,13 +537,25 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
             // so the check expects the obfuscated form — the plaintext
             // must NOT be in the library, which the final verification
             // sweep enforces over the whole APK.
+            //
+            // Round 5: entries whose shipped bytes are shorter than
+            // MIN_IDENTIFYING_ENTRY_LEN are not counted here. A
+            // 2-5 byte pattern (a small int constant) occurs
+            // thousands of times in any compiled library by chance,
+            // so requiring exactly one occurrence rejects correct
+            // builds; the pattern cannot identify content at that
+            // length, so counting it proves nothing either way. The
+            // entry is still bound by the fingerprint marker, which
+            // hashes the whole image including every entry and must
+            // occur exactly once.
             .any(|entry| {
                 let shipped = if entry.kind == RuntimeEntryKind::String {
                     obscure_entry_bytes(&entry.digest, &entry.plaintext)
                 } else {
                     entry.plaintext.clone()
                 };
-                occurrences(bytes, &shipped) != 1
+                shipped.len() >= MIN_IDENTIFYING_ENTRY_LEN
+                    && occurrences(bytes, &shipped) != 1
             })
     {
         return Err(refuse(
@@ -644,7 +682,7 @@ pub(super) fn run(c: &mut Command, work: &Path, timeout: Duration, label: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexora_shield_crypto::BuildIdentity;
+    use nexora_shield_crypto::{BuildIdentity, ConstantValue};
 
     fn workspace_source() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -740,6 +778,8 @@ mod tests {
         let image = test_image()?;
         assert!(verify_library(&[0u8; 64], "arm64-v8a", &image).is_err());
         assert!(verify_library(&[0u8; 64], "armeabi-v7a", &image).is_err());
+        assert!(verify_library(&[0u8; 64], "x86_64", &image).is_err());
+        assert!(verify_library(&[0u8; 64], "x86", &image).is_err());
         Ok(())
     }
 
@@ -774,6 +814,103 @@ mod tests {
             .ok_or_else(|| refuse("shipped bytes missing from test blob"))?;
         plaintext_blob.splice(at..at + shipped.len(), entry.plaintext.iter().copied());
         assert!(verify_library(&plaintext_blob, "arm64-v8a", &image).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_accepts_32_bit_libraries_for_32_bit_abis() -> Result<()> {
+        // Round 5: the 32-bit ABIs ship ELFCLASS32 libraries. The check
+        // must accept each 32-bit ABI's own class + machine, and refuse
+        // a library of the other class or the other 32-bit machine.
+        let mut image = test_image()?;
+        image
+            .protect_string(0, "api.fixture.nexora.dev")
+            .map_err(|_| refuse("protect string"))?;
+        let entry = image.entries.first().ok_or_else(|| refuse("no entry"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let shipped = obscure_entry_bytes(&entry.digest, &entry.plaintext);
+        for (abi, machine) in [("armeabi-v7a", 40u16), ("x86", 3u16)] {
+            let mut blob = vec![0xAAu8; 32];
+            blob[..6].copy_from_slice(b"\x7fELF\x01\x01");
+            blob[18..20].copy_from_slice(&machine.to_le_bytes());
+            blob.extend_from_slice(marker.as_bytes());
+            blob.extend_from_slice(&[0xBBu8; 16]);
+            blob.extend_from_slice(&shipped);
+            blob.extend_from_slice(&[0xCCu8; 16]);
+            assert!(verify_library(&blob, abi, &image).is_ok());
+            // The same bytes claimed for the other 32-bit ABI fail on
+            // the machine; as a 64-bit blob they fail on the class.
+            let other = if abi == "armeabi-v7a" {
+                "x86"
+            } else {
+                "armeabi-v7a"
+            };
+            assert!(verify_library(&blob, other, &image).is_err());
+            let mut wide = blob.clone();
+            wide[4] = 2;
+            assert!(verify_library(&wide, abi, &image).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_accepts_short_constant_entries() -> Result<()> {
+        // Round 5: a small int constant encodes to 2-5 bytes
+        // ([02, 01, 00, 00, 00] for I32(1), [01, 01] for
+        // Bool(true)). Such a pattern occurs thousands of times in
+        // any compiled library by chance, so requiring exactly one
+        // occurrence rejects correct builds — reproduced by the
+        // round-5 universal fixture (Constant entries occurring
+        // 1,376 / 15 / 12,665 times in a real .so). Short entries
+        // are exempt from the per-entry count; the fingerprint
+        // marker still binds them (it hashes every entry).
+        let mut image = test_image()?;
+        image
+            .protect_constant(0, &ConstantValue::I32(1))
+            .map_err(|_| refuse("protect constant"))?;
+        image
+            .protect_constant(1, &ConstantValue::Bool(true))
+            .map_err(|_| refuse("protect constant"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let mut blob = vec![0xAAu8; 32];
+        blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        // Flood the blob with the short patterns: a correct build
+        // has them all over the library.
+        for _ in 0..64 {
+            blob.extend_from_slice(&[2, 1, 0, 0, 0, 1, 1]);
+        }
+        blob.extend_from_slice(&[0xCCu8; 16]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_still_rejects_tampered_marker_with_short_entries() -> Result<()> {
+        // Round 5: exempting short entries from the per-entry count
+        // must not weaken the marker binding — a duplicated marker
+        // still fails even when every entry is short.
+        let mut image = test_image()?;
+        image
+            .protect_constant(0, &ConstantValue::I32(1))
+            .map_err(|_| refuse("protect constant"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let mut blob = vec![0xAAu8; 32];
+        blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_err());
         Ok(())
     }
 }

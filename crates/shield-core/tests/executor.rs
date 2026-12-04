@@ -23,13 +23,13 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_core::{
-    check_production_evidence, execute_production_apk, protect_production_apk, AndroidRuntimePlan,
-    CoreError, DexPreflight, DexSelectorPolicy, FinalVerification, NativeBuild,
-    NativeBuildEvidence, ProductionBuildContext, ProductionControl, ProductionEvidence,
-    ProductionExecutor, ProductionOverrides, ProductionStage, ProtectionProfile, ProtectionRequest,
-    RebuildOutcome, RuntimeDiversityEvidence, RuntimeStageEvidence, StageEvidence,
-    StageIntegration, StageRequirement, StagedDexResult, TransformedDex,
-    UnregisteredProductionExecutor,
+    check_o1_eligibility, check_production_evidence, execute_production_apk,
+    protect_production_apk, AndroidRuntimePlan, CoreError, DexPreflight, DexSelectorPolicy,
+    FinalVerification, NativeBuild, NativeBuildEvidence, ProductionBuildContext, ProductionControl,
+    ProductionEvidence, ProductionExecutor, ProductionOverrides, ProductionStage,
+    ProtectionProfile, ProtectionRequest, RebuildOutcome, RuntimeDiversityEvidence,
+    RuntimeStageEvidence, StageEvidence, StageIntegration, StageRequirement, StagedDexResult,
+    TransformedDex, UnregisteredProductionExecutor,
 };
 use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{
@@ -578,6 +578,7 @@ impl ProductionExecutor for FakeExecutor {
             dex_units: 2,
             packed_dex_units: 0,
             native_sha256: native_libraries,
+            foreign_libraries: Vec::new(),
             diversity: if self.diversity_mismatch {
                 Some(RuntimeDiversityEvidence {
                     mode: "fake",
@@ -1173,6 +1174,81 @@ fn ordinary_protect_with_ineligible_input_fails_closed_and_creates_nothing() {
     assert!(!private_report.exists());
     assert_eq!(sha256_file(&input).expect("hash input after"), before);
     assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// The executor-fixture APK rebuilt with one extra `lib/<abi>/` entry,
+/// so the eligibility gate can be exercised per ABI without touching
+/// the repo fixture.
+fn fixture_with_lib_entry(directory: &Path, name: &str, abi: &str) -> PathBuf {
+    let source = fixture_input(directory, "base.apk");
+    let zip = read_zip_directory(&source).expect("read fixture ZIP directory");
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in &zip.entries {
+        let bytes =
+            read_decoded_entry(&source, entry, 64 * 1024 * 1024).expect("decode fixture entry");
+        entries.push((entry.name.clone(), bytes));
+    }
+    entries.push((
+        format!("lib/{abi}/libfoo.so"),
+        b"fake native library".to_vec(),
+    ));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let input = directory.join(name);
+    write_stored_zip(&input, &refs);
+    input
+}
+
+/// (round 5) The O1 eligibility gate accepts every supported ABI: an
+/// input carrying a `lib/<abi>/` entry for each of arm64-v8a,
+/// armeabi-v7a, `x86_64` and x86 passes the gate — the 32-bit ABIs are no
+/// longer rejected. Only the gate is exercised here; the rest of the
+/// pipeline (native build, staging) is covered by the e2e test.
+#[test]
+fn o1_eligibility_accepts_all_four_supported_abis() {
+    for abi in ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"] {
+        let directory = test_directory(&format!("gate-accept-{abi}"));
+        let input = fixture_with_lib_entry(&directory, "input.apk", abi);
+        let output = directory.join("output.apk");
+        let (context, preflight) = ready_context(
+            &input,
+            &output,
+            ProtectionProfile::Hardened,
+            &ProductionOverrides::default(),
+            &fixture_selectors(),
+        );
+        check_o1_eligibility(&input, &preflight, context.policy())
+            .unwrap_or_else(|error| panic!("gate rejected supported ABI {abi}: {error}"));
+        cleanup(&directory);
+    }
+}
+
+/// (round 5) Regression: an ABI outside the supported set is still
+/// rejected with the specific reason — the gate opens for the four
+/// supported ABIs, not for everything.
+#[test]
+fn o1_eligibility_still_rejects_an_unknown_abi() {
+    let directory = test_directory("gate-reject-mips");
+    let input = fixture_with_lib_entry(&directory, "input.apk", "mips");
+    let output = directory.join("output.apk");
+    let (context, preflight) = ready_context(
+        &input,
+        &output,
+        ProtectionProfile::Hardened,
+        &ProductionOverrides::default(),
+        &fixture_selectors(),
+    );
+    let error = check_o1_eligibility(&input, &preflight, context.policy())
+        .expect_err("gate must reject an unknown ABI");
+    assert!(
+        error.to_string().contains(
+            "input APK contains native libraries (.so) for ABI 'mips' without a matching runtime"
+        ),
+        "unexpected error: {error}"
+    );
     cleanup(&directory);
 }
 

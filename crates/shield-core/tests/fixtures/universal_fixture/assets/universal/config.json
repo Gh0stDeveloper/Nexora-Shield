@@ -1,0 +1,1 @@
+{"app":"universal-fixture","endpoint":"config.universal.local","features":["alpha","beta","gamma"],"retries":3,"timeout_ms":30000,"version":2}

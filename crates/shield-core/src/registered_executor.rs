@@ -334,6 +334,16 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // rejection never depends on the host having an NDK).
         let preflight = context.inspect_dex()?;
         check_o1_eligibility(context.input(), &preflight, context.policy())?;
+        // ROUND 5, ANALYST 3 — foreign-library passthrough (region
+        // start): validate every third-party `.so` structurally (ELF
+        // magic/class/machine, not truncated) BEFORE any toolchain
+        // runs, so a corrupt foreign library fails closed fast instead
+        // of after a native build. The staged copy is re-validated in
+        // `stage_inner` and re-checked in `final_verify` against the
+        // final APK; this early check only short-circuits the same
+        // failure. The ABI gate above stays the other analyst's; this
+        // region never touches it.
+        crate::foreign_native_libraries(context.input())?;
         let staged = work.join("transformed.apk");
         let (result, _retrace) = context.stage_dex_for_executor(&staged, config)?;
         Ok(TransformedDex {
@@ -580,6 +590,15 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             rebuild.rasp_mode,
             &expected_abis,
         )?;
+        // ROUND 5, ANALYST 3 — foreign-library passthrough (region
+        // end): the final APK's foreign libraries must be exactly the
+        // ones staging recorded — same entry, ABI, digest, size and
+        // ELF shape — so the evidence can never disagree with the
+        // shipped APK. The guard already binds each foreign `.so`
+        // digest (its manifest check above fails when a bound entry is
+        // missing or changed); this re-checks the staged evidence
+        // itself against the final bytes.
+        crate::verify_foreign_libraries(signed_apk, &rebuild.runtime.foreign_libraries)?;
         Ok(FinalVerification {
             signed_apk_sha256: rebuild.sha256.clone(),
             graph_checks_verified: checks,

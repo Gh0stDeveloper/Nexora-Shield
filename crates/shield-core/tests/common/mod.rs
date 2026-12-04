@@ -107,6 +107,51 @@ fn len_u32(value: usize) -> u32 {
     u32::try_from(value).expect("fixture length fits u32")
 }
 
+/// Minimal synthetic ELF shared object (round 5, analyst 3): a valid
+/// `ET_DYN` for the given machine/class, one `PT_LOAD` program header,
+/// no section headers, `0xAA` filler to 256 bytes. Structural only —
+/// never executed, never installed. Same shape as the unit-test
+/// builder in `android_runtime.rs` (kept in sync by the inventory
+/// tests in `executor_runtime.rs`).
+#[allow(dead_code)]
+pub fn build_minimal_elf(machine: u16, class: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 256];
+    let payload_start = if class == 2 { 120 } else { 84 };
+    bytes[0..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = class;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    if class == 2 {
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+        bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+        bytes[96..104].copy_from_slice(&256u64.to_le_bytes());
+        bytes[104..112].copy_from_slice(&256u64.to_le_bytes());
+        bytes[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    } else {
+        bytes[28..32].copy_from_slice(&52u32.to_le_bytes());
+        bytes[40..42].copy_from_slice(&52u16.to_le_bytes());
+        bytes[42..44].copy_from_slice(&32u16.to_le_bytes());
+        bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        bytes[52..56].copy_from_slice(&1u32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&5u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&256u32.to_le_bytes());
+        bytes[76..80].copy_from_slice(&256u32.to_le_bytes());
+        bytes[80..84].copy_from_slice(&0x1000u32.to_le_bytes());
+    }
+    // The header + program header are zero-initialised except for the
+    // fields written above; only the payload after them is 0xAA filler
+    // (never a fixture literal or key marker).
+    bytes[payload_start..].fill(0xAA);
+    bytes
+}
+
 fn write_uleb128(output: &mut Vec<u8>, mut value: u32) {
     loop {
         let mut byte = (value & 0x7f) as u8;

@@ -9,11 +9,12 @@
 //! and is not coverable in this VM.
 
 use nexora_shield_core::{
-    DexSelectorPolicy, DiversitySeedSource, ProductionBuildContext, ProductionOverrides,
-    ProtectionProfile, ProtectionRequest,
+    foreign_native_libraries, verify_foreign_libraries, DexSelectorPolicy, DiversitySeedSource,
+    ProductionBuildContext, ProductionOverrides, ProtectionProfile, ProtectionRequest,
 };
-use nexora_shield_crypto::BuildIdentity;
+use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity};
 use nexora_shield_dex::Selection;
+use nexora_shield_package::{read_decoded_entry, read_zip_directory, rewrite_stored_entries};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Seek, Write};
@@ -236,4 +237,210 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+// Round 5, analyst 3 — foreign-library passthrough inventory tests.
+// No NDK, no smali tools, no Android execution: these prove the
+// inventory, the structural ELF validation and the ZIP-level
+// byte-identity passthrough. The full protected-APK cycle (staging +
+// guard binding + final verify) is covered by the gated e2e tests in
+// `executor_e2e.rs`.
+
+fn foreign_apk(directory: &Path, libraries: &[(&str, &[u8])]) -> PathBuf {
+    let input = directory.join("input.apk");
+    let dex = common::build_test_dex("Lcom/test/A;", "run");
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("AndroidManifest.xml", b"<manifest/>"),
+        ("classes.dex", &dex),
+    ];
+    entries.extend_from_slice(libraries);
+    write_stored_zip(&input, &entries);
+    input
+}
+
+#[test]
+fn foreign_libraries_are_inventoried_with_abi_and_digest() {
+    let directory = test_directory("foreign-inventory");
+    let arm = common::build_minimal_elf(183, 2);
+    let x86 = common::build_minimal_elf(62, 2);
+    let input = foreign_apk(
+        &directory,
+        &[
+            ("lib/arm64-v8a/libforeign_arm.so", &arm),
+            ("lib/x86_64/libforeign_x86.so", &x86),
+        ],
+    );
+    let libraries = foreign_native_libraries(&input).expect("inventory must succeed");
+    assert_eq!(libraries.len(), 2);
+    assert_eq!(libraries[0].entry, "lib/arm64-v8a/libforeign_arm.so");
+    assert_eq!(libraries[0].abi, "arm64-v8a");
+    assert_eq!(libraries[0].sha256, hex_lower(&sha256(&arm)));
+    assert_eq!(libraries[0].size_bytes, 256);
+    assert_eq!(libraries[0].elf_class, 2);
+    assert_eq!(libraries[0].elf_machine, 183);
+    assert_eq!(libraries[1].entry, "lib/x86_64/libforeign_x86.so");
+    assert_eq!(libraries[1].abi, "x86_64");
+    assert_eq!(libraries[1].sha256, hex_lower(&sha256(&x86)));
+    assert_eq!(libraries[1].elf_machine, 62);
+    // The recomputed inventory matches the staged evidence exactly.
+    verify_foreign_libraries(&input, &libraries).expect("final-verify cross-check must pass");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn verify_foreign_libraries_refuses_a_changed_or_dropped_library() {
+    // The staged evidence is the contract: a library whose bytes
+    // changed after staging, or one that disappeared, must fail the
+    // final-verify cross-check — otherwise the evidence could claim a
+    // digest the shipped APK does not carry.
+    let directory = test_directory("foreign-mismatch");
+    let arm = common::build_minimal_elf(183, 2);
+    let x86 = common::build_minimal_elf(62, 2);
+    let input = foreign_apk(
+        &directory,
+        &[
+            ("lib/arm64-v8a/libforeign_arm.so", &arm),
+            ("lib/x86_64/libforeign_x86.so", &x86),
+        ],
+    );
+    let staged = foreign_native_libraries(&input).expect("inventory must succeed");
+    let other = test_directory("foreign-mismatch-changed");
+    // Same structure, one payload byte flipped: the digest changes
+    // while the ELF stays valid, so only the cross-check can catch it.
+    let mut changed_arm = arm.clone();
+    changed_arm[200] ^= 0x01;
+    let changed = foreign_apk(
+        &other,
+        &[
+            ("lib/arm64-v8a/libforeign_arm.so", &changed_arm),
+            ("lib/x86_64/libforeign_x86.so", &x86),
+        ],
+    );
+    let error = verify_foreign_libraries(&changed, &staged)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("differ from the staged evidence"),
+        "changed library must fail the cross-check: {error}"
+    );
+    // A dropped library fails the same way.
+    let dropped = foreign_apk(&other, &[("lib/x86_64/libforeign_x86.so", &x86)]);
+    let error = verify_foreign_libraries(&dropped, &staged)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("differ from the staged evidence"),
+        "dropped library must fail the cross-check: {error}"
+    );
+    let _ = fs::remove_dir_all(&directory);
+    let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn foreign_library_inventory_ignores_the_runtime_library_name() {
+    let directory = test_directory("foreign-runtime-name-ignored");
+    let runtime = common::build_minimal_elf(183, 2);
+    let foreign = common::build_minimal_elf(183, 2);
+    let input = foreign_apk(
+        &directory,
+        &[
+            ("lib/arm64-v8a/libnexora_runtime.so", &runtime),
+            ("lib/arm64-v8a/libforeign.so", &foreign),
+        ],
+    );
+    let libraries = foreign_native_libraries(&input).expect("inventory must succeed");
+    assert_eq!(libraries.len(), 1);
+    assert_eq!(libraries[0].entry, "lib/arm64-v8a/libforeign.so");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn apk_without_foreign_libraries_has_an_empty_inventory() {
+    let directory = test_directory("foreign-empty");
+    let input = foreign_apk(&directory, &[]);
+    let libraries = foreign_native_libraries(&input).expect("inventory must succeed");
+    assert_eq!(libraries.len(), 0);
+    verify_foreign_libraries(&input, &libraries).expect("empty inventory verifies");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn corrupt_foreign_library_fails_closed() {
+    let directory = test_directory("foreign-corrupt");
+    let truncated = common::build_minimal_elf(183, 2)[..20].to_vec();
+    let input = foreign_apk(&directory, &[("lib/arm64-v8a/libbroken.so", &truncated)]);
+    let error = foreign_native_libraries(&input)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("foreign native library"),
+        "corrupt library must fail closed as a foreign library: {error}"
+    );
+    // A wrong-machine library fails the same way.
+    let wrong_machine = common::build_minimal_elf(62, 2);
+    let input = foreign_apk(&directory, &[("lib/arm64-v8a/libwrong.so", &wrong_machine)]);
+    assert!(foreign_native_libraries(&input).is_err());
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn unknown_abi_foreign_library_fails_closed() {
+    let directory = test_directory("foreign-unknown-abi");
+    let library = common::build_minimal_elf(183, 2);
+    let input = foreign_apk(&directory, &[("lib/mips/libfoo.so", &library)]);
+    let error = foreign_native_libraries(&input)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        error.contains("mips"),
+        "unknown ABI must be refused naming the ABI: {error}"
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn foreign_libraries_survive_a_zip_rebuild_byte_identical() {
+    // The ZIP rebuild the DEX transform and the staging step both use
+    // (`rewrite_stored_entries`) copies untouched entries without
+    // recompressing them: decoded bytes — and therefore digests — must
+    // be identical after the rebuild.
+    let directory = test_directory("foreign-zip-passthrough");
+    let arm = common::build_minimal_elf(183, 2);
+    let x86 = common::build_minimal_elf(62, 2);
+    let input = foreign_apk(
+        &directory,
+        &[
+            ("lib/arm64-v8a/libforeign_arm.so", &arm),
+            ("lib/x86_64/libforeign_x86.so", &x86),
+        ],
+    );
+    let before = foreign_native_libraries(&input).expect("inventory before rebuild");
+    let rebuilt = directory.join("rebuilt.apk");
+    rewrite_stored_entries(&input, &rebuilt, &std::collections::BTreeMap::new())
+        .expect("ZIP rebuild must succeed");
+    let directory_after = read_zip_directory(&rebuilt).expect("read rebuilt ZIP directory");
+    for (name, expected) in [
+        ("lib/arm64-v8a/libforeign_arm.so", arm.as_slice()),
+        ("lib/x86_64/libforeign_x86.so", x86.as_slice()),
+    ] {
+        let entry = directory_after
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("rebuilt APK lost {name}"));
+        let bytes =
+            read_decoded_entry(&rebuilt, entry, 64 * 1024 * 1024).expect("decode rebuilt entry");
+        assert_eq!(
+            bytes, expected,
+            "foreign library {name} changed bytes in the rebuild"
+        );
+    }
+    let after = foreign_native_libraries(&rebuilt).expect("inventory after rebuild");
+    assert_eq!(after, before, "digests must survive the rebuild");
+    verify_foreign_libraries(&rebuilt, &before).expect("cross-check must pass after rebuild");
+    let _ = fs::remove_dir_all(&directory);
 }

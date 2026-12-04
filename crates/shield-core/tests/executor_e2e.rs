@@ -18,8 +18,9 @@
 //!   the input is only read. Before integration this test FAILS because
 //!   the rejection reason is still the generic "required stages not
 //!   integrated" instead of the specific ineligibility reason; after
-//!   integration it must name the reason (`.so` / `armeabi-v7a` /
-//!   reflection / own Application).
+//!   integration it must name the reason (`.so` / reflection / own
+//!   Application). Since round 5 `armeabi-v7a` is a supported ABI, so
+//!   Nexora Player is rejected for its reflection risk, not its ABIs.
 //!
 //! What the fixture cycle asserts (option B, no keys anywhere):
 //! the output APK parses; `classes.dex` is the stub DEX (it carries
@@ -31,7 +32,9 @@
 //! rewritten stubs call (`string`, `run`), and its string table holds
 //! the two short literals encoded (plaintext absent) with the over-long
 //! literal skipped and still present; `lib/<abi>/libnexora_runtime.so` is
-//! present; no `key_share` / `share_a` / `share_b` / `root_key` bytes
+//! present for all four supported ABIs (arm64-v8a, armeabi-v7a, `x86_64`,
+//! x86), each a real ELF for its machine with the runtime commitment
+//! marker; no `key_share` / `share_a` / `share_b` / `root_key` bytes
 //! occur in any decoded entry.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -39,8 +42,12 @@
 use nexora_shield_core::{
     packer::unpack_dex, protect_production_apk, ProtectionProfile, ProtectionRequest,
 };
+use nexora_shield_crypto::{hex_lower, sha256};
 use nexora_shield_dex::{DexInput, MultiDexSet};
-use nexora_shield_package::{read_decoded_entry, read_zip_directory, verify_apk_structure};
+use nexora_shield_package::{
+    read_decoded_entry, read_zip_directory, rewrite_with_additions, verify_apk_structure,
+};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -276,11 +283,6 @@ fn executor_e2e_fixture_full_cycle() {
     assert_eq!(inspection.dex_files.len(), 1, "one stub DEX expected");
 
     let zip = read_zip_directory(&output).expect("read protected ZIP directory");
-    let names: Vec<&str> = zip
-        .entries
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .collect();
     let entry = |name: &str| {
         zip.entries
             .iter()
@@ -302,14 +304,35 @@ fn executor_e2e_fixture_full_cycle() {
     .expect("decode packed classes.dat");
     assert_packed_dat(&packed, &input_set);
 
-    // 3. The discreet native library is present for an allowed ABI.
-    assert!(
-        names
-            .iter()
-            .any(|name| *name == "lib/arm64-v8a/libnexora_runtime.so"
-                || *name == "lib/x86_64/libnexora_runtime.so"),
-        "libnexora_runtime.so missing from the protected APK: {names:?}"
-    );
+    // 3. The discreet native library is present for every supported
+    // ABI (round 5: four ABIs), each a real ELF for its machine.
+    // The fixture has no `lib/` entries, so the executor builds the
+    // full set (`AndroidAbi::ALL`).
+    for (abi, machine) in [
+        ("arm64-v8a", 183u16),
+        ("armeabi-v7a", 40u16),
+        ("x86_64", 62u16),
+        ("x86", 3u16),
+    ] {
+        let name = format!("lib/{abi}/libnexora_runtime.so");
+        let bytes = read_decoded_entry(&output, entry(&name), MAX_DECODED_ENTRY_BYTES)
+            .unwrap_or_else(|error| panic!("decode {name}: {error}"));
+        assert!(
+            bytes.len() > 20 && bytes[..4] == [0x7f, b'E', b'L', b'F'],
+            "{name} is not an ELF file"
+        );
+        assert_eq!(
+            u16::from_le_bytes([bytes[18], bytes[19]]),
+            machine,
+            "{name} has the wrong ELF e_machine"
+        );
+        assert!(
+            bytes
+                .windows(b"NEXORA_RUNTIME_V1:".len())
+                .any(|window| window == b"NEXORA_RUNTIME_V1:"),
+            "{name} carries no runtime commitment marker"
+        );
+    }
 
     // 4. Option B: no key material anywhere in the output.
     assert_no_key_material(&output);
@@ -319,6 +342,212 @@ fn executor_e2e_fixture_full_cycle() {
         nexora_shield_package::sha256_file(&input).expect("hash fixture after run"),
         input_sha_before,
         "fixture input changed during the run"
+    );
+    cleanup(&directory);
+}
+
+/// Minimal synthetic ELF shared object (round 5, analyst 3): a valid
+/// `ET_DYN` for the given machine/class, one `PT_LOAD` program header,
+/// no section headers, `0xAA` filler to 256 bytes. Structural only —
+/// never executed. Local copy of the `tests/common` builder: this file
+/// does not include `common/` (which would surface its unused-helper
+/// warnings in this binary), so the builder lives here instead.
+fn minimal_foreign_elf(machine: u16, class: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 256];
+    let payload_start = if class == 2 { 120 } else { 84 };
+    bytes[0..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = class;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+    bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+    if class == 2 {
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+        bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+        bytes[96..104].copy_from_slice(&256u64.to_le_bytes());
+        bytes[104..112].copy_from_slice(&256u64.to_le_bytes());
+        bytes[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    } else {
+        bytes[28..32].copy_from_slice(&52u32.to_le_bytes());
+        bytes[40..42].copy_from_slice(&52u16.to_le_bytes());
+        bytes[42..44].copy_from_slice(&32u16.to_le_bytes());
+        bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        bytes[52..56].copy_from_slice(&1u32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&5u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&256u32.to_le_bytes());
+        bytes[76..80].copy_from_slice(&256u32.to_le_bytes());
+        bytes[80..84].copy_from_slice(&0x1000u32.to_le_bytes());
+    }
+    bytes[payload_start..].fill(0xAA);
+    bytes
+}
+
+/// Build a fixture variant carrying two foreign libraries (round 5,
+/// analyst 3): one valid minimal ELF per ABI, added as new STORE
+/// entries. When `corrupt` is true the arm64 library is truncated to
+/// 20 bytes instead — a structurally invalid `.so` the executor must
+/// refuse fail-closed.
+fn fixture_with_foreign_libraries(directory: &Path, corrupt: bool) -> (PathBuf, Vec<u8>, Vec<u8>) {
+    let arm = minimal_foreign_elf(183, 2);
+    let x86 = minimal_foreign_elf(62, 2);
+    let arm_entry: Vec<u8> = if corrupt {
+        arm[..20].to_vec()
+    } else {
+        arm.clone()
+    };
+    let mut additions = BTreeMap::new();
+    additions.insert("lib/arm64-v8a/libforeign_arm.so".to_owned(), arm_entry);
+    additions.insert("lib/x86_64/libforeign_x86.so".to_owned(), x86.clone());
+    let variant = directory.join("fixture-foreign.apk");
+    rewrite_with_additions(&fixture_apk(), &variant, &BTreeMap::new(), &additions)
+        .expect("build fixture variant with foreign libraries");
+    (variant, arm, x86)
+}
+
+fn read_entry_bytes(apk: &Path, name: &str) -> Vec<u8> {
+    let zip = read_zip_directory(apk).expect("read APK ZIP directory");
+    let entry = zip
+        .entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("APK is missing entry {name}"));
+    read_decoded_entry(apk, entry, MAX_DECODED_ENTRY_BYTES).expect("decode APK entry")
+}
+
+/// Round 5, analyst 3: an APK with two foreign libraries protects
+/// end to end — both `.so` files ship byte-identical, the guard binds
+/// them (final-verify would fail otherwise), and the rich evidence
+/// records both with their digests.
+#[test]
+fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
+    if std::env::var_os("NEXORA_SHIELD_EXECUTOR_E2E").is_none() {
+        eprintln!(
+            "skipping executor_e2e_fixture_with_foreign_libraries_full_cycle: set NEXORA_SHIELD_EXECUTOR_E2E=1 to run"
+        );
+        return;
+    }
+    let directory = test_directory("fixture-foreign-full-cycle");
+    let (input, arm, x86) = fixture_with_foreign_libraries(&directory, false);
+    let output = directory.join("protected.apk");
+    let public_report = directory.join("evidence.json");
+    let private_report = directory.join("production-evidence-rich.json");
+    let request = ProtectionRequest {
+        input: input.clone(),
+        output: output.clone(),
+        profile: ProtectionProfile::Hardened,
+        align: false,
+        allow_unsigned: true,
+        overwrite: false,
+        signing: None,
+        zipalign: None,
+        apksigner: None,
+        public_report: Some(public_report),
+        private_report: Some(private_report.clone()),
+    };
+    let input_sha_before =
+        nexora_shield_package::sha256_file(&input).expect("hash variant fixture before run");
+    protect_production_apk(&request)
+        .expect("executor must protect the fixture with foreign libraries");
+    assert!(output.is_file(), "protected APK was not created");
+
+    // 1. Both foreign libraries ship byte-identical to the input.
+    assert_eq!(
+        read_entry_bytes(&output, "lib/arm64-v8a/libforeign_arm.so"),
+        arm,
+        "arm64 foreign library changed bytes"
+    );
+    assert_eq!(
+        read_entry_bytes(&output, "lib/x86_64/libforeign_x86.so"),
+        x86,
+        "x86_64 foreign library changed bytes"
+    );
+
+    // 2. The discreet runtime library is present alongside them.
+    let zip = read_zip_directory(&output).expect("read protected ZIP directory");
+    assert!(
+        zip.entries
+            .iter()
+            .any(|entry| entry.name == "lib/arm64-v8a/libnexora_runtime.so"),
+        "runtime library missing for arm64-v8a"
+    );
+    assert!(
+        zip.entries
+            .iter()
+            .any(|entry| entry.name == "lib/x86_64/libnexora_runtime.so"),
+        "runtime library missing for x86_64"
+    );
+
+    // 3. The stub DEX still protects the fixture (same assertions as
+    // the plain cycle) and no key material leaks anywhere.
+    let stub_dex = read_entry_bytes(&output, "classes.dex");
+    assert_stub_dex(&stub_dex);
+    assert_no_key_material(&output);
+
+    // 4. The rich evidence records both foreign libraries with their
+    // digests, and the integrity-graph stage names the count — the
+    // evidence cannot disagree with the shipped APK.
+    let rich = fs::read_to_string(&private_report).expect("read rich evidence report");
+    for (entry, bytes) in [
+        ("lib/arm64-v8a/libforeign_arm.so", arm.as_slice()),
+        ("lib/x86_64/libforeign_x86.so", x86.as_slice()),
+    ] {
+        assert!(
+            rich.contains(entry),
+            "rich evidence does not record foreign library {entry}"
+        );
+        assert!(
+            rich.contains(&hex_lower(&sha256(bytes))),
+            "rich evidence does not record the digest of {entry}"
+        );
+    }
+    assert!(
+        rich.contains("foreign_libraries"),
+        "rich evidence carries no foreign-library record"
+    );
+    assert!(
+        rich.contains("foreign_libraries=2"),
+        "integrity-graph evidence does not name the foreign-library count"
+    );
+
+    // The input variant is untouched by the run.
+    assert_eq!(
+        nexora_shield_package::sha256_file(&input).expect("hash variant fixture after run"),
+        input_sha_before,
+        "fixture input changed during the run"
+    );
+    cleanup(&directory);
+}
+
+/// Round 5, analyst 3: a truncated foreign library fails closed fast
+/// — in `transform_dex`, before any toolchain runs — with the specific
+/// reason, and no output APK is created.
+#[test]
+fn executor_e2e_corrupt_foreign_library_fails_closed() {
+    if std::env::var_os("NEXORA_SHIELD_EXECUTOR_E2E").is_none() {
+        eprintln!(
+            "skipping executor_e2e_corrupt_foreign_library_fails_closed: set NEXORA_SHIELD_EXECUTOR_E2E=1 to run"
+        );
+        return;
+    }
+    let directory = test_directory("fixture-foreign-corrupt");
+    let (input, _, _) = fixture_with_foreign_libraries(&directory, true);
+    let output = directory.join("must-not-exist.apk");
+    let request = protection_request(input, output.clone());
+    let error = protect_production_apk(&request)
+        .expect_err("the executor must refuse a corrupt foreign library fail-closed");
+    let message = error.to_string();
+    assert!(
+        message.contains("foreign native library"),
+        "rejection must name the foreign library: {message}"
+    );
+    assert!(
+        !output.exists(),
+        "refused input must not produce an output APK"
     );
     cleanup(&directory);
 }

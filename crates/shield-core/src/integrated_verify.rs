@@ -93,14 +93,15 @@ pub(super) fn final_guard(
     version: u64,
     mode: PolicyMode,
 ) -> Result<usize> {
-    // Integrated lane: fixed both-ABI set. Byte-identical behaviour.
+    // Integrated lane: fixed four-ABI set (`AndroidAbi::ALL`, the same
+    // set `compile` builds). Byte-identical behaviour.
     final_guard_for_abis(
         apk,
         image,
         cert,
         version,
         mode,
-        &BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64]),
+        &AndroidAbi::ALL.into_iter().collect(),
     )
 }
 

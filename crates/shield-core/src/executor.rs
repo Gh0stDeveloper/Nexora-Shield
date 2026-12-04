@@ -62,6 +62,7 @@
 
 use crate::{
     android_binary_xml::{runtime_manifest_application, runtime_manifest_contract},
+    android_runtime::AndroidAbi,
     integrated::{private_write, publish, Workspace},
     report::{build_production_evidence, ProductionEvidenceInput, ProductionStageEvidence},
     AndroidRuntimePlan, CoreError, DexPreflight, DiversitySeedEvidence, EffectiveProductionPolicy,
@@ -341,8 +342,10 @@ fn build_rich_evidence(
 /// The executor refuses an input the O1 lane cannot protect, with the
 /// specific reason, before any transform work starts:
 ///
-/// * a `lib/<abi>/` entry for an ABI outside `{arm64-v8a, x86_64}`
-///   (the executor never ships a runtime for another ABI);
+/// * a `lib/<abi>/` entry for an ABI outside
+///   `{arm64-v8a, armeabi-v7a, x86_64, x86}` (the executor never ships a
+///   runtime for another ABI — the allowed set is `AndroidAbi::ALL`,
+///   resolved through `AndroidAbi::from_name`);
 /// * cross-DEX reflection risk (reflection detected in a multidex APK —
 ///   the runtime cannot vouch for reflective call sites);
 /// * a custom `Application` class (the guard cannot vouch for foreign
@@ -367,9 +370,9 @@ pub fn check_o1_eligibility(
     for entry in &directory.entries {
         if let Some(rest) = entry.name.strip_prefix("lib/") {
             if let Some(abi) = rest.split('/').next().filter(|abi| !abi.is_empty()) {
-                if abi != "arm64-v8a" && abi != "x86_64" {
+                if AndroidAbi::from_name(abi).is_none() {
                     return Err(CoreError::InvalidRequest(format!(
-                        "input APK contains native libraries (.so) for ABI '{abi}' without a matching runtime; the O1 lane ships arm64-v8a and x86_64 only"
+                        "input APK contains native libraries (.so) for ABI '{abi}' without a matching runtime; the O1 lane ships arm64-v8a, armeabi-v7a, x86_64 and x86"
                     )));
                 }
             }
@@ -417,7 +420,7 @@ pub struct TransformedDex {
 /// A built native runtime: the library directory plus its evidence.
 ///
 /// The directory holds `<abi>/libnexora_runtime.so` for each ABI the
-/// runtime stages (`arm64-v8a` and `x86_64`) — the layout
+/// runtime stages (the four supported ABIs) — the layout
 /// `integrated::compile_for_executor` produces under `jniLibs/`. The
 /// evidence records the SHA-256 of each library file, so the orchestrator
 /// can verify the files on disk and cross-check them against the runtime
@@ -437,7 +440,7 @@ pub struct NativeBuild {
 pub struct NativeBuildEvidence {
     /// SHA-256 of the native source tree the libraries were built from.
     pub source_sha256: String,
-    /// ABI (`"arm64-v8a"`, `"x86_64"`) to SHA-256 of the built library.
+    /// ABI (`"arm64-v8a"`, `"armeabi-v7a"`, `"x86_64"`, `"x86"`) to SHA-256 of the built library.
     pub libraries: BTreeMap<String, String>,
     /// Tool versions (compiler, linker, NDK) recorded at build time.
     pub tool_versions: BTreeMap<String, String>,
@@ -1098,7 +1101,7 @@ fn verify_native_build(work: &Path, native: &NativeBuild) -> Result<BTreeMap<Str
     }
     let mut verified = BTreeMap::new();
     for (abi, expected) in &native.evidence.libraries {
-        if abi != "arm64-v8a" && abi != "x86_64" {
+        if AndroidAbi::from_name(abi).is_none() {
             return Err(CoreError::InvalidRequest(format!(
                 "native build evidence lists unsupported ABI '{abi}'"
             )));
@@ -1370,14 +1373,19 @@ fn promote_runtime_stages(
     }
 
     // IntegrityGraph is Required in every profile.
+    // Round 5, analyst 3: the detail records how many foreign
+    // libraries the guard bound, so the summary evidence names the
+    // passthrough count while the rich evidence carries the full
+    // per-library records (`runtime.foreign_libraries`).
     promote_verified(
         context,
         ProductionStage::IntegrityGraph,
         Some(&runtime.output_sha256),
         &format!(
-            "graph_checks_verified={} signer_sha256={}",
+            "graph_checks_verified={} signer_sha256={} foreign_libraries={}",
             verification.graph_checks_verified,
-            verification.signer_sha256.as_deref().unwrap_or("none")
+            verification.signer_sha256.as_deref().unwrap_or("none"),
+            runtime.foreign_libraries.len()
         ),
         details,
     )?;

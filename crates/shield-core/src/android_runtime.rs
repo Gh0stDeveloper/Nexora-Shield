@@ -20,7 +20,7 @@ use crate::{
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
 };
 pub use guard::GuardKeySource;
-use nexora_shield_crypto::BuildIdentity;
+use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity};
 use nexora_shield_dex::{
     canonical_dex_index, canonical_dex_name, DexInput, MultiDexSet, ReferenceKind, Selection,
     Selector, SelectorKind,
@@ -50,31 +50,42 @@ pub(crate) const RUNTIME_LIBRARY_FILE_NAME: &str = "libnexora_runtime.so";
 
 /// Android ABIs the production executor can ship a native runtime for.
 ///
-/// ABI POLICY (executor round): the executor builds one `.so` per ABI
+/// ABI POLICY (round 5): the executor builds one `.so` per ABI
 /// present in the input APK (`executor_abis`), fingerprint-verified
 /// against the frozen runtime image. Any `lib/<abi>/` entry outside
 /// this set is REJECTED with a specific reason — the executor never
 /// silently drops an ABI the app ships, and never ships a `.so` for an
 /// ABI the app does not use. An input with no `lib/` entries at all gets
-/// both ABIs (the app could run on either; this matches the integrated
-/// lane, which always builds both). A host x86-64 `.so` is never a
+/// all four ABIs (the app could run on any of them; this matches the integrated
+/// lane, which always builds all four). A host x86-64 `.so` is never a
 /// substitute: the native build only runs the NDK cross compilers, and
 /// fails closed when they are unavailable (see `NativeToolchain`).
+///
+/// `AndroidAbi` is the single source of truth for the supported set:
+/// the eligibility gate (`check_o1_eligibility`), the ABI inventory
+/// (`abis_in_names`), the staging guard, the native-build verification
+/// (`verify_native_build`) and the final guard all resolve ABI names
+/// through `AndroidAbi::from_name` / `AndroidAbi::ALL`, never through
+/// a second hard-coded list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AndroidAbi {
     Arm64,
+    ArmV7,
     X86_64,
+    X86,
 }
 
 impl AndroidAbi {
-    /// Both supported ABIs, in the deterministic build order.
-    pub const ALL: [Self; 2] = [Self::Arm64, Self::X86_64];
+    /// All supported ABIs, in the deterministic build order.
+    pub const ALL: [Self; 4] = [Self::Arm64, Self::ArmV7, Self::X86_64, Self::X86];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Arm64 => "arm64-v8a",
+            Self::ArmV7 => "armeabi-v7a",
             Self::X86_64 => "x86_64",
+            Self::X86 => "x86",
         }
     }
 
@@ -82,7 +93,21 @@ impl AndroidAbi {
     pub const fn target(self) -> &'static str {
         match self {
             Self::Arm64 => "aarch64-linux-android",
+            Self::ArmV7 => "armv7-linux-androideabi",
             Self::X86_64 => "x86_64-linux-android",
+            Self::X86 => "i686-linux-android",
+        }
+    }
+
+    /// Prefix of the NDK LLVM wrapper for this ABI (`{prefix}24-clang`).
+    /// It differs from the Rust target only for armeabi-v7a: the NDK
+    /// names its wrapper `armv7a-linux-androideabi` (with the `a`),
+    /// while the Rust target triple is `armv7-linux-androideabi`.
+    #[must_use]
+    pub const fn clang_prefix(self) -> &'static str {
+        match self {
+            Self::ArmV7 => "armv7a-linux-androideabi",
+            other => other.target(),
         }
     }
 
@@ -90,7 +115,9 @@ impl AndroidAbi {
     pub const fn linker_env(self) -> &'static str {
         match self {
             Self::Arm64 => "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",
+            Self::ArmV7 => "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER",
             Self::X86_64 => "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER",
+            Self::X86 => "CARGO_TARGET_I686_LINUX_ANDROID_LINKER",
         }
     }
 
@@ -101,7 +128,23 @@ impl AndroidAbi {
     pub const fn elf_machine(self) -> u16 {
         match self {
             Self::Arm64 => 183,
+            Self::ArmV7 => 40,
             Self::X86_64 => 62,
+            Self::X86 => 3,
+        }
+    }
+
+    /// ELF `e_ident[EI_CLASS]` the packaged library must carry
+    /// (checked by the foreign-library passthrough): 64-bit ABIs
+    /// (`arm64-v8a`, `x86_64`) are ELFCLASS64, 32-bit ABIs
+    /// (`armeabi-v7a`, `x86`) are ELFCLASS32. A library whose class
+    /// disagrees with its ABI cannot load on that ABI and is refused,
+    /// never shipped.
+    #[must_use]
+    pub const fn elf_class(self) -> u8 {
+        match self {
+            Self::Arm64 | Self::X86_64 => 2,
+            Self::ArmV7 | Self::X86 => 1,
         }
     }
 
@@ -115,7 +158,9 @@ impl AndroidAbi {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "arm64-v8a" => Some(Self::Arm64),
+            "armeabi-v7a" => Some(Self::ArmV7),
             "x86_64" => Some(Self::X86_64),
+            "x86" => Some(Self::X86),
             _ => None,
         }
     }
@@ -173,6 +218,15 @@ pub struct RuntimeStageEvidence {
     /// input units that survive only as assets.
     pub packed_dex_units: usize,
     pub native_sha256: BTreeMap<String, String>,
+    /// Third-party native libraries passed through byte-identical
+    /// (round 5, analyst 3): every `lib/<abi>/*.so` entry of the input
+    /// that is not the Shield runtime library, with its entry name,
+    /// ABI, SHA-256 digest, size and ELF class/machine. The integrity
+    /// guard binds each of these digests (see `add_guard`), and
+    /// `final_verify` recomputes this inventory from the finished APK,
+    /// so the evidence can never disagree with the shipped APK. Empty
+    /// when the input carries no foreign libraries.
+    pub foreign_libraries: Vec<ForeignNativeLibrary>,
     pub diversity: Option<RuntimeDiversityEvidence>,
 }
 
@@ -432,8 +486,8 @@ impl AndroidRuntimePlan {
 
     /// ABIs the executor must ship a native runtime for, from the input
     /// APK's own `lib/` inventory. Any ABI outside
-    /// `{arm64-v8a, x86_64}` is rejected with a specific reason; an input
-    /// with no `lib/` entries gets both ABIs (see `AndroidAbi`).
+    /// `{arm64-v8a, armeabi-v7a, x86_64, x86}` is rejected with a specific reason; an input
+    /// with no `lib/` entries gets all four ABIs (see `AndroidAbi`).
     /// # Errors
     /// Rejects an input ABI without a matching runtime.
     pub fn executor_abis(&self) -> Result<BTreeSet<AndroidAbi>> {
@@ -487,7 +541,7 @@ impl AndroidRuntimePlan {
     }
 
     /// Executor staging: `stage_in_transaction` with the ABI policy of
-    /// the input APK instead of the integrated lane's fixed both-ABI
+    /// the input APK instead of the integrated lane's fixed four-ABI
     /// set, plus the hook-site pre-check. All other guarantees are the
     /// same: verified smali round-trip, exact-payload rebuild, staged
     /// APK re-verification, and removal of the destination on failure.
@@ -647,13 +701,13 @@ impl AndroidRuntimePlan {
         tools: &SmaliTools,
         native_directory: &Path,
     ) -> Result<RuntimeStageEvidence> {
-        // Integrated lane: fixed both-ABI set, no executor pre-checks.
+        // Integrated lane: fixed four-ABI set, no executor pre-checks.
         // Byte-identical behaviour to the pre-executor code.
         self.stage_inner(destination, tools, native_directory, None)
     }
 
     /// Shared staging core. `abis == None` is the integrated lane
-    /// (both ABIs, always); `Some(set)` is the executor (per-input ABIs).
+    /// (all four ABIs, always); `Some(set)` is the executor (per-input ABIs).
     /// Everything else — destination isolation, smali round-trip, guard,
     /// exact-payload verification — is identical for both lanes.
     #[allow(clippy::too_many_lines)]
@@ -682,14 +736,19 @@ impl AndroidRuntimePlan {
             .map_err(|_| refuse("invalid runtime fingerprint"))?;
         let (mut additions, native_hashes) =
             native_inputs_for(native_directory, &fingerprint, abis)?;
-        for entry in &directory.entries {
-            if entry.name.starts_with("lib/") {
-                let abi = entry.name.split('/').nth(1).unwrap_or("");
-                if !["arm64-v8a", "x86_64"].contains(&abi) {
-                    return Err(refuse("APK contains an ABI without a matching runtime"));
-                }
-            }
-        }
+        // Round 5, analyst 3 — foreign-library passthrough: inventory
+        // and structurally validate every third-party `.so` in the
+        // staged (transformed) APK before anything is written. This
+        // replaces the old bare ABI loop: the inventory refuses an
+        // unknown ABI with the same fail-closed reason, and additionally
+        // refuses a corrupt/truncated foreign library instead of
+        // shipping it. The inventoried bytes are exactly the bytes the
+        // ZIP rebuild preserves (`verify_preserved_entry_payload`
+        // proves byte-identity for every untouched entry) and the
+        // guard binds (`add_guard` digests every `lib/` payload as a
+        // Native artifact), so the record below is the record the
+        // final APK must match.
+        let foreign_libraries = foreign_native_libraries(&source)?;
         let root = source
             .parent()
             .ok_or_else(|| refuse("invalid runtime workspace"))?;
@@ -830,6 +889,7 @@ impl AndroidRuntimePlan {
                 },
                 packed_dex_units: packed_units,
                 native_sha256: native_hashes,
+                foreign_libraries,
                 diversity: self
                     .diversity
                     .as_ref()
@@ -1149,7 +1209,7 @@ fn protect_binding(
 type RuntimePayloads = BTreeMap<String, Vec<u8>>;
 
 /// Load and fingerprint-check the native runtime libraries for `abis`
-/// (`None` = the integrated lane's fixed both-ABI set). Each library
+/// (`None` = the integrated lane's fixed four-ABI set). Each library
 /// must carry the frozen runtime commitment marker exactly once, export
 /// exactly the required JNI entry points, and must not be a host-linked
 /// library (`libc.so.6`): a host x86-64 `.so` is refused here, never
@@ -1207,8 +1267,8 @@ fn native_inputs_for(
 }
 
 /// ABIs present in an APK entry inventory, from `lib/<abi>/` prefixes.
-/// A `lib/<abi>/` entry outside `{arm64-v8a, x86_64}` is refused with a
-/// specific reason; a bare `lib/` directory entry carries no ABI.
+/// A `lib/<abi>/` entry outside `{arm64-v8a, armeabi-v7a, x86_64, x86}`
+/// is refused with a specific reason; a bare `lib/` directory entry carries no ABI.
 fn abis_in_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<BTreeSet<AndroidAbi>> {
     let mut abis = BTreeSet::new();
     for name in names {
@@ -1219,13 +1279,316 @@ fn abis_in_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<BTreeSet<An
             }
             let abi = AndroidAbi::from_name(abi).ok_or_else(|| {
                 refuse(&format!(
-                    "input APK contains ABI '{abi}' without a matching runtime; supported ABIs are arm64-v8a and x86_64"
+                    "input APK contains ABI '{abi}' without a matching runtime; supported ABIs are arm64-v8a, armeabi-v7a, x86_64 and x86"
                 ))
             })?;
             abis.insert(abi);
         }
     }
     Ok(abis)
+}
+
+/// One third-party native library carried through the protection
+/// unchanged (round 5, analyst 3 — universal-protector passthrough).
+///
+/// A foreign library is any `lib/<abi>/*.so` entry of the input APK
+/// that is NOT the Shield runtime library
+/// (`libnexora_runtime.so`): the app's own `.so` files, shipped
+/// byte-identical and bound into the integrity manifest like every
+/// other entry. The record is what the evidence carries (entry, ABI,
+/// SHA-256 digest, size, ELF class/machine), so the evidence document
+/// can never disagree with the final APK: `final_verify` recomputes
+/// this inventory from the finished APK and compares it record for
+/// record against the staged evidence.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ForeignNativeLibrary {
+    /// APK entry name, e.g. `lib/arm64-v8a/libfoo.so`.
+    pub entry: String,
+    /// ABI directory name, e.g. `arm64-v8a`.
+    pub abi: String,
+    /// SHA-256 (hex, lowercase) of the decoded `.so` bytes.
+    pub sha256: String,
+    /// Decoded size in bytes.
+    pub size_bytes: u64,
+    /// ELF `e_ident[EI_CLASS]` (1 = 32-bit, 2 = 64-bit).
+    pub elf_class: u8,
+    /// ELF `e_machine` (183 = `AArch64`, 62 = `x86-64`, 40 = `ARM`, 3 = `x86`).
+    pub elf_machine: u16,
+}
+
+/// Inventory every foreign native library in an APK, validating each
+/// one structurally (see `validate_foreign_library_bytes`).
+///
+/// A `lib/<abi>/` entry for an ABI outside `AndroidAbi::from_name`
+/// is refused with a specific reason — the passthrough never silently
+/// drops an ABI the app ships. The Shield runtime library itself is
+/// not foreign (it is built and added by staging) and is skipped
+/// here; an input that already carries it is refused later by the
+/// hook-site collision check. Non-`.so` entries under `lib/` are
+/// ignored (they are not loadable libraries); a bare `lib/` directory
+/// entry carries no ABI and is ignored too.
+///
+/// The returned list is sorted by entry name, so the evidence order
+/// is deterministic and comparable record-for-record.
+///
+/// # Errors
+/// Rejects an unknown ABI, an unreadable entry, and any foreign
+/// library that fails structural ELF validation (corrupt/truncated).
+pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>> {
+    let directory = read_zip_directory(path)?;
+    let mut libraries = Vec::new();
+    for entry in &directory.entries {
+        let Some(rest) = entry.name.strip_prefix("lib/") else {
+            continue;
+        };
+        let abi_name = rest.split('/').next().filter(|abi| !abi.is_empty());
+        let Some(abi_name) = abi_name else {
+            continue;
+        };
+        let abi = AndroidAbi::from_name(abi_name).ok_or_else(|| {
+            refuse(&format!(
+                "input APK contains ABI '{abi_name}' without a matching runtime; supported ABIs are arm64-v8a, armeabi-v7a, x86_64 and x86"
+            ))
+        })?;
+        // The extension match is case-insensitive on purpose: the
+        // Android linker loads `libfoo.so`, and a `LIBFOO.SO` entry
+        // must be inventoried and validated like one, never silently
+        // skipped as "not a library".
+        let is_shared_object = entry
+            .name
+            .rsplit('.')
+            .next()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("so"));
+        if !is_shared_object {
+            continue;
+        }
+        if entry
+            .name
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file == RUNTIME_LIBRARY_FILE_NAME)
+        {
+            continue;
+        }
+        let bytes = read_decoded_entry(path, entry, 64 * 1024 * 1024)?;
+        let (elf_class, elf_machine) = validate_foreign_library_bytes(&bytes, abi)?;
+        let size_bytes = u64::try_from(bytes.len())
+            .map_err(|_| refuse("foreign native library exceeds host size limits"))?;
+        libraries.push(ForeignNativeLibrary {
+            entry: entry.name.clone(),
+            abi: abi.name().to_owned(),
+            sha256: hex_lower(&sha256(&bytes)),
+            size_bytes,
+            elf_class,
+            elf_machine,
+        });
+    }
+    libraries.sort_by(|left, right| left.entry.cmp(&right.entry));
+    Ok(libraries)
+}
+
+/// Recompute the foreign-library inventory of an APK and compare it
+/// record-for-record against the staged evidence. The final-verify
+/// stage calls this on the finished APK: a library dropped, added,
+/// renamed or changed after staging fails closed here, so the
+/// evidence can never disagree with the shipped APK.
+///
+/// # Errors
+/// Rejects an unreadable APK, a structurally invalid foreign library,
+/// and any difference from the expected inventory.
+pub fn verify_foreign_libraries(apk: &Path, expected: &[ForeignNativeLibrary]) -> Result<()> {
+    let actual = foreign_native_libraries(apk)?;
+    if actual != expected {
+        return Err(refuse(
+            "foreign native libraries in the final APK differ from the staged evidence; a third-party library was dropped, added or changed after staging",
+        ));
+    }
+    Ok(())
+}
+
+/// Structural ELF check for one foreign library: enough to prove the
+/// file is a loadable shared object for its ABI, without executing
+/// anything (there is no emulator in this VM; the check is
+/// structural, by design).
+///
+/// Verified: ELF magic, little-endian data, version, `ET_DYN` type
+/// (a `.so` is a shared object, never an executable or relocatable),
+/// `e_machine` equal to the ABI's machine, `e_ident[EI_CLASS]` equal
+/// to the ABI's class, a header of the right size, at least one
+/// program header fully inside the file, and — when a section header
+/// table is present — section headers fully inside the file. A file
+/// that is truncated, has the wrong machine/class, or claims tables
+/// beyond its own length is refused, never shipped.
+///
+/// Returns `(elf_class, elf_machine)` on success.
+///
+/// # Errors
+/// Rejects any structural defect with a reason naming the entry's ABI.
+fn validate_foreign_library_bytes(bytes: &[u8], abi: AndroidAbi) -> Result<(u8, u16)> {
+    let fail = |reason: &str| {
+        refuse(&format!(
+            "foreign native library for ABI '{}' is not a valid loadable shared object: {reason}",
+            abi.name()
+        ))
+    };
+    if bytes.len() < 52 {
+        return Err(fail("truncated ELF header"));
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err(fail("missing ELF magic"));
+    }
+    let class = bytes[4];
+    if class != abi.elf_class() {
+        return Err(fail("ELF class does not match the ABI"));
+    }
+    if bytes[5] != 1 {
+        return Err(fail("ELF data encoding is not little-endian"));
+    }
+    if bytes[6] != 1 {
+        return Err(fail("unsupported ELF version"));
+    }
+    let read_u16 = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+    let read_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    };
+    if read_u16(16) != 3 {
+        return Err(fail("ELF type is not ET_DYN (shared object)"));
+    }
+    let machine = read_u16(18);
+    if machine != abi.elf_machine() {
+        return Err(fail("ELF machine does not match the ABI"));
+    }
+    if read_u32(20) != 1 {
+        return Err(fail("unsupported ELF version"));
+    }
+    // Header layout differs by class; all offsets below are inside
+    // the 52-byte minimum already checked for 32-bit, and the 64-bit
+    // header needs 64 bytes.
+    let ElfHeaderLayout {
+        header_size,
+        phentsize,
+        shentsize,
+        phoff,
+        shoff,
+        phnum,
+        shnum,
+        ehsize,
+    } = elf_header_layout(bytes, class).map_err(fail)?;
+    if ehsize != header_size {
+        return Err(fail("ELF header size does not match the ELF class"));
+    }
+    if phentsize != if class == 2 { 56 } else { 32 } {
+        return Err(fail("ELF program header entry size is invalid"));
+    }
+    if phnum == 0 || phoff == 0 {
+        return Err(fail("ELF has no program headers"));
+    }
+    if elf_table_end(phoff, phnum, phentsize, bytes.len()).is_none() {
+        return Err(fail("ELF program header table is truncated"));
+    }
+    if shoff != 0 {
+        if shnum == 0 {
+            return Err(fail(
+                "ELF has a section header offset but no section headers",
+            ));
+        }
+        if shentsize != if class == 2 { 64 } else { 40 } {
+            return Err(fail("ELF section header entry size is invalid"));
+        }
+        if elf_table_end(shoff, shnum, shentsize, bytes.len()).is_none() {
+            return Err(fail("ELF section header table is truncated"));
+        }
+    }
+    Ok((class, machine))
+}
+
+/// Class-dependent ELF header fields: the program/section header
+/// table offsets and entry sizes sit at different offsets in ELF32
+/// and ELF64. Kept apart from `validate_foreign_library_bytes` so
+/// the validator stays short enough to read at a glance.
+struct ElfHeaderLayout {
+    header_size: usize,
+    phentsize: usize,
+    shentsize: usize,
+    phoff: u64,
+    shoff: u64,
+    phnum: u64,
+    shnum: u64,
+    ehsize: usize,
+}
+
+fn elf_header_layout(
+    bytes: &[u8],
+    class: u8,
+) -> std::result::Result<ElfHeaderLayout, &'static str> {
+    let read_u16 = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+    let read_u32 = |offset: usize| {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    };
+    let read_u64 = |offset: usize| {
+        u64::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ])
+    };
+    if class == 2 {
+        if bytes.len() < 64 {
+            return Err("truncated ELF64 header");
+        }
+        Ok(ElfHeaderLayout {
+            header_size: 64,
+            phentsize: usize::from(read_u16(54)),
+            shentsize: usize::from(read_u16(58)),
+            phoff: read_u64(32),
+            shoff: read_u64(40),
+            phnum: u64::from(read_u16(56)),
+            shnum: u64::from(read_u16(60)),
+            ehsize: usize::from(read_u16(52)),
+        })
+    } else {
+        Ok(ElfHeaderLayout {
+            header_size: 52,
+            phentsize: usize::from(read_u16(42)),
+            shentsize: usize::from(read_u16(46)),
+            phoff: u64::from(read_u32(28)),
+            shoff: u64::from(read_u32(32)),
+            phnum: u64::from(read_u16(44)),
+            shnum: u64::from(read_u16(48)),
+            ehsize: usize::from(read_u16(40)),
+        })
+    }
+}
+
+/// End offset of an ELF table (`count` entries of `entry_size` bytes
+/// at `offset`) inside a file of `file_len` bytes, or `None` when the
+/// table overflows or runs past the end of the file. Used by the
+/// foreign-library check so a truncated `.so` fails closed instead of
+/// being shipped with tables the loader cannot read.
+fn elf_table_end(offset: u64, count: u64, entry_size: usize, file_len: usize) -> Option<u64> {
+    let entry_size = u64::try_from(entry_size).ok()?;
+    let file_len = u64::try_from(file_len).ok()?;
+    let end = offset.checked_add(count.checked_mul(entry_size)?)?;
+    if end > file_len {
+        None
+    } else {
+        Some(end)
+    }
 }
 
 /// Pure hook-site collision check (see `validate_executor_hook_sites`).
@@ -1420,17 +1783,53 @@ mod tests {
     #[test]
     fn abi_names_are_strict_and_complete() {
         assert_eq!(AndroidAbi::from_name("arm64-v8a"), Some(AndroidAbi::Arm64));
+        assert_eq!(
+            AndroidAbi::from_name("armeabi-v7a"),
+            Some(AndroidAbi::ArmV7)
+        );
         assert_eq!(AndroidAbi::from_name("x86_64"), Some(AndroidAbi::X86_64));
-        for name in ["armeabi-v7a", "x86", "arm64", "", "ARM64-V8A"] {
+        assert_eq!(AndroidAbi::from_name("x86"), Some(AndroidAbi::X86));
+        for name in ["arm64", "", "ARM64-V8A", "mips", "armeabi"] {
             assert_eq!(AndroidAbi::from_name(name), None);
         }
+        assert_eq!(
+            AndroidAbi::ALL,
+            [
+                AndroidAbi::Arm64,
+                AndroidAbi::ArmV7,
+                AndroidAbi::X86_64,
+                AndroidAbi::X86
+            ]
+        );
         assert_eq!(AndroidAbi::Arm64.elf_machine(), 183);
+        assert_eq!(AndroidAbi::ArmV7.elf_machine(), 40);
         assert_eq!(AndroidAbi::X86_64.elf_machine(), 62);
+        assert_eq!(AndroidAbi::X86.elf_machine(), 3);
         assert_eq!(AndroidAbi::Arm64.target(), "aarch64-linux-android");
+        assert_eq!(AndroidAbi::ArmV7.target(), "armv7-linux-androideabi");
         assert_eq!(AndroidAbi::X86_64.target(), "x86_64-linux-android");
+        assert_eq!(AndroidAbi::X86.target(), "i686-linux-android");
+        // The NDK names the armeabi-v7a wrapper with an `a`
+        // (`armv7a-linux-androideabi24-clang`); every other ABI's
+        // wrapper prefix is its Rust target triple.
+        assert_eq!(AndroidAbi::ArmV7.clang_prefix(), "armv7a-linux-androideabi");
+        assert_eq!(AndroidAbi::Arm64.clang_prefix(), AndroidAbi::Arm64.target());
+        assert_eq!(AndroidAbi::X86.clang_prefix(), AndroidAbi::X86.target());
+        assert_eq!(
+            AndroidAbi::ArmV7.linker_env(),
+            "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER"
+        );
+        assert_eq!(
+            AndroidAbi::X86.linker_env(),
+            "CARGO_TARGET_I686_LINUX_ANDROID_LINKER"
+        );
         assert_eq!(
             AndroidAbi::Arm64.library_entry(),
             "lib/arm64-v8a/libnexora_runtime.so"
+        );
+        assert_eq!(
+            AndroidAbi::X86.library_entry(),
+            "lib/x86/libnexora_runtime.so"
         );
     }
 
@@ -1446,16 +1845,30 @@ mod tests {
             BTreeSet::from([AndroidAbi::Arm64])
         );
         assert_eq!(
-            abis_in_names(["lib/arm64-v8a/liba.so", "lib/x86_64/libb.so", "lib/"].into_iter())?,
-            BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64])
+            abis_in_names(
+                [
+                    "lib/arm64-v8a/liba.so",
+                    "lib/armeabi-v7a/libb.so",
+                    "lib/x86_64/libc.so",
+                    "lib/x86/libd.so",
+                    "lib/"
+                ]
+                .into_iter()
+            )?,
+            BTreeSet::from([
+                AndroidAbi::Arm64,
+                AndroidAbi::ArmV7,
+                AndroidAbi::X86_64,
+                AndroidAbi::X86
+            ])
         );
-        let error = abis_in_names(["lib/armeabi-v7a/libfoo.so"].into_iter())
+        let error = abis_in_names(["lib/mips/libfoo.so"].into_iter())
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(error.contains("input APK contains ABI 'armeabi-v7a' without a matching runtime"));
+        assert!(error.contains("input APK contains ABI 'mips' without a matching runtime"));
         // No lib/ entries at all: the empty set (the caller expands it
-        // to both ABIs; see `executor_abis`).
+        // to all four ABIs; see `executor_abis`).
         assert!(abis_in_names(["classes.dex"].into_iter())?.is_empty());
         Ok(())
     }
@@ -1500,5 +1913,117 @@ mod tests {
         }
         assert!(validate_executor_asset_paths(&["assets/data.bin".to_string()]).is_ok());
         assert!(validate_executor_asset_paths(&[]).is_ok());
+    }
+
+    /// Minimal synthetic ELF for validator tests: a 64- or 32-bit
+    /// `ET_DYN` with exactly one `PT_LOAD` program header and no
+    /// section headers. Same shape as the shared fixture builder in
+    /// `tests/common` (kept in sync by the inventory tests there).
+    fn minimal_elf(machine: u16, class: u8) -> Vec<u8> {
+        // The total size is a compile-time-known constant per class
+        // (header + one program header), so no fallible cast is needed.
+        let (header_size, phentsize, total_u32) = if class == 2 {
+            (64usize, 56usize, 120u32)
+        } else {
+            (52usize, 32usize, 84u32)
+        };
+        let mut bytes = vec![0u8; header_size + phentsize];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = class;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        if class == 2 {
+            bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+            bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+            bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+            bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+            bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+            bytes[68..72].copy_from_slice(&5u32.to_le_bytes());
+            bytes[96..104].copy_from_slice(&u64::from(total_u32).to_le_bytes());
+            bytes[104..112].copy_from_slice(&u64::from(total_u32).to_le_bytes());
+            bytes[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+        } else {
+            bytes[28..32].copy_from_slice(&52u32.to_le_bytes());
+            bytes[40..42].copy_from_slice(&52u16.to_le_bytes());
+            bytes[42..44].copy_from_slice(&32u16.to_le_bytes());
+            bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+            bytes[52..56].copy_from_slice(&1u32.to_le_bytes());
+            bytes[56..60].copy_from_slice(&5u32.to_le_bytes());
+            bytes[72..76].copy_from_slice(&total_u32.to_le_bytes());
+            bytes[76..80].copy_from_slice(&total_u32.to_le_bytes());
+            bytes[80..84].copy_from_slice(&0x1000u32.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn abi_elf_class_matches_machine_width() {
+        assert_eq!(AndroidAbi::Arm64.elf_class(), 2);
+        assert_eq!(AndroidAbi::X86_64.elf_class(), 2);
+        assert_eq!(AndroidAbi::ArmV7.elf_class(), 1);
+        assert_eq!(AndroidAbi::X86.elf_class(), 1);
+    }
+
+    #[test]
+    fn foreign_library_elf_validation_accepts_matching_machines() -> Result<()> {
+        assert_eq!(
+            validate_foreign_library_bytes(&minimal_elf(183, 2), AndroidAbi::Arm64)?,
+            (2, 183)
+        );
+        assert_eq!(
+            validate_foreign_library_bytes(&minimal_elf(62, 2), AndroidAbi::X86_64)?,
+            (2, 62)
+        );
+        assert_eq!(
+            validate_foreign_library_bytes(&minimal_elf(40, 1), AndroidAbi::ArmV7)?,
+            (1, 40)
+        );
+        assert_eq!(
+            validate_foreign_library_bytes(&minimal_elf(3, 1), AndroidAbi::X86)?,
+            (1, 3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_library_elf_validation_refuses_corrupt_libraries() {
+        let mut cases: Vec<(Vec<u8>, AndroidAbi)> = vec![
+            (vec![], AndroidAbi::Arm64),
+            (vec![0u8; 10], AndroidAbi::Arm64),
+            (vec![b'N'; 64], AndroidAbi::Arm64),
+            // Wrong machine for the ABI.
+            (minimal_elf(183, 2), AndroidAbi::X86_64),
+            // Wrong class for the ABI.
+            (minimal_elf(183, 1), AndroidAbi::Arm64),
+        ];
+        let mut big_endian = minimal_elf(183, 2);
+        big_endian[5] = 2;
+        cases.push((big_endian, AndroidAbi::Arm64));
+        let mut executable = minimal_elf(183, 2);
+        executable[16..18].copy_from_slice(&2u16.to_le_bytes());
+        cases.push((executable, AndroidAbi::Arm64));
+        // Program header table claims entries beyond the file.
+        let mut short_program_headers = minimal_elf(183, 2);
+        short_program_headers[56..58].copy_from_slice(&4u16.to_le_bytes());
+        cases.push((short_program_headers, AndroidAbi::Arm64));
+        // Section header table claims bytes beyond the file.
+        let mut short_section_headers = minimal_elf(183, 2);
+        short_section_headers[40..48].copy_from_slice(&10_000u64.to_le_bytes());
+        short_section_headers[60..62].copy_from_slice(&1u16.to_le_bytes());
+        short_section_headers[58..60].copy_from_slice(&64u16.to_le_bytes());
+        cases.push((short_section_headers, AndroidAbi::Arm64));
+        for (bytes, abi) in cases {
+            let error = validate_foreign_library_bytes(&bytes, abi)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("foreign native library"),
+                "corrupt library was not refused as a foreign library: {error}"
+            );
+        }
     }
 }

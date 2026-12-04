@@ -34,8 +34,9 @@ use core::fmt;
 use core::str::FromStr;
 
 pub use android_runtime::{
-    resolve_executor_runtime_selection, AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence,
-    DiversitySeedSource, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
+    foreign_native_libraries, resolve_executor_runtime_selection, verify_foreign_libraries,
+    AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence, DiversitySeedSource,
+    ForeignNativeLibrary, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
     SmaliTools,
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
