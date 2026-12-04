@@ -1,6 +1,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use nexora_shield_core::{protect_apk, PipelineStage, ProtectionProfile, ProtectionRequest};
+use nexora_shield_core::{
+    protect_apk, protect_production_apk, PipelineStage, ProtectionProfile, ProtectionRequest,
+};
 use std::fs::{self, File};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -139,6 +141,16 @@ fn unsigned_no_align_pipeline_is_transactional_and_reports_are_written() {
     assert!(public.contains(&result.plan.build_id));
     assert!(public.contains("\"signed\": false"));
     assert!(public.contains("\"published\""));
+
+    // The Phase A report must state its scope honestly: packaging only,
+    // never protected.
+    assert!(public.contains("\"protection_scope\": \"phase-a-packaging-only\""));
+    assert!(public.contains("\"production_protected\": false"));
+    assert!(!public.contains("\"production_protected\": true"));
+    let private = fs::read_to_string(&private_report).expect("read private report");
+    assert!(private.contains("\"protection_scope\": \"phase-a-packaging-only\""));
+    assert!(private.contains("\"production_protected\": false"));
+    assert!(!private.contains("\"production_protected\": true"));
 
     let second = protect_apk(&request);
     assert!(second.is_err());
@@ -380,6 +392,55 @@ fn o11_refuses_hardlink_aliases_even_when_force_is_enabled() {
         ..request
     };
     assert!(ProductionBuildContext::prepare(&request).is_err());
+    assert_eq!(fs::read(&input).expect("input intact"), before);
+    cleanup(&directory);
+}
+
+#[test]
+fn ordinary_protect_fails_closed_and_creates_nothing() {
+    // `protect` (the ordinary lane) must never print success or leave
+    // artifacts without applying protection: the production executor is
+    // not yet integrated, so it must fail closed (PLAN.md §5, U1).
+    let directory = test_directory("ordinary-fail-closed");
+    let input = directory.join("input.apk");
+    let a = common::build_test_dex("Lcom/test/A;", "run");
+    let b = common::build_test_dex("Lcom/test/B;", "work");
+    write_stored_zip(
+        &input,
+        &[
+            ("AndroidManifest.xml", b"<manifest/>"),
+            ("classes.dex", &a),
+            ("classes2.dex", &b),
+        ],
+    );
+    let output = directory.join("out.apk");
+    let public_report = directory.join("public.json");
+    let private_report = directory.join("private.json");
+    let before = fs::read(&input).expect("read input");
+
+    let request = ProtectionRequest {
+        input: input.clone(),
+        output: output.clone(),
+        profile: ProtectionProfile::Standard,
+        align: false,
+        allow_unsigned: true,
+        overwrite: false,
+        signing: None,
+        zipalign: None,
+        apksigner: None,
+        public_report: Some(public_report.clone()),
+        private_report: Some(private_report.clone()),
+    };
+    let error = protect_production_apk(&request).expect_err("ordinary protect must fail closed");
+    let message = error.to_string();
+    assert!(
+        message.contains("production executor is not yet integrated")
+            || message.contains("required stages not integrated"),
+        "unexpected error: {message}"
+    );
+    assert!(!output.exists());
+    assert!(!public_report.exists());
+    assert!(!private_report.exists());
     assert_eq!(fs::read(&input).expect("input intact"), before);
     cleanup(&directory);
 }

@@ -705,24 +705,31 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let result = if phase_a_only {
-        protect_apk(&request)
-    } else {
-        protect_production_apk_with_selection(&request, &overrides, &dex_selectors)
+    if phase_a_only {
+        let result = protect_apk(&request).map_err(|error| error.to_string())?;
+        println!("Nexora Shield Phase A packaging ONLY — NOT FULL PROTECTION");
+        println!("Build ID: {}", result.plan.build_id);
+        println!("Output: {}", result.plan.output.display());
+        println!("SHA-256: {}", result.output_inspection.sha256);
+        println!("DEX files: {}", result.output_inspection.dex_files.len());
+        println!("Aligned: {}", result.aligned);
+        println!("Signed: {}", result.signed);
+        println!(
+            "Removed stale signature entries: {}",
+            result.normalization.stripped_signature_entries.len()
+        );
+        return Ok(());
     }
-    .map_err(|error| error.to_string())?;
-    println!("Nexora Shield Phase A packaging ONLY — NOT FULL PROTECTION");
-    println!("Build ID: {}", result.plan.build_id);
-    println!("Output: {}", result.plan.output.display());
-    println!("SHA-256: {}", result.output_inspection.sha256);
-    println!("DEX files: {}", result.output_inspection.dex_files.len());
-    println!("Aligned: {}", result.aligned);
-    println!("Signed: {}", result.signed);
-    println!(
-        "Removed stale signature entries: {}",
-        result.normalization.stripped_signature_entries.len()
-    );
-    Ok(())
+    // Production lane. The production executor always fails closed today
+    // (production.rs: the unconditional refusal), so reaching this point
+    // means it returned Ok. PipelineResult carries no protection evidence,
+    // so no success receipt may be printed here: an Ok without verified
+    // evidence (production_protected == true for the final artifact hash)
+    // is an internal error, not a success. When the executor lands, this
+    // arm must print a receipt only from verified production evidence.
+    let _result = protect_production_apk_with_selection(&request, &overrides, &dex_selectors)
+        .map_err(|error| error.to_string())?;
+    Err("production executor returned success without verified protection evidence".into())
 }
 
 fn require_value<'a>(args: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {

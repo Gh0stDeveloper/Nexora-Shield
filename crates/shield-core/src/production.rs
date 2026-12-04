@@ -534,23 +534,34 @@ mod tests {
 
     #[test]
     fn missing_mandatory_stages_fail_closed() {
-        let ctx = ProductionBuildContext {
-            input: "input.apk".into(),
-            output: "out.apk".into(),
-            input_sha256: "fixture".into(),
-            dex_count: 1,
-            profile: ProtectionProfile::Standard,
-            policy: EffectiveProductionPolicy::resolve(
-                ProtectionProfile::Standard,
-                &ProductionOverrides::default(),
-            )
-            .unwrap_or_else(|_| unreachable!()),
-            stages: ProductionBuildContext::stage_graph(ProtectionProfile::Standard, true, true),
-            selectors: crate::DexSelectorPolicy::default(),
-        };
-        assert!(ctx.required_unintegrated().contains(&S::DexTransform));
-        assert!(ctx.required_unintegrated().contains(&S::Inspect));
-        assert!(ctx.required_unintegrated().contains(&S::Rebuild));
-        assert!(ctx.ensure_ready().is_err());
+        // Inspect and Configure are Required but hard-mapped to
+        // ReadOnlyPlanning, so no profile can ever reach readiness until
+        // the graph defines their promotion (PLAN.md §4.2).
+        for profile in [
+            ProtectionProfile::Standard,
+            ProtectionProfile::Hardened,
+            ProtectionProfile::Maximum,
+        ] {
+            let ctx = ProductionBuildContext {
+                input: "input.apk".into(),
+                output: "out.apk".into(),
+                input_sha256: "fixture".into(),
+                dex_count: 1,
+                profile,
+                policy: EffectiveProductionPolicy::resolve(
+                    profile,
+                    &ProductionOverrides::default(),
+                )
+                .unwrap_or_else(|_| unreachable!()),
+                stages: ProductionBuildContext::stage_graph(profile, true, true),
+                selectors: crate::DexSelectorPolicy::default(),
+            };
+            let missing = ctx.required_unintegrated();
+            assert!(missing.contains(&S::DexTransform), "{profile:?}");
+            assert!(missing.contains(&S::Inspect), "{profile:?}");
+            assert!(missing.contains(&S::Configure), "{profile:?}");
+            assert!(missing.contains(&S::Rebuild), "{profile:?}");
+            assert!(ctx.ensure_ready().is_err(), "{profile:?}");
+        }
     }
 }
