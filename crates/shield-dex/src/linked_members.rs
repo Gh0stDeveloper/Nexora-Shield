@@ -2,17 +2,38 @@
 //!
 //! The fixed-width writer cannot split shared string IDs. In ambiguous cases
 //! the linked transform refuses to emit a partially-linked diagnostic APK.
-use crate::compatibility::CompatibilityReport;
+use crate::compatibility::{CompatibilityAnalyzer, CompatibilityReport};
 use crate::error::{DexError, Result};
 use crate::hierarchy::DexHierarchy;
 use crate::model::{DexFile, ACC_NATIVE, ACC_STATIC};
 use crate::multidex::MultiDexSet;
+use crate::reflection::ReflectionAllowlist;
 use crate::selector::Selection;
 use crate::transform::{is_contract_name, RenameConfig};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ACC_PRIVATE: u32 = 0x0002;
 const ACC_INHERITABLE: u32 = 0x0005; // public or protected
+
+/// The linked planner's shared member-name refusal, as a stable message
+/// so callers can recognise exactly this refusal — and only this one —
+/// and retry without renaming instead of failing the whole protect.
+pub const SHARED_MEMBER_NAME_ERROR: &str =
+    "shared member string ID binds both renamed and untouched identities";
+
+/// One member name the linked planner cannot rename: a defined member
+/// selected for renaming shares its DEX string ID with a reference
+/// that must keep the original name — typically a framework member
+/// such as `java.lang.String.concat` referenced from the same DEX.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedMemberCollision {
+    /// The shared member name (the DEX string value).
+    pub name: String,
+    /// A defined member that would be renamed.
+    pub renamed: String,
+    /// A reference that must keep the original name.
+    pub untouched: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Member {
@@ -51,6 +72,23 @@ impl Member {
         }
         key
     }
+
+    /// Human-readable identity for reports: `owner->name(signature)` for
+    /// methods, `owner->name:type` for fields.
+    fn describe(&self) -> String {
+        match self {
+            Self::Method {
+                owner,
+                name,
+                signature,
+            } => format!("{owner}->{name}{signature}"),
+            Self::Field {
+                owner,
+                name,
+                field_type,
+            } => format!("{owner}->{name}:{field_type}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +112,179 @@ pub(crate) fn plan(
     selected: &[Selection],
 ) -> Result<MemberPlan> {
     let hierarchy = DexHierarchy::build(set)?;
+    let defined = collect_defined(set, config, compatibility, selected, &hierarchy)?;
+    check_virtual_families(&defined.defined, &defined.virtual_defs, &hierarchy)?;
+    let new_by_name = generate_new_names(set, &defined.defined, config.seed)?;
+
+    // Resolve inherited aliases only through validated class/interface
+    // identity; direct bytecode call operands and ID table indices stay fixed.
+    let mut result = MemberPlan::default();
+    for (unit, report) in set.units.iter().zip(compatibility) {
+        let usage = collect_usage(unit, &defined.defined, &defined.inheritable, &hierarchy)?;
+        let mut patches = BTreeMap::new();
+        let mut skipped = BTreeSet::new();
+        for (index, uses) in usage {
+            let wants_change = uses.iter().any(|(_, change, _)| *change);
+            if !wants_change {
+                if uses
+                    .iter()
+                    .any(|(key, _, _)| defined.protected.contains(key))
+                {
+                    skipped.insert(index);
+                }
+                continue;
+            }
+            // A single DEX string ID cannot carry both a renamed local member
+            // and an unrenamed external/inherited/other member reference.
+            if uses.iter().any(|(_, change, _)| !change) {
+                return Err(DexError::UnsafeRename(SHARED_MEMBER_NAME_ERROR.into()));
+            }
+            if report.protected_string_indices.contains(&index) {
+                return Err(DexError::UnsafeRename(
+                    "member name aliases an observable const-string or JNI literal".into(),
+                ));
+            }
+            // The same string ID can also be referenced by a type_id; changing
+            // it would mutate a class/proto signature outside the member plan.
+            if unit.dex.types.iter().any(|ty| ty.descriptor_idx == index)
+                || unit
+                    .dex
+                    .protos
+                    .iter()
+                    .any(|proto| proto.shorty_idx == index)
+            {
+                return Err(DexError::UnsafeRename(
+                    "member name string ID aliases a type or prototype descriptor".into(),
+                ));
+            }
+            let name = uses[0].0.name();
+            let replacement = new_by_name.get(name).ok_or_else(|| {
+                DexError::UnsafeRename("missing global member name assignment".into())
+            })?;
+            patches.insert(
+                index,
+                MemberPatch {
+                    new: replacement.clone(),
+                    symbols: uses.iter().map(|(_, _, label)| label.clone()).collect(),
+                },
+            );
+        }
+        result.patches.push(patches);
+        result.skipped.push(skipped);
+    }
+    Ok(result)
+}
+
+/// Probe the linked planner's shared member-name criterion without
+/// rewriting anything: reports the first member name one string ID
+/// would have to carry as both renamed and untouched, or `None` when
+/// the planner would not refuse on that criterion.
+///
+/// The probe mirrors `plan()` step for step — same compatibility
+/// reports (with the allowlist, when one is given, exactly as
+/// `rewrite_linked_classes` computes them), same definition table,
+/// same virtual-family check, same generated-name assignment, same
+/// per-unit usage walk in the same order — and answers `None`
+/// whenever `plan()` would refuse for any *other* reason first (a
+/// hierarchy or resolution error, a conflicting virtual family, an
+/// unassignable generated name, a protected-string alias, a
+/// type/shorty alias). The caller then lets the rewrite fail on its
+/// own terms, exactly as before; only a genuine shared-name
+/// collision disables renaming. The linked planner only runs when
+/// the set has cross-DEX symbol references: the single-unit rename
+/// pass skips a partially selected shared string instead of refusing,
+/// so there is nothing to pre-check outside the linked path.
+pub fn find_shared_member_name_collision(
+    set: &MultiDexSet,
+    config: &RenameConfig,
+    allowlist: Option<&ReflectionAllowlist>,
+    selected: &[Selection],
+) -> Result<Option<SharedMemberCollision>> {
+    if !set.has_cross_dex_symbol_references()? {
+        return Ok(None);
+    }
+    let Ok(hierarchy) = DexHierarchy::build(set) else {
+        return Ok(None);
+    };
+    let Ok(compatibility) = set
+        .units
+        .iter()
+        .map(|unit| match allowlist {
+            Some(allowlist) => CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, allowlist),
+            None => CompatibilityAnalyzer::analyze(&unit.dex),
+        })
+        .collect::<Result<Vec<CompatibilityReport>>>()
+    else {
+        return Ok(None);
+    };
+    let Ok(defined) = collect_defined(set, config, &compatibility, selected, &hierarchy) else {
+        return Ok(None);
+    };
+    if check_virtual_families(&defined.defined, &defined.virtual_defs, &hierarchy).is_err() {
+        return Ok(None);
+    }
+    if generate_new_names(set, &defined.defined, config.seed).is_err() {
+        return Ok(None);
+    }
+    for (unit, report) in set.units.iter().zip(&compatibility) {
+        let Ok(usage) = collect_usage(unit, &defined.defined, &defined.inheritable, &hierarchy)
+        else {
+            return Ok(None);
+        };
+        for (index, uses) in usage {
+            let wants_change = uses.iter().any(|(_, change, _)| *change);
+            if !wants_change {
+                continue;
+            }
+            if let (Some(renamed), Some(untouched)) = (
+                uses.iter().find(|(_, change, _)| *change),
+                uses.iter().find(|(_, change, _)| !*change),
+            ) {
+                let name = unit.dex.string(index).unwrap_or_default().to_owned();
+                return Ok(Some(SharedMemberCollision {
+                    name,
+                    renamed: renamed.0.describe(),
+                    untouched: untouched.0.describe(),
+                }));
+            }
+            // `plan()` refuses here, before any later index, so a
+            // shared name past this point is never the planner's
+            // verdict either.
+            if report.protected_string_indices.contains(&index) {
+                return Ok(None);
+            }
+            if unit.dex.types.iter().any(|ty| ty.descriptor_idx == index)
+                || unit
+                    .dex
+                    .protos
+                    .iter()
+                    .any(|proto| proto.shorty_idx == index)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The planner's definition table: every defined method/field with
+/// whether the rename config + selection would rename it, the
+/// inheritable members, the virtual definitions (for the family
+/// check) and the members that must stay untouched.
+struct DefinedMembers {
+    defined: BTreeMap<Member, bool>,
+    inheritable: BTreeSet<Member>,
+    virtual_defs: BTreeSet<Member>,
+    protected: BTreeSet<Member>,
+}
+
+fn collect_defined(
+    set: &MultiDexSet,
+    config: &RenameConfig,
+    compatibility: &[CompatibilityReport],
+    selected: &[Selection],
+    hierarchy: &DexHierarchy,
+) -> Result<DefinedMembers> {
     let mut defined = BTreeMap::<Member, bool>::new();
     let mut inheritable = BTreeSet::<Member>::new();
     let mut virtual_defs = BTreeSet::<Member>::new();
@@ -166,11 +377,23 @@ pub(crate) fn plan(
             }
         }
     }
+    Ok(DefinedMembers {
+        defined,
+        inheritable,
+        virtual_defs,
+        protected,
+    })
+}
 
+fn check_virtual_families(
+    defined: &BTreeMap<Member, bool>,
+    virtual_defs: &BTreeSet<Member>,
+    hierarchy: &DexHierarchy,
+) -> Result<()> {
     // Compare only methods sharing the same dispatch name and parameters.
     // Comparing every virtual method pair would be quadratic in the whole APK.
     let mut families = BTreeMap::<(String, String), Vec<&Member>>::new();
-    for member in &virtual_defs {
+    for member in virtual_defs {
         if let Member::Method {
             name, signature, ..
         } = member
@@ -207,7 +430,14 @@ pub(crate) fn plan(
             }
         }
     }
+    Ok(())
+}
 
+fn generate_new_names(
+    set: &MultiDexSet,
+    defined: &BTreeMap<Member, bool>,
+    seed: u64,
+) -> Result<BTreeMap<String, String>> {
     // All selected symbols with an original spelling receive the same stable
     // generated spelling. Different overloads and shared string IDs thus
     // cannot accidentally acquire different names.
@@ -229,7 +459,7 @@ pub(crate) fn plan(
         }
         let mut salt = 0_u64;
         let replacement = loop {
-            let candidate = obfuscated_name(&old, config.seed, salt);
+            let candidate = obfuscated_name(&old, seed, salt);
             if candidate != old && !reserved.contains(&candidate) {
                 break candidate;
             }
@@ -243,81 +473,39 @@ pub(crate) fn plan(
         reserved.insert(replacement.clone());
         new_by_name.insert(old, replacement);
     }
+    Ok(new_by_name)
+}
 
-    // Resolve inherited aliases only through validated class/interface
-    // identity; direct bytecode call operands and ID table indices stay fixed.
-    let mut result = MemberPlan::default();
-    for (unit, report) in set.units.iter().zip(compatibility) {
-        let mut usage = BTreeMap::<u32, Vec<(Member, bool, String)>>::new();
-        for (index, method) in unit.dex.methods.iter().enumerate() {
-            let key = method_key(&unit.dex, index as u32)?;
-            let change = resolve_reference(&key, &defined, &inheritable, &hierarchy)?;
-            usage.entry(method.name_idx).or_default().push((
-                key,
-                change,
-                format!("method-ref:{index}"),
-            ));
-        }
-        for (index, field) in unit.dex.fields.iter().enumerate() {
-            let key = field_key(&unit.dex, index as u32)?;
-            let change = resolve_reference(&key, &defined, &inheritable, &hierarchy)?;
-            usage.entry(field.name_idx).or_default().push((
-                key,
-                change,
-                format!("field-ref:{index}"),
-            ));
-        }
-        let mut patches = BTreeMap::new();
-        let mut skipped = BTreeSet::new();
-        for (index, uses) in usage {
-            let wants_change = uses.iter().any(|(_, change, _)| *change);
-            if !wants_change {
-                if uses.iter().any(|(key, _, _)| protected.contains(key)) {
-                    skipped.insert(index);
-                }
-                continue;
-            }
-            // A single DEX string ID cannot carry both a renamed local member
-            // and an unrenamed external/inherited/other member reference.
-            if uses.iter().any(|(_, change, _)| !change) {
-                return Err(DexError::UnsafeRename(
-                    "shared member string ID binds both renamed and untouched identities".into(),
-                ));
-            }
-            if report.protected_string_indices.contains(&index) {
-                return Err(DexError::UnsafeRename(
-                    "member name aliases an observable const-string or JNI literal".into(),
-                ));
-            }
-            // The same string ID can also be referenced by a type_id; changing
-            // it would mutate a class/proto signature outside the member plan.
-            if unit.dex.types.iter().any(|ty| ty.descriptor_idx == index)
-                || unit
-                    .dex
-                    .protos
-                    .iter()
-                    .any(|proto| proto.shorty_idx == index)
-            {
-                return Err(DexError::UnsafeRename(
-                    "member name string ID aliases a type or prototype descriptor".into(),
-                ));
-            }
-            let name = uses[0].0.name();
-            let replacement = new_by_name.get(name).ok_or_else(|| {
-                DexError::UnsafeRename("missing global member name assignment".into())
-            })?;
-            patches.insert(
-                index,
-                MemberPatch {
-                    new: replacement.clone(),
-                    symbols: uses.iter().map(|(_, _, label)| label.clone()).collect(),
-                },
-            );
-        }
-        result.patches.push(patches);
-        result.skipped.push(skipped);
+/// Method/field references grouped by member-name string index.
+/// Each entry names the resolved identity, whether it wants a rename,
+/// and the signature that binds it.
+type UsageByName = BTreeMap<u32, Vec<(Member, bool, String)>>;
+
+fn collect_usage(
+    unit: &crate::multidex::DexUnit,
+    defined: &BTreeMap<Member, bool>,
+    inheritable: &BTreeSet<Member>,
+    hierarchy: &DexHierarchy,
+) -> Result<UsageByName> {
+    let mut usage = UsageByName::new();
+    for (index, method) in unit.dex.methods.iter().enumerate() {
+        let key = method_key(&unit.dex, index as u32)?;
+        let change = resolve_reference(&key, defined, inheritable, hierarchy)?;
+        usage.entry(method.name_idx).or_default().push((
+            key,
+            change,
+            format!("method-ref:{index}"),
+        ));
     }
-    Ok(result)
+    for (index, field) in unit.dex.fields.iter().enumerate() {
+        let key = field_key(&unit.dex, index as u32)?;
+        let change = resolve_reference(&key, defined, inheritable, hierarchy)?;
+        usage
+            .entry(field.name_idx)
+            .or_default()
+            .push((key, change, format!("field-ref:{index}")));
+    }
+    Ok(usage)
 }
 
 fn is_object_contract_name(name: &str) -> bool {

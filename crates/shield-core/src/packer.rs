@@ -46,6 +46,13 @@ pub const PACKER_CHUNK_BYTES: usize = 4096;
 pub const PACKED_DEX_ASSET_DIR: &str = "assets/nexora-shield/packed";
 /// Fully qualified Smali class of the generated stub Application.
 pub const STUB_APPLICATION_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
+/// The same stub Application as a binary class name (`Class.forName`
+/// form). The manifest's `android:name` MUST carry this form:
+/// Android resolves it as a binary name, and the DEX descriptor
+/// (`L…;`) can never resolve — a protected APK naming the stub by
+/// descriptor would crash at launch. The descriptor stays the form
+/// for DEX and Smali references only.
+pub const STUB_APPLICATION_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 /// Fully qualified Smali class of the generated in-memory loader helper.
 pub const PACKED_DEX_LOADER_CLASS: &str = "Ldev/nexora/shield/PackedDexLoader;";
 

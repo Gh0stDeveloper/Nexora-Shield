@@ -4,6 +4,7 @@ use crate::emit::{emit_dex, OpaqueBlobCounts, RewritePlan};
 use crate::error::{DexError, Result};
 use crate::model::{DexFile, NO_INDEX};
 use crate::parser::DexParser;
+use crate::reflection::ReflectionAllowlist;
 use crate::selector::{Selection, Selector, SelectorResolver};
 use crate::validator::DexValidator;
 use std::collections::{BTreeMap, BTreeSet};
@@ -864,6 +865,21 @@ pub struct RenameConfig {
     pub rename_classes: bool,
     pub rename_methods: bool,
     pub rename_fields: bool,
+    /// Class descriptors (`Lcom/example/App;`) that must NOT be renamed,
+    /// even though renaming is otherwise enabled. Round 7 (R4): a class
+    /// whose name is bound outside the DEX — today, a class named by a
+    /// `resources.arsc` string the table rewriter cannot safely relink —
+    /// stays under its original name so no manifest, resource or table
+    /// entry can point at a stale name. The exclusion is per class, not
+    /// per DEX: its methods and fields still rename (their name strings
+    /// are separate), and a name string shared with another symbol still
+    /// goes through the shared-name refusal.
+    pub excluded_classes: std::collections::BTreeSet<String>,
+    /// Reflection allowlist for this DEX (round 7, R3): symbols in it
+    /// are protected from renaming. `None` keeps the pre-round-7
+    /// behaviour (only the literal-based protection in
+    /// `CompatibilityAnalyzer::analyze` applies).
+    pub reflection_allowlist: Option<ReflectionAllowlist>,
 }
 
 impl Default for RenameConfig {
@@ -874,6 +890,8 @@ impl Default for RenameConfig {
             rename_classes: true,
             rename_methods: true,
             rename_fields: true,
+            excluded_classes: std::collections::BTreeSet::new(),
+            reflection_allowlist: None,
         }
     }
 }
@@ -902,6 +920,10 @@ pub struct RenameReport {
     /// `JLI`). A shorty is a compact signature, not a name; renaming one
     /// corrupts every proto that uses it.
     pub skipped_shorty_descriptors: Vec<u32>,
+    /// Strings that are class descriptors listed in
+    /// [`RenameConfig::excluded_classes`] (round 7, R4): the class is
+    /// bound outside the DEX, so it keeps its original name.
+    pub skipped_excluded_classes: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -937,7 +959,10 @@ impl RenamePass {
             ));
         }
         selection.validate(dex)?;
-        let compatibility = CompatibilityAnalyzer::analyze(dex)?;
+        let compatibility = match &config.reflection_allowlist {
+            Some(allowlist) => CompatibilityAnalyzer::analyze_with_allowlist(dex, allowlist)?,
+            None => CompatibilityAnalyzer::analyze(dex)?,
+        };
         let mut report = RenameReport::default();
         let users = collect_name_users(dex);
         // Every string that backs a `type_id`. A candidate that is a
@@ -996,6 +1021,10 @@ impl RenamePass {
             let class_descriptor = symbols
                 .iter()
                 .any(|symbol| matches!(symbol, SymbolUse::Class(_)));
+            if class_descriptor && config.excluded_classes.contains(old) {
+                report.skipped_excluded_classes.push(string_idx);
+                continue;
+            }
             if !class_descriptor && type_descriptors.contains(&string_idx) {
                 report.skipped_type_descriptors.push(string_idx);
                 continue;
@@ -1052,6 +1081,8 @@ impl RenamePass {
         report.skipped_type_descriptors.dedup();
         report.skipped_shorty_descriptors.sort_unstable();
         report.skipped_shorty_descriptors.dedup();
+        report.skipped_excluded_classes.sort_unstable();
+        report.skipped_excluded_classes.dedup();
 
         // Renames go through the full emitter, so a new name may have any
         // length: the old fixed-width writer (`DexWriter::patch_strings`,

@@ -3,7 +3,7 @@ use super::{
     chunk, inspect_binary_xml, reject, u16_at, u32_at, u8_at, usize32, Result, ELEMENT_END,
     ELEMENT_START, MAX_POOL_STRINGS, RESOURCE_MAP, STRING_POOL, TYPE_STRING,
 };
-use crate::packer::STUB_APPLICATION_CLASS;
+use crate::packer::{resolve_delegate_binary_name, STUB_APPLICATION_BINARY_NAME};
 
 const PROVIDER: &str = "dev.nexora.shield.NexoraProvider";
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
@@ -177,7 +177,10 @@ pub(crate) const DELEGATE_APPLICATION_META_KEY: &str = "dev.nexora.shield.delega
 const ATTR_VALUE_ID: u32 = 0x0101_0024;
 
 /// Set the `<application>` element's `android:name` to the Shield stub
-/// Application, so the packed DEX loader runs at startup.
+/// Application, so the packed DEX loader runs at startup. `stub_class`
+/// is the stub's BINARY name (`dev.nexora.shield.PackedApplication`):
+/// the manifest is read by Android as binary names, and the DEX
+/// descriptor form (`L…;`) can never resolve there.
 ///
 /// This is the packer half of the manifest contract: the stub class is
 /// written here (the loader Smali is assembled into the stub DEX by the
@@ -197,7 +200,11 @@ const ATTR_VALUE_ID: u32 = 0x0101_0024;
 /// android:name="dev.nexora.shield.delegateApplication"
 /// android:value="<original>"/>` child is appended inside
 /// `<application>` so the manifest itself still records which class the
-/// stub delegates to. A manifest that already names the stub refuses
+/// stub delegates to. The recorded value is the delegate's BINARY
+/// name (resolved against the package: `.App` becomes
+/// `<package>.App`, a descriptor becomes its dotted form) — the same
+/// name the stub Smali passes to `Class.forName`, so the record and
+/// the stub always agree. A manifest that already names the stub refuses
 /// (rewriting twice would drop the delegation record).
 ///
 /// # Errors
@@ -208,7 +215,15 @@ const ATTR_VALUE_ID: u32 = 0x0101_0024;
 #[allow(clippy::too_many_lines)]
 pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec<u8>> {
     let original_application = runtime_manifest_application(bytes)?;
-    if original_application.as_deref() == Some(stub_class) {
+    // The package resolves the names below: the "already stub" check
+    // compares binary names, so a manifest that already names the
+    // stub in descriptor form (protected by an older build) refuses
+    // exactly like one naming it by binary name.
+    let package = crate::android_binary_xml::binary_xml_manifest_package(bytes)?;
+    if original_application
+        .as_deref()
+        .is_some_and(|current| resolve_delegate_binary_name(&package, current) == stub_class)
+    {
         return Err(reject(
             "stub Application is already set; refusing to rewrite the manifest twice",
         ));
@@ -353,7 +368,13 @@ pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec
                 map[index as usize] = ATTR_VALUE_ID;
                 index
             };
-            let delegate_index = intern(&mut strings, delegate)?;
+            // The delegate record carries the binary name the stub's
+            // `Class.forName` uses (same value the stub Smali
+            // carries): the manifest-side name may be relative
+            // (`.App`) or a descriptor, and the stub itself cannot
+            // resolve either form.
+            let delegate_binary = resolve_delegate_binary_name(&package, delegate);
+            let delegate_index = intern(&mut strings, &delegate_binary)?;
             Some(element_node(
                 tag,
                 namespace,
@@ -433,7 +454,7 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
             // foreign startup class behind it.
             if u8_at(bytes, attr + 15)? == TYPE_STRING {
                 let value = usize32(bytes, attr + 16)?;
-                if strings.get(value).map(String::as_str) == Some(STUB_APPLICATION_CLASS) {
+                if strings.get(value).map(String::as_str) == Some(STUB_APPLICATION_BINARY_NAME) {
                     continue;
                 }
                 let foreign = strings.get(value).map_or("<unresolved>", String::as_str);
@@ -692,18 +713,20 @@ mod tests {
     #[test]
     fn stub_application_name_round_trips() {
         let manifest = fixture_manifest();
-        let rewritten = set_application_name(&manifest, STUB_APPLICATION_CLASS)
+        let rewritten = set_application_name(&manifest, STUB_APPLICATION_BINARY_NAME)
             .expect("set stub application name");
         assert_eq!(
             runtime_manifest_application(&rewritten).expect("read rewritten application"),
-            Some(STUB_APPLICATION_CLASS.to_owned())
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
         );
         // The pool still parses and the original strings are intact.
         let strings = inspect_binary_xml(&rewritten).expect("rewritten pool parses");
-        assert!(strings.iter().any(|value| value == STUB_APPLICATION_CLASS));
+        assert!(strings
+            .iter()
+            .any(|value| value == STUB_APPLICATION_BINARY_NAME));
         // Setting it twice refuses: the stub is already there, and it is a
         // custom Application as far as the writer is concerned.
-        assert!(set_application_name(&rewritten, STUB_APPLICATION_CLASS).is_err());
+        assert!(set_application_name(&rewritten, STUB_APPLICATION_BINARY_NAME).is_err());
     }
 
     #[test]
@@ -715,14 +738,17 @@ mod tests {
             runtime_manifest_application(&foreign).expect("read foreign application"),
             Some("Lcom/example/App;".to_owned())
         );
-        let rewritten = set_application_name(&foreign, STUB_APPLICATION_CLASS)
+        let rewritten = set_application_name(&foreign, STUB_APPLICATION_BINARY_NAME)
             .expect("a custom Application is rewritten to the delegating stub, not rejected");
         assert_eq!(
             runtime_manifest_application(&rewritten).expect("read rewritten application"),
-            Some(STUB_APPLICATION_CLASS.to_owned())
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
         );
         // The manifest itself still records the original Application as
-        // the delegate, in a `<meta-data>` child of `<application>`.
+        // the delegate, in a `<meta-data>` child of `<application>` —
+        // by its binary name (the descriptor the foreign app was set
+        // with resolves to `com.example.App`, the name the stub's
+        // `Class.forName` needs).
         let children = manifest_application_children(&rewritten);
         assert!(
             children.iter().any(|(tag, attrs)| tag == "meta-data"
@@ -731,7 +757,7 @@ mod tests {
                     .any(|(name, value)| name == "name" && value == DELEGATE_APPLICATION_META_KEY)
                 && attrs
                     .iter()
-                    .any(|(name, value)| name == "value" && value == "Lcom/example/App;")),
+                    .any(|(name, value)| name == "value" && value == "com.example.App")),
             "rewritten manifest must carry the delegate meta-data, got {children:?}"
         );
         // The rewritten manifest (stub + delegate record) passes the
@@ -741,7 +767,7 @@ mod tests {
                 .expect("guard provider accepts the stub with a delegated Application");
         assert_eq!(
             runtime_manifest_application(&with_provider).expect("read guarded application"),
-            Some(STUB_APPLICATION_CLASS.to_owned())
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
         );
         // And the delegate record survives the provider injection.
         let children = manifest_application_children(&with_provider);
@@ -749,7 +775,7 @@ mod tests {
             children.iter().any(|(tag, attrs)| tag == "meta-data"
                 && attrs
                     .iter()
-                    .any(|(name, value)| name == "value" && value == "Lcom/example/App;")),
+                    .any(|(name, value)| name == "value" && value == "com.example.App")),
             "guard provider must preserve the delegate meta-data, got {children:?}"
         );
     }
@@ -845,7 +871,7 @@ mod tests {
             ANDROID.to_owned(),
             "application".to_owned(),
             "name".to_owned(),
-            STUB_APPLICATION_CLASS.to_owned(),
+            STUB_APPLICATION_BINARY_NAME.to_owned(),
             "appComponentFactory".to_owned(),
             "com.example.Factory".to_owned(),
             "backupAgent".to_owned(),
@@ -900,14 +926,14 @@ mod tests {
     #[test]
     fn guard_provider_accepts_stub_but_refuses_foreign_application() {
         let manifest = fixture_manifest();
-        let stubbed = set_application_name(&manifest, STUB_APPLICATION_CLASS)
+        let stubbed = set_application_name(&manifest, STUB_APPLICATION_BINARY_NAME)
             .expect("set stub application name");
         let with_provider =
             inject_guard_provider(&stubbed, "dev.nexora.shield.fixture.nexora.guard")
                 .expect("guard provider accepts the stub Application");
         assert_eq!(
             runtime_manifest_application(&with_provider).expect("read guarded application"),
-            Some(STUB_APPLICATION_CLASS.to_owned())
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
         );
         let foreign = set_application_name(&manifest, "Lcom/example/App;")
             .expect("set foreign application name");

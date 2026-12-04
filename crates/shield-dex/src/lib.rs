@@ -35,6 +35,7 @@ mod model;
 mod multidex;
 mod parser;
 mod rebuild;
+mod reflection;
 mod selector;
 mod strings;
 mod transform;
@@ -53,6 +54,9 @@ pub use flow::{
 };
 pub use graph::{EdgeKind, GraphNode, ReferenceEdge, ReferenceGraph};
 pub use ir::{IrBlock, IrInstruction, IrMethod, IrPhi, SsaValue};
+pub use linked_members::{
+    find_shared_member_name_collision, SharedMemberCollision, SHARED_MEMBER_NAME_ERROR,
+};
 pub use model::{
     CatchHandler, ClassData, ClassDef, CodeItem, DexFile, DexHeader, DexString, EncodedField,
     EncodedMethod, FieldId, Instruction, MethodId, ProtoId, PseudoInstruction, ReferenceKind,
@@ -64,6 +68,9 @@ pub use multidex::{
 };
 pub use parser::DexParser;
 pub use rebuild::{rebuild_with_code, RebuildReport};
+pub use reflection::{
+    NameSource, ReflectionAllowlist, ReflectionSite, ReflectionSymbol, SiteKind, UnresolvedKind,
+};
 pub use selector::{glob_match, Selection, Selector, SelectorKind, SelectorResolver};
 pub use strings::{
     const_string_sites, is_literal_only_string, non_code_string_refs, EncodedString,

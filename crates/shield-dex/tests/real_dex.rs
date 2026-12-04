@@ -178,6 +178,7 @@ fn real_dex_metadata_only_rewrite() {
                 conservative_cross_dex_reflection: true,
 
                 flow: None,
+                reflection_allowlist: None,
             },
             &[selection],
         )

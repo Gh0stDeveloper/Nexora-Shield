@@ -20,16 +20,31 @@ pub(crate) fn rewrite_linked_classes(
     let rename = config.rename.as_ref().ok_or_else(|| {
         DexError::UnsafeRename("linked class rewrite requires rename policy".into())
     })?;
-    let compatibility = set
-        .units
-        .iter()
-        .map(|unit| CompatibilityAnalyzer::analyze(&unit.dex))
-        .collect::<Result<Vec<_>>>()?;
-    if config.conservative_cross_dex_reflection
-        && compatibility
+    let compatibility = match &config.reflection_allowlist {
+        Some(allowlist) => set
+            .units
             .iter()
-            .any(|report| report.reflection_detected)
-    {
+            .map(|unit| CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, allowlist))
+            .collect::<Result<Vec<_>>>()?,
+        None => set
+            .units
+            .iter()
+            .map(|unit| CompatibilityAnalyzer::analyze(&unit.dex))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    // Round 7 (R3): with an allowlist, reflection no longer skips the
+    // linked rename. The allowlist protects exactly the symbols
+    // reachable by name; only `rename_disabled` — a name no static
+    // analysis can resolve — keeps the old skip. Without an allowlist
+    // the old blanket skip stands.
+    let skip_for_reflection = config.conservative_cross_dex_reflection
+        && match &config.reflection_allowlist {
+            Some(allowlist) => allowlist.rename_disabled,
+            None => compatibility
+                .iter()
+                .any(|report| report.reflection_detected),
+        };
+    if skip_for_reflection {
         let mut outputs = set.rewrite_selected(
             &MultiDexRewriteConfig {
                 rename: None,
@@ -38,6 +53,7 @@ pub(crate) fn rewrite_linked_classes(
                 // Flow layers are applied by the staging caller, not
                 // by the rewriter; this recursion is rename-only.
                 flow: None,
+                reflection_allowlist: config.reflection_allowlist.clone(),
             },
             selected,
         )?;
@@ -56,6 +72,9 @@ pub(crate) fn rewrite_linked_classes(
         policy.rename_methods = false;
         policy.rename_fields = false;
         policy.seed ^= u64::from(unit.index).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        policy
+            .reflection_allowlist
+            .clone_from(&config.reflection_allowlist);
         let planned = RenamePass::apply_selected(&unit.dex, &policy, selection)?;
         for class in &unit.dex.classes {
             let type_id = &unit.dex.types[class.class_idx as usize];

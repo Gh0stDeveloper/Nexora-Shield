@@ -423,6 +423,12 @@ impl ProductionExecutor for FakeExecutor {
                 // Round 6 per-DEX evidence: the fake stages one unit
                 // without running the emitter, so it records none.
                 units: Vec::new(),
+                // Round 7 (R4): no manifest/resource relinking runs in
+                // the fake, so no diffs or arsc allowlist entries exist.
+                manifest_diff: Vec::new(),
+                resource_diff: Vec::new(),
+                arsc_allowlisted_classes: Vec::new(),
+                reflection_allowlist: None,
             },
         })
     }

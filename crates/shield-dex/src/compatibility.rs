@@ -1,5 +1,6 @@
 use crate::error::{DexError, Result};
 use crate::model::{DexFile, ReferenceKind, ACC_NATIVE};
+use crate::reflection::ReflectionAllowlist;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,11 +106,85 @@ impl CompatibilityAnalyzer {
 
         Ok(report)
     }
+
+    /// Like [`Self::analyze`], plus the reflection allowlist: every
+    /// allowlisted symbol *defined in this DEX* is protected, so the
+    /// rename planner leaves it alone. A symbol the allowlist reaches
+    /// in another DEX unit is protected there, by that unit's own call
+    /// to this function — a literal in one DEX never protects a
+    /// descriptor in another by string index.
+    pub fn analyze_with_allowlist(
+        dex: &DexFile,
+        allowlist: &ReflectionAllowlist,
+    ) -> Result<CompatibilityReport> {
+        let mut report = Self::analyze(dex)?;
+        for symbol in &allowlist.symbols {
+            match symbol {
+                crate::reflection::ReflectionSymbol::Class(descriptor) => {
+                    for class in &dex.classes {
+                        let Some(defined) = dex.type_descriptor(class.class_idx) else {
+                            continue;
+                        };
+                        if defined == descriptor {
+                            let type_id = &dex.types[class.class_idx as usize];
+                            report.protect(
+                                type_id.descriptor_idx,
+                                "reflection allowlist: class reachable by name",
+                            );
+                        }
+                    }
+                }
+                crate::reflection::ReflectionSymbol::Method { owner, name } => {
+                    for data in dex.class_data.values() {
+                        for encoded in data.direct_methods.iter().chain(&data.virtual_methods) {
+                            let Some(method) = dex.methods.get(encoded.method_idx as usize) else {
+                                continue;
+                            };
+                            let (Some(defined_owner), Some(defined_name)) = (
+                                dex.type_descriptor(u32::from(method.class_idx)),
+                                dex.method_name(encoded.method_idx),
+                            ) else {
+                                continue;
+                            };
+                            if defined_owner == owner && defined_name == name {
+                                report.protect(
+                                    method.name_idx,
+                                    "reflection allowlist: method reachable by name",
+                                );
+                            }
+                        }
+                    }
+                }
+                crate::reflection::ReflectionSymbol::Field { owner, name } => {
+                    for data in dex.class_data.values() {
+                        for encoded in data.static_fields.iter().chain(&data.instance_fields) {
+                            let Some(field) = dex.fields.get(encoded.field_idx as usize) else {
+                                continue;
+                            };
+                            let (Some(defined_owner), Some(defined_name)) = (
+                                dex.type_descriptor(u32::from(field.class_idx)),
+                                dex.field_name(encoded.field_idx),
+                            ) else {
+                                continue;
+                            };
+                            if defined_owner == owner && defined_name == name {
+                                report.protect(
+                                    field.name_idx,
+                                    "reflection allowlist: field reachable by name",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 /// A method-id referencing a runtime lookup API is enough to conservatively
 /// identify dynamic name resolution, even without a literal `const-string`.
-fn is_dynamic_lookup_api(owner: &str, name: &str) -> bool {
+pub(crate) fn is_dynamic_lookup_api(owner: &str, name: &str) -> bool {
     match owner {
         "Ljava/lang/Class;" => matches!(
             name,

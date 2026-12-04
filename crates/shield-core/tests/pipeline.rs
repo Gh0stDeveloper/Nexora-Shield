@@ -66,6 +66,8 @@ fn o11_frozen_selection_drives_real_staging_and_preserves_excluded_dex() {
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
         flow: None,
+        // Round 7 (R3, analyst A): no reflection allowlist in this test.
+        reflection_allowlist: None,
     };
     let result = context.stage_dex_rewrite(&staging, &config).unwrap();
     assert_eq!(result.changed_dex_units, 1);

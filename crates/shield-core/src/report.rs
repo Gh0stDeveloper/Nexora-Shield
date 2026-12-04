@@ -490,7 +490,11 @@ mod tests {
             verifications_passed: vec!["dex-verified".to_owned()],
             output_sha256: "bb".to_owned(),
             // Round 6 per-DEX evidence: this fixture predates it.
+            manifest_diff: Vec::new(),
+            resource_diff: Vec::new(),
+            arsc_allowlisted_classes: Vec::new(),
             units: Vec::new(),
+            reflection_allowlist: None,
         }));
         let runtime = Box::leak(Box::new(RuntimeStageEvidence {
             input_sha256: "aa".to_owned(),

@@ -41,7 +41,10 @@ pub use android_runtime::{
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
-pub use dex_stage::{DexTransformReport, DexTransformUnit, StagedDexResult, StagedDexUnit};
+pub use dex_stage::{
+    DexTransformReport, DexTransformUnit, ReflectionAllowlistReport, ReflectionSiteReport,
+    StagedDexResult, StagedDexUnit,
+};
 pub use error::{CoreError, Result};
 pub use executor::{
     check_o1_eligibility, check_production_evidence, default_transform_config,

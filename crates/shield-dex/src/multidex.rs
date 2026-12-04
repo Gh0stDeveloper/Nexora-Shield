@@ -3,6 +3,7 @@ use crate::emit::OpaqueBlobCounts;
 use crate::error::{DexError, Result};
 use crate::model::{DexFile, ReferenceKind};
 use crate::parser::DexParser;
+use crate::reflection::ReflectionAllowlist;
 use crate::selector::{Selection, SelectorResolver};
 use crate::transform::{
     DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer, MetadataReductionReport,
@@ -62,6 +63,14 @@ pub struct MultiDexRewriteConfig {
     pub conservative_cross_dex_reflection: bool,
     /// Flow-flattening + string-encoding layers (`None` = off).
     pub flow: Option<FlowLayerConfig>,
+    /// Reflection allowlist for the set (round 7, R3). When present,
+    /// multi-DEX reflection no longer disables renaming wholesale:
+    /// only the allowlisted symbols are protected, and renaming runs
+    /// for the rest — unless the allowlist reports `rename_disabled`
+    /// (a name no static analysis can resolve), in which case the
+    /// rename is skipped exactly as before. `None` keeps the
+    /// pre-round-7 behaviour (any reflection skips the rename).
+    pub reflection_allowlist: Option<ReflectionAllowlist>,
 }
 
 impl Default for MultiDexRewriteConfig {
@@ -71,6 +80,7 @@ impl Default for MultiDexRewriteConfig {
             strip_metadata: false,
             conservative_cross_dex_reflection: true,
             flow: None,
+            reflection_allowlist: None,
         }
     }
 }
@@ -208,15 +218,26 @@ impl MultiDexSet {
         if config.rename.is_some() && self.has_cross_dex_symbol_references()? {
             return crate::linked_classes::rewrite_linked_classes(self, config, selected);
         }
+        // Round 7 (R3): with a reflection allowlist, multi-DEX
+        // reflection no longer skips the rename for every unit. The
+        // allowlist protects exactly the symbols reachable by name, so
+        // renaming runs for the rest. Only an allowlist that reports
+        // `rename_disabled` — a name no static analysis can resolve,
+        // which could name any symbol in any unit — skips the rename,
+        // exactly as the old blanket rule did. Without an allowlist
+        // the old rule stands: any reflection skips the rename.
         let cross_dex_reflection = config.conservative_cross_dex_reflection
             && self.units.len() > 1
-            && self
-                .units
-                .iter()
-                .map(|unit| CompatibilityAnalyzer::analyze(&unit.dex))
-                .collect::<Result<Vec<_>>>()?
-                .iter()
-                .any(|report| report.reflection_detected);
+            && match &config.reflection_allowlist {
+                Some(allowlist) => allowlist.rename_disabled,
+                None => self
+                    .units
+                    .iter()
+                    .map(|unit| CompatibilityAnalyzer::analyze(&unit.dex))
+                    .collect::<Result<Vec<_>>>()?
+                    .iter()
+                    .any(|report| report.reflection_detected),
+            };
 
         let mut outputs = Vec::with_capacity(self.units.len());
         for (unit, selection) in self.units.iter().zip(selected) {
@@ -242,6 +263,9 @@ impl MultiDexSet {
                     // compares parsed structures, not byte offsets.
                     let mut unique_rename = rename.clone();
                     unique_rename.seed ^= u64::from(unit.index).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    unique_rename
+                        .reflection_allowlist
+                        .clone_from(&config.reflection_allowlist);
                     let result = RenamePass::apply_selected(&parsed, &unique_rename, selection)?;
                     current = result.bytes;
                     opaque_blobs_copied = result.opaque_blobs_copied;
@@ -326,7 +350,7 @@ impl MultiDexSet {
         Ok(outputs)
     }
 
-    fn has_cross_dex_symbol_references(&self) -> Result<bool> {
+    pub(crate) fn has_cross_dex_symbol_references(&self) -> Result<bool> {
         if self.units.len() < 2 {
             return Ok(false);
         }

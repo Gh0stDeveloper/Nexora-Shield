@@ -128,6 +128,10 @@ const INPUT_ABIS: [&str; 1] = ["arm64-v8a"];
 const FOREIGN_SO: &str = "lib/arm64-v8a/libmultidex.so";
 const FIXTURE_ASSETS: [&str; 2] = ["assets/multidex/config.json", "assets/multidex/data.bin"];
 const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
+/// The stub Application as a binary class name (`Class.forName`
+/// form): the form the output manifest must carry as
+/// `android:name` (a descriptor can never resolve there).
+const STUB_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 /// Meta-data key under which the rewritten manifest records the
 /// original Application (`DELEGATE_APPLICATION_META_KEY`,
 /// `android_manifest_guard.rs`): the manifest-side delegation record.
@@ -474,7 +478,7 @@ fn multidex_e2e_fixture_full_cycle() {
     )
     .expect("decode output manifest");
     assert!(
-        manifest_contains(&manifest, STUB_CLASS),
+        manifest_contains(&manifest, STUB_BINARY_NAME),
         "output manifest does not name the stub PackedApplication"
     );
     assert!(

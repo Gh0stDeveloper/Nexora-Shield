@@ -1,11 +1,11 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_dex::{
-    emit_dex, rebuild_with_code, refresh_integrity, ControlFlowGraph, DexFile, DexInput, DexParser,
-    DexRewriteVerifier, DexValidator, DexWriter, IrMethod, MetadataReducer, MultiDexRewriteConfig,
-    MultiDexSet, NewCode, ReferenceGraph, ReferenceKind, RenameConfig, RenamePass, RenameRecord,
-    RenameReport, RewritePlan, Selector, SelectorKind, SelectorResolver, TypeAnalyzer,
-    DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
+    emit_dex, find_shared_member_name_collision, rebuild_with_code, refresh_integrity,
+    ControlFlowGraph, DexFile, DexInput, DexParser, DexRewriteVerifier, DexValidator, DexWriter,
+    IrMethod, MetadataReducer, MultiDexRewriteConfig, MultiDexSet, NewCode, ReferenceGraph,
+    ReferenceKind, RenameConfig, RenamePass, RenameRecord, RenameReport, RewritePlan, Selector,
+    SelectorKind, SelectorResolver, TypeAnalyzer, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -83,6 +83,50 @@ fn selectors_safe_rename_and_metadata_reduction_compose() {
 }
 
 #[test]
+fn rename_excluded_class_keeps_its_name_but_renames_its_method() {
+    // Round 7 (R4): a class listed in `RenameConfig::excluded_classes`
+    // — e.g. named by a `resources.arsc` string the table rewriter
+    // cannot safely relink — keeps its descriptor, while its method
+    // still renames (the method name is a separate string).
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let transformed = RenamePass::apply(
+        &dex,
+        &RenameConfig {
+            excluded_classes: [("Lcom/test/A;".to_owned())].into_iter().collect(),
+            ..RenameConfig::default()
+        },
+    )
+    .expect("rename with an excluded class");
+    assert!(
+        transformed
+            .report
+            .records
+            .iter()
+            .all(|record| record.old != "Lcom/test/A;"),
+        "the excluded class descriptor must not be renamed: {:?}",
+        transformed.report.records
+    );
+    let descriptor_idx = dex.types[dex.classes[0].class_idx as usize].descriptor_idx;
+    assert!(
+        transformed
+            .report
+            .skipped_excluded_classes
+            .contains(&descriptor_idx),
+        "the excluded class string must be recorded as skipped, got {:?}",
+        transformed.report.skipped_excluded_classes
+    );
+    let renamed = DexParser::parse(&transformed.bytes).expect("parse renamed DEX");
+    assert_eq!(
+        renamed.type_descriptor(renamed.classes[0].class_idx),
+        Some("Lcom/test/A;"),
+        "the excluded class keeps its original descriptor"
+    );
+    assert_ne!(renamed.method_name(0), Some("run"));
+    let _ = DexValidator::validate(&renamed).expect("renamed DEX validates");
+}
+
+#[test]
 fn canonical_multidex_round_trip_rewrites_every_unit() {
     let primary = build_test_dex("Lcom/test/A;", "run");
     let secondary = build_test_dex("Lcom/test/B;", "go");
@@ -109,6 +153,7 @@ fn canonical_multidex_round_trip_rewrites_every_unit() {
             conservative_cross_dex_reflection: true,
 
             flow: None,
+            reflection_allowlist: None,
         })
         .expect("multidex rewrite");
 
@@ -286,6 +331,7 @@ fn o13_linked_class_only_remapping_updates_cross_dex_type_references() {
             conservative_cross_dex_reflection: true,
 
             flow: None,
+            reflection_allowlist: None,
         })
         .expect("class-only binding updates both DEX units");
     assert_eq!(outputs.len(), 2);
@@ -330,6 +376,7 @@ fn o13_linked_class_remapping_is_deterministic() {
         conservative_cross_dex_reflection: true,
 
         flow: None,
+        reflection_allowlist: None,
     };
     let once = original.rewrite(&config).expect("first rewrite");
     let twice = original.rewrite(&config).expect("second rewrite");
@@ -361,6 +408,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
             conservative_cross_dex_reflection: true,
 
             flow: None,
+            reflection_allowlist: None,
         })
         .expect("cross-DEX method and field IDs link by identity and signature");
     assert_eq!(outputs.len(), 2);
@@ -399,6 +447,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
             conservative_cross_dex_reflection: true,
 
             flow: None,
+            reflection_allowlist: None,
         })
         .expect("repeat");
     assert_eq!(outputs, repeated);
@@ -450,6 +499,76 @@ fn o13_member_linking_rejects_alias_to_untouched_import() {
         .expect_err("shared selected/unselected identity must reject")
         .to_string()
         .contains("shared member string ID"));
+}
+
+#[test]
+fn o13_shared_member_name_probe_matches_the_planner_verdict() {
+    // Round 7 (R6.3 #13): the `find_shared_member_name_collision`
+    // probe must report exactly the collision the linked planner
+    // refuses on — the selector-picked case from the pin test above —
+    // and must report nothing for the same set under a full selection,
+    // where the planner renames both `run` definitions together.
+    let primary = build_linked_member_fixture(true);
+    let mut secondary = build_linked_member_fixture(false);
+    let parsed = DexParser::parse(&secondary).expect("consumer");
+    let own_method_name_offset = parsed.header.method_ids_off as usize + 4;
+    put_u32(&mut secondary, own_method_name_offset, 4);
+    refresh_integrity(&mut secondary).expect("recalculate fixture");
+    let set = MultiDexSet::parse(vec![
+        DexInput {
+            name: "classes.dex".into(),
+            bytes: primary,
+        },
+        DexInput {
+            name: "classes2.dex".into(),
+            bytes: secondary,
+        },
+    ])
+    .expect("input remains structurally valid");
+    let config = RenameConfig {
+        selectors: vec![Selector::new(
+            SelectorKind::Method,
+            "Lcom/test/Child;",
+            Some("run".to_owned()),
+        )
+        .expect("selector")],
+        rename_classes: false,
+        rename_methods: true,
+        rename_fields: false,
+        ..RenameConfig::default()
+    };
+    // Resolve the selector the way `MultiDexSet::rewrite` does.
+    let selected: Vec<_> = set
+        .units
+        .iter()
+        .map(|unit| {
+            SelectorResolver::resolve(&unit.dex, &config.selectors).expect("resolve selector")
+        })
+        .collect();
+    let collision = find_shared_member_name_collision(&set, &config, None, &selected)
+        .expect("probe runs")
+        .expect("the selector-picked case collides");
+    assert_eq!(collision.name, "run");
+    assert!(
+        collision.renamed.contains("Lcom/test/Child;"),
+        "renamed side must be the selected definition: {collision:?}"
+    );
+    assert!(
+        collision.untouched.contains("Lcom/test/Owner;"),
+        "untouched side must be the unselected import: {collision:?}"
+    );
+    // Under a full selection the same set has no collision.
+    let full: Vec<_> = set
+        .units
+        .iter()
+        .map(|unit| SelectorResolver::resolve(&unit.dex, &[]).expect("resolve all"))
+        .collect();
+    assert!(
+        find_shared_member_name_collision(&set, &RenameConfig::default(), None, &full)
+            .expect("probe runs")
+            .is_none(),
+        "a full selection renames both definitions together"
+    );
 }
 
 #[test]
@@ -804,6 +923,7 @@ fn o13_resolved_selection_preserves_excluded_dex_bytes_and_metadata() {
         conservative_cross_dex_reflection: true,
 
         flow: None,
+        reflection_allowlist: None,
     };
     let outputs = set
         .rewrite_selected(&config, &selected)
@@ -851,6 +971,7 @@ fn o13_resolved_owner_selection_updates_imports_without_renaming_consumer_defini
                 conservative_cross_dex_reflection: true,
 
                 flow: None,
+                reflection_allowlist: None,
             },
             &selected,
         )
@@ -1163,6 +1284,7 @@ fn linked_class_variable_length_rename_goes_through_emitter() {
         conservative_cross_dex_reflection: true,
 
         flow: None,
+        reflection_allowlist: None,
     };
     let outputs = set.rewrite(&config).expect("linked rewrite");
     let once = outputs.clone();
@@ -2350,6 +2472,7 @@ fn multidex_load_order_and_three_unit_rewrite() {
             conservative_cross_dex_reflection: true,
 
             flow: None,
+            reflection_allowlist: None,
         })
         .expect("multidex rewrite");
 

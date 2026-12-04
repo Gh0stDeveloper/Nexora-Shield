@@ -17,7 +17,7 @@ use crate::{
     android_binary_xml::{runtime_manifest_contract, set_application_name},
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
-    packer::{pack_dex, unpack_dex, PackedDexDelivery, STUB_APPLICATION_CLASS},
+    packer::{pack_dex, unpack_dex, PackedDexDelivery, STUB_APPLICATION_BINARY_NAME},
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
 };
@@ -799,7 +799,7 @@ impl AndroidRuntimePlan {
             let manifest_bytes = read_decoded_entry(&source, manifest_entry, 16 * 1024 * 1024)?;
             replacements.insert(
                 "AndroidManifest.xml".into(),
-                set_application_name(&manifest_bytes, STUB_APPLICATION_CLASS)?,
+                set_application_name(&manifest_bytes, STUB_APPLICATION_BINARY_NAME)?,
             );
             for asset in &delivery.assets {
                 let bytes = match replacements.remove(&asset.dex_name) {

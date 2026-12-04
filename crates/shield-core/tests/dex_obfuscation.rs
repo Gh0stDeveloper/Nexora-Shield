@@ -507,6 +507,9 @@ fn rename_is_reversible_through_the_retrace_map() {
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
                 flow: None,
+                // Round 7 field (analyst A): `None` keeps the
+                // pre-round-7 behaviour this test pins.
+                reflection_allowlist: None,
             },
             &[selection],
         )
@@ -894,5 +897,218 @@ fn transform_dex_real_nexora_player_apk() {
         fs::copy(&staging, &dest).expect("copy staged APK to output dir");
         println!("wrote staged APK to {}", dest.display());
     }
+    cleanup(&directory);
+}
+
+// --- Round 7, R6.3 #13: shared member names -----------------------------
+
+/// DEX 1 of the shared-name collision pair: class `Lcom/test/Text;`
+/// defines a static method `concat`, while the same DEX also
+/// references the framework `Ljava/lang/String;.concat` — both share
+/// the one `"concat"` string ID. A third reference,
+/// `Lcom/test/Other;.run`, lives in the second DEX, which routes the
+/// rewrite through the linked planner (the single-unit pass would
+/// merely skip the shared string).
+fn build_shared_name_collision_dex() -> Vec<u8> {
+    build_dex(
+        &[
+            "Lcom/test/Text;",
+            "Ljava/lang/Object;",
+            "V",
+            "concat",
+            "Text.java",
+            "Ljava/lang/String;",
+            "Lcom/test/Other;",
+            "run",
+        ],
+        &[0, 1, 2, 5, 6],
+        &[(2, 2, vec![])],
+        &[(0, 0, 3), (3, 0, 3), (4, 0, 7)],
+        0,
+        1,
+        4,
+        0,
+        0,
+        &MethodCode {
+            registers: 1,
+            insns: vec![0x000e],
+            tries: None,
+        },
+    )
+}
+
+/// DEX 2 of the pair: class `Lcom/test/Other;` defines `run`.
+fn build_shared_name_other_dex() -> Vec<u8> {
+    build_dex(
+        &[
+            "Lcom/test/Other;",
+            "Ljava/lang/Object;",
+            "V",
+            "run",
+            "Other.java",
+        ],
+        &[0, 1, 2],
+        &[(2, 2, vec![])],
+        &[(0, 0, 3)],
+        0,
+        1,
+        4,
+        0,
+        0,
+        &MethodCode {
+            registers: 1,
+            insns: vec![0x000e],
+            tries: None,
+        },
+    )
+}
+
+fn write_shared_name_collision_apk(input: &Path) {
+    write_stored_zip(
+        input,
+        &[
+            ("AndroidManifest.xml", b"<manifest/>"),
+            ("classes.dex", &build_shared_name_collision_dex()),
+            ("classes2.dex", &build_shared_name_other_dex()),
+        ],
+    );
+}
+
+fn shared_name_selection(set: &MultiDexSet) -> Vec<Selection> {
+    set.units
+        .iter()
+        .map(|unit| nexora_shield_dex::SelectorResolver::resolve(&unit.dex, &[]).unwrap())
+        .collect()
+}
+
+#[test]
+fn shared_member_name_collision_still_rejected_by_the_planner() {
+    // The planner's rule is untouched: a shared string ID cannot
+    // carry both a renamed defined member and an untouched framework
+    // reference. This pins the refusal itself; the tests below pin
+    // the product's answer to it (rename off, other layers on).
+    let set = MultiDexSet::parse(vec![
+        DexInput {
+            name: "classes.dex".to_owned(),
+            bytes: build_shared_name_collision_dex(),
+        },
+        DexInput {
+            name: "classes2.dex".to_owned(),
+            bytes: build_shared_name_other_dex(),
+        },
+    ])
+    .unwrap();
+    let selected = shared_name_selection(&set);
+    let error = set
+        .rewrite_selected(
+            &MultiDexRewriteConfig {
+                rename: Some(RenameConfig::default()),
+                strip_metadata: true,
+                conservative_cross_dex_reflection: true,
+                flow: None,
+                reflection_allowlist: None,
+            },
+            &selected,
+        )
+        .expect_err("shared defined/framework name must refuse");
+    assert!(
+        error.to_string().contains("shared member string ID"),
+        "planner must refuse on the shared member string ID: {error}"
+    );
+}
+
+#[test]
+fn shared_member_name_collision_protects_with_rename_off() {
+    // The diagnostic lane pre-checks the collision in `decide_rename`
+    // and protects with renaming disabled instead of failing the
+    // whole transform. The colliding member is recorded in the
+    // reason; the other layers still run (metadata is stripped).
+    let directory = test_directory("shared-name-precheck");
+    let input = directory.join("input.apk");
+    write_shared_name_collision_apk(&input);
+    let context = context_for(&input, &directory);
+    let staging = directory.join("staging.apk");
+    let report = context
+        .transform_dex(&staging, &DexTransformOptions::default())
+        .unwrap();
+    assert_eq!(
+        report.renamed_symbols, 0,
+        "no symbol may be renamed once the collision disables renaming"
+    );
+    let reason = report
+        .rename_disabled_reason
+        .expect("the collision must be recorded as the rename-off reason");
+    assert!(
+        reason.contains("'concat'"),
+        "reason must name the shared member: {reason}"
+    );
+    assert!(
+        reason.contains("Ljava/lang/String;"),
+        "reason must name the untouched framework reference: {reason}"
+    );
+    assert!(
+        reason.contains("Lcom/test/Text;"),
+        "reason must name the defined member that would be renamed: {reason}"
+    );
+    let first = read_dex_from_apk(&staging, "classes.dex");
+    let strings = dex_strings(&first);
+    assert!(
+        strings.iter().any(|value| value == "concat"),
+        "with renaming disabled the shared name must survive: {strings:?}"
+    );
+    assert!(
+        strings.iter().any(|value| value == "Lcom/test/Text;"),
+        "with renaming disabled the class descriptor must survive: {strings:?}"
+    );
+    let reparsed = DexParser::parse(&first).unwrap();
+    assert!(DexValidator::validate(&reparsed).is_ok());
+    cleanup(&directory);
+}
+
+#[test]
+fn staging_retries_without_rename_on_shared_member_name() {
+    // The production staging path does not consult `decide_rename`:
+    // it runs the rewrite with renaming requested, the planner
+    // refuses on the shared name, and staging retries once without
+    // renaming instead of failing the whole protect. The retry reason
+    // names the colliding member.
+    let directory = test_directory("shared-name-retry");
+    let input = directory.join("input.apk");
+    write_shared_name_collision_apk(&input);
+    let context = context_for(&input, &directory);
+    let staging = directory.join("staging.apk");
+    let config = MultiDexRewriteConfig {
+        rename: Some(RenameConfig {
+            seed: 0x4e45_584f_5241_5348,
+            ..RenameConfig::default()
+        }),
+        strip_metadata: true,
+        conservative_cross_dex_reflection: true,
+        flow: None,
+        reflection_allowlist: None,
+    };
+    let (result, _retrace) = context.stage_dex_for_executor(&staging, &config).unwrap();
+    assert_eq!(
+        result.name_records, 0,
+        "the retry must rename nothing: {result:?}"
+    );
+    assert!(
+        result.changed_dex_units > 0,
+        "the other layers must still change bytes (metadata stripping): {result:?}"
+    );
+    let reason = result
+        .rename_disabled_reason
+        .expect("the retry must record why renaming is off");
+    assert!(
+        reason.contains("'concat'"),
+        "retry reason must name the shared member: {reason}"
+    );
+    assert!(
+        reason.contains("Ljava/lang/String;"),
+        "retry reason must name the untouched framework reference: {reason}"
+    );
+    let first = read_dex_from_apk(&staging, "classes.dex");
+    let reparsed = DexParser::parse(&first).unwrap();
+    assert!(DexValidator::validate(&reparsed).is_ok());
     cleanup(&directory);
 }

@@ -373,7 +373,41 @@ pub(crate) fn inspect_binary_xml(bytes: &[u8]) -> Result<Vec<String>> {
     strings.ok_or_else(|| reject("missing string pool"))
 }
 
-type XmlStringIndices = std::collections::BTreeSet<usize>;
+/// Read just the `package` attribute of a compiled manifest, without
+/// the minSdk contract `runtime_manifest_contract` enforces: the O.1.3
+/// relinker needs the package to resolve relative class names even
+/// for inputs the runtime lane would refuse on other grounds.
+pub(crate) fn binary_xml_manifest_package(bytes: &[u8]) -> Result<String> {
+    let strings = inspect_binary_xml(bytes)?;
+    let mut offset = 8usize;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            if tag == "manifest" {
+                let first = 16 + usize::from(u16_at(bytes, offset + 24)?);
+                for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                    let at = offset + first + n * 20;
+                    let name = &strings[usize32(bytes, at + 4)?];
+                    if name == "package"
+                        && u32_at(bytes, at)? == u32::MAX
+                        && u8_at(bytes, at + 15)? == TYPE_STRING
+                    {
+                        let value = usize32(bytes, at + 16)?;
+                        return strings
+                            .get(value)
+                            .cloned()
+                            .ok_or_else(|| reject("invalid package identity"));
+                    }
+                }
+                return Err(reject("missing package identity"));
+            }
+            return Err(reject("runtime manifest root is invalid"));
+        }
+        offset += item.size;
+    }
+    Err(reject("missing manifest element"))
+}
 
 /// Read the real package/minSdk contract before injecting an API-24 JNI runtime.
 pub(crate) fn runtime_manifest_contract(bytes: &[u8]) -> Result<(String, u32)> {
@@ -456,238 +490,570 @@ pub(crate) fn runtime_manifest_contract(bytes: &[u8]) -> Result<(String, u32)> {
     ))
 }
 
-fn record_index(
-    idx: u32,
-    targets: &XmlStringIndices,
-    forbidden: &mut XmlStringIndices,
-) -> Result<()> {
-    if idx != u32::MAX {
-        let idx = usize::try_from(idx).map_err(|_| reject("XML string index overflow"))?;
-        if targets.contains(&idx) {
-            forbidden.insert(idx);
-        }
-    }
-    Ok(())
+/// Whether a compiled XML file is a manifest or a resource file: the
+/// permitted class-reference positions differ (a manifest never names a
+/// class in an element tag, a layout does exactly that for custom views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XmlClassKind {
+    Manifest,
+    Resource,
 }
 
-fn audit_component_start(
-    bytes: &[u8],
-    at: usize,
-    strings: &[String],
-    targets: &XmlStringIndices,
-    permitted: &mut XmlStringIndices,
-    forbidden: &mut XmlStringIndices,
-) -> Result<()> {
-    let tag_idx = usize32(bytes, at + 20)?;
-    let tag = strings
-        .get(tag_idx)
-        .ok_or_else(|| reject("invalid tag index"))?;
-    let component = [
-        "application",
-        "activity",
-        "activity-alias",
-        "service",
-        "receiver",
-        "provider",
-        "instrumentation",
-    ]
-    .contains(&tag.as_str());
-    let first = 16 + usize::from(u16_at(bytes, at + 24)?);
-    let count = usize::from(u16_at(bytes, at + 28)?);
-    for n in 0..count {
-        let base = at + first + n * 20;
-        let name_idx = usize32(bytes, base + 4)?;
-        let name = strings
-            .get(name_idx)
-            .ok_or_else(|| reject("invalid attribute name"))?;
-        let ns = u32_at(bytes, base)?;
-        let android_ns = ns != u32::MAX
-            && strings
-                .get(usize::try_from(ns).map_err(|_| reject("namespace offset overflow"))?)
-                .is_some_and(|value| value == "http://schemas.android.com/apk/res/android");
-        let allowed = component
-            && android_ns
-            && [
-                "name",
-                "targetActivity",
-                "parentActivityName",
-                "backupAgent",
-                "appComponentFactory",
-                "manageSpaceActivity",
-            ]
-            .contains(&name.as_str());
-        let raw = u32_at(bytes, base + 8)?;
-        if raw != u32::MAX {
-            let idx = usize::try_from(raw).map_err(|_| reject("raw value overflow"))?;
-            if targets.contains(&idx) {
-                if u8_at(bytes, base + 15)? != TYPE_STRING {
-                    return Err(reject("class attribute is not an effective typed string"));
-                }
-                if allowed {
-                    permitted.insert(idx);
-                } else {
-                    forbidden.insert(idx);
-                }
-            }
-        }
-        if u8_at(bytes, base + 15)? == TYPE_STRING {
-            let idx = usize32(bytes, base + 16)?;
-            if raw != u32::MAX
-                && usize::try_from(raw).map_err(|_| reject("raw index overflow"))? != idx
-                && (targets.contains(&idx)
-                    || targets
-                        .contains(&usize::try_from(raw).map_err(|_| reject("raw index overflow"))?))
-            {
-                return Err(reject("raw and typed class attribute references disagree"));
-            }
-            if targets.contains(&idx) {
-                if allowed {
-                    permitted.insert(idx);
-                } else {
-                    forbidden.insert(idx);
-                }
-            }
-        }
-        record_index(u32_at(bytes, base)?, targets, forbidden)?;
-        record_index(u32_at(bytes, base + 4)?, targets, forbidden)?;
-    }
-    for field in [at + 12, at + 16, at + 20] {
-        record_index(u32_at(bytes, field)?, targets, forbidden)?;
-    }
-    Ok(())
+/// One class reference found in compiled XML: the field that names the
+/// class, the raw pool string as written, and the dotted fully-qualified
+/// name it resolves to against the package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct XmlClassReference {
+    pub field: String,
+    pub raw: String,
+    pub resolved: String,
+    /// True when the schema says this slot names a class (a component
+    /// attribute, a layout tag, a `class` attribute). False for
+    /// candidate slots (a meta-data value, CDATA text) that only count
+    /// as class references when the value actually names a class.
+    pub schema_class: bool,
 }
 
-fn audit_manifest_alias_references(
+const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
+
+/// Component tags whose Android-namespaced attributes name classes.
+const COMPONENT_TAGS: [&str; 7] = [
+    "application",
+    "activity",
+    "activity-alias",
+    "service",
+    "receiver",
+    "provider",
+    "instrumentation",
+];
+
+/// Android-namespaced attributes of a component tag that name a class.
+const COMPONENT_CLASS_ATTRS: [&str; 6] = [
+    "name",
+    "targetActivity",
+    "parentActivityName",
+    "backupAgent",
+    "appComponentFactory",
+    "manageSpaceActivity",
+];
+
+/// Resolve a manifest/resource class-name spelling to its dotted
+/// fully-qualified form, using Android's `buildClassName` rule (the
+/// same rule `packer::resolve_delegate_binary_name` applies for the
+/// stub delegate): a descriptor is converted, a leading `'.'` is the
+/// package plus the name, a name with no dot at all is the package
+/// plus `'.'` plus the name, anything else is taken as written.
+#[must_use]
+pub(crate) fn resolve_xml_class_name(package: &str, raw: &str) -> String {
+    if let Some(inner) = raw
+        .strip_prefix('L')
+        .and_then(|stripped| stripped.strip_suffix(';'))
+    {
+        inner.replace('/', ".")
+    } else if raw.starts_with('.') {
+        format!("{package}{raw}")
+    } else if !raw.contains('.') {
+        format!("{package}.{raw}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Re-spell a renamed dotted class name in the same form `raw` used:
+/// a descriptor stays a descriptor, a relative name stays relative
+/// with the same prefix, a bare name stays bare, a dotted name stays
+/// dotted. The rename itself preserves the package (the DEX renamer
+/// only replaces the simple name), so a relative spelling always has
+/// a relative spelling to go back to; if it somehow does not, the
+/// dotted name is used instead of guessing a prefix.
+#[must_use]
+pub(crate) fn respell_xml_class_name(package: &str, raw: &str, new_dotted: &str) -> String {
+    if raw.starts_with('L') && raw.ends_with(';') {
+        format!("L{};", new_dotted.replace('.', "/"))
+    } else if raw.starts_with('.') {
+        match new_dotted.strip_prefix(&format!("{package}.")) {
+            Some(rest) => format!(".{rest}"),
+            None => new_dotted.to_owned(),
+        }
+    } else if !raw.contains('.') {
+        new_dotted
+            .rsplit('.')
+            .next()
+            .unwrap_or(new_dotted)
+            .to_owned()
+    } else {
+        new_dotted.to_owned()
+    }
+}
+
+/// One use of a string-pool index inside compiled XML: `field` names
+/// the class-value slot (`None` for every other slot), and
+/// `schema_class` says whether the schema guarantees the slot names
+/// a class.
+struct XmlStringUse {
+    index: usize,
+    field: Option<String>,
+    schema_class: bool,
+}
+
+fn xml_use(index: u32, field: Option<String>, schema_class: bool) -> Result<XmlStringUse> {
+    Ok(XmlStringUse {
+        index: usize::try_from(index).map_err(|_| reject("XML string index overflow"))?,
+        field,
+        schema_class,
+    })
+}
+
+/// Walk every chunk of compiled XML and classify each string-pool
+/// reference. `targets` are the pool indices being renamed, so a
+/// `rawValue` that disagrees with its typed value is refused exactly
+/// when one of the two names a renamed class.
+#[allow(clippy::too_many_lines)]
+fn walk_xml_string_uses(
     bytes: &[u8],
     strings: &[String],
-    targets: &XmlStringIndices,
     pool_size: usize,
-) -> Result<()> {
-    let mut permitted = XmlStringIndices::new();
-    let mut forbidden = XmlStringIndices::new();
+    kind: XmlClassKind,
+    targets: &std::collections::BTreeSet<usize>,
+) -> Result<Vec<XmlStringUse>> {
+    let mut uses = Vec::new();
     let mut at = 8 + pool_size;
     while at < bytes.len() {
         let item = chunk(bytes, at)?;
-        if item.kind == RESOURCE_MAP {
-            let count = (item.size - item.header) / 4;
-            for idx in targets {
-                if *idx < count && u32_at(bytes, at + 8 + idx * 4)? != 0 {
-                    forbidden.insert(*idx);
+        match item.kind {
+            RESOURCE_MAP => {
+                let count = (item.size - item.header) / 4;
+                for idx in 0..count {
+                    if u32_at(bytes, at + 8 + idx * 4)? != 0 {
+                        uses.push(XmlStringUse {
+                            index: idx,
+                            field: None,
+                            schema_class: false,
+                        });
+                    }
                 }
             }
-        } else if item.kind == ELEMENT_START {
-            audit_component_start(bytes, at, strings, targets, &mut permitted, &mut forbidden)?;
-        } else {
-            // Namespace, element end and CDATA refs are not class attributes.
-            let slots: &[usize] = match item.kind {
-                NS_START | NS_END | ELEMENT_END => &[12, 16, 20],
-                CDATA => &[12, 16, 24],
-                _ => &[],
-            };
-            for slot in slots {
-                record_index(u32_at(bytes, at + slot)?, targets, &mut forbidden)?;
+            ELEMENT_START => {
+                let tag_idx = usize32(bytes, at + 20)?;
+                let tag = strings
+                    .get(tag_idx)
+                    .ok_or_else(|| reject("invalid tag index"))?;
+                uses.push(xml_use(u32_at(bytes, at + 12)?, None, false)?);
+                uses.push(xml_use(u32_at(bytes, at + 16)?, None, false)?);
+                if kind == XmlClassKind::Resource && tag.contains('.') {
+                    uses.push(XmlStringUse {
+                        index: tag_idx,
+                        field: Some(format!("{tag} (element tag)")),
+                        schema_class: true,
+                    });
+                } else {
+                    uses.push(XmlStringUse {
+                        index: tag_idx,
+                        field: None,
+                        schema_class: false,
+                    });
+                }
+                let first = 16 + usize::from(u16_at(bytes, at + 24)?);
+                let count = usize::from(u16_at(bytes, at + 28)?);
+                // The meta-data key, for naming a `meta-data
+                // android:value` field in the diff.
+                let mut metadata_key: Option<String> = None;
+                for n in 0..count {
+                    let base = at + first + n * 20;
+                    let ns = u32_at(bytes, base)?;
+                    let name_idx = usize32(bytes, base + 4)?;
+                    let name = strings
+                        .get(name_idx)
+                        .ok_or_else(|| reject("invalid attribute name"))?;
+                    let android_ns = ns != u32::MAX
+                        && strings
+                            .get(usize::try_from(ns).map_err(|_| reject("namespace overflow"))?)
+                            .is_some_and(|value| value == ANDROID_NS);
+                    if tag == "meta-data"
+                        && android_ns
+                        && name == "name"
+                        && u8_at(bytes, base + 15)? == TYPE_STRING
+                    {
+                        metadata_key = strings.get(usize32(bytes, base + 16)?).cloned();
+                    }
+                }
+                for n in 0..count {
+                    let base = at + first + n * 20;
+                    let ns = u32_at(bytes, base)?;
+                    let name_idx = usize32(bytes, base + 4)?;
+                    let name = strings
+                        .get(name_idx)
+                        .ok_or_else(|| reject("invalid attribute name"))?;
+                    let android_ns = ns != u32::MAX
+                        && strings
+                            .get(usize::try_from(ns).map_err(|_| reject("namespace overflow"))?)
+                            .is_some_and(|value| value == ANDROID_NS);
+                    uses.push(xml_use(ns, None, false)?);
+                    uses.push(XmlStringUse {
+                        index: name_idx,
+                        field: None,
+                        schema_class: false,
+                    });
+                    let raw = u32_at(bytes, base + 8)?;
+                    let kind_byte = u8_at(bytes, base + 15)?;
+                    if kind_byte == TYPE_STRING {
+                        let data = usize32(bytes, base + 16)?;
+                        if raw != u32::MAX
+                            && usize::try_from(raw).map_err(|_| reject("raw index overflow"))?
+                                != data
+                            && (targets.contains(&data)
+                                || targets.contains(
+                                    &usize::try_from(raw)
+                                        .map_err(|_| reject("raw index overflow"))?,
+                                ))
+                        {
+                            return Err(reject(
+                                "raw and typed class attribute references disagree",
+                            ));
+                        }
+                        let schema = match kind {
+                            XmlClassKind::Manifest => {
+                                COMPONENT_TAGS.contains(&tag.as_str())
+                                    && android_ns
+                                    && COMPONENT_CLASS_ATTRS.contains(&name.as_str())
+                            }
+                            XmlClassKind::Resource => {
+                                (android_ns && name == "name")
+                                    || (ns == u32::MAX && name == "class")
+                            }
+                        };
+                        let candidate = tag == "meta-data" && name == "value";
+                        let field = if schema {
+                            Some(format!("{tag} android:{name}"))
+                        } else if candidate {
+                            Some(format!(
+                                "meta-data android:value ({})",
+                                metadata_key.as_deref().unwrap_or("?")
+                            ))
+                        } else {
+                            None
+                        };
+                        uses.push(XmlStringUse {
+                            index: data,
+                            field,
+                            schema_class: schema,
+                        });
+                    } else if raw != u32::MAX {
+                        // A non-string raw value cannot be relinked.
+                        uses.push(xml_use(raw, None, false)?);
+                    }
+                }
             }
+            ELEMENT_END => {
+                // The end tag names the same element as its start tag:
+                // a custom-view tag is the same class reference here,
+                // not a second, unrelated use of the string.
+                uses.push(xml_use(u32_at(bytes, at + 12)?, None, false)?);
+                uses.push(xml_use(u32_at(bytes, at + 16)?, None, false)?);
+                let tag_idx = usize32(bytes, at + 20)?;
+                let tag = strings
+                    .get(tag_idx)
+                    .ok_or_else(|| reject("invalid tag index"))?;
+                if kind == XmlClassKind::Resource && tag.contains('.') {
+                    uses.push(XmlStringUse {
+                        index: tag_idx,
+                        field: Some(format!("{tag} (element tag)")),
+                        schema_class: true,
+                    });
+                } else {
+                    uses.push(XmlStringUse {
+                        index: tag_idx,
+                        field: None,
+                        schema_class: false,
+                    });
+                }
+            }
+            NS_START | NS_END => {
+                for slot in [12, 16, 20] {
+                    uses.push(xml_use(u32_at(bytes, at + slot)?, None, false)?);
+                }
+            }
+            CDATA => {
+                uses.push(xml_use(u32_at(bytes, at + 12)?, None, false)?);
+                let data = usize32(bytes, at + 16)?;
+                uses.push(XmlStringUse {
+                    index: data,
+                    field: Some("string value".to_owned()),
+                    schema_class: false,
+                });
+                if u8_at(bytes, at + 23)? == TYPE_STRING {
+                    let typed = usize32(bytes, at + 24)?;
+                    if typed != data && (targets.contains(&data) || targets.contains(&typed)) {
+                        return Err(reject("CDATA raw and typed references disagree"));
+                    }
+                }
+            }
+            _ => return Err(reject("unknown XML tree node type")),
         }
         at += item.size;
     }
-    if targets
-        .iter()
-        .any(|idx| !permitted.contains(idx) || forbidden.contains(idx))
-    {
-        return Err(reject(
-            "class alias has ambiguous or unsupported XML string references",
-        ));
+    Ok(uses)
+}
+
+fn encode_utf8_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len > 0x7fff {
+        return Err(reject("UTF-8 string length exceeds pool encoding"));
+    }
+    if len < 0x80 {
+        out.push(u8::try_from(len).map_err(|_| reject("string length overflow"))?);
+    } else {
+        out.push(0x80 | u8::try_from(len >> 8).map_err(|_| reject("string length overflow"))?);
+        out.push(u8::try_from(len & 0xff).map_err(|_| reject("string length overflow"))?);
     }
     Ok(())
 }
 
-/// Rewrite only unambiguous, Android-namespaced component class attribute
-/// strings in a compiled manifest. String indices, chunk sizes, style spans,
-/// the resource map and every other APK contract remain byte-identical.
+fn encode_utf16_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len > 0x7fff_ffff {
+        return Err(reject("UTF-16 string length exceeds pool encoding"));
+    }
+    if len < 0x8000 {
+        out.extend(
+            u16::try_from(len)
+                .map_err(|_| reject("string length overflow"))?
+                .to_le_bytes(),
+        );
+    } else {
+        out.extend(
+            (0x8000 | u16::try_from(len >> 16).map_err(|_| reject("string length overflow"))?)
+                .to_le_bytes(),
+        );
+        out.extend(
+            u16::try_from(len & 0xffff)
+                .map_err(|_| reject("string length overflow"))?
+                .to_le_bytes(),
+        );
+    }
+    Ok(())
+}
+
+/// Rebuild the string pool with `replacements` applied (any length:
+/// the pool is re-encoded, so a rename that grows or shrinks a name
+/// no longer fails closed the way the old equal-length in-place
+/// writer did). String indices, the resource map and every chunk
+/// after the pool stay byte-identical; only the pool bytes and the
+/// root size change. Styled pools are refused: their style spans
+/// index into pool payload offsets the rebuild cannot preserve.
+fn rebuild_pool(
+    bytes: &[u8],
+    strings: &[String],
+    replacements: &std::collections::BTreeMap<usize, String>,
+) -> Result<Vec<u8>> {
+    let pool = chunk(bytes, 8)?;
+    let flags = u32_at(bytes, 8 + 16)?;
+    let utf8 = flags & UTF8_FLAG != 0;
+    let count = strings.len();
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(count);
+    for (idx, value) in strings.iter().enumerate() {
+        let value = replacements.get(&idx).unwrap_or(value);
+        offsets.push(u32::try_from(data.len()).map_err(|_| reject("pool size overflow"))?);
+        if utf8 {
+            let units = value.encode_utf16().count();
+            encode_utf8_len(&mut data, units)?;
+            encode_utf8_len(&mut data, value.len())?;
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        } else {
+            let units: Vec<u16> = value.encode_utf16().collect();
+            encode_utf16_len(&mut data, units.len())?;
+            for unit in units {
+                data.extend(unit.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0]);
+        }
+    }
+    let start = 28 + count * 4;
+    // Pad the payload minimally so the rebuilt pool keeps the original
+    // chunk's alignment modulo 4: real AAPT pools are 4-aligned, and a
+    // rebuild that changes no string length must come out byte-identical
+    // to the input pool (the fixture pools in the tests are not aligned,
+    // and padding them to 4 would grow the file for no reason).
+    let aligned = (start + data.len()) % 4;
+    let wanted = pool.size % 4;
+    let pad = (wanted + 4 - aligned) % 4;
+    data.resize(data.len() + pad, 0);
+    let mut pool_bytes = Vec::new();
+    pool_bytes.extend(STRING_POOL.to_le_bytes());
+    pool_bytes.extend(28u16.to_le_bytes());
+    pool_bytes.extend(
+        u32::try_from(start + data.len())
+            .map_err(|_| reject("pool overflow"))?
+            .to_le_bytes(),
+    );
+    pool_bytes.extend(
+        u32::try_from(count)
+            .map_err(|_| reject("pool overflow"))?
+            .to_le_bytes(),
+    );
+    pool_bytes.extend(0u32.to_le_bytes());
+    pool_bytes.extend(flags.to_le_bytes());
+    pool_bytes.extend(
+        u32::try_from(start)
+            .map_err(|_| reject("pool overflow"))?
+            .to_le_bytes(),
+    );
+    pool_bytes.extend(0u32.to_le_bytes());
+    for offset in offsets {
+        pool_bytes.extend(offset.to_le_bytes());
+    }
+    pool_bytes.extend(data);
+    let mut output = bytes[..8].to_vec();
+    output.extend_from_slice(&pool_bytes);
+    output.extend_from_slice(&bytes[8 + pool.size..]);
+    let size = u32::try_from(output.len()).map_err(|_| reject("XML size overflow"))?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    Ok(output)
+}
+
+/// Collect every class reference in compiled XML: schema slots
+/// (component attributes, layout tags, `class` attributes) and
+/// candidate slots (meta-data values, CDATA text) with their raw and
+/// resolved spellings. A candidate is listed even when its value is
+/// not a renamed class — the caller decides whether it binds one.
+pub(crate) fn binary_xml_class_references(
+    bytes: &[u8],
+    package: &str,
+    kind: XmlClassKind,
+) -> Result<Vec<XmlClassReference>> {
+    let strings = inspect_binary_xml(bytes)?;
+    let pool = chunk(bytes, 8)?;
+    let uses = walk_xml_string_uses(
+        bytes,
+        &strings,
+        pool.size,
+        kind,
+        &std::collections::BTreeSet::new(),
+    )?;
+    let mut out: Vec<XmlClassReference> = Vec::new();
+    for use_ in uses {
+        if let Some(field) = use_.field {
+            let raw = strings
+                .get(use_.index)
+                .ok_or_else(|| reject("invalid class reference index"))?
+                .clone();
+            let reference = XmlClassReference {
+                resolved: resolve_xml_class_name(package, &raw),
+                field,
+                raw,
+                schema_class: use_.schema_class,
+            };
+            if !out.contains(&reference) {
+                out.push(reference);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrite class names in compiled XML through a pool rebuild, given
+/// a resolver from a raw pool string to its replacement (or `None`
+/// when the string is not a renamed class). Every occurrence of a
+/// renamed string must sit in a class-value slot (schema or
+/// candidate); any other occurrence — a label, a comment, a resource
+/// id, an attribute name, a namespace URI — fails closed instead of
+/// silently rewriting a string the framework reads as something else.
+/// Returns the rewritten bytes and the applied changes as
+/// `(field, old, new)` triples, in file order.
 ///
-/// The writer deliberately supports equal-length UTF-8/UTF-16 substitutions
-/// only. It cannot perform a general resource or XML name relink.
-///
+/// A compiled-XML rewrite: the new bytes plus the `(field, old, new)`
+/// class-reference changes it made.
+type BinaryXmlRewrite = (Vec<u8>, Vec<(String, String, String)>);
+
 /// # Errors
 ///
-/// Refuses shared pool entries, unsupported contexts, bad references, or
-/// substitutions changing the encoded string length.
-pub(crate) fn rewrite_manifest_class_aliases(
+/// Refuses styled pools, shared pool entries used outside a
+/// class-value slot, replacements colliding with an existing pool
+/// string, and any post-rewrite verification failure.
+fn rewrite_binary_xml_resolved(
     bytes: &[u8],
-    aliases: &std::collections::BTreeMap<String, String>,
-) -> Result<Vec<u8>> {
+    kind: XmlClassKind,
+    resolver: &dyn Fn(&str) -> Option<String>,
+) -> Result<BinaryXmlRewrite> {
     let strings = inspect_binary_xml(bytes)?;
-    if aliases.is_empty() {
-        return Ok(bytes.to_vec());
-    }
-    let targets = strings
-        .iter()
-        .enumerate()
-        .filter(|(_, value)| aliases.contains_key(value.as_str()))
-        .map(|(idx, _)| idx)
-        .collect::<std::collections::BTreeSet<_>>();
-    if targets.is_empty() {
-        return Ok(bytes.to_vec());
-    }
     let pool = chunk(bytes, 8)?;
     if usize32(bytes, 8 + 12)? != 0 {
         return Err(reject(
             "styled string pools need explicit style-span reference verification",
         ));
     }
-    let flags = u32_at(bytes, 8 + 16)?;
-    let utf8 = flags & UTF8_FLAG != 0;
-    let strings_start = usize32(bytes, 8 + 20)?;
-    audit_manifest_alias_references(bytes, &strings, &targets, pool.size)?;
-    let mut output = bytes.to_vec();
-    for idx in targets {
-        let old = &strings[idx];
-        let new = aliases.get(old).ok_or_else(|| reject("missing alias"))?;
-        if old.len() != new.len() || old.encode_utf16().count() != new.encode_utf16().count() {
-            return Err(reject("class alias changes compiled string length"));
-        }
-        if strings
-            .iter()
-            .enumerate()
-            .any(|(other_idx, value)| other_idx != idx && value == new)
-        {
-            return Err(reject("replacement collides with an existing XML string"));
-        }
-        let slot = 8 + pool.header + idx * 4;
-        let off = usize32(bytes, slot)?;
-        let mut cursor = 8_usize
-            .checked_add(strings_start)
-            .and_then(|start| start.checked_add(off))
-            .ok_or_else(|| reject("string write offset overflow"))?;
-        if utf8 {
-            let _ = utf8_length(bytes, &mut cursor)?;
-            let count = utf8_length(bytes, &mut cursor)?;
-            if count != old.len() {
-                return Err(reject("string size differs from decoded value"));
+    let mut replacements = std::collections::BTreeMap::new();
+    for (idx, value) in strings.iter().enumerate() {
+        if let Some(new) = resolver(value) {
+            if strings
+                .iter()
+                .enumerate()
+                .any(|(other, existing)| other != idx && existing == &new)
+            {
+                return Err(reject("replacement collides with an existing XML string"));
             }
-            output[cursor..cursor + count].copy_from_slice(new.as_bytes());
-        } else {
-            let count = utf16_length(bytes, &mut cursor)?;
-            if count != old.encode_utf16().count() {
-                return Err(reject("UTF-16 string size differs from decoded value"));
-            }
-            for (i, unit) in new.encode_utf16().enumerate() {
-                output[cursor + i * 2..cursor + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            replacements.insert(idx, new);
+        }
+    }
+    if replacements.is_empty() {
+        return Ok((bytes.to_vec(), Vec::new()));
+    }
+    let targets: std::collections::BTreeSet<usize> = replacements.keys().copied().collect();
+    let uses = walk_xml_string_uses(bytes, &strings, pool.size, kind, &targets)?;
+    for use_ in &uses {
+        if targets.contains(&use_.index) && use_.field.is_none() {
+            return Err(reject(
+                "class alias has ambiguous or unsupported XML string references",
+            ));
+        }
+    }
+    let mut changes: Vec<(String, String, String)> = Vec::new();
+    for use_ in &uses {
+        if let (Some(field), Some(new)) = (&use_.field, replacements.get(&use_.index)) {
+            let change = (field.clone(), strings[use_.index].clone(), new.clone());
+            if !changes.contains(&change) {
+                changes.push(change);
             }
         }
     }
+    let output = rebuild_pool(bytes, &strings, &replacements)?;
     let verified = inspect_binary_xml(&output)?;
     for (idx, previous) in strings.iter().enumerate() {
-        let expected = aliases.get(previous).unwrap_or(previous);
+        let expected = replacements.get(&idx).unwrap_or(previous);
         if verified.get(idx) != Some(expected) {
             return Err(reject("post-rewrite string pool mismatch"));
         }
     }
-    Ok(output)
+    let new_pool = chunk(&output, 8)?;
+    if output[8 + new_pool.size..] != bytes[8 + pool.size..] {
+        return Err(reject("rewrite changed bytes outside the string pool"));
+    }
+    Ok((output, changes))
+}
+
+/// Rewrite class names in compiled XML (manifest or resource) from a
+/// dotted rename map (`com.example.Old` → `com.example.New`),
+/// resolving relative spellings against `package` and keeping each
+/// name's original spelling form. Returns the rewritten bytes and the
+/// applied changes as `(field, old, new)` triples, in file order.
+pub(crate) fn rewrite_binary_xml_classes(
+    bytes: &[u8],
+    package: &str,
+    renames: &std::collections::BTreeMap<String, String>,
+    kind: XmlClassKind,
+) -> Result<BinaryXmlRewrite> {
+    rewrite_binary_xml_resolved(bytes, kind, &|raw| {
+        let resolved = resolve_xml_class_name(package, raw);
+        renames
+            .get(&resolved)
+            .map(|new| respell_xml_class_name(package, raw, new))
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
     use super::inspect_binary_xml;
 
     #[test]
@@ -867,8 +1233,13 @@ mod tests {
             std::collections::BTreeMap::from([("com.test.A".to_owned(), "com.test.Z".to_owned())]);
         for utf8 in [true, false] {
             let original = class_manifest(utf8, false, true);
-            let written =
-                super::rewrite_manifest_class_aliases(&original, &aliases).unwrap_or_default();
+            let written = super::rewrite_binary_xml_resolved(
+                &original,
+                super::XmlClassKind::Manifest,
+                &|raw| aliases.get(raw).cloned(),
+            )
+            .map(|(output, _)| output)
+            .unwrap_or_default();
             assert_eq!(written.len(), original.len());
             let before = inspect_binary_xml(&original).unwrap_or_default();
             let after = inspect_binary_xml(&written).unwrap_or_default();
@@ -876,10 +1247,12 @@ mod tests {
             assert_eq!(after.get(4).map(String::as_str), Some("com.test.Z"));
             assert_eq!(after.get(..4), before.get(..4));
             assert_eq!(
-                super::rewrite_manifest_class_aliases(
+                super::rewrite_binary_xml_resolved(
                     &original,
-                    &std::collections::BTreeMap::new()
+                    super::XmlClassKind::Manifest,
+                    &|_| None::<String>,
                 )
+                .map(|(output, _)| output)
                 .unwrap_or_default(),
                 original
             );
@@ -887,26 +1260,43 @@ mod tests {
     }
 
     #[test]
-    fn o13_manifest_refuses_shared_wrong_namespace_and_length_changes() {
+    fn o13_manifest_refuses_shared_and_wrong_namespace_but_accepts_length_changes() {
+        // Round 7 (R4): the pool is re-encoded, so a rename that grows
+        // or shrinks a class name is now a supported rewrite, not a
+        // refusal — only the ambiguous contexts still fail closed.
         let aliases =
             std::collections::BTreeMap::from([("com.test.A".to_owned(), "com.test.Z".to_owned())]);
         for utf8 in [true, false] {
             for (shared, namespace) in [(true, true), (false, false)] {
-                assert!(super::rewrite_manifest_class_aliases(
+                assert!(super::rewrite_binary_xml_resolved(
                     &class_manifest(utf8, shared, namespace),
-                    &aliases,
+                    super::XmlClassKind::Manifest,
+                    &|raw| aliases.get(raw).cloned(),
                 )
                 .is_err());
             }
-            let wrong_length = std::collections::BTreeMap::from([(
+            let longer = std::collections::BTreeMap::from([(
                 "com.test.A".to_owned(),
                 "com.test.Longer".to_owned(),
             )]);
-            assert!(super::rewrite_manifest_class_aliases(
+            let (written, _) = super::rewrite_binary_xml_resolved(
                 &class_manifest(utf8, false, true),
-                &wrong_length
+                super::XmlClassKind::Manifest,
+                &|raw| longer.get(raw).cloned(),
             )
-            .is_err());
+            .expect("a longer class name rewrites through the pool rebuild");
+            let after = inspect_binary_xml(&written).unwrap_or_default();
+            assert_eq!(after.get(4).map(String::as_str), Some("com.test.Longer"));
+            // Every chunk after the pool is byte-identical.
+            let before_pool =
+                super::chunk(&class_manifest(utf8, false, true), 8).map_or(0, |item| item.size);
+            let after_pool = super::chunk(&written, 8).map_or(0, |item| item.size);
+            let original = class_manifest(utf8, false, true);
+            assert_eq!(
+                &written[8 + after_pool..],
+                &original[8 + before_pool..],
+                "only the string pool may change"
+            );
         }
     }
 
@@ -923,7 +1313,12 @@ mod tests {
         );
         if let Some(value_at) = value_at {
             manifest[value_at + 3] = 1; // TYPE_REFERENCE, not TYPE_STRING
-            assert!(super::rewrite_manifest_class_aliases(&manifest, &aliases).is_err());
+            assert!(super::rewrite_binary_xml_resolved(
+                &manifest,
+                super::XmlClassKind::Manifest,
+                &|raw| aliases.get(raw).cloned(),
+            )
+            .is_err());
         }
     }
 
@@ -960,6 +1355,461 @@ mod tests {
             assert!(inspect_binary_xml(&trailing).is_err());
         }
     }
+    /// Round 7 (R4) test builder: a compiled XML tree from pool strings
+    /// (by index) and a node list. Attribute namespaces are pool indices
+    /// (`u32::MAX` for none); every string attribute is `TYPE_STRING`.
+    struct TestAttr {
+        ns: u32,
+        name: u32,
+        value: u32,
+    }
+
+    enum TestNode {
+        Start { tag: u32, attrs: Vec<TestAttr> },
+        End { tag: u32 },
+        CData { value: u32 },
+    }
+
+    fn build_tree(utf8: bool, values: &[&str], nodes: &[TestNode]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(le32(u32::try_from(values.len()).unwrap_or(0)));
+        payload.extend(le32(0));
+        payload.extend(le32(if utf8 { 0x100 } else { 0 }));
+        payload.extend(le32(28 + u32::try_from(values.len() * 4).unwrap_or(0)));
+        payload.extend(le32(0));
+        let mut strings = Vec::new();
+        for value in values {
+            payload.extend(le32(u32::try_from(strings.len()).unwrap_or(0)));
+            if utf8 {
+                strings.push(u8::try_from(value.encode_utf16().count()).unwrap_or(0));
+                strings.push(u8::try_from(value.len()).unwrap_or(0));
+                strings.extend(value.as_bytes());
+                strings.push(0);
+            } else {
+                strings.extend(le16(
+                    u16::try_from(value.encode_utf16().count()).unwrap_or(0),
+                ));
+                for unit in value.encode_utf16() {
+                    strings.extend(le16(unit));
+                }
+                strings.extend(le16(0));
+            }
+        }
+        payload.extend(strings);
+        let pool = chunk(1, 28, &payload);
+        let mut body = Vec::new();
+        for node in nodes {
+            match node {
+                TestNode::Start { tag, attrs } => {
+                    let mut open = Vec::new();
+                    open.extend(le32(1));
+                    open.extend(le32(u32::MAX));
+                    open.extend(le32(u32::MAX));
+                    open.extend(le32(*tag));
+                    open.extend(le16(20));
+                    open.extend(le16(20));
+                    open.extend(le16(u16::try_from(attrs.len()).unwrap_or(0)));
+                    open.extend(le16(0));
+                    open.extend(le16(0));
+                    open.extend(le16(0));
+                    for attr in attrs {
+                        open.extend(le32(attr.ns));
+                        open.extend(le32(attr.name));
+                        open.extend(le32(attr.value));
+                        open.extend(le16(8));
+                        open.push(0);
+                        open.push(3);
+                        open.extend(le32(attr.value));
+                    }
+                    body.extend(chunk(0x0102, 16, &open));
+                }
+                TestNode::End { tag } => {
+                    let mut close = Vec::new();
+                    close.extend(le32(2));
+                    close.extend(le32(u32::MAX));
+                    close.extend(le32(u32::MAX));
+                    close.extend(le32(*tag));
+                    body.extend(chunk(0x0103, 16, &close));
+                }
+                TestNode::CData { value } => {
+                    let mut cdata = Vec::new();
+                    cdata.extend(le32(0));
+                    cdata.extend(le32(u32::MAX));
+                    cdata.extend(le32(*value));
+                    cdata.extend(le16(8));
+                    cdata.push(0);
+                    cdata.push(3);
+                    cdata.extend(le32(*value));
+                    body.extend(chunk(0x0104, 16, &cdata));
+                }
+            }
+        }
+        let mut output = Vec::new();
+        output.extend(le16(3));
+        output.extend(le16(8));
+        output.extend(le32(
+            u32::try_from(8 + pool.len() + body.len()).unwrap_or(0),
+        ));
+        output.extend(pool);
+        output.extend(body);
+        output
+    }
+
+    /// Round 7 (R4): a manifest with a relative Application, an
+    /// activity, a relative sub-package activity, a service, a
+    /// receiver, a provider and a delegate meta-data record — every
+    /// component field renamed, some to much shorter names.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn r7_manifest_rewrites_every_component_field_and_relative_names() {
+        let values = [
+            "manifest",
+            "application",
+            "name",
+            "http://schemas.android.com/apk/res/android",
+            ".App",
+            "activity",
+            ".MainActivity",
+            ".ui.DetailActivity",
+            "service",
+            "com.test.SyncService",
+            "receiver",
+            ".BootReceiver",
+            "provider",
+            "com.test.DataProvider",
+            "meta-data",
+            "dev.nexora.shield.delegateApplication",
+            "com.test.App",
+            "value",
+        ];
+        let android = 3;
+        let attr = |name: u32, value: u32| TestAttr {
+            ns: android,
+            name,
+            value,
+        };
+        let nodes = [
+            TestNode::Start {
+                tag: 0,
+                attrs: vec![],
+            },
+            TestNode::Start {
+                tag: 1,
+                attrs: vec![attr(2, 4)],
+            },
+            TestNode::Start {
+                tag: 5,
+                attrs: vec![attr(2, 6)],
+            },
+            TestNode::End { tag: 5 },
+            TestNode::Start {
+                tag: 5,
+                attrs: vec![attr(2, 7)],
+            },
+            TestNode::End { tag: 5 },
+            TestNode::Start {
+                tag: 8,
+                attrs: vec![attr(2, 9)],
+            },
+            TestNode::End { tag: 8 },
+            TestNode::Start {
+                tag: 10,
+                attrs: vec![attr(2, 11)],
+            },
+            TestNode::End { tag: 10 },
+            TestNode::Start {
+                tag: 12,
+                attrs: vec![attr(2, 13)],
+            },
+            TestNode::End { tag: 12 },
+            TestNode::Start {
+                tag: 14,
+                attrs: vec![attr(2, 15), attr(17, 16)],
+            },
+            TestNode::End { tag: 14 },
+            TestNode::End { tag: 1 },
+            TestNode::End { tag: 0 },
+        ];
+        let renames = std::collections::BTreeMap::from([
+            ("com.test.App".to_owned(), "com.test.Z".to_owned()),
+            ("com.test.MainActivity".to_owned(), "com.test.M".to_owned()),
+            (
+                "com.test.ui.DetailActivity".to_owned(),
+                "com.test.ui.D".to_owned(),
+            ),
+            ("com.test.SyncService".to_owned(), "com.test.S".to_owned()),
+            ("com.test.BootReceiver".to_owned(), "com.test.B".to_owned()),
+            ("com.test.DataProvider".to_owned(), "com.test.D".to_owned()),
+        ]);
+        for utf8 in [true, false] {
+            let original = build_tree(utf8, &values, &nodes);
+            let (written, changes) = super::rewrite_binary_xml_classes(
+                &original,
+                "com.test",
+                &renames,
+                super::XmlClassKind::Manifest,
+            )
+            .expect("manifest class rewrite");
+            let after = inspect_binary_xml(&written).unwrap_or_default();
+            assert_eq!(after[4], ".Z", "relative Application renames in place");
+            assert_eq!(after[6], ".M");
+            assert_eq!(
+                after[7], ".ui.D",
+                "relative sub-package name keeps its prefix"
+            );
+            assert_eq!(after[9], "com.test.S");
+            assert_eq!(after[11], ".B");
+            assert_eq!(after[13], "com.test.D");
+            assert_eq!(
+                after[16], "com.test.Z",
+                "the delegate meta-data value follows the rename"
+            );
+            assert_eq!(changes.len(), 7, "one change per field, got {changes:?}");
+            assert!(
+                changes
+                    .iter()
+                    .any(|(field, old, new)| field.contains("application")
+                        && old == ".App"
+                        && new == ".Z"),
+                "diff names the Application field: {changes:?}"
+            );
+            assert!(
+                changes
+                    .iter()
+                    .any(|(field, _, _)| field.contains("meta-data")
+                        && field.contains("delegateApplication")),
+                "diff names the delegate meta-data field: {changes:?}"
+            );
+            // Only the pool changed: every chunk after it is identical.
+            let before_pool = super::chunk(&original, 8).map_or(0, |item| item.size);
+            let after_pool = super::chunk(&written, 8).map_or(0, |item| item.size);
+            assert_eq!(&written[8 + after_pool..], &original[8 + before_pool..]);
+            // The reference collector sees the rewritten names.
+            let refs = super::binary_xml_class_references(
+                &written,
+                "com.test",
+                super::XmlClassKind::Manifest,
+            )
+            .expect("references collect");
+            assert!(
+                refs.iter()
+                    .any(|r| r.resolved == "com.test.Z" && r.field.contains("application")),
+                "references resolve the renamed Application: {refs:?}"
+            );
+            assert!(
+                refs.iter().all(|r| !r.resolved.contains("MainActivity")),
+                "no stale class name survives: {refs:?}"
+            );
+        }
+    }
+
+    /// Round 7 (R4): a layout names classes as a custom-view tag, a
+    /// fragment `android:name` and a `<view class="...">` attribute;
+    /// an `android:onClick` method name and a framework widget tag
+    /// survive untouched.
+    #[test]
+    fn r7_resource_layout_rewrites_custom_view_fragment_and_class_attr() {
+        let values = [
+            "LinearLayout",                               // 0
+            "com.test.MyView",                            // 1
+            "fragment",                                   // 2
+            "http://schemas.android.com/apk/res/android", // 3
+            "name",                                       // 4
+            "com.test.MyFragment",                        // 5
+            "view",                                       // 6
+            "class",                                      // 7
+            "TextView",                                   // 8
+            "onClick",                                    // 9
+            "submit",                                     // 10
+        ];
+        let android = 3;
+        let nodes = [
+            TestNode::Start {
+                tag: 0,
+                attrs: vec![],
+            },
+            TestNode::Start {
+                tag: 1,
+                attrs: vec![],
+            },
+            TestNode::End { tag: 1 },
+            TestNode::Start {
+                tag: 2,
+                attrs: vec![TestAttr {
+                    ns: android,
+                    name: 4,
+                    value: 5,
+                }],
+            },
+            TestNode::End { tag: 2 },
+            TestNode::Start {
+                tag: 6,
+                attrs: vec![TestAttr {
+                    ns: u32::MAX,
+                    name: 7,
+                    value: 1,
+                }],
+            },
+            TestNode::End { tag: 6 },
+            TestNode::Start {
+                tag: 8,
+                attrs: vec![TestAttr {
+                    ns: android,
+                    name: 9,
+                    value: 10,
+                }],
+            },
+            TestNode::End { tag: 8 },
+            TestNode::End { tag: 0 },
+        ];
+        let renames = std::collections::BTreeMap::from([
+            ("com.test.MyView".to_owned(), "com.test.V".to_owned()),
+            ("com.test.MyFragment".to_owned(), "com.test.F".to_owned()),
+        ]);
+        for utf8 in [true, false] {
+            let original = build_tree(utf8, &values, &nodes);
+            let (written, changes) = super::rewrite_binary_xml_classes(
+                &original,
+                "com.test",
+                &renames,
+                super::XmlClassKind::Resource,
+            )
+            .expect("layout class rewrite");
+            let after = inspect_binary_xml(&written).unwrap_or_default();
+            assert_eq!(after[1], "com.test.V");
+            assert_eq!(after[5], "com.test.F");
+            assert_eq!(
+                after[10], "submit",
+                "the onClick method name is not a class"
+            );
+            assert_eq!(after[0], "LinearLayout");
+            assert_eq!(
+                changes.len(),
+                3,
+                "tag + fragment + class attr, got {changes:?}"
+            );
+            assert!(
+                changes
+                    .iter()
+                    .any(|(field, _, _)| field.contains("element tag")),
+                "diff names the custom-view tag: {changes:?}"
+            );
+            let before_pool = super::chunk(&original, 8).map_or(0, |item| item.size);
+            let after_pool = super::chunk(&written, 8).map_or(0, |item| item.size);
+            assert_eq!(&written[8 + after_pool..], &original[8 + before_pool..]);
+        }
+    }
+
+    /// Round 7 (R4): a `strings.xml` CDATA value that names a class
+    /// rewrites; a plain text value does not.
+    #[test]
+    fn r7_resource_strings_cdata_class_value_rewrites() {
+        let values = [
+            "resources",  // 0
+            "string",     // 1
+            "name",       // 2
+            "cls",        // 3
+            "com.test.A", // 4
+            "greeting",   // 5
+            "hello",      // 6
+        ];
+        let nodes = [
+            TestNode::Start {
+                tag: 0,
+                attrs: vec![],
+            },
+            TestNode::Start {
+                tag: 1,
+                attrs: vec![TestAttr {
+                    ns: u32::MAX,
+                    name: 2,
+                    value: 3,
+                }],
+            },
+            TestNode::CData { value: 4 },
+            TestNode::End { tag: 1 },
+            TestNode::Start {
+                tag: 1,
+                attrs: vec![TestAttr {
+                    ns: u32::MAX,
+                    name: 2,
+                    value: 5,
+                }],
+            },
+            TestNode::CData { value: 6 },
+            TestNode::End { tag: 1 },
+            TestNode::End { tag: 0 },
+        ];
+        let renames =
+            std::collections::BTreeMap::from([("com.test.A".to_owned(), "com.test.Z".to_owned())]);
+        let original = build_tree(false, &values, &nodes);
+        let (written, changes) = super::rewrite_binary_xml_classes(
+            &original,
+            "com.test",
+            &renames,
+            super::XmlClassKind::Resource,
+        )
+        .expect("strings.xml class rewrite");
+        let after = inspect_binary_xml(&written).unwrap_or_default();
+        assert_eq!(after[4], "com.test.Z");
+        assert_eq!(after[6], "hello");
+        assert_eq!(
+            changes.len(),
+            1,
+            "only the class-valued CDATA, got {changes:?}"
+        );
+    }
+
+    /// Round 7 (R4): a class name reused as a free-text label is a
+    /// shared pool entry outside any class-value slot — the rewrite
+    /// fails closed instead of changing the label.
+    #[test]
+    fn r7_manifest_refuses_class_name_reused_as_label() {
+        let values = [
+            "manifest",
+            "application",
+            "name",
+            "http://schemas.android.com/apk/res/android",
+            "com.test.App",
+            "label",
+        ];
+        let nodes = [
+            TestNode::Start {
+                tag: 0,
+                attrs: vec![],
+            },
+            TestNode::Start {
+                tag: 1,
+                attrs: vec![
+                    TestAttr {
+                        ns: 3,
+                        name: 2,
+                        value: 4,
+                    },
+                    TestAttr {
+                        ns: 3,
+                        name: 5,
+                        value: 4,
+                    },
+                ],
+            },
+            TestNode::End { tag: 1 },
+            TestNode::End { tag: 0 },
+        ];
+        let renames = std::collections::BTreeMap::from([(
+            "com.test.App".to_owned(),
+            "com.test.Z".to_owned(),
+        )]);
+        let original = build_tree(false, &values, &nodes);
+        assert!(super::rewrite_binary_xml_classes(
+            &original,
+            "com.test",
+            &renames,
+            super::XmlClassKind::Manifest,
+        )
+        .is_err());
+    }
+
     #[test]
     fn guard_provider_preserves_original_nodes_and_string_indices() -> super::Result<()> {
         for utf8 in [true, false] {

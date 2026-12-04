@@ -332,8 +332,9 @@ impl OrdinaryProductionExecutor {
     /// (round 6): the rename + flow seeds are derived per build from
     /// the executor's diversity seed source, never a fixed constant.
     /// Rename is enabled only when `decide_rename` allows it for this
-    /// input (no reflection, no native methods, and native libraries
-    /// proven unrelated); otherwise it stays off and the returned
+    /// input (no native methods, native libraries proven unrelated,
+    /// and every reflective name covered by the allowlist — or no
+    /// reflection at all); otherwise it stays off and the returned
     /// reason is recorded on the staged result by `transform_dex`.
     /// The flow layers run whenever a seed resolves, with the
     /// runtime-eligible methods reserved: they are claimed later by
@@ -399,15 +400,36 @@ impl OrdinaryProductionExecutor {
         let set = MultiDexSet::parse(inputs).map_err(|error| {
             CoreError::InvalidRequest(format!("DEX transform validation: {error}"))
         })?;
-        let decision = decide_rename(&set, &directory, context.input(), Some(rename_seed));
+        let rename_candidate = RenameConfig {
+            seed: rename_seed,
+            ..RenameConfig::default()
+        };
+        // The rename decision pre-checks the candidate against the
+        // linked planner's shared-name criterion (round 7, R6.3 #13)
+        // with the effective selection staging will use, so a
+        // defined-vs-framework name collision disables renaming here
+        // — with the colliding member recorded — instead of failing
+        // the whole transform at the rewrite step.
+        let selected =
+            crate::dex_preflight::resolve_effective_selection(&set, context.selectors())?;
+        let decision = decide_rename(
+            &set,
+            &directory,
+            context.input(),
+            Some(&rename_candidate),
+            &selected,
+        );
+        // Round 7 (R3): the decision carries the reflection allowlist
+        // for this input; the provisioned rename candidate and the
+        // rewrite config both take it, so the per-unit rename pass,
+        // the cross-DEX skip and the string layer protect the same
+        // symbols the decision computed.
         let (rename, rename_disabled_reason) = if decision.enabled {
-            (
-                Some(RenameConfig {
-                    seed: rename_seed,
-                    ..RenameConfig::default()
-                }),
-                None,
-            )
+            let mut candidate = rename_candidate;
+            candidate
+                .reflection_allowlist
+                .clone_from(&decision.reflection_allowlist);
+            (Some(candidate), None)
         } else {
             (None, decision.reason)
         };
@@ -432,6 +454,7 @@ impl OrdinaryProductionExecutor {
                 strip_metadata: base.strip_metadata,
                 conservative_cross_dex_reflection: base.conservative_cross_dex_reflection,
                 flow: Some(flow),
+                reflection_allowlist: decision.reflection_allowlist,
             },
             rename_disabled_reason,
         ))

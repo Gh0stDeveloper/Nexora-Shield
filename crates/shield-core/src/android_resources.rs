@@ -284,6 +284,34 @@ fn inspect_package(data: &[u8], item: Chunk, global: usize) -> Result<Vec<String
     Ok(names)
 }
 
+/// DEX classes (dotted) bound by a `resources.arsc` table: a class
+/// whose dotted name, slash form or descriptor appears as an exact
+/// string anywhere in the table (global pool or a package's type/key
+/// pools). The table rewriter can only relink a same-length
+/// global-pool `TYPE_STRING` value, and the replacement length is not
+/// knowable before the rename runs — so every class bound here is
+/// excluded from renaming up front (round 7, R4, conservative
+/// allowlist), instead of failing the whole protect after the rename
+/// when the relink proves unsafe.
+pub(crate) fn arsc_bound_class_names(
+    bytes: &[u8],
+    classes: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>> {
+    let table = inspect_resource_table(bytes)?;
+    let table: std::collections::BTreeSet<&str> = table.iter().map(String::as_str).collect();
+    Ok(classes
+        .iter()
+        .filter(|dotted| {
+            let slash = dotted.replace('.', "/");
+            let descriptor = format!("L{slash};");
+            table.contains(dotted.as_str())
+                || table.contains(slash.as_str())
+                || table.contains(descriptor.as_str())
+        })
+        .cloned()
+        .collect())
+}
+
 /// Inspect a resources.arsc table without changing resource IDs, string pool
 /// offsets, values, or packages. Unknown layouts fail closed.
 ///
@@ -767,6 +795,28 @@ mod tests {
         let mut truncated = original.clone();
         truncated.pop();
         assert!(super::rewrite_resource_string_aliases(&truncated, &aliases).is_err());
+    }
+
+    #[test]
+    fn r7_arsc_bound_class_names_match_dotted_descriptor_and_slash_forms() {
+        // Round 7 (R4): the allowlist scan finds a class bound by the
+        // table in any spelling, and ignores classes the table never
+        // names — the scan is what keeps a bound class out of the
+        // rename instead of failing the protect after the fact.
+        let table = sample("com.test.A");
+        let classes =
+            std::collections::BTreeSet::from(["com.test.A".to_owned(), "com.test.B".to_owned()]);
+        let bound = super::arsc_bound_class_names(&table, &classes).unwrap_or_default();
+        assert_eq!(
+            bound,
+            std::collections::BTreeSet::from(["com.test.A".to_owned()])
+        );
+        let unbound = sample("title");
+        let bound = super::arsc_bound_class_names(&unbound, &classes).unwrap_or_default();
+        assert!(
+            bound.is_empty(),
+            "no class is bound by this table: {bound:?}"
+        );
     }
 
     #[test]

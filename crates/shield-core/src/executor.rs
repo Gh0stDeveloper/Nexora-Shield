@@ -347,11 +347,17 @@ fn build_rich_evidence(
 ///   `{arm64-v8a, armeabi-v7a, x86_64, x86}` (the executor never ships a
 ///   runtime for another ABI — the allowed set is `AndroidAbi::ALL`,
 ///   resolved through `AndroidAbi::from_name`);
-/// * cross-DEX reflection risk (reflection detected in a multidex APK —
-///   the runtime cannot vouch for reflective call sites). Multi-DEX
-///   **without** reflection passes: the transform and the packer both
-///   run per DEX unit (see `verify_packed_dex_assets`). The reflection
-///   rejection stays until the reflection round, with this exact reason;
+/// * cross-DEX reflection risk (reflection detected in a multidex APK).
+///   Round 7 (R3): the gate no longer rejects covered reflection. The
+///   preflight's string-flow analysis allowlists every symbol a
+///   reflective call can name, so the transform can rename the rest
+///   safely; the gate passes when the analysis found sites. It still
+///   rejects, with the exact reason below, when the risk is set but
+///   no allowlist analysis vouches for the sites (zero reflection
+///   sites) — fail-closed for what cannot be covered. An
+///   unresolvable site does not reject at the gate: the rename
+///   decision disables renaming for the whole set and records it,
+///   while the other layers still run;
 /// * a custom `Application` class (round 6): no longer a rejection.
 ///   Protection proceeds ONLY through the delegating stub
 ///   (`PackedApplication`, analyst A), which instantiates the declared
@@ -390,7 +396,13 @@ pub fn check_o1_eligibility(
             }
         }
     }
-    if preflight.cross_dex_reflection_risk {
+    // Round 7 (R3): covered multi-DEX reflection passes the gate — the
+    // preflight allowlist vouches for every detected site. Only risk
+    // with no allowlist analysis behind it (`reflection_sites == 0`)
+    // still rejects, with the old exact reason. An unresolvable site
+    // is not a gate rejection: `decide_rename` disables renaming and
+    // records it, while the other layers still run.
+    if preflight.cross_dex_reflection_risk && preflight.reflection_sites == 0 {
         return Err(CoreError::InvalidRequest(
             "input APK has cross-DEX reflection risk (reflection detected in a multidex APK); the O1 lane cannot protect reflective call sites"
                 .into(),
@@ -719,6 +731,7 @@ pub fn default_transform_config() -> MultiDexRewriteConfig {
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
         flow: None,
+        reflection_allowlist: None,
     }
 }
 
@@ -1620,6 +1633,12 @@ mod tests {
             total_decoded_bytes: 0,
             inspected_input_sha256: String::new(),
             cross_dex_reflection_risk: reflection_risk,
+            // Round 7 (R3): the gate helper defaults to "no allowlist
+            // analysis" (0 sites); the covered-reflection test sets
+            // the fields explicitly.
+            reflection_sites: 0,
+            reflection_allowlist_symbols: 0,
+            reflection_unresolved_sites: Vec::new(),
             custom_application: custom_application.map(str::to_owned),
             custom_application_descriptor: descriptor.map(str::to_owned),
             custom_application_delegatable: delegatable,
@@ -1719,18 +1738,38 @@ mod tests {
     }
 
     #[test]
-    fn gate_still_rejects_cross_dex_reflection_with_the_exact_reason() {
+    fn gate_still_rejects_cross_dex_reflection_without_allowlist_with_the_exact_reason() {
         let directory = test_directory("gate-reflection");
         let input = fixture_apk();
+        // Risk set, zero sites: no allowlist analysis vouches for the
+        // reflection, so the gate still fails closed with the old
+        // exact reason.
         let preflight = gate_preflight(None, None, false, true);
         let error = check_o1_eligibility(&input, &preflight, gate_policy())
-            .expect_err("cross-DEX reflection must still fail closed");
+            .expect_err("cross-DEX reflection without an allowlist must still fail closed");
         assert!(
             error.to_string().contains(
                 "input APK has cross-DEX reflection risk (reflection detected in a multidex APK); the O1 lane cannot protect reflective call sites"
             ),
             "unexpected error: {error}"
         );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_accepts_cross_dex_reflection_covered_by_the_allowlist() {
+        let directory = test_directory("gate-reflection-covered");
+        let input = fixture_apk();
+        // Risk set, but the preflight allowlist analysis ran and found
+        // a site: covered reflection passes the gate (renaming may
+        // still be disabled downstream when a site is unresolvable).
+        let preflight = DexPreflight {
+            reflection_sites: 1,
+            reflection_allowlist_symbols: 1,
+            ..gate_preflight(None, None, false, true)
+        };
+        check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect("covered cross-DEX reflection must pass the gate");
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -2041,6 +2080,9 @@ mod tests {
                 opaque_blobs_copied: OpaqueBlobCounts::default(),
                 verifications_passed: Vec::new(),
                 output_sha256: staged_sha256.clone(),
+                manifest_diff: Vec::new(),
+                resource_diff: Vec::new(),
+                arsc_allowlisted_classes: Vec::new(),
                 units: dexes
                     .iter()
                     .map(|(name, _)| StagedDexUnit {
@@ -2056,6 +2098,7 @@ mod tests {
                         methods_skipped_for_flow: 0,
                     })
                     .collect(),
+                reflection_allowlist: None,
             },
         };
         let manifest = fixture_bytes("AndroidManifest.xml");

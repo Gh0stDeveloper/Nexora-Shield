@@ -1,15 +1,17 @@
 //! Phase O.1 diagnostic DEX transformation and verified ZIP32 reconstruction.
 //! This unsigned staging artifact is never a production protection result.
 
+use crate::apk_compat::ClassReferenceChange;
 use crate::dex_selection::DexTransformOptions;
 use crate::{CoreError, ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 use nexora_shield_crypto::{seal_retrace_map, KeySchedule, RetraceMap, RetraceRecord};
 use nexora_shield_dex::{
-    assess_method, canonical_dex_index, const_string_sites, is_literal_only_string,
-    non_code_string_refs, rebuild_with_code, rewrite_method, structurally_rewritable,
-    verify_flow_rewrite, CompatibilityAnalyzer, DexInput, DexParser, DexRewriteOutput,
-    DexValidator, DexWriter, FlowConfig, FlowLayerConfig, MethodFlowReport, MultiDexRewriteConfig,
-    MultiDexSet, NewCode, RenameConfig, Selection, StringObfuscationPlan,
+    assess_method, canonical_dex_index, const_string_sites, find_shared_member_name_collision,
+    is_literal_only_string, non_code_string_refs, rebuild_with_code, rewrite_method,
+    structurally_rewritable, verify_flow_rewrite, CompatibilityAnalyzer, DexInput, DexParser,
+    DexRewriteOutput, DexValidator, DexWriter, FlowConfig, FlowLayerConfig, MethodFlowReport,
+    MultiDexRewriteConfig, MultiDexSet, NewCode, ReflectionAllowlist, ReflectionSymbol,
+    RenameConfig, Selection, StringObfuscationPlan, SHARED_MEMBER_NAME_ERROR,
 };
 use nexora_shield_package::{
     crc32_ieee, is_legacy_signature_entry, read_decoded_entry, read_stored_entry,
@@ -58,11 +60,123 @@ pub struct StagedDexResult {
     /// first-seen order, deduplicated.
     pub verifications_passed: Vec<String>,
     pub output_sha256: String,
+    /// Manifest class-reference changes applied by the round-7 (R4)
+    /// relinker: which manifest field changed, from what name to
+    /// what name (UNIVERSAL-PLAN §1.8.1 — the guard records the diff,
+    /// not just the Application name).
+    pub manifest_diff: Vec<ClassReferenceChange>,
+    /// Resource-XML class-reference changes applied by the same
+    /// relinker (`res/**/*.xml`).
+    pub resource_diff: Vec<ClassReferenceChange>,
+    /// DEX classes kept under their original names because
+    /// `resources.arsc` binds them (round 7, R4): the table rewriter
+    /// cannot safely relink every occurrence, so these classes never
+    /// entered the rename plan.
+    pub arsc_allowlisted_classes: Vec<String>,
     /// Per-DEX transform evidence, in canonical DEX order (round 6):
     /// what the transform did to each unit, so the evidence records
     /// the transform per DEX instead of only in aggregate. Serialised
     /// into the rich production evidence with the rest of this struct.
     pub units: Vec<StagedDexUnit>,
+    /// The reflection allowlist computed for the set (round 7, R3):
+    /// which symbols reflection can name, by which route each name
+    /// arrived, and whether an unresolvable name disabled renaming.
+    /// `None` only when the allowlist analysis itself failed.
+    pub reflection_allowlist: Option<ReflectionAllowlistReport>,
+}
+
+/// One reflective call site in the reflection allowlist report
+/// (round 7, R3): what was reflected, how the name arrived, and
+/// which defined symbols it reaches.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReflectionSiteReport {
+    /// Canonical DEX entry name, e.g. `classes2.dex`.
+    pub dex_name: String,
+    /// Index of the method holding the call, in its DEX's `method_ids`.
+    pub method_idx: u32,
+    /// Instruction offset of the reflective call, in code units.
+    pub offset: u32,
+    /// Reflective API, e.g. `Ljava/lang/Class;->forName`.
+    pub api: String,
+    /// What the call reflects: `class`, `method`, `field`,
+    /// `constructor` or `proxy`.
+    pub kind: String,
+    /// The reflected name, when it was resolved statically.
+    pub name: Option<String>,
+    /// How the name arrived: `literal`, `concatenation`, `array`,
+    /// `asset`, `prefix` or `unresolved`.
+    pub via: String,
+    /// Known literal prefix, when only a prefix was resolvable.
+    pub prefix: Option<String>,
+    /// Owner class descriptor, when the receiver class is known.
+    pub owner: Option<String>,
+    /// Literal string values that built the name.
+    pub literal_parts: Vec<String>,
+    /// Defined symbols this site reaches, in `describe()` form.
+    pub symbols: Vec<String>,
+    /// Human-readable reason, when the name could not be resolved.
+    pub unresolved_reason: Option<String>,
+}
+
+/// The reflection allowlist recorded in the transform report
+/// (round 7, R3): every symbol reachable by name, every detected
+/// site with how its name arrived, and whether an unresolvable site
+/// forced rename off for the whole set.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReflectionAllowlistReport {
+    /// Symbols defined in the DEX set that a reflective call can name.
+    pub symbols: Vec<String>,
+    /// Every detected reflective call site, in canonical DEX order.
+    pub sites: Vec<ReflectionSiteReport>,
+    /// True when a site's name cannot be resolved even to a prefix:
+    /// it could name any symbol in any unit, so no unit renamed.
+    pub rename_disabled: bool,
+    /// Which sites force `rename_disabled`, for the report.
+    pub rename_disabled_reason: Option<String>,
+}
+
+impl ReflectionAllowlistReport {
+    /// Convert the analysis result into its serializable report form.
+    #[must_use]
+    pub fn from_allowlist(allowlist: &ReflectionAllowlist) -> Self {
+        Self {
+            symbols: allowlist
+                .symbols
+                .iter()
+                .map(ReflectionSymbol::describe)
+                .collect(),
+            sites: allowlist
+                .sites
+                .iter()
+                .map(|site| ReflectionSiteReport {
+                    dex_name: site.dex_name.clone(),
+                    method_idx: site.method_idx,
+                    offset: site.offset,
+                    api: site.api.clone(),
+                    kind: match site.kind {
+                        nexora_shield_dex::SiteKind::Class => "class".to_owned(),
+                        nexora_shield_dex::SiteKind::Method => "method".to_owned(),
+                        nexora_shield_dex::SiteKind::Field => "field".to_owned(),
+                        nexora_shield_dex::SiteKind::Constructor => "constructor".to_owned(),
+                        nexora_shield_dex::SiteKind::Proxy => "proxy".to_owned(),
+                    },
+                    name: site.name.clone(),
+                    via: site.via.to_string(),
+                    prefix: site.prefix.clone(),
+                    owner: site.owner.clone(),
+                    literal_parts: site.literal_parts.clone(),
+                    symbols: site
+                        .symbols
+                        .iter()
+                        .map(ReflectionSymbol::describe)
+                        .collect(),
+                    unresolved_reason: site.unresolved_reason.clone(),
+                })
+                .collect(),
+            rename_disabled: allowlist.rename_disabled,
+            rename_disabled_reason: allowlist.rename_disabled_reason.clone(),
+        }
+    }
 }
 
 /// What the DEX transform did to one DEX unit (round 6).
@@ -230,11 +344,25 @@ pub struct DexTransformReport {
     /// pass ran and verified.
     pub verifications_passed: Vec<String>,
     pub output_sha256: String,
+    /// Manifest class-reference changes applied by the round-7 (R4)
+    /// relinker (see `StagedDexResult::manifest_diff`).
+    pub manifest_diff: Vec<ClassReferenceChange>,
+    /// Resource-XML class-reference changes applied by the same
+    /// relinker (see `StagedDexResult::resource_diff`).
+    pub resource_diff: Vec<ClassReferenceChange>,
+    /// DEX classes kept under their original names because
+    /// `resources.arsc` binds them (see
+    /// `StagedDexResult::arsc_allowlisted_classes`).
+    pub arsc_allowlisted_classes: Vec<String>,
     /// Per-DEX transform evidence, in canonical DEX order (round 6):
     /// rename, flow flattening and string encoding applied to each
     /// unit, so the diagnostic report records the transform per DEX
     /// instead of only in aggregate.
     pub units: Vec<DexTransformUnit>,
+    /// The reflection allowlist computed for the set (round 7, R3):
+    /// see `StagedDexResult::reflection_allowlist`. `None` only when
+    /// the allowlist analysis itself failed.
+    pub reflection_allowlist: Option<ReflectionAllowlistReport>,
 }
 
 /// What the diagnostic DEX transform did to one DEX unit (round 6).
@@ -258,6 +386,31 @@ pub struct DexTransformUnit {
     pub debug_info_detached: usize,
 }
 
+/// String-table indices in one DEX that name allowlisted symbols
+/// (round 7, R3): the exact values the allowlist names (resolved
+/// names in every spelling, plus concatenation parts) and any literal
+/// under a class prefix. The string layer excludes exactly these
+/// indices from encoding, so a reflective lookup still finds its
+/// name at runtime.
+fn reflection_naming_string_indices(
+    dex: &nexora_shield_dex::DexFile,
+    allowlist: &ReflectionAllowlist,
+) -> BTreeSet<u32> {
+    let exact = allowlist.naming_exact_values();
+    let prefixes = allowlist.naming_class_prefixes();
+    dex.strings
+        .iter()
+        .enumerate()
+        .filter(|(_, string)| {
+            exact.contains(&string.value)
+                || prefixes
+                    .iter()
+                    .any(|prefix| string.value.starts_with(prefix.as_str()))
+        })
+        .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+        .collect()
+}
+
 /// Run the flow + string layers (layers 1b + 2) over the staged DEX
 /// units and update `replacements` in place.
 ///
@@ -275,7 +428,10 @@ pub struct DexTransformUnit {
 /// with the reservation reason instead of a structural one.
 /// `asset_renames` / `asset_excluded` are the diagnostic layer-3
 /// plan (empty in production: the production lane never renames
-/// assets).
+/// assets). `reflection_allowlist` (round 7, R3) excludes the string
+/// indices that name allowlisted symbols from encoding: encoding a
+/// `forName` literal would break the reflective lookup at runtime,
+/// whether or not renaming ran.
 ///
 /// # Errors
 ///
@@ -295,6 +451,7 @@ fn apply_flow_and_string_layers(
     flow: &FlowLayerConfig,
     asset_renames: &[PlannedAssetRename],
     asset_excluded: &BTreeMap<String, BTreeSet<u32>>,
+    reflection_allowlist: Option<&ReflectionAllowlist>,
     opaque_blobs_copied: &mut OpaqueBlobCounts,
 ) -> Result<FlowLayersOutcome> {
     // Layers 1b + 2 per unit: string plan, fixed-width table patches,
@@ -336,8 +493,18 @@ fn apply_flow_and_string_layers(
             })
             .collect();
         let asset_excluded_here = asset_excluded.get(name).cloned().unwrap_or_default();
+        // Round 7 (R3): the naming literals join the asset
+        // exclusions, so the string plan never encodes a name
+        // reflection can load — the exact values the allowlist names,
+        // plus any literal under a class prefix (a prefix match may
+        // over-exclude literals that merely share the prefix; that is
+        // conservative and safe, never a break).
+        let mut excluded = asset_excluded_here;
+        if let Some(allowlist) = reflection_allowlist {
+            excluded.extend(reflection_naming_string_indices(dex, allowlist));
+        }
         let plan = if flow.obfuscate_strings {
-            StringObfuscationPlan::build(dex, &structurally, &asset_excluded_here, flow.seed)
+            StringObfuscationPlan::build(dex, &structurally, &excluded, flow.seed)
         } else {
             StringObfuscationPlan::default()
         };
@@ -350,7 +517,7 @@ fn apply_flow_and_string_layers(
         // encoded literal is loaded only by methods that will actually
         // be rewritten.
         let plan = if flow.obfuscate_strings {
-            StringObfuscationPlan::build(dex, &rewrite_set, &asset_excluded_here, flow.seed)
+            StringObfuscationPlan::build(dex, &rewrite_set, &excluded, flow.seed)
         } else {
             plan
         };
@@ -481,11 +648,14 @@ impl ProductionBuildContext {
     /// output, so strings are *encoded*, never encrypted; the report records
     /// `string_protection: "encoding-only"` to make that machine-readable.
     /// Renaming is disabled with a recorded reason whenever the input
-    /// contains any native `.so` (the Nexora Player case), reflection, or
-    /// native methods, because dynamic JNI contracts cannot be relinked by
-    /// a DEX-only writer. Every other layer still runs; the stage only fails
-    /// closed when a transform is refused, verification fails, or nothing
-    /// changed at all.
+    /// contains any native `.so` (the Nexora Player case) or native
+    /// methods, because dynamic JNI contracts cannot be relinked by
+    /// a DEX-only writer — and when a reflective name cannot be
+    /// resolved statically (round 7, R3: covered reflection no longer
+    /// disables renaming, the allowlist protects it instead). Every
+    /// other layer still runs; the stage only fails closed when a
+    /// transform is refused, verification fails, or nothing changed
+    /// at all.
     ///
     /// # Errors
     ///
@@ -524,39 +694,70 @@ impl ProductionBuildContext {
         // Layer 1: renaming, unless a guard disables it with a reason.
         // The seed is the diagnostic `options.seed`; the production
         // lane provisions it from diversity material instead (see
-        // `stage_dex_rewrite_internal`).
+        // `stage_dex_rewrite_internal`). The candidate config is built
+        // first so `decide_rename` can pre-check it against the linked
+        // planner's shared-name criterion with the exact config the
+        // rewrite would use. Round 7 (R4): classes bound by
+        // `resources.arsc` are excluded from the candidate up front —
+        // the table rewriter cannot safely relink every occurrence,
+        // so those classes never enter the rename plan.
+        let mut rename_candidate = options.rename.then(|| RenameConfig {
+            selectors: Vec::new(),
+            seed: options.seed,
+            ..RenameConfig::default()
+        });
+        let arsc_allowlisted_classes: Vec<String> = match rename_candidate.as_mut() {
+            Some(candidate) => {
+                let excluded =
+                    crate::apk_compat::arsc_allowlisted_classes(&source, &directory, &set)?;
+                candidate.excluded_classes.extend(excluded.iter().cloned());
+                excluded.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
         let rename = decide_rename(
             &set,
             &directory,
             &source,
-            options.rename.then_some(options.seed),
+            rename_candidate.as_ref(),
+            &selected,
         );
+        // Round 7 (R3): the decision carries the reflection allowlist;
+        // the rename candidate and the rewrite config both take it, so
+        // the per-unit rename pass and the cross-DEX skip protect the
+        // same symbols the decision computed.
         let rewrite_config = MultiDexRewriteConfig {
-            rename: rename.enabled.then(|| RenameConfig {
-                selectors: Vec::new(),
-                seed: options.seed,
-                ..RenameConfig::default()
-            }),
+            rename: if rename.enabled {
+                rename_candidate.map(|mut candidate| {
+                    candidate
+                        .reflection_allowlist
+                        .clone_from(&rename.reflection_allowlist);
+                    candidate
+                })
+            } else {
+                None
+            },
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
             flow: None,
+            reflection_allowlist: rename.reflection_allowlist.clone(),
         };
         let outputs = set
             .rewrite_selected(&rewrite_config, &selected)
             .map_err(|error| {
                 CoreError::InvalidRequest(format!("DEX transform refused: {error}"))
             })?;
-        let linked_xml = if rename.enabled {
+        let linked = if rename.enabled {
             crate::apk_compat::verify_apk_compatibility(&source, &directory, &set, &outputs)?
         } else {
-            BTreeMap::new()
+            crate::apk_compat::LinkedEntries::default()
         };
         let (staged, mut replacements, _) = collect_staged_outputs(outputs, &originals, false);
         let renamed_symbols = staged.name_records;
         let metadata_removed = staged.source_files_removed + staged.debug_info_detached;
         let mut opaque_blobs_copied = staged.opaque_blobs_copied;
         let mut verifications_passed = staged.verifications_passed.clone();
-        replacements.extend(linked_xml);
+        replacements.extend(linked.entries);
 
         // Parse the rewritten units once for the remaining layers.
         let mut units: Vec<(String, nexora_shield_dex::DexFile)> =
@@ -596,6 +797,7 @@ impl ProductionBuildContext {
             &flow_layer,
             &asset_renames,
             &asset_excluded,
+            rename.reflection_allowlist.as_ref(),
             &mut opaque_blobs_copied,
         )?;
         let flattened_methods = flow_outcome.flattened_methods;
@@ -713,7 +915,14 @@ impl ProductionBuildContext {
             opaque_blobs_copied,
             verifications_passed: dedup_labels(verifications_passed),
             output_sha256,
+            manifest_diff: linked.manifest_diff,
+            resource_diff: linked.resource_diff,
+            arsc_allowlisted_classes,
             units: transform_units,
+            reflection_allowlist: rename
+                .reflection_allowlist
+                .as_ref()
+                .map(ReflectionAllowlistReport::from_allowlist),
         })
     }
 
@@ -830,13 +1039,39 @@ impl ProductionBuildContext {
             CoreError::InvalidRequest(format!("DEX staging validation: {error}"))
         })?;
         let selected = crate::dex_preflight::resolve_effective_selection(&set, self.selectors())?;
-        let outputs = set.rewrite_selected(config, &selected).map_err(|error| {
-            CoreError::InvalidRequest(format!("DEX transform refused: {error}"))
-        })?;
-        let linked_xml =
+        // Round 7 (R4): classes bound by `resources.arsc` never enter
+        // the rename plan. The exclusion is injected into a copy of
+        // the executor-provisioned config, so the retry below (which
+        // re-runs the rewrite from the same config) sees the same
+        // plan, and the staged result records the allowlist.
+        let mut effective_config = config.clone();
+        if let Some(rename) = effective_config.rename.as_mut() {
+            let excluded = crate::apk_compat::arsc_allowlisted_classes(&source, &directory, &set)?;
+            rename.excluded_classes.extend(excluded);
+        }
+        // Round 7 (R6.3 #13): a planner refusal on a shared member name
+        // retries once without renaming instead of failing the whole
+        // protect; every other refusal still fails the stage.
+        let (outputs, rename_retry_reason) =
+            rewrite_with_rename_off_retry(&set, &effective_config, &selected)?;
+        let linked =
             crate::apk_compat::verify_apk_compatibility(&source, &directory, &set, &outputs)?;
         let (mut result, mut replacements, retrace_records) =
             collect_staged_outputs(outputs, &originals, true);
+        if let Some(reason) = rename_retry_reason {
+            result.rename_disabled_reason = Some(reason);
+        }
+        result.manifest_diff = linked.manifest_diff;
+        result.resource_diff = linked.resource_diff;
+        result.reflection_allowlist = effective_config
+            .reflection_allowlist
+            .as_ref()
+            .map(ReflectionAllowlistReport::from_allowlist);
+        result.arsc_allowlisted_classes = effective_config
+            .rename
+            .as_ref()
+            .map(|rename| rename.excluded_classes.iter().cloned().collect())
+            .unwrap_or_default();
         // Layers 1b + 2 (round 6): the same flow + string layers the
         // diagnostic runs, over the staged (renamed) units. `config.flow`
         // carries the seeds provisioned by the executor from diversity
@@ -873,6 +1108,7 @@ impl ProductionBuildContext {
                 flow,
                 &[],
                 &BTreeMap::new(),
+                effective_config.reflection_allowlist.as_ref(),
                 &mut result.opaque_blobs_copied,
             )?;
             result.flattened_methods = outcome.flattened_methods;
@@ -904,7 +1140,7 @@ impl ProductionBuildContext {
         result.changed_dex_units = result.units.iter().filter(|unit| unit.changed).count();
         // Commit verified DEX and compiled Manifest XML changes through one
         // exclusive staging ZIP transaction, not multiple APK writes.
-        replacements.extend(linked_xml);
+        replacements.extend(linked.entries);
         if result.changed_dex_units == 0 {
             return Err(CoreError::InvalidRequest(
                 "requested DEX rewrite changed no bytes; no protection claimed".into(),
@@ -1042,7 +1278,11 @@ fn collect_staged_outputs(
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: Vec::new(),
         output_sha256: String::new(),
+        manifest_diff: Vec::new(),
+        resource_diff: Vec::new(),
+        arsc_allowlisted_classes: Vec::new(),
         units: Vec::new(),
+        reflection_allowlist: None,
     };
     let mut replacements = BTreeMap::new();
     let mut retrace_records = Vec::new();
@@ -1125,15 +1365,151 @@ const MAX_ASSET_NAME_LEN: usize = 256;
 pub(crate) struct RenameDecision {
     pub(crate) enabled: bool,
     pub(crate) reason: Option<String>,
+    /// The reflection allowlist computed for the set (round 7, R3):
+    /// the rename config and the string layer both need it, whether
+    /// or not renaming runs.
+    pub(crate) reflection_allowlist: Option<ReflectionAllowlist>,
 }
 
-/// Decide whether DEX renaming may run. Any native `.so` in the APK, any
-/// reflection indicator, or any native method disables renaming: a DEX-only
-/// writer cannot relink the dynamic JNI contracts (`RegisterNatives`,
-/// `FindClass` strings, `dlsym`) that native code may use, so renaming a
-/// real app such as Nexora Player would risk breaking it at runtime. The
-/// decision is recorded in the report instead of failing the stage, so the
-/// other layers still run.
+/// Decide whether DEX renaming may run. Any native `.so` in the APK
+/// or any native method disables renaming: a DEX-only writer cannot
+/// relink the dynamic JNI contracts (`RegisterNatives`, `FindClass`
+/// strings, `dlsym`) that native code may use, so renaming a real app
+/// such as Nexora Player would risk breaking it at runtime. Reflection
+/// no longer disables renaming wholesale (round 7, R3): the allowlist
+/// protects exactly the symbols a reflective call can name, so
+/// renaming runs for the rest. Only a name no static analysis can
+/// resolve disables renaming — it could name any symbol in any unit.
+/// The decision is recorded in the report instead of failing the
+#[allow(clippy::too_many_lines)]
+/// stage, so the other layers still run.
+pub(crate) fn decide_rename(
+    set: &MultiDexSet,
+    directory: &ZipDirectory,
+    source: &Path,
+    rename: Option<&RenameConfig>,
+    selected: &[Selection],
+) -> RenameDecision {
+    // Round 7 (R3): compute the reflection allowlist first. It is
+    // needed even when renaming is off — the string layer must not
+    // encode the names it carries — and it decides whether reflection
+    // still disables renaming at all. The analysis never fails: a
+    // malformed method body degrades that method's sites to
+    // unresolvable (rename off), it never errors.
+    let allowlist = ReflectionAllowlist::analyze_set(set);
+    let Some(config) = rename else {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(
+                "renaming requires a provisioned diversity seed; none was supplied".into(),
+            ),
+            reflection_allowlist: Some(allowlist),
+        };
+    };
+    if allowlist.rename_disabled {
+        return RenameDecision {
+            enabled: false,
+            reason: allowlist.rename_disabled_reason.clone().or_else(|| {
+                Some("DEX renaming disabled: reflection name not statically resolvable".into())
+            }),
+            reflection_allowlist: Some(allowlist),
+        };
+    }
+    for unit in &set.units {
+        match CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, &allowlist) {
+            Ok(report) => {
+                if !report.native_methods.is_empty() {
+                    return RenameDecision {
+                        enabled: false,
+                        reason: Some(format!(
+                            "DEX renaming disabled: native methods in {}",
+                            unit.name
+                        )),
+                        reflection_allowlist: Some(allowlist),
+                    };
+                }
+            }
+            Err(_) => {
+                return RenameDecision {
+                    enabled: false,
+                    reason: Some(format!(
+                        "DEX renaming disabled: compatibility analysis failed for {}",
+                        unit.name
+                    )),
+                    reflection_allowlist: Some(allowlist),
+                };
+            }
+        }
+    }
+    // Round 6 carve-out: renaming is allowed with native libraries
+    // present when the libraries are proven unrelated to the DEX —
+    // no DEX loads a library, no NativeActivity, and no library
+    // binds or references any DEX class. Each guard below fails
+    // closed; the default stays "rename disabled".
+    if let Some(reference) = dex_loads_native_libraries(set) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(format!(
+                "DEX renaming disabled: DEX loads a native library ({reference})"
+            )),
+            reflection_allowlist: Some(allowlist),
+        };
+    }
+    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(
+                "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
+                    .into(),
+            ),
+            reflection_allowlist: Some(allowlist),
+        };
+    }
+    if let Some(reason) = native_library_blocks_rename_for_set(source, directory, set) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(format!("DEX renaming disabled: {reason}")),
+            reflection_allowlist: Some(allowlist),
+        };
+    }
+    // Round 7 (R6.3 #13): pre-check the linked planner's shared member-name
+    // criterion before deciding to rename. A defined member that shares its
+    // name string with a framework reference in the same DEX (for example a
+    // local `Text.concat` next to `java.lang.String.concat`) would make the
+    // planner refuse the whole transform at the rewrite step; disabling
+    // renaming here, with the colliding member recorded, lets the other
+    // layers (flow, strings, packer, VM) still run instead. The probe
+    // takes the allowlist computed above, so it reads the same
+    // compatibility reports the planner would.
+    match find_shared_member_name_collision(set, config, Some(&allowlist), selected) {
+        Ok(Some(collision)) => {
+            return RenameDecision {
+                enabled: false,
+                reason: Some(format!(
+                    "DEX renaming disabled: shared member name '{}' binds both {} (would be renamed) and {} (must stay untouched); renaming the string would also rename the framework reference",
+                    collision.name, collision.renamed, collision.untouched
+                )),
+                reflection_allowlist: Some(allowlist),
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return RenameDecision {
+                enabled: false,
+                reason: Some(format!(
+                    "DEX renaming disabled: shared member-name pre-check failed ({error}); renaming refused rather than risking a partial rewrite"
+                )),
+                reflection_allowlist: Some(allowlist),
+            };
+        }
+    }
+    RenameDecision {
+        enabled: true,
+        reason: None,
+        reflection_allowlist: Some(allowlist),
+    }
+}
+
 /// A DEX references `System.loadLibrary` / `System.load` /
 /// `Runtime.loadLibrary` / `Runtime.load` — the DEX itself loads a
 /// native library, so renaming is unsafe even when the library looks
@@ -1264,84 +1640,76 @@ fn native_library_blocks_rename_for_set(
     None
 }
 
-pub(crate) fn decide_rename(
+/// Run the DEX rewrite, retrying once without renaming when the
+/// linked planner refuses on a shared member name (round 7, R6.3
+/// #13). The retry is deliberately narrow: only the planner's
+/// shared-string-ID verdict (`SHARED_MEMBER_NAME_ERROR`) triggers
+/// it, and only when renaming was requested. Every other refusal —
+/// a selector or hierarchy error, a protected-string or type alias,
+/// a verification or emitter failure — still fails the stage, and a
+/// retry that itself fails reports the retry's error. The planner's
+/// rule is untouched: it still refuses the partial rewrite; the
+/// product just answers that refusal by protecting without renaming
+/// instead of failing the whole protect. Returns the outputs plus
+/// the recorded rename-off reason (`None` when renaming ran).
+fn rewrite_with_rename_off_retry(
     set: &MultiDexSet,
-    directory: &ZipDirectory,
-    source: &Path,
-    seed: Option<u64>,
-) -> RenameDecision {
-    let Some(_seed) = seed else {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(
-                "renaming requires a provisioned diversity seed; none was supplied".into(),
-            ),
-        };
-    };
-    for unit in &set.units {
-        match CompatibilityAnalyzer::analyze(&unit.dex) {
-            Ok(report) => {
-                if report.reflection_detected {
-                    return RenameDecision {
-                        enabled: false,
-                        reason: Some(format!(
-                            "DEX renaming disabled: reflection detected in {}",
-                            unit.name
-                        )),
-                    };
-                }
-                if !report.native_methods.is_empty() {
-                    return RenameDecision {
-                        enabled: false,
-                        reason: Some(format!(
-                            "DEX renaming disabled: native methods in {}",
-                            unit.name
-                        )),
-                    };
-                }
-            }
-            Err(_) => {
-                return RenameDecision {
-                    enabled: false,
-                    reason: Some(format!(
-                        "DEX renaming disabled: compatibility analysis failed for {}",
-                        unit.name
-                    )),
-                };
-            }
+    config: &MultiDexRewriteConfig,
+    selected: &[Selection],
+) -> Result<(Vec<DexRewriteOutput>, Option<String>)> {
+    match set.rewrite_selected(config, selected) {
+        Ok(outputs) => Ok((outputs, None)),
+        Err(error)
+            if config.rename.is_some() && error.to_string().contains(SHARED_MEMBER_NAME_ERROR) =>
+        {
+            let reason = shared_name_retry_reason(set, config, selected);
+            let retry_config = MultiDexRewriteConfig {
+                rename: None,
+                strip_metadata: config.strip_metadata,
+                conservative_cross_dex_reflection: config.conservative_cross_dex_reflection,
+                flow: config.flow.clone(),
+                reflection_allowlist: config.reflection_allowlist.clone(),
+            };
+            let outputs = set
+                .rewrite_selected(&retry_config, selected)
+                .map_err(|error| {
+                    CoreError::InvalidRequest(format!("DEX transform refused: {error}"))
+                })?;
+            Ok((outputs, Some(reason)))
         }
+        Err(error) => Err(CoreError::InvalidRequest(format!(
+            "DEX transform refused: {error}"
+        ))),
     }
-    // Round 6 carve-out: renaming is allowed with native libraries
-    // present when the libraries are proven unrelated to the DEX —
-    // no DEX loads a library, no NativeActivity, and no library
-    // binds or references any DEX class. Each guard below fails
-    // closed; the default stays "rename disabled".
-    if let Some(reference) = dex_loads_native_libraries(set) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(format!(
-                "DEX renaming disabled: DEX loads a native library ({reference})"
-            )),
-        };
-    }
-    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(
-                "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
-                    .into(),
-            ),
-        };
-    }
-    if let Some(reason) = native_library_blocks_rename_for_set(source, directory, set) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(format!("DEX renaming disabled: {reason}")),
-        };
-    }
-    RenameDecision {
-        enabled: true,
-        reason: None,
+}
+
+/// Identify the colliding member for the retry report, using the
+/// same probe `decide_rename` uses. A lookup miss cannot happen when
+/// the planner just refused on this criterion, but the retry must not
+/// fail on the diagnostic itself: it falls back to the planner's own
+/// words, without naming a member it could not prove.
+fn shared_name_retry_reason(
+    set: &MultiDexSet,
+    config: &MultiDexRewriteConfig,
+    selected: &[Selection],
+) -> String {
+    let fallback = format!(
+        "DEX renaming disabled after planner refusal: {SHARED_MEMBER_NAME_ERROR}; other layers applied without renaming"
+    );
+    let Some(rename) = config.rename.as_ref() else {
+        return fallback;
+    };
+    match find_shared_member_name_collision(
+        set,
+        rename,
+        config.reflection_allowlist.as_ref(),
+        selected,
+    ) {
+        Ok(Some(collision)) => format!(
+            "DEX renaming disabled after planner refusal: shared member name '{}' binds both {} (would be renamed) and {} (must stay untouched); other layers applied without renaming",
+            collision.name, collision.renamed, collision.untouched
+        ),
+        _ => fallback,
     }
 }
 
@@ -1969,5 +2337,342 @@ mod retrace_tests {
         assert_eq!(fs::read(&target)?, b"unchanged");
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use crate::dex_preflight::resolve_effective_selection;
+    use crate::dex_selection::DexSelectorPolicy;
+    use nexora_shield_dex::refresh_integrity;
+    use std::path::PathBuf;
+
+    fn fixture_apk(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn load_set(apk: &Path) -> (MultiDexSet, ZipDirectory) {
+        let directory = read_zip_directory(apk).expect("read fixture ZIP");
+        let mut inputs = Vec::new();
+        for entry in &directory.entries {
+            if canonical_dex_index(&entry.name).is_none() {
+                continue;
+            }
+            let bytes = read_decoded_entry(apk, entry, MAX_DEX_BYTES).expect("decode fixture DEX");
+            inputs.push(DexInput {
+                name: entry.name.clone(),
+                bytes,
+            });
+        }
+        let set = MultiDexSet::parse(inputs).expect("parse fixture DEX set");
+        (set, directory)
+    }
+
+    #[test]
+    fn decide_rename_enables_covered_multidex_reflection() {
+        let fixture = fixture_apk("reflection_resources/reflection_resources.apk");
+        let (set, directory) = load_set(&fixture);
+        assert!(set.units.len() > 1, "reflection fixture must be multidex");
+        let selected = resolve_effective_selection(&set, &DexSelectorPolicy::default())
+            .expect("resolve selection");
+        let candidate = RenameConfig {
+            seed: 0x5eed,
+            ..RenameConfig::default()
+        };
+        let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
+        let allowlist = decision
+            .reflection_allowlist
+            .as_ref()
+            .expect("allowlist computed");
+        assert!(
+            !allowlist.sites.is_empty(),
+            "fixture must contain reflective sites"
+        );
+        assert!(
+            allowlist
+                .symbols
+                .iter()
+                .any(|symbol| symbol.describe().contains("ReflectTarget")),
+            "allowlist must protect ReflectTarget: {:?}",
+            allowlist.symbols
+        );
+        assert!(
+            decision.enabled,
+            "covered reflection must enable renaming, got reason: {:?}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn decide_rename_disables_unresolvable_reflection() {
+        let bytes = unresolvable_dex();
+        let set = MultiDexSet::parse(vec![DexInput {
+            name: "classes.dex".to_owned(),
+            bytes,
+        }])
+        .expect("parse synthetic DEX");
+        let selected = resolve_effective_selection(&set, &DexSelectorPolicy::default())
+            .expect("resolve selection");
+        // Directory/source from the plain executor fixture: no `.so`,
+        // no NativeActivity, so the only disable reason can be the
+        // reflection allowlist.
+        let fixture = fixture_apk("executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let candidate = RenameConfig {
+            seed: 0x5eed,
+            ..RenameConfig::default()
+        };
+        let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
+        assert!(
+            !decision.enabled,
+            "unresolvable reflection must disable renaming"
+        );
+        let reason = decision.reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("not statically resolvable"),
+            "unexpected reason: {reason}"
+        );
+        let allowlist = decision
+            .reflection_allowlist
+            .as_ref()
+            .expect("allowlist computed");
+        assert!(allowlist.rename_disabled);
+        assert_ne!(allowlist.unresolved_descriptions().len(), 0);
+    }
+
+    // --- Minimal byte-level DEX builder (test-only) -------------------
+    //
+    // One class set, no fields, no try items: enough for the parser,
+    // the validator and the reflection analysis. Mirrors the
+    // `shield-dex` reflection test builder, trimmed to this module.
+
+    fn write_uleb(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = u8::try_from(value & 0x7f).expect("uleb byte");
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[allow(clippy::too_many_lines)]
+    /// Single DEX: `Probe.probe()` calls `Class.forName` on v0, a
+    /// register that is never written (a parameter), so the name is
+    /// unresolvable and the allowlist disables renaming.
+    fn unresolvable_dex() -> Vec<u8> {
+        let mut strings: Vec<String> = Vec::new();
+        let intern = |strings: &mut Vec<String>, value: &str| -> u32 {
+            if let Some(index) = strings.iter().position(|s| s == value) {
+                return u32::try_from(index).expect("string index");
+            }
+            strings.push(value.to_owned());
+            u32::try_from(strings.len() - 1).expect("string index")
+        };
+        let object = intern(&mut strings, "Ljava/lang/Object;");
+        let string = intern(&mut strings, "Ljava/lang/String;");
+        let class = intern(&mut strings, "Ljava/lang/Class;");
+        let void = intern(&mut strings, "V");
+        let foo = intern(&mut strings, "Lcom/test/Foo;");
+        let probe = intern(&mut strings, "Lcom/test/Probe;");
+        let for_name_name = intern(&mut strings, "forName");
+        let probe_name = intern(&mut strings, "probe");
+        let run_name = intern(&mut strings, "run");
+        let shorty_ll = intern(&mut strings, "LL");
+        let shorty_v = intern(&mut strings, "V");
+        // Types (descriptor string indices).
+        let types = [object, string, class, void, foo, probe];
+        let ty = |descriptor: u32| -> u32 {
+            u32::try_from(types.iter().position(|t| *t == descriptor).expect("type"))
+                .expect("type index")
+        };
+        // Protos: (shorty_idx, return_type_idx, params).
+        let void_proto = 0u32;
+        let for_name_proto = 1u32;
+        let protos = [
+            (shorty_v, ty(void), Vec::new()),
+            (
+                shorty_ll,
+                ty(class),
+                vec![u16::try_from(ty(string)).expect("type")],
+            ),
+        ];
+        // Methods: (class_idx, proto_idx, name_idx).
+        let for_name = 0u32;
+        let probe_m = 1u32;
+        let run_m = 2u32;
+        let methods = [
+            (
+                u16::try_from(ty(class)).expect("type"),
+                u16::try_from(for_name_proto).expect("proto"),
+                for_name_name,
+            ),
+            (
+                u16::try_from(ty(probe)).expect("type"),
+                u16::try_from(void_proto).expect("proto"),
+                probe_name,
+            ),
+            (
+                u16::try_from(ty(foo)).expect("type"),
+                u16::try_from(void_proto).expect("proto"),
+                run_name,
+            ),
+        ];
+        // Code for Probe.probe: invoke-static forName {v0}; return-void.
+        let insns: Vec<u16> = vec![
+            0x71 | (1 << 12),
+            u16::try_from(for_name).expect("method index"),
+            0,
+            0x0e,
+        ];
+        // Data section: string data, type list, code item, class data.
+        let data_off = 112
+            + 4 * strings.len()
+            + 4 * types.len()
+            + 12 * protos.len()
+            + 8 * methods.len()
+            + 32 * 2;
+        let mut data = Vec::new();
+        let mut string_data_off = Vec::with_capacity(strings.len());
+        for value in &strings {
+            string_data_off.push(u32::try_from(data.len()).expect("data offset"));
+            write_uleb(
+                &mut data,
+                u32::try_from(value.encode_utf16().count()).expect("len"),
+            );
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let params_off = u32::try_from(data.len()).expect("data offset");
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&u16::try_from(ty(string)).expect("type").to_le_bytes());
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let code_off =
+            u32::try_from(data_off).expect("off") + u32::try_from(data.len()).expect("off");
+        data.extend_from_slice(&5u16.to_le_bytes()); // registers
+        data.extend_from_slice(&0u16.to_le_bytes()); // ins
+        data.extend_from_slice(&1u16.to_le_bytes()); // outs
+        data.extend_from_slice(&0u16.to_le_bytes()); // tries
+        data.extend_from_slice(&0u32.to_le_bytes()); // debug
+        data.extend_from_slice(&u32::try_from(insns.len()).expect("insns").to_le_bytes());
+        for word in &insns {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        // Class data items (Foo: run; Probe: probe with code).
+        let foo_data_off = u32::try_from(data.len()).expect("data offset");
+        write_uleb(&mut data, 0); // static fields
+        write_uleb(&mut data, 0); // instance fields
+        write_uleb(&mut data, 1); // direct methods
+        write_uleb(&mut data, 0); // virtual methods
+        write_uleb(&mut data, run_m);
+        write_uleb(&mut data, 0x0009);
+        write_uleb(&mut data, 0);
+        let probe_data_off = u32::try_from(data.len()).expect("data offset");
+        write_uleb(&mut data, 0);
+        write_uleb(&mut data, 0);
+        write_uleb(&mut data, 1);
+        write_uleb(&mut data, 0);
+        write_uleb(&mut data, probe_m);
+        write_uleb(&mut data, 0x0009);
+        write_uleb(&mut data, code_off);
+        // Fixed tables.
+        let string_ids_off = 112usize;
+        let type_ids_off = string_ids_off + 4 * strings.len();
+        let proto_ids_off = type_ids_off + 4 * types.len();
+        let field_ids_off = proto_ids_off + 12 * protos.len();
+        let method_ids_off = field_ids_off;
+        let class_defs_off = method_ids_off + 8 * methods.len();
+        let mut bytes = vec![0u8; data_off];
+        bytes.extend_from_slice(&data);
+        bytes[0..8].copy_from_slice(b"dex\n035\0");
+        let file_size = u32::try_from(bytes.len()).expect("file size");
+        put_u32(&mut bytes, 32, file_size);
+        put_u32(&mut bytes, 36, 112);
+        put_u32(&mut bytes, 40, 0x1234_5678);
+        put_u32(&mut bytes, 56, u32::try_from(strings.len()).expect("count"));
+        put_u32(&mut bytes, 60, u32::try_from(string_ids_off).expect("off"));
+        put_u32(&mut bytes, 64, u32::try_from(types.len()).expect("count"));
+        put_u32(&mut bytes, 68, u32::try_from(type_ids_off).expect("off"));
+        put_u32(&mut bytes, 72, u32::try_from(protos.len()).expect("count"));
+        put_u32(&mut bytes, 76, u32::try_from(proto_ids_off).expect("off"));
+        put_u32(&mut bytes, 80, 0);
+        put_u32(&mut bytes, 84, 0);
+        put_u32(&mut bytes, 88, u32::try_from(methods.len()).expect("count"));
+        put_u32(&mut bytes, 92, u32::try_from(method_ids_off).expect("off"));
+        put_u32(&mut bytes, 96, 2);
+        put_u32(&mut bytes, 100, u32::try_from(class_defs_off).expect("off"));
+        put_u32(
+            &mut bytes,
+            104,
+            u32::try_from(data.len()).expect("data size"),
+        );
+        put_u32(&mut bytes, 108, u32::try_from(data_off).expect("off"));
+        for (i, off) in string_data_off.iter().enumerate() {
+            put_u32(
+                &mut bytes,
+                string_ids_off + 4 * i,
+                u32::try_from(data_off).expect("off") + *off,
+            );
+        }
+        for (i, descriptor_idx) in types.iter().enumerate() {
+            put_u32(&mut bytes, type_ids_off + 4 * i, *descriptor_idx);
+        }
+        for (i, (shorty_idx, ret, _)) in protos.iter().enumerate() {
+            let base = proto_ids_off + 12 * i;
+            put_u32(&mut bytes, base, *shorty_idx);
+            put_u32(&mut bytes, base + 4, *ret);
+            put_u32(
+                &mut bytes,
+                base + 8,
+                if i == 1 {
+                    u32::try_from(data_off).expect("off") + params_off
+                } else {
+                    0
+                },
+            );
+        }
+        for (i, (class_idx, proto_idx, name_idx)) in methods.iter().enumerate() {
+            let base = method_ids_off + 8 * i;
+            bytes[base..base + 2].copy_from_slice(&class_idx.to_le_bytes());
+            bytes[base + 2..base + 4].copy_from_slice(&proto_idx.to_le_bytes());
+            put_u32(&mut bytes, base + 4, *name_idx);
+        }
+        for (i, (class_idx, data_rel)) in [(ty(foo), foo_data_off), (ty(probe), probe_data_off)]
+            .iter()
+            .enumerate()
+        {
+            let base = class_defs_off + 32 * i;
+            put_u32(&mut bytes, base, *class_idx);
+            put_u32(&mut bytes, base + 4, 0x0001);
+            put_u32(&mut bytes, base + 8, ty(object));
+            put_u32(&mut bytes, base + 12, 0);
+            put_u32(&mut bytes, base + 16, 0xffff_ffff);
+            put_u32(&mut bytes, base + 20, 0);
+            put_u32(
+                &mut bytes,
+                base + 24,
+                u32::try_from(data_off).expect("off") + *data_rel,
+            );
+            put_u32(&mut bytes, base + 28, 0);
+        }
+        refresh_integrity(&mut bytes).expect("refresh integrity");
+        bytes
     }
 }

@@ -8,8 +8,8 @@ use crate::{
     CoreError, DexSelectorPolicy, ProductionBuildContext, Result,
 };
 use nexora_shield_dex::{
-    canonical_dex_index, CompatibilityAnalyzer, DexInput, MultiDexSet, Selection, Selector,
-    SelectorResolver, NO_INDEX,
+    canonical_dex_index, CompatibilityAnalyzer, DexInput, MultiDexSet, ReflectionAllowlist,
+    Selection, Selector, SelectorResolver, NO_INDEX,
 };
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, sha256_file, ZipDirectory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +43,21 @@ pub struct DexPreflight {
     /// Reflection detected in any unit of a multidex APK requires conservative
     /// cross-unit transformation policy; this is only an advisory preflight bit.
     pub cross_dex_reflection_risk: bool,
+    /// Reflective call sites detected by the round-7 (R3) string-flow
+    /// analysis across the set. The gate uses it together with
+    /// `cross_dex_reflection_risk` to tell covered reflection (the
+    /// allowlist vouches for every site) from reflection with no
+    /// analysis to vouch for it. Zero when there is no reflection, or
+    /// when reflection was only indicated by a literal with no call
+    /// site found (fail-closed: the gate then treats the risk as
+    /// uncovered).
+    pub reflection_sites: usize,
+    /// Symbols the allowlist protects: defined classes, methods and
+    /// fields a reflective call can name.
+    pub reflection_allowlist_symbols: usize,
+    /// Sites whose name could not be resolved even to a prefix, in
+    /// report form. Each one disables renaming for the whole set.
+    pub reflection_unresolved_sites: Vec<String>,
     /// Manifest `android:name` as written (usually dotted, e.g.
     /// `com.example.App` or `.App`), when the app declares a custom
     /// Application. `None` for the default Application.
@@ -168,11 +183,18 @@ impl ProductionBuildContext {
         // re-reads the manifest strictly — refuses that input anyway.
         let (custom_application, custom_application_descriptor, custom_application_delegatable) =
             inspect_custom_application(&source, &directory, &set);
+        // Round 7 (R3): the reflection allowlist for the gate. The
+        // analysis never fails (a malformed method degrades to
+        // unresolvable sites), so there is no failure to record.
+        let allowlist = ReflectionAllowlist::analyze_set(&set);
         Ok(DexPreflight {
             units,
             total_decoded_bytes,
             inspected_input_sha256: self.input_sha256().to_owned(),
             cross_dex_reflection_risk: set.units.len() > 1 && reflection_count > 0,
+            reflection_sites: allowlist.sites.len(),
+            reflection_allowlist_symbols: allowlist.symbols.len(),
+            reflection_unresolved_sites: allowlist.unresolved_descriptions(),
             custom_application,
             custom_application_descriptor,
             custom_application_delegatable,

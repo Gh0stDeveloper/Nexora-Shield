@@ -52,6 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
         flow: None,
+        // Round 7 (R3, analyst A): no reflection allowlist in this example.
+        reflection_allowlist: None,
     };
 
     let summary = if let Some((map_path, key_path, application_id, build_id)) = protected {
