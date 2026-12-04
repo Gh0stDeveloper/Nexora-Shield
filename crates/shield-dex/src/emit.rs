@@ -911,7 +911,7 @@ fn collect_inventory(
 
 /// Read a `type_list` (u32 count, then u16 type indices) from the input.
 fn read_type_list(bytes: &[u8], offset: u32) -> Result<Vec<u16>> {
-    if offset % 4 != 0 {
+    if !offset.is_multiple_of(4) {
         return Err(DexError::InvalidOffset {
             context: "type_list alignment".into(),
             offset,
@@ -1162,7 +1162,7 @@ fn code_item_span(bytes: &[u8], code: &CodeItem) -> Result<(usize, usize)> {
         return Ok((start, insns_end));
     }
     let mut cursor = insns_end;
-    if code.insns_size % 2 != 0 {
+    if !code.insns_size.is_multiple_of(2) {
         cursor += 2;
     }
     cursor += code.tries_size as usize * 8;

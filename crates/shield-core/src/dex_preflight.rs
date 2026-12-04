@@ -503,7 +503,7 @@ mod tests {
             bytes.extend_from_slice(value.as_bytes());
             bytes.push(0);
         }
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
         let code_off = u32::try_from(bytes.len()).expect("len");

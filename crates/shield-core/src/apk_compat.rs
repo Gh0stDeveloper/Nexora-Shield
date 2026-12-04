@@ -234,13 +234,13 @@ fn value_matches(value: &str, candidate: &str) -> bool {
             || value[..at]
                 .chars()
                 .last()
-                .map_or(true, |before| !is_token_char(before));
+                .is_none_or(|before| !is_token_char(before));
         let after = at + candidate.len();
         let after_ok = after == value.len()
             || value[after..]
                 .chars()
                 .next()
-                .map_or(true, |after| !is_token_char(after));
+                .is_none_or(|after| !is_token_char(after));
         if before_ok && after_ok {
             return true;
         }
@@ -964,13 +964,13 @@ fn replace_whole_tokens(text: &str, old: &str, new: &str) -> (String, usize) {
             || text[..at]
                 .chars()
                 .last()
-                .map_or(true, |before| !is_token_char(before));
+                .is_none_or(|before| !is_token_char(before));
         let after = at + old.len();
         let after_ok = after == text.len()
             || text[after..]
                 .chars()
                 .next()
-                .map_or(true, |after| !is_token_char(after));
+                .is_none_or(|after| !is_token_char(after));
         if before_ok && after_ok {
             out.push_str(&text[start..at]);
             out.push_str(new);

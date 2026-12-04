@@ -476,7 +476,7 @@ impl<'a> Emitter<'a> {
             block_layout.insert(*block_id, layout);
         }
         let mut payload_offset = cursor;
-        if payload_offset % 2 != 0 {
+        if !payload_offset.is_multiple_of(2) {
             payload_offset += 1;
         }
         let switch_offset = 2_u32;
@@ -526,7 +526,7 @@ impl<'a> Emitter<'a> {
             )?;
         }
         debug_assert_eq!(out.len() as u32, cursor);
-        if out.len() as u32 % 2 != 0 {
+        if !(out.len() as u32).is_multiple_of(2) {
             out.push(0x0000); // nop padding so the payload stays 4-byte aligned
         }
         debug_assert_eq!(out.len() as u32, payload_offset);

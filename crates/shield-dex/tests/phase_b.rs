@@ -1469,7 +1469,7 @@ fn build_test_dex_with_map() -> Vec<u8> {
     let class_data_off = dex.classes[0].class_data_off;
     let code_off = *dex.code_items.keys().next().expect("fixture code item");
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
     // One annotation-set-ref-list (size 1, one zero offset): a real
@@ -1478,7 +1478,7 @@ fn build_test_dex_with_map() -> Vec<u8> {
     push_u32(&mut bytes, 1);
     push_u32(&mut bytes, 0);
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
     let map_off = len_u32(bytes.len());
@@ -1577,7 +1577,7 @@ fn interface_fixture() -> Vec<u8> {
 
 fn child_implementing_interface_fixture() -> Vec<u8> {
     let mut child = build_linked_member_fixture(false);
-    while child.len() % 4 != 0 {
+    while !child.len().is_multiple_of(4) {
         child.push(0);
     }
     let interfaces_off = len_u32(child.len());
@@ -1665,7 +1665,7 @@ fn build_linked_member_fixture(owner: bool) -> Vec<u8> {
         bytes.extend_from_slice(string.as_bytes());
         bytes.push(0);
     }
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
     let class_data_off = append_linked_method_data(&mut bytes, owner);
@@ -1846,7 +1846,7 @@ fn build_test_dex_method_named_like_shorty() -> Vec<u8> {
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -1855,7 +1855,7 @@ fn build_test_dex_method_named_like_shorty() -> Vec<u8> {
     push_u32(&mut bytes, 1);
     push_u16(&mut bytes, 0);
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -2002,7 +2002,7 @@ fn build_test_dex_multi_methods(class_descriptor: &str, method_names: &[&str]) -
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -2109,7 +2109,7 @@ fn build_test_dex_with_superclass(
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -2205,7 +2205,7 @@ fn build_test_dex_with_debug_info() -> Vec<u8> {
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -2312,7 +2312,7 @@ fn build_test_dex_shared_code_with_debug() -> Vec<u8> {
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 

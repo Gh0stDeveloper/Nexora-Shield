@@ -158,7 +158,7 @@ impl SelectorResolver {
                             if selector
                                 .member_pattern
                                 .as_deref()
-                                .map_or(true, |pattern| glob_match(pattern, name))
+                                .is_none_or(|pattern| glob_match(pattern, name))
                             {
                                 selection.methods.insert(encoded.method_idx);
                             }
@@ -175,7 +175,7 @@ impl SelectorResolver {
                             if selector
                                 .member_pattern
                                 .as_deref()
-                                .map_or(true, |pattern| glob_match(pattern, name))
+                                .is_none_or(|pattern| glob_match(pattern, name))
                             {
                                 selection.fields.insert(encoded.field_idx);
                             }

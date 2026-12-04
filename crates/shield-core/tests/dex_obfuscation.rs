@@ -230,7 +230,7 @@ fn build_dex(
         bytes.extend_from_slice(value.as_bytes());
         bytes.push(0);
     }
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -245,7 +245,7 @@ fn build_dex(
         for param in params {
             push_u16(&mut bytes, u16::try_from(*param).unwrap());
         }
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
     }
@@ -265,7 +265,7 @@ fn build_dex(
         push_u16(&mut bytes, *unit);
     }
     if let Some(tries) = &code.tries {
-        if code.insns.len() % 2 != 0 {
+        if !code.insns.len().is_multiple_of(2) {
             push_u16(&mut bytes, 0);
         }
         push_u32(&mut bytes, tries.start_addr);

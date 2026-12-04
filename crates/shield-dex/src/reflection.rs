@@ -1688,7 +1688,7 @@ fn analyze_method(
             let insn = instructions[index];
             let changed = pre_states
                 .get(&insn.offset)
-                .map_or(true, |previous| *previous != state);
+                .is_none_or(|previous| *previous != state);
             if changed {
                 pre_states.insert(insn.offset, state.clone());
             }

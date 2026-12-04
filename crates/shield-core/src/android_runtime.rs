@@ -2204,7 +2204,7 @@ mod tests {
             bytes.extend_from_slice(value.as_bytes());
             bytes.push(0);
         }
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
         // One code item: `const-string v0, "hello"; return-object v0`.
@@ -2226,7 +2226,7 @@ mod tests {
         let code_static = code_item(1, 0);
         let code_off_static = len_u32(bytes.len());
         bytes.extend_from_slice(&code_static);
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
         let code_instance = code_item(2, 1);

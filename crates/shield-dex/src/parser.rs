@@ -421,7 +421,7 @@ fn parse_protos(
 }
 
 fn parse_type_list(bytes: &[u8], offset: u32, type_count: usize) -> Result<Vec<u16>> {
-    if offset % 4 != 0 {
+    if !offset.is_multiple_of(4) {
         return Err(DexError::InvalidOffset {
             context: "type_list alignment".into(),
             offset,

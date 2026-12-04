@@ -53,7 +53,7 @@ fn chunk(data: &[u8], at: usize) -> Result<Chunk> {
     let kind = le16(data, at)?;
     let header = usize::from(le16(data, at + 2)?);
     let size = word(data, at + 4)?;
-    if header < 8 || header > size || at.checked_add(size).map_or(true, |end| end > data.len()) {
+    if header < 8 || header > size || at.checked_add(size).is_none_or(|end| end > data.len()) {
         return Err(reject("invalid chunk header or length"));
     }
     Ok(Chunk { kind, header, size })
@@ -84,12 +84,12 @@ fn validate_entry(
     let size = usize::from(le16(data, at)?);
     let flags = le16(data, at + 2)?;
     let key = word(data, at + 4)?;
-    if size < 8 || key >= key_count || at.checked_add(size).map_or(true, |end| end > limit) {
+    if size < 8 || key >= key_count || at.checked_add(size).is_none_or(|end| end > limit) {
         return Err(reject("entry header/key index is invalid"));
     }
     let payload = at + size;
     if flags & FLAG_COMPLEX == 0 {
-        if payload.checked_add(8).map_or(true, |end| end > limit) {
+        if payload.checked_add(8).is_none_or(|end| end > limit) {
             return Err(reject("simple entry value is truncated"));
         }
         validate_value(data, payload, global)
@@ -102,7 +102,7 @@ fn validate_entry(
             || count
                 .checked_mul(12)
                 .and_then(|size| payload.checked_add(size))
-                .map_or(true, |end| end > limit)
+                .is_none_or(|end| end > limit)
         {
             return Err(reject("complex resource maps exceed entry bounds"));
         }
@@ -141,7 +141,7 @@ fn validate_type(
         || config_size < 4
         || 20_usize
             .checked_add(config_size)
-            .map_or(true, |end| end > item.header)
+            .is_none_or(|end| end > item.header)
         || entries_start > item.size
         || entries_start % 4 != 0
     {
@@ -151,7 +151,7 @@ fn validate_type(
     if item
         .header
         .checked_add(entry_count * stride)
-        .map_or(true, |end| end > entries_start)
+        .is_none_or(|end| end > entries_start)
     {
         return Err(reject("resource entry offset table overlaps payload"));
     }
@@ -184,8 +184,7 @@ fn validate_type(
             let entry_at = entries_start
                 .checked_add(entry_off)
                 .ok_or_else(|| reject("resource entry offset overflow"))?;
-            if entry_at < entries_start
-                || entry_at.checked_add(8).map_or(true, |end| end > item.size)
+            if entry_at < entries_start || entry_at.checked_add(8).is_none_or(|end| end > item.size)
             {
                 return Err(reject("resource entry outside payload"));
             }
@@ -242,7 +241,7 @@ fn inspect_package(data: &[u8], item: Chunk, global: usize) -> Result<Vec<String
                     || child
                         .header
                         .checked_add(count * 4)
-                        .map_or(true, |end| end > child.size)
+                        .is_none_or(|end| end > child.size)
                     || specs.insert(id, count).is_some()
                 {
                     return Err(reject("type specification index/count invalid"));

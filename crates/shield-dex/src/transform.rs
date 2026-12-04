@@ -628,7 +628,7 @@ fn verify_map_list(dex: &DexFile, physical_debug_info: Option<u32>) -> Result<()
     }
     let bytes = &dex.bytes;
     let map_off = map_off as usize;
-    if map_off % 4 != 0 {
+    if !map_off.is_multiple_of(4) {
         return Err(DexError::UnsafeRename(
             "map_list offset is not 4-byte aligned".into(),
         ));
@@ -804,7 +804,7 @@ fn check_map_entry_bounds(
             | MAP_TYPE_MAP_LIST
             | MAP_TYPE_TYPE_LIST
             | MAP_TYPE_ANNOTATIONS_DIRECTORY_ITEM
-    ) && item_off % 4 != 0
+    ) && !item_off.is_multiple_of(4)
     {
         return Err(DexError::UnsafeRename(format!(
             "map_list type 0x{item_type:04x} offset is not 4-byte aligned"

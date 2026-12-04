@@ -123,7 +123,9 @@ fn decode_pool_string(bytes: &[u8], at: usize, utf8: bool) -> Result<String> {
         .ok_or_else(|| reject("length overflow"))?;
     let raw = slice(bytes, cursor, units_bytes)?;
     let units = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect::<Vec<_>>();
     cursor = cursor

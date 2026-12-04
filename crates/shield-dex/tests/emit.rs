@@ -553,7 +553,7 @@ fn build_test_dex(class_descriptor: &str, method_name: &str) -> Vec<u8> {
         bytes.push(0);
     }
 
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
 
@@ -655,7 +655,7 @@ fn build_big_dex() -> Vec<u8> {
         bytes.extend_from_slice(value.as_bytes());
         bytes.push(0);
     }
-    while bytes.len() % 4 != 0 {
+    while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
     let code_off = len_u32(bytes.len());
@@ -765,7 +765,7 @@ fn build_rich_dex() -> Vec<u8> {
     }
 
     let align4 = |bytes: &mut Vec<u8>| {
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
     };
