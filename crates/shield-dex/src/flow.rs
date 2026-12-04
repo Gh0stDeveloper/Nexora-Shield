@@ -49,7 +49,7 @@
 
 use crate::cfg::ControlFlowGraph;
 use crate::error::{DexError, Result};
-use crate::model::{CodeItem, DexFile, Instruction, ReferenceKind};
+use crate::model::{CodeItem, DexFile, Instruction, ProtoId, ReferenceKind};
 use crate::strings::StringObfuscationPlan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1117,12 +1117,74 @@ fn move_result_object(reg: u16) -> [u16; 1] {
 }
 
 /// Verify a flow rewrite structurally: same tables, same class data except
-/// the rewritten methods' code offsets, preserved straight-line instructions
+/// the rewritten methods' code, preserved straight-line instructions
 /// inside every block, dispatcher present when flattening, and no plaintext
 /// literal left anywhere in the rebuilt DEX.
+///
+/// Unrewritten methods are compared by code content, not by offset: a
+/// full emitter lays sections out canonically, so every code item moves
+/// even when nothing semantic changed. Comparing `code_off` here used to
+/// fail closed on any relocated output ("flow rewrite moved an unselected
+/// method"). `debug_info_off` is compared by presence only — its blob
+/// moves with it — while registers, sizes, instructions and try handlers
+/// must be identical.
 #[derive(Debug)]
 pub struct FlowVerification {
     pub blocks_after: BTreeMap<u32, usize>,
+}
+
+/// Compare one unrewritten method's code item by content. `code_off` is
+/// deliberately not compared: the emitter relocates code items, so equal
+/// offsets would only prove the producer did not relocate anything.
+/// `debug_info_off` is likewise not compared by value — its blob is
+/// relocated with it — only its presence may not change (dropping debug
+/// info for a method the flow pass did not touch would be silent loss).
+/// Everything else is copied whole by the emitter, so any difference
+/// means the method was changed or corrupted.
+fn verify_unselected_method_code(
+    original: &DexFile,
+    rebuilt: &DexFile,
+    method_idx: u32,
+) -> Result<()> {
+    let before = original.code_for_method(method_idx);
+    let after = rebuilt.code_for_method(method_idx);
+    match (before, after) {
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => Err(DexError::UnsafeRename(
+            "flow rewrite changed whether an unselected method has code".into(),
+        )),
+        (Some(before), Some(after)) => {
+            if before.registers_size != after.registers_size
+                || before.ins_size != after.ins_size
+                || before.outs_size != after.outs_size
+                || before.tries_size != after.tries_size
+                || before.insns_size != after.insns_size
+                || before.insns != after.insns
+                || before.tries != after.tries
+                || before.handlers != after.handlers
+                || (before.debug_info_off == 0) != (after.debug_info_off == 0)
+            {
+                return Err(DexError::UnsafeRename(
+                    "flow rewrite changed an unselected method's code".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Protos compared by content: `ProtoId` also carries the raw
+/// `parameters_off`, which legitimately changes when the emitter
+/// relocates the parameter type list, exactly like `code_off` for
+/// methods. Comparing it would fail closed on any relocated output.
+/// The parameter list itself (`parameters`) is what must be identical.
+fn protos_match(original: &[ProtoId], rebuilt: &[ProtoId]) -> bool {
+    original.len() == rebuilt.len()
+        && original.iter().zip(rebuilt.iter()).all(|(before, after)| {
+            before.shorty_idx == after.shorty_idx
+                && before.return_type_idx == after.return_type_idx
+                && before.parameters == after.parameters
+        })
 }
 
 pub fn verify_flow_rewrite(
@@ -1133,7 +1195,7 @@ pub fn verify_flow_rewrite(
 ) -> Result<FlowVerification> {
     if original.strings.len() != rebuilt.strings.len()
         || original.types != rebuilt.types
-        || original.protos != rebuilt.protos
+        || !protos_match(&original.protos, &rebuilt.protos)
         || original.fields != rebuilt.fields
         || original.methods != rebuilt.methods
         || original.classes.len() != rebuilt.classes.len()
@@ -1177,11 +1239,7 @@ pub fn verify_flow_rewrite(
             if rewritten.contains_key(&before.method_idx) {
                 continue;
             }
-            if before.code_off != after.code_off {
-                return Err(DexError::UnsafeRename(
-                    "flow rewrite moved an unselected method".into(),
-                ));
-            }
+            verify_unselected_method_code(original, rebuilt, before.method_idx)?;
         }
     }
     let mut blocks_after = BTreeMap::new();

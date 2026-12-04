@@ -159,6 +159,12 @@ impl MultiDexSet {
         }
         // Linked descriptors and signature-bound members share the same owner
         // selection across all units; unresolved contracts still fail closed.
+        // NOTE (round 3): the linked path below still applies its global
+        // patches with the fixed-width writer (`DexWriter::patch_strings`
+        // in linked_classes.rs), so a variable-length rename fails closed
+        // there even though the emitter now allows one. Routing the linked
+        // path through the emitter is follow-up work in linked_classes.rs,
+        // outside the round-3 integration scope.
         if config.rename.is_some() && self.has_cross_dex_symbol_references()? {
             return crate::linked_classes::rewrite_linked_classes(self, config, selected);
         }
@@ -187,6 +193,9 @@ impl MultiDexSet {
                     // Separate the deterministic rename stream per DEX unit.
                     // Shared seeds formerly generated equal one-letter class
                     // descriptors across classes.dex/classes2.dex.
+                    // RenamePass now emits through the full DEX emitter, so
+                    // outputs may be variable-length; the verifier below
+                    // compares parsed structures, not byte offsets.
                     let mut unique_rename = rename.clone();
                     unique_rename.seed ^= u64::from(unit.index).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let result = RenamePass::apply_selected(&parsed, &unique_rename, selection)?;

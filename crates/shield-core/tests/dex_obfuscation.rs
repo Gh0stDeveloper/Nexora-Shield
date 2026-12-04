@@ -790,22 +790,108 @@ fn malformed_annotations_disable_string_encoding_for_the_dex() {
     );
     let context = context_for(&input, &directory);
     let staging = directory.join("staging.apk");
+    // Round 3: the full emitter must inventory annotation directories to
+    // relocalise them, so a garbage `annotations_off` is corrupt input
+    // and the stage fails closed instead of running. (In round 2 the
+    // append-only rewriter never touched annotation directories, so the
+    // same garbage only disabled string encoding.) The transform must
+    // refuse — never encode, rename or emit anything from a DEX whose
+    // annotations cannot be parsed — and the refusal must name the
+    // annotation directory, not fail for an unrelated reason.
+    let error = context
+        .transform_dex(&staging, &DexTransformOptions::default())
+        .expect_err("garbage annotations_off must fail closed");
+    let message = format!("{error}");
+    assert!(
+        message.contains("annotation directory"),
+        "fail-closed error must name the corrupt annotation directory, got: {message}"
+    );
+    assert!(
+        !staging.exists(),
+        "a refused transform must not leave a staging APK behind"
+    );
+    cleanup(&directory);
+}
+
+/// End-to-end `transform_dex` on the real Nexora Player 3.0.7 APK, gated
+/// by `NEXORA_SHIELD_REAL_DEX` (same variable as the `shield-dex` gated
+/// tests; a raw DEX is skipped here because the stage needs an APK).
+/// This is the round-3 proof that the full pipeline — rename guard,
+/// metadata strip, flow flattening, string encoding, repack — runs on a
+/// real 6.8 MB DEX without corrupting it. Renaming stays disabled by the
+/// native-library guard (this APK ships `.so` files); everything else
+/// runs. The input APK is copied to a temp dir and only ever read.
+#[test]
+fn transform_dex_real_nexora_player_apk() {
+    let Some(apk) = std::env::var_os("NEXORA_SHIELD_REAL_DEX").map(PathBuf::from) else {
+        println!("skipped: NEXORA_SHIELD_REAL_DEX is not set");
+        return;
+    };
+    let head = fs::read(&apk).expect("read real APK head");
+    if head.starts_with(b"dex\n") {
+        println!("skipped: NEXORA_SHIELD_REAL_DEX is a raw DEX, this test needs an APK");
+        return;
+    }
+    assert!(
+        head.starts_with(b"PK\x03\x04"),
+        "NEXORA_SHIELD_REAL_DEX must be an APK or a raw DEX"
+    );
+    println!("NEXORA_SHIELD_REAL_DEX={}", apk.display());
+
+    let directory = test_directory("real-nexora-player");
+    let input = directory.join("input.apk");
+    fs::copy(&apk, &input).expect("copy real APK to temp dir");
+    let context = context_for(&input, &directory);
+    let staging = directory.join("staging.apk");
     let report = context
         .transform_dex(&staging, &DexTransformOptions::default())
-        .unwrap();
-    assert_eq!(report.strings_obfuscated, 0);
+        .expect("transform_dex on the real Nexora Player APK");
     assert!(
-        report.strings_disabled_reason.is_some(),
-        "the stage must record why string encoding was disabled"
+        report.rename_disabled_reason.is_some(),
+        "rename must stay disabled by the native-library guard, got: {:?}",
+        report.rename_disabled_reason
     );
-    let output = read_dex_from_apk(&staging, "classes.dex");
     assert!(
-        dex_strings(&output)
+        report.flattened_methods > 0,
+        "flow flattening rewrote no methods"
+    );
+    assert_eq!(report.output_sha256, sha256_file(&staging).unwrap());
+    assert_eq!(report.string_protection, "encoding-only");
+
+    // The 1 MB budget of `read_dex_from_apk` fits the synthetic
+    // fixtures, not a real 9 MB transformed DEX.
+    let output = {
+        let directory = read_zip_directory(&staging).expect("read staged APK directory");
+        let entry = directory
+            .entries
             .iter()
-            .any(|value| value == "secret-data"),
-        "with encoding disabled the literal must stay plaintext, not half-encoded"
+            .find(|entry| entry.name == "classes.dex")
+            .expect("classes.dex in staged APK");
+        read_decoded_entry(&staging, entry, 64 * 1024 * 1024).expect("read transformed classes.dex")
+    };
+    let reparsed = DexParser::parse(&output).expect("output DEX must re-parse");
+    let _ = DexValidator::validate(&reparsed).expect("output DEX must validate");
+    assert_eq!(reparsed.classes.len(), 7844, "class inventory changed");
+    assert_eq!(reparsed.methods.len(), 41134, "method inventory changed");
+    assert_eq!(reparsed.fields.len(), 29662, "field inventory changed");
+    assert_eq!(reparsed.strings.len(), 31348, "string inventory changed");
+    assert_eq!(
+        reparsed.code_items.len(),
+        33564,
+        "code-item inventory changed"
     );
-    let reparsed = DexParser::parse(&output).unwrap();
-    assert!(DexValidator::validate(&reparsed).is_ok());
+    println!(
+        "transform_dex real APK OK: flattened={} strings_obfuscated={} renamed_symbols={} output={} bytes reason={:?}",
+        report.flattened_methods,
+        report.strings_obfuscated,
+        report.renamed_symbols,
+        output.len(),
+        report.rename_disabled_reason
+    );
+    if let Some(out_dir) = std::env::var_os("NEXORA_SHIELD_REAL_DEX_OUT_DIR") {
+        let dest = PathBuf::from(out_dir).join("transform_dex_staged.apk");
+        fs::copy(&staging, &dest).expect("copy staged APK to output dir");
+        println!("wrote staged APK to {}", dest.display());
+    }
     cleanup(&directory);
 }

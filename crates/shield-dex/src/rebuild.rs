@@ -1,46 +1,75 @@
-//! Append-only DEX rebuilding for rewritten code items.
+//! DEX rebuilding through the full DEX emitter (`crate::emit`).
 //!
-//! The fixed-layout writer can only patch bytes in place, but flow
-//! flattening and inline string decoding grow method bodies. This module
-//! applies those grown bodies without relocating anything that already
-//! exists in the file:
+//! The old append-only rewriter is gone. It patched each rewritten method's
+//! `code_off` in place, which only worked while the new offset encoded in
+//! exactly the same number of ULEB128 bytes as the old one; any DEX larger
+//! than ~2 MB failed at the first rewritten method ("rewritten code offset
+//! ... does not fit the original ULEB width"). The emitter re-encodes the
+//! whole DEX — ULEBs, string data, class data, code items, map list — so
+//! rewritten code and renamed strings may have any length, and offsets are
+//! recomputed instead of patched.
 //!
-//! * each new code item is appended at the end of the file (4-byte aligned);
-//! * the owning method's `code_off` inside its `class_data` item is patched
-//!   in place, which is only possible when the new offset encodes in exactly
-//!   the same number of ULEB128 bytes as the old one (otherwise the method
-//!   is refused — the file is never left half-patched);
-//! * the header `file_size`/`data_size` and, when a map list exists, the
-//!   code-item count are updated in place;
-//! * SHA-1/Adler-32 are refreshed.
+//! This module is now a thin wrapper: it builds the emitter plan, calls
+//! `emit_dex`, cross-checks the report against the request, and re-parses
+//! plus validates the emitted bytes before returning them. Fail-closed
+//! behaviour comes from the emitter; the wrapper adds defence in depth
+//! (a report that disagrees with the request, or bytes that do not re-parse,
+//! are refused here, never passed on).
 //!
-//! Everything else in the file — string data, type lists, annotations,
-//! static values, debug info, existing code items — is byte-identical, so
-//! the transform is safe for DEX files whose annotations and debug info this
-//! crate does not model. Methods that share one code item share one appended
-//! copy. Unreferenced original code items stay in the file as dead bytes;
-//! they are no longer reachable from any `class_data`.
+//! Historical note (doc-agent finding, verified against the DEX spec in
+//! round 3): the deleted append-only rewriter's `patch_map_code_count`
+//! searched the map list for `TYPE_CODE_ITEM = 0x1002`, but 0x1002 is
+//! `TYPE_ANNOTATION_SET_REF_LIST`; the real code-item type is 0x2001
+//! (confirmed against the DEX format reference and against the real Nexora
+//! Player classes.dex, whose map carries `0x2001 size 33564` and a
+//! separate `0x1002 size 1`). Had it ever run against a map-bearing DEX
+//! it would have bumped the annotation-set-ref-list count instead of the
+//! code-item count. It never did: every test fixture uses `map_off == 0`,
+//! so the map branch was unreachable in tests, and the one real run
+//! (round 2, Nexora Player) aborted at the ULEB patch, which precedes the
+//! map patch in the old code — no emitted output carries a corrupted map
+//! count. The bug dies with the deleted code; the new verifier
+//! (`DexRewriteVerifier`) checks map-list counts against the emitted DEX
+//! instead of trusting any writer to maintain them.
 
-use crate::checksum::refresh_integrity;
+use crate::emit::{emit_dex, EmitReport, RewritePlan};
 use crate::error::{DexError, Result};
 use crate::flow::NewCode;
 use crate::model::DexFile;
-use std::collections::BTreeMap;
-
-const TYPE_CODE_ITEM: u16 = 0x1002;
+use crate::parser::DexParser;
+use crate::validator::DexValidator;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebuildReport {
     pub methods_rewritten: usize,
     pub code_items_appended: usize,
-    pub bytes_grown: usize,
+    /// Signed output-minus-input size in bytes. Negative when the emitter
+    /// compacts the DEX (for example by dropping dead bytes): the old
+    /// append-only rewriter could only grow the file, so this was `usize`;
+    /// a full emitter may shrink it, and saturating at zero would hide
+    /// that, so the field is `isize`.
+    pub bytes_grown: isize,
 }
 
-/// Append rewritten code items to a DEX and repoint their methods.
+/// Rewrite methods through the DEX emitter.
 ///
 /// `new_code` maps method index -> rewritten body. Methods absent from the
-/// map are left untouched. Any method whose new `code_off` would need a
-/// different ULEB128 width refuses the whole rebuild.
+/// map are left untouched. The emitter re-encodes ULEBs and relocates
+/// sections, so — unlike the old append-only rewriter — there is no ULEB
+/// width restriction on the new code offsets, and the output length may
+/// differ from the input length in either direction.
+///
+/// Report mapping (note the emitter's contract carefully):
+/// `methods_rewritten` and `strings_rewritten` count plan entries, so
+/// they map directly. `EmitReport::code_items`, however, counts the
+/// *total* code items in the emitted DEX, not the rewritten ones — a
+/// direct mapping to `code_items_appended` would misreport the total as
+/// the number appended. The appended count is therefore derived from the
+/// request (distinct original code offsets among `new_code`; methods that
+/// share one code item share one rewritten copy), and the report's total
+/// is cross-checked against the input inventory instead: the emitter
+/// preserves the code-item inventory one-for-one.
 pub fn rebuild_with_code(
     dex: &DexFile,
     new_code: &BTreeMap<u32, NewCode>,
@@ -55,277 +84,87 @@ pub fn rebuild_with_code(
             },
         ));
     }
-    // Locate every encoded method's code_off ULEB in the original bytes.
-    let locations = locate_code_offsets(dex)?;
-    let mut bytes = dex.bytes.clone();
-    // One appended item per distinct original code offset (methods that
-    // share a code item share the rewritten copy).
-    let mut appended: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut methods_rewritten = 0_usize;
-    let mut patches: Vec<(usize, usize, u32)> = Vec::new();
-    for (method_idx, code) in new_code {
-        let Some(location) = locations.get(method_idx) else {
-            return Err(DexError::InvalidIndex {
-                kind: "method",
-                index: *method_idx,
-            });
-        };
-        methods_rewritten += 1;
-        let offset = if let Some(offset) = appended.get(&location.old_code_off) {
-            *offset
-        } else {
-            let at = align4(bytes.len());
-            let item = encode_code_item(code, dex, *method_idx)?;
-            while bytes.len() < at {
-                bytes.push(0);
-            }
-            bytes.extend_from_slice(&item);
-            let at_u32 = u32::try_from(at).map_err(|_| DexError::InvalidOffset {
-                context: "appended code offset".into(),
-                offset: u32::MAX,
-            })?;
-            appended.insert(location.old_code_off, at_u32);
-            at_u32
-        };
-        patches.push((location.uleb_start, location.uleb_len, offset));
-    }
-    let grown = bytes.len() - dex.bytes.len();
-    // Patch code_off values in place (same ULEB width, checked).
-    for (start, width, new_offset) in patches {
-        let encoded = encode_uleb_fixed(new_offset, width).ok_or_else(|| {
-            DexError::UnsafeRename(format!(
-                "rewritten code offset {new_offset} does not fit the original ULEB width {width}"
-            ))
-        })?;
-        bytes[start..start + width].copy_from_slice(&encoded);
-    }
-    // Header: file_size and data_size grow with the appended items.
-    let file_size = u32::try_from(bytes.len()).map_err(|_| DexError::InvalidOffset {
-        context: "rebuilt DEX file size".into(),
-        offset: u32::MAX,
-    })?;
-    write_u32(&mut bytes, 32, file_size)?;
-    let data_size = file_size
-        .checked_sub(dex.header.data_off)
-        .ok_or(DexError::InvalidOffset {
-            context: "rebuilt DEX data size".into(),
-            offset: dex.header.data_off,
-        })?;
-    write_u32(&mut bytes, 104, data_size)?;
-    // Map list: bump the code-item count when a map exists.
-    if dex.header.map_off != 0 {
-        patch_map_code_count(&mut bytes, dex, appended.len())?;
-    }
-    refresh_integrity(&mut bytes)?;
+    let plan = RewritePlan {
+        renames: BTreeMap::new(),
+        code: new_code.clone(),
+    };
+    let (bytes, report) = emit_dex(dex, &plan)?;
+    check_emit_report(dex, new_code, &bytes, &report)?;
+    let reparsed = DexParser::parse(&bytes)?;
+    let _ = DexValidator::validate(&reparsed)?;
+    let bytes_grown = bytes.len() as isize - dex.bytes.len() as isize;
     Ok((
         bytes,
         RebuildReport {
-            methods_rewritten,
-            code_items_appended: appended.len(),
-            bytes_grown: grown,
+            methods_rewritten: report.methods_rewritten,
+            code_items_appended: distinct_code_items(dex, new_code)?,
+            bytes_grown,
         },
     ))
 }
 
-struct CodeOffsetLocation {
-    uleb_start: usize,
-    uleb_len: usize,
-    old_code_off: u32,
-}
-
-/// Walk every class_data item and record the byte range of each encoded
-/// method's code_off ULEB, in the same order the parser reads them (direct
-/// methods, then virtual methods, per class).
-fn locate_code_offsets(dex: &DexFile) -> Result<BTreeMap<u32, CodeOffsetLocation>> {
-    let mut locations = BTreeMap::new();
-    for class in &dex.classes {
-        if class.class_data_off == 0 {
-            continue;
-        }
-        let Some(data) = dex.class_data.get(&class.class_idx) else {
-            continue;
-        };
-        let mut cursor = class.class_data_off as usize;
-        let (_, next) = read_uleb(&dex.bytes, cursor)?;
-        cursor = next;
-        let (_, next) = read_uleb(&dex.bytes, cursor)?;
-        cursor = next;
-        let (_, next) = read_uleb(&dex.bytes, cursor)?;
-        cursor = next;
-        let (_, next) = read_uleb(&dex.bytes, cursor)?;
-        cursor = next;
-        for field in data.static_fields.iter().chain(data.instance_fields.iter()) {
-            let _ = field;
-            let (_, next) = read_uleb(&dex.bytes, cursor)?;
-            cursor = next;
-            let (_, next) = read_uleb(&dex.bytes, cursor)?;
-            cursor = next;
-        }
-        for method in data.methods() {
-            let (_, next) = read_uleb(&dex.bytes, cursor)?;
-            cursor = next;
-            let (_, next) = read_uleb(&dex.bytes, cursor)?;
-            cursor = next;
-            let start = cursor;
-            let (code_off, next) = read_uleb(&dex.bytes, cursor)?;
-            cursor = next;
-            locations.insert(
-                method.method_idx,
-                CodeOffsetLocation {
-                    uleb_start: start,
-                    uleb_len: cursor - start,
-                    old_code_off: code_off,
-                },
-            );
-        }
-    }
-    Ok(locations)
-}
-
-/// Encode one appended code item: 16-byte header (no tries, no debug info)
-/// followed by the new instructions.
-fn encode_code_item(code: &NewCode, dex: &DexFile, method_idx: u32) -> Result<Vec<u8>> {
-    let original = dex
-        .code_for_method(method_idx)
-        .ok_or(DexError::InvalidIndex {
-            kind: "method",
-            index: method_idx,
-        })?;
-    let mut item = Vec::with_capacity(16 + code.insns.len() * 2);
-    item.extend_from_slice(&code.registers_size.to_le_bytes());
-    item.extend_from_slice(&original.ins_size.to_le_bytes());
-    item.extend_from_slice(&original.outs_size.to_le_bytes());
-    item.extend_from_slice(&0_u16.to_le_bytes());
-    item.extend_from_slice(&0_u32.to_le_bytes());
-    item.extend_from_slice(
-        &(u32::try_from(code.insns.len()).map_err(|_| DexError::InvalidInstruction {
-            offset: 0,
-            reason: "rewritten code item is too large".into(),
-        })?)
-        .to_le_bytes(),
-    );
-    for unit in &code.insns {
-        item.extend_from_slice(&unit.to_le_bytes());
-    }
-    Ok(item)
-}
-
-fn patch_map_code_count(bytes: &mut [u8], dex: &DexFile, appended: usize) -> Result<()> {
-    let map_off = dex.header.map_off as usize;
-    let size = read_u32(bytes, map_off, "map_list size")? as usize;
-    for index in 0..size {
-        let entry = map_off + 4 + index * 12;
-        let item_type = read_u16(bytes, entry, "map entry type")?;
-        if item_type != TYPE_CODE_ITEM {
-            continue;
-        }
-        let count = read_u32(bytes, entry + 4, "map code count")?;
-        let updated = count
-            .checked_add(
-                u32::try_from(appended).map_err(|_| DexError::InvalidOffset {
-                    context: "map code count".into(),
-                    offset: u32::MAX,
-                })?,
-            )
-            .ok_or(DexError::InvalidOffset {
-                context: "map code count overflow".into(),
-                offset: u32::MAX,
+/// Distinct original code offsets owned by the rewritten methods: the
+/// number of code items the rewrite actually replaces, sharing preserved.
+fn distinct_code_items(dex: &DexFile, new_code: &BTreeMap<u32, NewCode>) -> Result<usize> {
+    let mut offsets = BTreeSet::new();
+    for method_idx in new_code.keys() {
+        let encoded = dex
+            .encoded_method(*method_idx)
+            .ok_or(DexError::InvalidIndex {
+                kind: "method",
+                index: *method_idx,
             })?;
-        write_u32(bytes, entry + 4, updated)?;
-        return Ok(());
-    }
-    Err(DexError::InvalidOffset {
-        context: "map list has no code item entry".into(),
-        offset: dex.header.map_off,
-    })
-}
-
-/// Encode `value` as ULEB128 in exactly `width` bytes. Returns `None` when
-/// the value needs more bytes (never emit an overlong encoding).
-fn encode_uleb_fixed(value: u32, width: usize) -> Option<Vec<u8>> {
-    if width == 0 || width > 5 {
-        return None;
-    }
-    let mut encoded = Vec::with_capacity(width);
-    let mut remaining = value;
-    for position in 0..width {
-        let mut byte = (remaining & 0x7f) as u8;
-        remaining >>= 7;
-        if position + 1 < width {
-            byte |= 0x80;
+        if encoded.code_off == 0 {
+            return Err(DexError::InvalidIndex {
+                kind: "method",
+                index: *method_idx,
+            });
         }
-        encoded.push(byte);
+        offsets.insert(encoded.code_off);
     }
-    if remaining != 0 {
-        return None;
+    Ok(offsets.len())
+}
+
+/// Cross-check the emitter's report against the request and its own bytes.
+/// The emitter is the authority on the emitted DEX, but a report that
+/// disagrees with the request (wrong method count, phantom string rewrites)
+/// or with the bytes it produced means the emitter misbehaved, and the
+/// output is refused rather than trusted.
+fn check_emit_report(
+    dex: &DexFile,
+    new_code: &BTreeMap<u32, NewCode>,
+    bytes: &[u8],
+    report: &EmitReport,
+) -> Result<()> {
+    if report.output_size != bytes.len() {
+        return Err(DexError::UnsafeRename(format!(
+            "emitter report output_size {} does not match emitted {} bytes",
+            report.output_size,
+            bytes.len()
+        )));
     }
-    Some(encoded)
-}
-
-fn align4(value: usize) -> usize {
-    value.next_multiple_of(4)
-}
-
-fn read_uleb(bytes: &[u8], offset: usize) -> Result<(u32, usize)> {
-    let mut result = 0_u32;
-    let mut cursor = offset;
-    for shift in [0_u32, 7, 14, 21, 28] {
-        let byte = *bytes
-            .get(cursor)
-            .ok_or(DexError::InvalidLeb128 { offset })?;
-        cursor += 1;
-        if shift == 28 && byte & 0xf0 != 0 {
-            return Err(DexError::InvalidLeb128 { offset });
-        }
-        result |= u32::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok((result, cursor));
-        }
+    if report.strings_rewritten != 0 {
+        return Err(DexError::UnsafeRename(format!(
+            "emitter rewrote {} strings for a code-only rebuild",
+            report.strings_rewritten
+        )));
     }
-    Err(DexError::InvalidLeb128 { offset })
-}
-
-fn read_u16(bytes: &[u8], offset: usize, context: &str) -> Result<u16> {
-    let slice = bytes
-        .get(offset..offset + 2)
-        .ok_or(DexError::InvalidOffset {
-            context: context.to_owned(),
-            offset: offset as u32,
-        })?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32(bytes: &[u8], offset: usize, context: &str) -> Result<u32> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .ok_or(DexError::InvalidOffset {
-            context: context.to_owned(),
-            offset: offset as u32,
-        })?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<()> {
-    let destination = bytes
-        .get_mut(offset..offset + 4)
-        .ok_or(DexError::InvalidOffset {
-            context: "u32 write".into(),
-            offset: offset as u32,
-        })?;
-    destination.copy_from_slice(&value.to_le_bytes());
+    if report.methods_rewritten != new_code.len() {
+        return Err(DexError::UnsafeRename(format!(
+            "emitter rewrote {} methods for {} requested",
+            report.methods_rewritten,
+            new_code.len()
+        )));
+    }
+    // `EmitReport::code_items` is the TOTAL code-item count of the emitted
+    // DEX: the emitter preserves the inventory one-for-one, so it must
+    // equal the input count, not the number of rewritten methods.
+    if report.code_items != dex.code_items.len() {
+        return Err(DexError::UnsafeRename(format!(
+            "emitter code_items {} does not match input code item count {}",
+            report.code_items,
+            dex.code_items.len()
+        )));
+    }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::encode_uleb_fixed;
-
-    #[test]
-    fn fixed_width_uleb_never_goes_overlong() {
-        assert_eq!(encode_uleb_fixed(300, 2), Some(vec![0xac, 0x02]));
-        assert_eq!(encode_uleb_fixed(300, 1), None);
-        assert_eq!(encode_uleb_fixed(0, 1), Some(vec![0x00]));
-        assert_eq!(encode_uleb_fixed(0x3fff, 2), Some(vec![0xff, 0x7f]));
-        assert_eq!(encode_uleb_fixed(0x4000, 2), None);
-    }
 }

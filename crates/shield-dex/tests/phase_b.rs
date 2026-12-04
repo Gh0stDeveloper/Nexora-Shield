@@ -1,11 +1,14 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_dex::{
-    refresh_integrity, ControlFlowGraph, DexInput, DexParser, DexRewriteVerifier, DexValidator,
-    DexWriter, IrMethod, MetadataReducer, MultiDexRewriteConfig, MultiDexSet, ReferenceGraph,
-    ReferenceKind, RenameConfig, RenamePass, Selector, SelectorKind, SelectorResolver,
-    TypeAnalyzer, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
+    emit_dex, rebuild_with_code, refresh_integrity, ControlFlowGraph, DexInput, DexParser,
+    DexRewriteVerifier, DexValidator, DexWriter, IrMethod, MetadataReducer, MultiDexRewriteConfig,
+    MultiDexSet, NewCode, ReferenceGraph, ReferenceKind, RenameConfig, RenamePass, RenameRecord,
+    RenameReport, RewritePlan, Selector, SelectorKind, SelectorResolver, TypeAnalyzer,
+    DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
 };
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[test]
 fn parser_validator_cfg_type_ir_and_graph_cover_a_real_code_item() {
@@ -867,6 +870,335 @@ fn o13_resolved_selection_rejects_a_second_selector_policy() {
     assert!(RenamePass::apply_selected(&dex, &config, &selection).is_err());
 }
 
+/// Round 3: the old append-only rebuild refused any method whose new
+/// `code_off` needed a wider ULEB than the original. The emitter rebuild
+/// re-encodes ULEBs, so the same rewrite now succeeds.
+#[test]
+fn emitter_rebuild_reencodes_code_offsets_instead_of_failing_on_uleb_width() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut new_code = BTreeMap::new();
+    new_code.insert(
+        0_u32,
+        NewCode {
+            registers_size: 0,
+            insns: vec![0x000e, 0x0000],
+        },
+    );
+    let (output, report) = rebuild_with_code(&dex, &new_code).expect("emitter rebuild works");
+    assert_eq!(report.methods_rewritten, 1);
+    assert_eq!(report.code_items_appended, 1);
+    let grown = isize::try_from(output.len()).expect("output fits isize")
+        - isize::try_from(bytes.len()).expect("input fits isize");
+    assert_eq!(report.bytes_grown, grown);
+    let rebuilt = DexParser::parse(&output).expect("rebuilt DEX parses");
+    let _ = DexValidator::validate(&rebuilt).expect("rebuilt DEX validates");
+    let code = rebuilt.code_for_method(0).expect("rewritten method code");
+    assert_eq!(code.insns, vec![0x000e, 0x0000]);
+}
+
+/// Round 3: an empty rebuild is still the identity, as before.
+#[test]
+fn emitter_rebuild_with_empty_plan_is_identity() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let (output, report) = rebuild_with_code(&dex, &BTreeMap::new()).expect("empty rebuild works");
+    assert_eq!(output, bytes);
+    assert_eq!(report.methods_rewritten, 0);
+    assert_eq!(report.code_items_appended, 0);
+    assert_eq!(report.bytes_grown, 0);
+}
+
+/// Round 3: a rename to a LONGER name — impossible for the fixed-width
+/// writer — re-parses, validates, and verifies against its report, with a
+/// different output length.
+#[test]
+fn rename_with_longer_name_reparses_and_verifies() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "longerMethodName".to_owned());
+    let (output, report) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    assert_ne!(output.len(), bytes.len());
+    assert_eq!(report.strings_rewritten, 1);
+    assert_eq!(report.methods_rewritten, 0);
+    let after_rename = DexParser::parse(&output).expect("renamed DEX parses");
+    let _ = DexValidator::validate(&after_rename).expect("renamed DEX validates");
+    assert_eq!(after_rename.method_name(0), Some("longerMethodName"));
+    let rename_report = RenameReport {
+        records: vec![RenameRecord {
+            string_idx: 3,
+            old: "run".to_owned(),
+            new: "longerMethodName".to_owned(),
+            symbols: vec!["method:0".to_owned()],
+        }],
+        ..RenameReport::default()
+    };
+    let audit = DexRewriteVerifier::verify(&dex, &output, Some(&rename_report), None)
+        .expect("variable-length rename verifies");
+    assert_eq!(audit.changed_symbol_strings, 1);
+    assert_eq!(audit.preserved_code_items, 1);
+}
+
+/// Round 3: a SHORTER rename also verifies (the output shrinks).
+#[test]
+fn rename_with_shorter_name_reparses_and_verifies() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "go".to_owned());
+    let (output, _) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    // The file itself need not shrink: the emitter adds a map list the
+    // fixture lacked, which outweighs the one-byte string saving. What
+    // shrinks is the renamed string.
+    let after_rename = DexParser::parse(&output).expect("renamed DEX parses");
+    assert_eq!(after_rename.method_name(0), Some("go"));
+    let rename_report = RenameReport {
+        records: vec![RenameRecord {
+            string_idx: 3,
+            old: "run".to_owned(),
+            new: "go".to_owned(),
+            symbols: vec!["method:0".to_owned()],
+        }],
+        ..RenameReport::default()
+    };
+    DexRewriteVerifier::verify(&dex, &output, Some(&rename_report), None)
+        .expect("shorter rename verifies");
+}
+
+/// Round 3: a different-length rename followed by a code rewrite in the
+/// same DEX (the `NewCode` stands in for a flow-pass output, whose
+/// contract is exactly `NewCode`): the composed output re-parses and
+/// validates, with both the new name and the new code in place.
+#[test]
+fn different_length_rename_then_code_rewrite_reparses_and_validates() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "renamedMethod".to_owned());
+    let (renamed_bytes, _) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    let after_rename = DexParser::parse(&renamed_bytes).expect("renamed DEX parses");
+    let mut new_code = BTreeMap::new();
+    new_code.insert(
+        0_u32,
+        NewCode {
+            registers_size: 0,
+            insns: vec![0x000e, 0x0000, 0x000e],
+        },
+    );
+    let (output, report) =
+        rebuild_with_code(&after_rename, &new_code).expect("emitter rebuild works");
+    assert_eq!(report.methods_rewritten, 1);
+    let rebuilt = DexParser::parse(&output).expect("composed DEX parses");
+    let _ = DexValidator::validate(&rebuilt).expect("composed DEX validates");
+    assert_eq!(rebuilt.method_name(0), Some("renamedMethod"));
+    assert_eq!(
+        rebuilt
+            .code_for_method(0)
+            .expect("rewritten method code")
+            .insns,
+        vec![0x000e, 0x0000, 0x000e]
+    );
+}
+
+/// Round 3: the verifier still rejects a changed string with no rename
+/// report, even when the output length changed — no silent weakening.
+#[test]
+fn verifier_rejects_unreported_change_in_variable_length_output() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "longerMethodName".to_owned());
+    let (output, _) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    assert!(DexRewriteVerifier::verify(&dex, &output, None, None).is_err());
+    assert!(
+        DexRewriteVerifier::verify(&dex, &output, Some(&RenameReport::default()), None).is_err()
+    );
+}
+
+/// Round 3: an emitter output that carries a map list verifies, and the
+/// map's code-item entry uses the real type code `0x2001` with the real
+/// count. The fixture map also carries a `0x1002`
+/// (`ANNOTATION_SET_REF_LIST`) entry, the exact type the old rewriter
+/// confused with the code-item type.
+#[test]
+fn emitter_output_map_counts_match_emitted_content() {
+    let bytes = build_test_dex_with_map();
+    let dex = DexParser::parse(&bytes).expect("parse map DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "longerMethodName".to_owned());
+    let (output, report) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    assert!(report.map_entries > 0);
+    let code_entry = map_entry(&output, 0x2001).expect("emitted map has a code-item entry");
+    assert_eq!(code_entry, 1);
+    let rename_report = RenameReport {
+        records: vec![RenameRecord {
+            string_idx: 3,
+            old: "run".to_owned(),
+            new: "longerMethodName".to_owned(),
+            symbols: vec!["method:0".to_owned()],
+        }],
+        ..RenameReport::default()
+    };
+    DexRewriteVerifier::verify(&dex, &output, Some(&rename_report), None)
+        .expect("map-bearing emitter output verifies");
+}
+
+/// Round 3: a map-list code-item count that disagrees with the emitted
+/// content is rejected — the verifier grounds the count instead of
+/// trusting the writer.
+#[test]
+fn verifier_rejects_map_code_count_that_disagrees_with_content() {
+    let bytes = build_test_dex_with_map();
+    let dex = DexParser::parse(&bytes).expect("parse map DEX");
+    let mut renames = BTreeMap::new();
+    renames.insert(3_u32, "longerMethodName".to_owned());
+    let (mut output, _) = emit_dex(
+        &dex,
+        &RewritePlan {
+            renames,
+            code: BTreeMap::new(),
+        },
+    )
+    .expect("emitter rename works");
+    let entry = map_entry_offset(&output, 0x2001).expect("emitted map has a code-item entry");
+    let tampered = read_u32(&output, entry + 4) + 1;
+    put_u32(&mut output, entry + 4, tampered);
+    refresh_integrity(&mut output).expect("refresh tampered DEX checksum");
+    let rename_report = RenameReport {
+        records: vec![RenameRecord {
+            string_idx: 3,
+            old: "run".to_owned(),
+            new: "longerMethodName".to_owned(),
+            symbols: vec!["method:0".to_owned()],
+        }],
+        ..RenameReport::default()
+    };
+    let error = DexRewriteVerifier::verify(&dex, &output, Some(&rename_report), None)
+        .expect_err("stale map code count must be rejected");
+    assert!(error.to_string().contains("map_list"), "{error}");
+}
+
+/// The fixture DEX plus a correct map list: every section the fixture
+/// has, including a `0x1002` `ANNOTATION_SET_REF_LIST` entry (size 1) next to
+/// the `0x2001` `CODE_ITEM` entry (size 1).
+fn build_test_dex_with_map() -> Vec<u8> {
+    let mut bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse fixture DEX");
+    let first_string_data = dex.strings[0].data_offset;
+    let class_data_off = dex.classes[0].class_data_off;
+    let code_off = *dex.code_items.keys().next().expect("fixture code item");
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    // One annotation-set-ref-list (size 1, one zero offset): a real
+    // section for the map to index, with no annotations anywhere else.
+    let ref_list_off = len_u32(bytes.len());
+    push_u32(&mut bytes, 1);
+    push_u32(&mut bytes, 0);
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    let map_off = len_u32(bytes.len());
+    let entries: Vec<(u16, u32, u32)> = vec![
+        (0x0000, 1, 0),
+        (0x0001, 5, dex.header.string_ids_off),
+        (0x0002, 3, dex.header.type_ids_off),
+        (0x0003, 1, dex.header.proto_ids_off),
+        (0x0005, 1, dex.header.method_ids_off),
+        (0x0006, 1, dex.header.class_defs_off),
+        (0x2002, 5, first_string_data),
+        (0x2000, 1, class_data_off),
+        (0x2001, 1, code_off),
+        (0x1002, 1, ref_list_off),
+        (0x1000, 1, map_off),
+    ];
+    push_u32(&mut bytes, len_u32(entries.len()));
+    for (item_type, size, off) in &entries {
+        push_u16(&mut bytes, *item_type);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, *size);
+        push_u32(&mut bytes, *off);
+    }
+    let file_size = len_u32(bytes.len());
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 52, map_off);
+    put_u32(&mut bytes, 104, file_size - dex.header.data_off);
+    refresh_integrity(&mut bytes).expect("refresh map fixture integrity");
+    bytes
+}
+
+/// The `size` field of a map entry of the given type, if present.
+fn map_entry(bytes: &[u8], wanted_type: u16) -> Option<u32> {
+    map_entry_offset(bytes, wanted_type).map(|entry| read_u32(bytes, entry + 4))
+}
+
+/// Byte offset of a map entry of the given type, if present.
+fn map_entry_offset(bytes: &[u8], wanted_type: u16) -> Option<usize> {
+    let map_off = read_u32(bytes, 52) as usize;
+    if map_off == 0 {
+        return None;
+    }
+    let size = read_u32(bytes, map_off) as usize;
+    for index in 0..size {
+        let entry = map_off + 4 + index * 12;
+        if read_u16(bytes, entry) == wanted_type {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
 fn virtual_owner_fixture() -> Vec<u8> {
     let mut bytes = build_linked_member_fixture(true);
     let parsed = DexParser::parse(&bytes).expect("owner");
@@ -1040,6 +1372,367 @@ fn build_linked_member_fixture(owner: bool) -> Vec<u8> {
     put_u32(&mut bytes, class_defs_off as usize + 16, 7);
     put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
     refresh_integrity(&mut bytes).expect("fixture SHA-1 / Adler-32");
+    bytes
+}
+
+#[test]
+fn rename_skips_names_shared_with_primitive_type_descriptors() {
+    // The method name IS the void type descriptor string (same
+    // string-table entry), as a real deduplicated DEX has it. Renaming
+    // it would corrupt the type table: a renamed "V" is not a descriptor
+    // at all, and the output fails validation with "unknown descriptor
+    // form". The pass must skip it and still rename the class. (On the
+    // real Nexora Player DEX the same sharing hits the primitive
+    // descriptor "D", string 4034.)
+    let bytes = build_test_dex_method_named_like_void();
+    let dex = DexParser::parse(&bytes).expect("parse fixture");
+    let v_idx = u32::try_from(
+        dex.strings
+            .iter()
+            .position(|string| string.value == "V")
+            .expect("V string"),
+    )
+    .expect("string index fits u32");
+    let result =
+        RenamePass::apply(&dex, &RenameConfig::default()).expect("rename with shared descriptor");
+    assert!(
+        result.report.skipped_type_descriptors.contains(&v_idx),
+        "shared primitive descriptor must be skipped: {:?}",
+        result.report
+    );
+    let reparsed = DexParser::parse(&result.bytes).expect("re-parse renamed DEX");
+    let _ = DexValidator::validate(&reparsed).expect("validate renamed DEX");
+    assert_eq!(
+        reparsed.type_descriptor(2),
+        Some("V"),
+        "void type corrupted"
+    );
+    assert_eq!(
+        reparsed.method_name(0),
+        Some("V"),
+        "method name must be unchanged"
+    );
+    assert!(
+        result
+            .report
+            .records
+            .iter()
+            .any(|record| record.old == "Lcom/test/A;"),
+        "class rename must still happen"
+    );
+}
+
+/// Fixture where the method name IS the void type descriptor string
+/// (same string-table entry): `build_test_dex` with the method id's
+/// `name_idx` repointed at string 2 (`"V"`). A real DEX deduplicates
+/// identical strings, so this sharing is the norm there; the plain
+/// builder keeps them as separate entries.
+fn build_test_dex_method_named_like_void() -> Vec<u8> {
+    let mut bytes = build_test_dex("Lcom/test/A;", "run");
+    // method_ids_off = 0x70 + 5*4 (string ids) + 3*4 (type ids) + 12
+    // (proto ids) = 0x9C; name_idx is the u32 at method_ids_off + 4.
+    put_u32(&mut bytes, 0x9C + 4, 2);
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    bytes
+}
+
+#[test]
+fn rename_skips_names_shared_with_proto_shorties() {
+    // The method name IS the proto shorty string (same string-table
+    // entry): shorty "VL" for a method returning void with one object
+    // parameter. Renaming it would corrupt the proto: the validator
+    // rejects a shorty that does not match the signature ("proto[600]
+    // shorty 'p_' does not match 'L'" on the real Nexora Player DEX).
+    // The pass must skip it and still rename the class.
+    let bytes = build_test_dex_method_named_like_shorty();
+    let dex = DexParser::parse(&bytes).expect("parse fixture");
+    let shorty_idx = u32::try_from(
+        dex.strings
+            .iter()
+            .position(|string| string.value == "VL")
+            .expect("VL string"),
+    )
+    .expect("string index fits u32");
+    let result =
+        RenamePass::apply(&dex, &RenameConfig::default()).expect("rename with shared shorty");
+    assert!(
+        result
+            .report
+            .skipped_shorty_descriptors
+            .contains(&shorty_idx),
+        "shared proto shorty must be skipped: {:?}",
+        result.report
+    );
+    let reparsed = DexParser::parse(&result.bytes).expect("re-parse renamed DEX");
+    let _ = DexValidator::validate(&reparsed).expect("validate renamed DEX");
+    assert_eq!(
+        reparsed.method_name(0),
+        Some("VL"),
+        "method name must be unchanged"
+    );
+    assert!(
+        result
+            .report
+            .records
+            .iter()
+            .any(|record| record.old == "Lcom/test/A;"),
+        "class rename must still happen"
+    );
+}
+
+/// Fixture where the method name IS the proto shorty string (same
+/// string-table entry): one method returning void with one object
+/// parameter, shorty `"VL"`, `name_idx` pointing at the `"VL"` string.
+fn build_test_dex_method_named_like_shorty() -> Vec<u8> {
+    let strings = ["Lcom/test/A;", "Ljava/lang/Object;", "V", "VL", "A.java"];
+    let string_ids_off = DEX_HEADER_SIZE;
+    let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+    let proto_ids_off = type_ids_off + 3 * 4;
+    let method_ids_off = proto_ids_off + 12;
+    let class_defs_off = method_ids_off + 8;
+    let data_off = class_defs_off + 32;
+
+    let mut bytes = vec![0_u8; data_off as usize];
+    let mut string_offsets = Vec::with_capacity(strings.len());
+    for value in strings {
+        string_offsets.push(len_u32(bytes.len()));
+        write_uleb128(&mut bytes, len_u32(value.encode_utf16().count()));
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+    }
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    // Type list for the proto's single parameter (the class type, 0).
+    let type_list_off = len_u32(bytes.len());
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0);
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    let code_off = len_u32(bytes.len());
+    push_u16(&mut bytes, 1);
+    push_u16(&mut bytes, 1);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u32(&mut bytes, 0);
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0x000e);
+
+    let class_data_off = len_u32(bytes.len());
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 1);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0x0009);
+    write_uleb128(&mut bytes, code_off);
+
+    let file_size = len_u32(bytes.len());
+    bytes[0..8].copy_from_slice(b"dex\n035\0");
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+    put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+    put_u32(&mut bytes, 44, 0);
+    put_u32(&mut bytes, 48, 0);
+    put_u32(&mut bytes, 52, 0);
+    put_u32(&mut bytes, 56, len_u32(strings.len()));
+    put_u32(&mut bytes, 60, string_ids_off);
+    put_u32(&mut bytes, 64, 3);
+    put_u32(&mut bytes, 68, type_ids_off);
+    put_u32(&mut bytes, 72, 1);
+    put_u32(&mut bytes, 76, proto_ids_off);
+    put_u32(&mut bytes, 80, 0);
+    put_u32(&mut bytes, 84, 0);
+    put_u32(&mut bytes, 88, 1);
+    put_u32(&mut bytes, 92, method_ids_off);
+    put_u32(&mut bytes, 96, 1);
+    put_u32(&mut bytes, 100, class_defs_off);
+    put_u32(&mut bytes, 104, file_size - data_off);
+    put_u32(&mut bytes, 108, data_off);
+
+    for (index, offset) in string_offsets.iter().enumerate() {
+        put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+    }
+
+    put_u32(&mut bytes, type_ids_off as usize, 0);
+    put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+    put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+
+    put_u32(&mut bytes, proto_ids_off as usize, 3);
+    put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 8, type_list_off);
+
+    put_u16(&mut bytes, method_ids_off as usize, 0);
+    put_u16(&mut bytes, method_ids_off as usize + 2, 0);
+    put_u32(&mut bytes, method_ids_off as usize + 4, 3);
+
+    put_u32(&mut bytes, class_defs_off as usize, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 16, 4);
+    put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+    put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    bytes
+}
+
+#[test]
+fn rename_grows_tokens_when_short_name_space_is_exhausted() {
+    // 26 one-char method names fill the whole same-length token space
+    // (first char a-z); a 27th one-char name can only be renamed by
+    // growing the token. Before round 3 this failed closed after 10,000
+    // salts ("unable to find collision-free replacement").
+    let mut names: Vec<String> = ('a'..='z').map(|c| c.to_string()).collect();
+    names.push("A".to_owned());
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let bytes = build_test_dex_multi_methods("Lcom/test/A;", &name_refs);
+    let dex = DexParser::parse(&bytes).expect("parse fixture");
+    let result =
+        RenamePass::apply(&dex, &RenameConfig::default()).expect("rename with token growth");
+    assert!(!result.report.records.is_empty(), "rename renamed nothing");
+    let reparsed = DexParser::parse(&result.bytes).expect("re-parse renamed DEX");
+    let _ = DexValidator::validate(&reparsed).expect("validate renamed DEX");
+    // The 27th name ("A") must have grown: no 1-char replacement exists.
+    let grown = result
+        .report
+        .records
+        .iter()
+        .find(|record| record.old == "A")
+        .expect("rename record for 'A'");
+    assert!(
+        grown.new.len() > 1,
+        "1-char name must grow, got '{}'",
+        grown.new
+    );
+    // Every renamed name is gone from the output and replacements are unique.
+    let mut seen = BTreeSet::new();
+    for record in &result.report.records {
+        assert!(
+            !reparsed
+                .strings
+                .iter()
+                .any(|string| string.value == record.old),
+            "original name still present after rename: {}",
+            record.old
+        );
+        assert!(
+            seen.insert(record.new.clone()),
+            "duplicate replacement: {}",
+            record.new
+        );
+    }
+}
+
+/// Multi-method variant of `build_test_dex`: one class with `method_names`
+/// direct methods sharing a single `return-void` code item. Method ids
+/// are in string-index order, so the ids stay sorted.
+fn build_test_dex_multi_methods(class_descriptor: &str, method_names: &[&str]) -> Vec<u8> {
+    let mut strings: Vec<&str> = vec![class_descriptor, "Ljava/lang/Object;", "V"];
+    strings.extend_from_slice(method_names);
+    strings.push("A.java");
+    let source_file_idx = 3 + len_u32(method_names.len());
+
+    let string_ids_off = DEX_HEADER_SIZE;
+    let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+    let proto_ids_off = type_ids_off + 3 * 4;
+    let method_ids_off = proto_ids_off + 12;
+    let class_defs_off = method_ids_off + len_u32(method_names.len()) * 8;
+    let data_off = class_defs_off + 32;
+
+    let mut bytes = vec![0_u8; data_off as usize];
+    let mut string_offsets = Vec::with_capacity(strings.len());
+
+    for value in &strings {
+        string_offsets.push(len_u32(bytes.len()));
+        write_uleb128(&mut bytes, len_u32(value.encode_utf16().count()));
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+    }
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    let code_off = len_u32(bytes.len());
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u32(&mut bytes, 0);
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0x000e);
+
+    let class_data_off = len_u32(bytes.len());
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, len_u32(method_names.len()));
+    write_uleb128(&mut bytes, 0);
+    for (index, _) in method_names.iter().enumerate() {
+        write_uleb128(&mut bytes, u32::from(index != 0));
+        write_uleb128(&mut bytes, 0x0009);
+        write_uleb128(&mut bytes, code_off);
+    }
+
+    let file_size = len_u32(bytes.len());
+    bytes[0..8].copy_from_slice(b"dex\n035\0");
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+    put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+    put_u32(&mut bytes, 44, 0);
+    put_u32(&mut bytes, 48, 0);
+    put_u32(&mut bytes, 52, 0);
+    put_u32(&mut bytes, 56, len_u32(strings.len()));
+    put_u32(&mut bytes, 60, string_ids_off);
+    put_u32(&mut bytes, 64, 3);
+    put_u32(&mut bytes, 68, type_ids_off);
+    put_u32(&mut bytes, 72, 1);
+    put_u32(&mut bytes, 76, proto_ids_off);
+    put_u32(&mut bytes, 80, 0);
+    put_u32(&mut bytes, 84, 0);
+    put_u32(&mut bytes, 88, len_u32(method_names.len()));
+    put_u32(&mut bytes, 92, method_ids_off);
+    put_u32(&mut bytes, 96, 1);
+    put_u32(&mut bytes, 100, class_defs_off);
+    put_u32(&mut bytes, 104, file_size - data_off);
+    put_u32(&mut bytes, 108, data_off);
+
+    for (index, offset) in string_offsets.iter().enumerate() {
+        put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+    }
+
+    put_u32(&mut bytes, type_ids_off as usize, 0);
+    put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+    put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+
+    put_u32(&mut bytes, proto_ids_off as usize, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+
+    for (index, _) in method_names.iter().enumerate() {
+        let at = method_ids_off as usize + index * 8;
+        put_u16(&mut bytes, at, 0);
+        put_u16(&mut bytes, at + 2, 0);
+        put_u32(&mut bytes, at + 4, len_u32(3 + index));
+    }
+
+    put_u32(&mut bytes, class_defs_off as usize, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 16, source_file_idx);
+    put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+    put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
     bytes
 }
 

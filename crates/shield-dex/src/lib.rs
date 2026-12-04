@@ -23,6 +23,7 @@ mod analysis;
 mod cfg;
 mod checksum;
 mod compatibility;
+mod emit;
 mod error;
 mod flow;
 mod graph;
@@ -43,6 +44,7 @@ pub use analysis::{BlockTypeState, RegisterType, TypeAnalysis, TypeAnalyzer};
 pub use cfg::{BasicBlock, ControlFlowGraph};
 pub use checksum::{adler32, refresh_integrity, sha1, verify_integrity};
 pub use compatibility::{CompatibilityAnalyzer, CompatibilityReport};
+pub use emit::{emit_dex, EmitReport, RewritePlan};
 pub use error::{DexError, Result};
 pub use flow::{
     assess_method, decode_prerequisites, rewrite_method, structurally_rewritable,

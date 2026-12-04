@@ -184,8 +184,14 @@ impl ProductionBuildContext {
             (Vec::new(), BTreeMap::new())
         };
 
-        // Layers 1b + 2 per unit: string plan, table patches, flow rewrite,
-        // append-rebuild, verification.
+        // Layers 1b + 2 per unit: string plan, fixed-width table patches,
+        // flow rewrite, emitter rebuild, verification. The table patches
+        // below stay on `DexWriter::patch_strings` deliberately: both
+        // producers guarantee same-length replacements (encoded literals
+        // keep their character count by construction, asset renames keep
+        // the entry-name length by construction), so the fixed-width
+        // writer still applies. Variable-length work — renames and code
+        // rewrites — goes through the emitter (`rebuild_with_code`).
         let flow_config = FlowConfig {
             flatten: options.flatten_control_flow,
             decode_strings: options.obfuscate_strings,
@@ -290,6 +296,11 @@ impl ProductionBuildContext {
             let _ = DexValidator::validate(&reparsed).map_err(|error| {
                 CoreError::InvalidRequest(format!("DEX transform output invalid: {error}"))
             })?;
+            // NOTE (round 3): `verify_flow_rewrite` is relocation-tolerant
+            // since the emitter reorders sections canonically (flow.rs
+            // compares code items by method, not by `code_off`, and
+            // protos ignoring `parameters_off`). The call stays as-is:
+            // failing closed here is safer than skipping flow verification.
             verify_flow_rewrite(dex, &reparsed, &reports, &plan).map_err(|error| {
                 CoreError::InvalidRequest(format!("DEX transform verification failed: {error}"))
             })?;
