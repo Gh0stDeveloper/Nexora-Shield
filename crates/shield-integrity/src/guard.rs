@@ -1,5 +1,5 @@
 //! Detached, signed APK graph: never hash the envelope into itself.
-use crate::{IntegrityError, IntegrityManifest, Result};
+use crate::{hash::Sha256Digest, IntegrityError, IntegrityManifest, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -115,6 +115,79 @@ fn message(payload: &[u8]) -> Result<Vec<u8>> {
     let mut message = DOMAIN.to_vec();
     message.extend_from_slice(payload);
     Ok(message)
+}
+
+/// SHA-256 of a signing certificate's DER bytes.
+///
+/// # This hash is NOT a key
+///
+/// A certificate hash is a *public fingerprint*: the certificate itself
+/// ships in every APK signature block (`META-INF/*.RSA`), so its hash is
+/// computable by anyone holding the APK. It carries no secrecy and must
+/// never be treated as key material. Its role here is *binding*: the
+/// expected hash is recorded at build time (from the signing certificate
+/// the release was actually signed with), and at runtime the guard
+/// compares the APK's real signer certificate against it. A mismatch means
+/// the APK was re-signed / tampered with, and the guard fails closed.
+/// Rotating the signing certificate is a rebuild with a new expected hash.
+#[must_use]
+pub fn certificate_sha256(cert_der: &[u8]) -> Sha256Digest {
+    Sha256Digest::of(cert_der)
+}
+
+/// Build-time binding between an APK and the SHA-256 of its expected
+/// signing certificate. No secret material: only the public fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateHashBinding {
+    pub expected: Sha256Digest,
+}
+
+impl CertificateHashBinding {
+    /// Record the expected certificate hash at build time from the real
+    /// signing certificate's DER bytes. Empty input is refused.
+    /// # Errors
+    /// Rejects empty certificate bytes.
+    pub fn new(cert_der: &[u8]) -> Result<Self> {
+        if cert_der.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            expected: certificate_sha256(cert_der),
+        })
+    }
+
+    /// Verify the APK's actual signer certificate (DER bytes) against the
+    /// build-time expected hash. Comparison is accumulated-XOR so it does
+    /// not short-circuit on the first differing byte.
+    /// # Errors
+    /// Rejects empty input and any hash mismatch (fail closed).
+    pub fn verify(&self, cert_der: &[u8]) -> Result<()> {
+        if cert_der.is_empty() {
+            return Err(invalid());
+        }
+        let actual = certificate_sha256(cert_der);
+        let mut diff: u8 = 0;
+        for (a, b) in actual
+            .as_bytes()
+            .iter()
+            .zip(self.expected.as_bytes().iter())
+        {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// Convenience: verify DER certificate bytes against an expected hex hash.
+/// # Errors
+/// Rejects malformed hex, empty input, and any mismatch.
+pub fn verify_certificate_hash(cert_der: &[u8], expected_hex: &str) -> Result<()> {
+    let expected: Sha256Digest = expected_hex.parse().map_err(|_| invalid())?;
+    CertificateHashBinding { expected }.verify(cert_der)
 }
 
 fn invalid() -> IntegrityError {

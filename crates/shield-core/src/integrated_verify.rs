@@ -143,7 +143,7 @@ fn verify_payloads(apk: &Path, image: &RuntimeImage) -> Result<()> {
         if let Some(abi) = e
             .name
             .strip_prefix("lib/")
-            .and_then(|v| v.strip_suffix("/libnexora_shield_native.so"))
+            .and_then(|v| v.strip_suffix("/libnexora_runtime.so"))
         {
             verify_library(&bytes, abi, image)?;
             abis.insert(abi.to_owned());

@@ -467,7 +467,6 @@ dependencies = [
 name = "nexora-shield-vm"
 version = "1.0.0"
 dependencies = [
- "hmac",
  "nexora-shield-dex",
  "serde",
  "serde_json",

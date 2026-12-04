@@ -16,6 +16,10 @@ mod dex_stage;
 mod error;
 mod input_snapshot;
 mod integrated;
+// The packer has no caller yet: the executor round wires it into the
+// data-protection stage. Until then its public API is dead code.
+#[allow(dead_code)]
+pub mod packer;
 mod pipeline;
 mod plan;
 mod policy;
@@ -30,8 +34,8 @@ pub use android_runtime::{
     AndroidRuntimePlan, RuntimeDiversityEvidence, RuntimeStageEvidence, SmaliTools,
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
-pub use dex_selection::{DexSelectorPolicy, MAX_DEX_SELECTOR_RULES};
-pub use dex_stage::StagedDexResult;
+pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
+pub use dex_stage::{DexTransformReport, StagedDexResult};
 pub use error::{CoreError, Result};
 pub use integrated::{protect_integrated_apk, IntegratedBuildResult};
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};

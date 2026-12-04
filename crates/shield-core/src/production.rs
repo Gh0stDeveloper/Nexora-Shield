@@ -2,8 +2,8 @@
 //! No stage is reported as executed without final-artifact evidence.
 
 use crate::{
-    CoreError, DexSelectorPolicy, EffectiveProductionPolicy, PipelineResult, ProductionControl,
-    ProductionOverrides, ProtectionProfile, ProtectionRequest, Result,
+    CoreError, DexPreflight, DexSelectorPolicy, EffectiveProductionPolicy, PipelineResult,
+    ProductionControl, ProductionOverrides, ProtectionProfile, ProtectionRequest, Result,
 };
 use nexora_shield_package::verify_apk_structure;
 use std::fs;
@@ -240,6 +240,78 @@ pub(crate) fn validate_reserved_paths(request: &ProtectionRequest) -> Result<()>
     Ok(())
 }
 
+/// Verified evidence that the Inspect and Configure inputs are complete
+/// and were re-checked at the execution boundary.
+///
+/// # Promotion rule (`PROTECT_DESIGN.md` §3.1)
+///
+/// `Inspect` and `Configure` are `Required` for every profile, but the
+/// stage graph maps them to `ReadOnlyPlanning` by default, so
+/// `ensure_ready()` can never pass until they are promoted. They promote
+/// to `ProductionIntegrated` **only** when all of the following hold:
+///
+/// * **Inspect** — `inspect_dex()` ran against the frozen
+///   `InputSnapshot` (the preflight's `inspected_input_sha256` equals the
+///   plan's frozen `input_sha256`, and the preflight's DEX inventory equals
+///   the plan's frozen `dex_count`), **and** `verify_input_unchanged()`
+///   passes again at the execution boundary, i.e. the input bytes still
+///   hash to the frozen SHA-256 immediately before execution starts
+///   (the TOCTOU re-check the O1 docs require).
+/// * **Configure** — the `EffectiveProductionPolicy` was resolved before
+///   any APK parsing (`prepare_with_selection` resolves the policy first)
+///   and is re-asserted at execution time from the frozen
+///   `ProductionBuildContext::policy()` — never re-read from CLI args or
+///   a config file — together with the frozen `DexSelectorPolicy`.
+///
+/// The promotion is fail-closed: without a matching preflight, or with a
+/// preflight/evidence that does not match this exact frozen plan (different
+/// input hash, DEX inventory, policy or selectors), the two stages stay in
+/// `ReadOnlyPlanning` and `ensure_ready()` keeps failing.
+///
+/// Constructing this struct proves nothing on its own; only
+/// `ProductionBuildContext::promote_inspect_configure` validates it
+/// against the frozen plan, and only
+/// `ProductionBuildContext::verify_readiness_inputs` produces evidence
+/// that has actually been verified. The promotion is invoked by the
+/// production executor at its boundary (see the `execute_production_apk`
+/// skeleton in `PROTECT_DESIGN.md` §3.4); the ordinary `protect` lane does
+/// not promote anything, so it stays fail-closed until the executor
+/// exists. Promoting these two stages alone never makes `ensure_ready()`
+/// pass while the remaining executor stages are still unintegrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadinessEvidence {
+    inspected_input_sha256: String,
+    inspected_dex_count: usize,
+    policy: EffectiveProductionPolicy,
+    selectors: DexSelectorPolicy,
+}
+
+impl ReadinessEvidence {
+    /// The input SHA-256 the preflight was computed against.
+    #[must_use]
+    pub fn inspected_input_sha256(&self) -> &str {
+        &self.inspected_input_sha256
+    }
+
+    /// The DEX inventory the preflight saw.
+    #[must_use]
+    pub const fn inspected_dex_count(&self) -> usize {
+        self.inspected_dex_count
+    }
+
+    /// The frozen effective policy re-asserted at the execution boundary.
+    #[must_use]
+    pub const fn policy(&self) -> EffectiveProductionPolicy {
+        self.policy
+    }
+
+    /// The frozen DEX selector policy re-asserted at the execution boundary.
+    #[must_use]
+    pub fn selectors(&self) -> &DexSelectorPolicy {
+        &self.selectors
+    }
+}
+
 impl ProductionBuildContext {
     /// The inspected input path. The snapshot must be revalidated at execution.
     #[must_use]
@@ -403,6 +475,75 @@ impl ProductionBuildContext {
         )))
     }
 
+    /// Verify the Inspect and Configure inputs at the execution boundary
+    /// and return the evidence that promotes them (see the promotion rule
+    /// on `ReadinessEvidence`).
+    ///
+    /// The preflight must have been computed against this plan's frozen
+    /// snapshot (same input SHA-256, same DEX inventory), and the input
+    /// must still be byte-identical to the frozen snapshot right now.
+    /// Any mismatch fails closed with no evidence produced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the preflight does not belong to this plan
+    /// or the input changed after planning.
+    pub fn verify_readiness_inputs(&self, preflight: &DexPreflight) -> Result<ReadinessEvidence> {
+        if preflight.inspected_input_sha256 != self.input_sha256 {
+            return Err(CoreError::InvalidRequest(
+                "readiness preflight was computed against a different input snapshot".into(),
+            ));
+        }
+        if preflight.units.len() != self.dex_count {
+            return Err(CoreError::InvalidRequest(
+                "readiness preflight DEX inventory does not match the frozen plan".into(),
+            ));
+        }
+        // TOCTOU re-check at the execution boundary: the input must still
+        // hash to the frozen SHA-256 immediately before execution starts.
+        self.verify_input_unchanged()?;
+        Ok(ReadinessEvidence {
+            inspected_input_sha256: self.input_sha256.clone(),
+            inspected_dex_count: self.dex_count,
+            policy: self.policy,
+            selectors: self.selectors.clone(),
+        })
+    }
+
+    /// Promote `Inspect` and `Configure` to `ProductionIntegrated`, but
+    /// only when the evidence matches this exact frozen plan: same input
+    /// SHA-256, same DEX inventory, same effective policy and same DEX
+    /// selector policy. Evidence verified against another plan (another
+    /// input, profile, override set or selector set) is rejected and the
+    /// stages stay in `ReadOnlyPlanning`.
+    ///
+    /// Promoting is idempotent: calling it again with still-matching
+    /// evidence succeeds and leaves the stages promoted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the evidence does not match the frozen plan.
+    pub fn promote_inspect_configure(&mut self, evidence: &ReadinessEvidence) -> Result<()> {
+        if evidence.inspected_input_sha256 != self.input_sha256
+            || evidence.inspected_dex_count != self.dex_count
+            || evidence.policy != self.policy
+            || evidence.selectors != self.selectors
+        {
+            return Err(CoreError::InvalidRequest(
+                "readiness evidence does not match the frozen production plan".into(),
+            ));
+        }
+        for stage in &mut self.stages {
+            if matches!(
+                stage.stage,
+                ProductionStage::Inspect | ProductionStage::Configure
+            ) {
+                stage.integration = StageIntegration::ProductionIntegrated;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn stage_graph(profile: ProtectionProfile, align: bool, sign: bool) -> Vec<PlannedStage> {
         let policy = EffectiveProductionPolicy::resolve(profile, &ProductionOverrides::default())
@@ -453,6 +594,12 @@ impl ProductionBuildContext {
                     S::Sign if !sign => R::Disabled,
                     _ => R::Required,
                 };
+                // Default integration: Inspect/Configure are planning-only
+                // until the promotion rule on `ReadinessEvidence` is
+                // satisfied at the execution boundary
+                // (`verify_readiness_inputs` +
+                // `promote_inspect_configure`, PROTECT_DESIGN.md §3.1).
+                // No stage starts as ProductionIntegrated.
                 let integration = match stage {
                     S::Inspect | S::Configure => I::ReadOnlyPlanning,
                     S::DexParse
@@ -534,9 +681,14 @@ mod tests {
 
     #[test]
     fn missing_mandatory_stages_fail_closed() {
-        // Inspect and Configure are Required but hard-mapped to
-        // ReadOnlyPlanning, so no profile can ever reach readiness until
-        // the graph defines their promotion (PLAN.md §4.2).
+        // Without verified readiness evidence, Inspect and Configure are
+        // Required but hard-mapped to ReadOnlyPlanning, so no profile can
+        // reach readiness (PROTECT_DESIGN.md §3.1). The promotion rule on
+        // `ReadinessEvidence` (`verify_readiness_inputs` +
+        // `promote_inspect_configure`) is the only path that moves them to
+        // `ProductionIntegrated`; see
+        // `crates/shield-core/tests/readiness_promotion.rs` for the
+        // per-profile promotion cases.
         for profile in [
             ProtectionProfile::Standard,
             ProtectionProfile::Hardened,

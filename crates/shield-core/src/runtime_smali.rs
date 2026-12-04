@@ -202,7 +202,7 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 
 .method static constructor <clinit>()V
     .registers 1
-    const-string v0, "nexora_shield_native"
+    const-string v0, "nexora_runtime"
     invoke-static {{v0}}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
     const-string v0, "NEXORA_RUNTIME_V1:{fingerprint}"
     invoke-static {{v0}}, Ldev/nexora/shield/NativeShield;->nBind(Ljava/lang/String;)V

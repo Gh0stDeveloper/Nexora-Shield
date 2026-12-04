@@ -1,8 +1,37 @@
 use super::AndroidRuntimePlan;
-use crate::{runtime_smali::refuse, Result};
+use crate::{
+    packer::{pack_dex, packed_asset_name, PackerError},
+    runtime_smali::refuse,
+    CoreError, Result,
+};
 use nexora_shield_dex::DexParser;
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::BTreeSet;
+
+/// Pack one DEX unit for Option B delivery: the packed bytes go to
+/// `assets/nexora-shield/packed/<stem>.dat` and are loaded only in memory by
+/// the generated stub Application (`InMemoryDexClassLoader`, API 26+).
+/// There is no key: the layer is encoding/obfuscation, not encryption
+/// (see `crate::packer` docs). The original `classes*.dex` entry is dropped
+/// from the rebuilt APK by the rebuild stage; this function only produces
+/// the `(asset_name, packed_bytes)` pair.
+///
+/// # Errors
+/// Rejects non-canonical DEX names and units over the 64 MiB packer limit.
+#[allow(dead_code)] // Option B entry point for the production executor (next stage); no caller yet.
+pub(crate) fn pack_dex_asset(dex_name: &str, dex_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let asset = packed_asset_name(dex_name).map_err(|error| match error {
+        PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
+            CoreError::InvalidRequest(error.to_string())
+        }
+    })?;
+    let packed = pack_dex(dex_bytes).map_err(|error| match error {
+        PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
+            CoreError::InvalidRequest(error.to_string())
+        }
+    })?;
+    Ok((asset, packed))
+}
 
 pub(super) const STREAM: &str = "Ldev/nexora/shield/ResourceInputStream;";
 pub(super) const OPEN: &str =

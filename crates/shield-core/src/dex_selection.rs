@@ -75,6 +75,67 @@ impl DexSelectorPolicy {
     }
 }
 
+/// Options for the `dex-transform` stage (`ProductionBuildContext::transform_dex`).
+///
+/// The stage is option B: no key material anywhere. String "protection" is
+/// honest encoding, never encryption (see `nexora_shield_dex::strings`); the
+/// report records that explicitly. Renaming is disabled, with a recorded
+/// reason, whenever the input cannot prove that no non-DEX contract can
+/// observe a renamed symbol — most importantly when the APK contains any
+/// native `.so` (Nexora Player does), because dynamic JNI registration
+/// (`RegisterNatives`, `FindClass` strings, `dlsym`) cannot be relinked by a
+/// DEX-only writer.
+// The four layer toggles are the stage's contract; a builder would hide
+// them, so the bools stay explicit.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexTransformOptions {
+    /// Rename classes/methods/fields (disabled with a recorded reason when
+    /// the native-library, reflection or native-method guards trip).
+    pub rename: bool,
+    /// Flatten control flow of selected methods.
+    pub flatten_control_flow: bool,
+    /// Encode `const-string` literals (honest obfuscation, not encryption).
+    pub obfuscate_strings: bool,
+    /// Rename `assets/*` files referenced only by DEX string literals.
+    pub obfuscate_assets: bool,
+    /// Deterministic seed for generated names, block order and string keys.
+    pub seed: u64,
+}
+
+impl Default for DexTransformOptions {
+    fn default() -> Self {
+        Self {
+            rename: true,
+            flatten_control_flow: true,
+            obfuscate_strings: true,
+            obfuscate_assets: true,
+            seed: 0x4e45_584f_5241_5348,
+        }
+    }
+}
+
+impl DexTransformOptions {
+    /// At least one layer must be enabled; a stage that does nothing must
+    /// not claim a transform.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an all-disabled option set.
+    pub fn validate(&self) -> Result<()> {
+        if !self.rename
+            && !self.flatten_control_flow
+            && !self.obfuscate_strings
+            && !self.obfuscate_assets
+        {
+            return Err(CoreError::InvalidRequest(
+                "dex-transform requires at least one enabled layer".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DexSelectorPolicy, MAX_DEX_SELECTOR_RULES};

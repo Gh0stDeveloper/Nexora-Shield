@@ -55,7 +55,6 @@ pub fn protect_integrated_apk(
     let _ = context.inspect_dex()?;
     let smali = SmaliTools::new(&config.tools.java, &config.tools.smali_directory)?;
     let Material {
-        root,
         graph_key,
         seed,
         mode,
@@ -85,8 +84,7 @@ pub fn protect_integrated_apk(
     )?;
     let identity = BuildIdentity::new(&config.application_id, &config.build_id)
         .map_err(|_| refuse("invalid integrated build identity"))?;
-    let mut plan =
-        runtime_context.prepare_runtime_resolved(&root, identity, &seed, mode, &selections)?;
+    let mut plan = runtime_context.prepare_runtime_resolved(identity, &seed, mode, &selections)?;
     if !config.assets.is_empty() {
         plan = plan.with_protected_assets(&config.assets)?;
     }
@@ -185,8 +183,14 @@ fn publish_outputs(
     }
     workspace::publish(&files, request.overwrite)
 }
+/// Build-time private material for the integrated lane.
+///
+/// Option B: there is no client root key. The only key inputs left are
+/// the APK-guard signing key (build-time private; only its public
+/// verifying key ships in the image), the diversity seed, and the
+/// optional retrace key (which encrypts the private retrace map output,
+/// never the APK).
 struct Material {
-    root: zeroize::Zeroizing<[u8; 32]>,
     graph_key: zeroize::Zeroizing<[u8; 32]>,
     seed: nexora_shield_diversity::PrivateBuildSeed,
     mode: nexora_shield_diversity::DiversityMode,
@@ -195,27 +199,18 @@ struct Material {
     rasp: PolicyMode,
 }
 fn capture_material(c: &IntegratedConfig) -> Result<Material> {
-    let root = read_key(&c.root_key_file)?;
     let graph_key = read_key(&c.graph_key_file)?;
     let (seed, mode) = read_diversity(&c.diversity_file)?;
     let retrace_key = c.retrace_key_file.as_deref().map(read_key).transpose()?;
     if let Some(key) = &retrace_key {
-        if key.as_ref() == root.as_ref()
-            || key.as_ref() == graph_key.as_ref()
-            || seed.matches_material(key.as_ref())
-        {
+        if key.as_ref() == graph_key.as_ref() || seed.matches_material(key.as_ref()) {
             return Err(refuse(
-                "private retrace key must be independent of client, graph and diversity keys",
+                "private retrace key must be independent of graph and diversity keys",
             ));
         }
     }
-    if root.as_ref() == graph_key.as_ref()
-        || seed.matches_material(root.as_ref())
-        || seed.matches_material(graph_key.as_ref())
-    {
-        return Err(refuse(
-            "client, graph and diversity key roles must be independent",
-        ));
+    if seed.matches_material(graph_key.as_ref()) {
+        return Err(refuse("graph and diversity key roles must be independent"));
     }
     let certificate = c
         .signer_sha256
@@ -227,7 +222,6 @@ fn capture_material(c: &IntegratedConfig) -> Result<Material> {
         _ => return Err(refuse("invalid integrated RASP mode")),
     };
     Ok(Material {
-        root,
         graph_key,
         seed,
         mode,

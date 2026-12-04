@@ -9,15 +9,13 @@ use std::{fs, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() < 7 {
-        return Err("usage: stage_android_runtime <prepare|stage> <input.apk> <config-or-output> <private-root-file> <application-id> <build-id> <class#method>... [--tools <smali-dir> --java <java-path> --native <jniLibs-dir>]".into());
+    if args.len() < 6 {
+        return Err("usage: stage_android_runtime <prepare|stage> <input.apk> <config-or-output> <application-id> <build-id> <class#method>... [--tools <smali-dir> --java <java-path> --native <jniLibs-dir>]".into());
     }
     let input = PathBuf::from(&args[1]);
     let target = PathBuf::from(&args[2]);
-    let key_path = PathBuf::from(&args[3]);
-    let root = read_root(&key_path)?;
     let mut selection = DexSelectorPolicy::default();
-    let mut index = 6;
+    let mut index = 5;
     while index < args.len() && !args[index].starts_with("--") {
         let (class, method) = args[index]
             .split_once('#')
@@ -46,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ProductionOverrides::default(),
         &selection,
     )?;
-    let identity = BuildIdentity::new(&args[4], &args[5])?;
+    let identity = BuildIdentity::new(&args[3], &args[4])?;
     let plan = if args.get(index).map(String::as_str) == Some("--diversity-file") {
         let path = PathBuf::from(
             args.get(index + 1)
@@ -54,11 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let (seed, mode) = read_diversity(&path)?;
         index += 2;
-        context.prepare_android_runtime_with_diversity(&root, identity, &seed, mode)
+        context.prepare_android_runtime_with_diversity(identity, &seed, mode)
     } else {
-        context.prepare_android_runtime(&root, identity)
+        context.prepare_android_runtime(identity)
     };
-    drop(root);
     let mut plan = plan?;
     let mut assets = Vec::new();
     while args.get(index).map(String::as_str) == Some("--asset") {
@@ -185,26 +182,6 @@ fn read_diversity(
         _ => return Err("unsupported diversity mode".into()),
     };
     Ok((PrivateBuildSeed::new(bytes[7..39].to_vec())?, mode))
-}
-
-fn read_root(
-    path: &std::path::Path,
-) -> Result<zeroize::Zeroizing<[u8; 32]>, Box<dyn std::error::Error>> {
-    let metadata = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("runtime root file must be private".into());
-        }
-    }
-    if !metadata.file_type().is_file() || metadata.len() != 32 {
-        return Err("runtime root must be a regular 32-byte file".into());
-    }
-    let mut root = zeroize::Zeroizing::new([0; 32]);
-    let mut file = std::fs::File::open(path)?;
-    std::io::Read::read_exact(&mut file, root.as_mut())?;
-    Ok(root)
 }
 
 fn print_stage(evidence: &nexora_shield_core::RuntimeStageEvidence) {

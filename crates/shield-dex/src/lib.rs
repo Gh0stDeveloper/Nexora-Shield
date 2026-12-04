@@ -24,6 +24,7 @@ mod cfg;
 mod checksum;
 mod compatibility;
 mod error;
+mod flow;
 mod graph;
 mod hierarchy;
 mod ir;
@@ -32,7 +33,9 @@ mod linked_members;
 mod model;
 mod multidex;
 mod parser;
+mod rebuild;
 mod selector;
+mod strings;
 mod transform;
 mod validator;
 
@@ -41,6 +44,11 @@ pub use cfg::{BasicBlock, ControlFlowGraph};
 pub use checksum::{adler32, refresh_integrity, sha1, verify_integrity};
 pub use compatibility::{CompatibilityAnalyzer, CompatibilityReport};
 pub use error::{DexError, Result};
+pub use flow::{
+    assess_method, decode_prerequisites, rewrite_method, structurally_rewritable,
+    verify_flow_rewrite, DecodePrerequisites, FlowConfig, FlowVerification, MethodAssessment,
+    MethodFlowReport, NewCode, MAX_FLATTENED_BLOCKS, MAX_FLATTENED_INSNS, MAX_REGISTERS,
+};
 pub use graph::{EdgeKind, GraphNode, ReferenceEdge, ReferenceGraph};
 pub use ir::{IrBlock, IrInstruction, IrMethod, IrPhi, SsaValue};
 pub use model::{
@@ -53,7 +61,12 @@ pub use multidex::{
     MultiDexRewriteConfig, MultiDexSet,
 };
 pub use parser::DexParser;
+pub use rebuild::{rebuild_with_code, RebuildReport};
 pub use selector::{glob_match, Selection, Selector, SelectorKind, SelectorResolver};
+pub use strings::{
+    const_string_sites, is_literal_only_string, non_code_string_refs, EncodedString,
+    StringObfuscationPlan, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN,
+};
 pub use transform::{
     DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer, MetadataReductionReport,
     RenameConfig, RenamePass, RenameRecord, RenameReport, RenameResult,

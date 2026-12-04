@@ -79,15 +79,14 @@ pub struct RuntimeStageEvidence {
 }
 
 impl ProductionBuildContext {
-    /// Plan real call-site replacements and build-bound runtime ciphertext.
+    /// Plan real call-site replacements and build a bound runtime image.
+    ///
+    /// Option B: there is no client root key. The runtime image carries
+    /// plaintext data and VM programs with SHA-256 integrity only.
     /// # Errors
     /// Requires explicit method-only selectors; every selected method must be eligible.
-    pub fn prepare_android_runtime(
-        &self,
-        root: &[u8; 32],
-        identity: BuildIdentity,
-    ) -> Result<AndroidRuntimePlan> {
-        self.prepare_runtime(root, identity, None, None)
+    pub fn prepare_android_runtime(&self, identity: BuildIdentity) -> Result<AndroidRuntimePlan> {
+        self.prepare_runtime(identity, None, None)
     }
 
     /// Freeze private diversity allocation before deriving data/runtime artifacts.
@@ -95,42 +94,29 @@ impl ProductionBuildContext {
     /// Preserves all runtime eligibility, frozen selector and input validation requirements.
     pub fn prepare_android_runtime_with_diversity(
         &self,
-        root: &[u8; 32],
         identity: BuildIdentity,
         seed: &nexora_shield_diversity::PrivateBuildSeed,
         mode: nexora_shield_diversity::DiversityMode,
     ) -> Result<AndroidRuntimePlan> {
-        if seed.matches_material(root) {
-            return Err(refuse(
-                "private diversity seed must be independent of client key material",
-            ));
-        }
         let diversity =
             diversity::RuntimeDiversity::derive(seed, &identity, self.input_sha256(), mode)?;
-        self.prepare_runtime(root, identity, Some(diversity), None)
+        self.prepare_runtime(identity, Some(diversity), None)
     }
 
     pub(crate) fn prepare_runtime_resolved(
         &self,
-        root: &[u8; 32],
         identity: BuildIdentity,
         seed: &nexora_shield_diversity::PrivateBuildSeed,
         mode: nexora_shield_diversity::DiversityMode,
         selected: &[nexora_shield_dex::Selection],
     ) -> Result<AndroidRuntimePlan> {
-        if seed.matches_material(root) {
-            return Err(refuse(
-                "private diversity seed must be independent of client key material",
-            ));
-        }
         let diversity =
             diversity::RuntimeDiversity::derive(seed, &identity, self.input_sha256(), mode)?;
-        self.prepare_runtime(root, identity, Some(diversity), Some(selected))
+        self.prepare_runtime(identity, Some(diversity), Some(selected))
     }
 
     fn prepare_runtime(
         &self,
-        root: &[u8; 32],
         mut identity: BuildIdentity,
         mut diversity: Option<diversity::RuntimeDiversity>,
         resolved: Option<&[nexora_shield_dex::Selection]>,
@@ -181,10 +167,10 @@ impl ProductionBuildContext {
         if let Some(diversity) = &diversity {
             diversity.bind_identity(&mut identity);
         }
-        let mut image = RuntimeImage::new(root, identity)
-            .map_err(|_| refuse("invalid runtime build identity"))?;
+        let mut image =
+            RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime build identity"))?;
         if let Some(diversity) = &diversity {
-            diversity.bind_native_constants(root, &mut image)?;
+            diversity.bind_native_constants(&mut image)?;
         }
         let mut bindings = Vec::new();
         for (dex_index, (unit, selected)) in set.units.iter().zip(selection).enumerate() {
@@ -245,7 +231,8 @@ impl AndroidRuntimePlan {
             .as_ref()
             .map(diversity::RuntimeDiversity::evidence)
     }
-    /// Build-private configuration contains client key shares; never publish it.
+    /// Build-private runtime image (option B: plaintext entries with
+    /// SHA-256 integrity, no key material); never publish it.
     /// # Errors
     /// Requires a new Unix 0600 file with the ignored `.nshield-private` suffix.
     pub fn write_native_configuration(&self, path: &Path) -> Result<()> {
@@ -707,10 +694,8 @@ fn native_inputs(
     let mut additions = BTreeMap::new();
     let mut native_hashes = BTreeMap::new();
     for abi in ["arm64-v8a", "x86_64"] {
-        let name = format!("lib/{abi}/libnexora_shield_native.so");
-        let path = native_directory
-            .join(abi)
-            .join("libnexora_shield_native.so");
+        let name = format!("lib/{abi}/libnexora_runtime.so");
+        let path = native_directory.join(abi).join("libnexora_runtime.so");
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 * 1024 {
             return Err(refuse("invalid native runtime input"));

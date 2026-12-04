@@ -1,5 +1,5 @@
 use crate::{runtime_smali::refuse, Result};
-use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity};
+use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity, ConstantValue};
 use nexora_shield_diversity::{
     BuildSeedContext, CfgVariantPlan, DiversityDomain, DiversityMode, IntegrityTopologyPlan,
     NativeConstantVariant, PrivateBuildSeed, SeedDeriver, VmMapVariant,
@@ -73,24 +73,49 @@ impl RuntimeDiversity {
     pub(super) fn bind_identity(&self, identity: &mut BuildIdentity) {
         identity.build_id = format!("{}:diversity-v1-{}", identity.build_id, self.commitment);
     }
-    pub(super) fn bind_native_constants(
-        &self,
-        root: &[u8; 32],
-        image: &mut RuntimeImage,
-    ) -> Result<()> {
+    /// Reserved image slots for the diversified native constants, above
+    /// the method (0..256) and resource (256..1024) ranges, so they can
+    /// never collide with a method or resource slot.
+    pub(super) const NATIVE_CONSTANT_SLOTS: [u32; 4] = [4096, 4097, 4098, 4099];
+
+    /// Bind the per-build diversified native constants into the image.
+    ///
+    /// Option B: the constants are stored as *plaintext* `Constant`
+    /// entries, integrity-protected by the image digest. There is no
+    /// root key to mask and no share to write: the words are diversified
+    /// data (derived from the private build seed), not secrets, and
+    /// anyone with the APK can read them. What the binding guarantees
+    /// is that the constants the native side reads are the ones this
+    /// build produced, for this build id.
+    pub(super) fn bind_native_constants(&self, image: &mut RuntimeImage) -> Result<()> {
         let (_, mut generated) = NativeConstantVariant::derive(&self.seed, &image.build_id)
             .map_err(|_| refuse("native diversity allocation failed"))?;
-        let mut mask = Zeroizing::new([0u8; 32]);
         for (index, word) in generated.words.iter().enumerate() {
-            mask[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
-        }
-        image.key_share_a.copy_from_slice(mask.as_ref());
-        for (index, byte) in root.iter().enumerate() {
-            image.key_share_b[index] = byte ^ mask[index];
+            image
+                .protect_constant(
+                    Self::NATIVE_CONSTANT_SLOTS[index],
+                    &ConstantValue::I64(i64::from_le_bytes(word.to_le_bytes())),
+                )
+                .map_err(|_| refuse("native constant binding failed"))?;
         }
         generated.words.zeroize();
         generated.build_tag.zeroize();
         Ok(())
+    }
+
+    /// Read the bound native-constant words back from an image.
+    /// Returns an error when the image does not carry the binding.
+    /// Test-only for now: the executor round will read the constants
+    /// through `RuntimeImage::constant_bits`.
+    #[cfg(test)]
+    pub(super) fn native_constant_words(image: &RuntimeImage) -> Result<[u64; 4]> {
+        let mut words = [0u64; 4];
+        for (index, slot) in Self::NATIVE_CONSTANT_SLOTS.iter().enumerate() {
+            words[index] = image
+                .constant_bits(*slot)
+                .map_err(|_| refuse("native constant binding missing"))?;
+        }
+        Ok(words)
     }
     pub(super) fn slot(&self, ordinal: u32, resource: bool) -> Result<u32> {
         let (slots, base) = if resource {
@@ -220,12 +245,13 @@ mod tests {
         let mut build = identity.clone();
         first.bind_identity(&mut build);
         assert!(!build.build_id.contains("private reproduction id"));
-        let mut image = RuntimeImage::new(&[27; 32], build.clone()).map_err(|_| refuse("image"))?;
-        first.bind_native_constants(&[27; 32], &mut image)?;
-        assert_eq!(
-            std::array::from_fn::<_, 32, _>(|i| image.key_share_a[i] ^ image.key_share_b[i]),
-            [27; 32]
-        );
+        let mut image = RuntimeImage::new(build.clone()).map_err(|_| refuse("image"))?;
+        first.bind_native_constants(&mut image)?;
+        // Option B: the bound words are plaintext diversified constants,
+        // readable back from the image, and identical for a repeated
+        // build with the same seed and build id.
+        let bound_words = RuntimeDiversity::native_constant_words(&image)?;
+        assert_ne!(bound_words, [0u64; 4]);
         first.protect_vm(
             first.slot(0, false)?,
             "sum(II)I",
@@ -244,8 +270,12 @@ mod tests {
             (first.evidence().vm_methods, first.evidence().cfg_methods),
             (1, 1)
         );
-        let mut repeated = RuntimeImage::new(&[27; 32], build).map_err(|_| refuse("image"))?;
-        repeat.bind_native_constants(&[27; 32], &mut repeated)?;
+        let mut repeated = RuntimeImage::new(build).map_err(|_| refuse("image"))?;
+        repeat.bind_native_constants(&mut repeated)?;
+        assert_eq!(
+            RuntimeDiversity::native_constant_words(&repeated)?,
+            bound_words
+        );
         let mut repeat = repeat;
         repeat.protect_vm(
             repeat.slot(0, false)?,
@@ -280,9 +310,9 @@ mod tests {
             assert!(commitments.insert(plan.commitment.clone()));
             let mut build = identity.clone();
             plan.bind_identity(&mut build);
-            let mut image = RuntimeImage::new(&[29; 32], build).map_err(|_| refuse("image"))?;
-            plan.bind_native_constants(&[29; 32], &mut image)?;
-            assert!(masks.insert(image.key_share_a));
+            let mut image = RuntimeImage::new(build).map_err(|_| refuse("image"))?;
+            plan.bind_native_constants(&mut image)?;
+            assert!(masks.insert(RuntimeDiversity::native_constant_words(&image)?));
             let slot = plan.slot(0, false)?;
             plan.protect_vm(slot, "sum(II)I", &branch_method(), &mut image)?;
             assert_eq!(

@@ -5,6 +5,13 @@ use crate::ir::{BranchCondition, VmExceptionHandler, VmInstruction, VmMethod, Vm
 use nexora_shield_dex::{CodeItem, DexFile, Instruction, IrMethod, ReferenceKind};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Lower DEX bytecode to the VM IR, gated by an eligibility policy.
+///
+/// Use [`EligibilityPolicy::option_b`] for the expanded option-B
+/// envelope (calls, fields, exceptions, up to 256 registers) and
+/// [`EligibilityPolicy::o1_narrow`] to reproduce the O1 experimental
+/// recipe. Lowering itself never consults key material: the output is
+/// plaintext VM IR.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DexLowerer;
 

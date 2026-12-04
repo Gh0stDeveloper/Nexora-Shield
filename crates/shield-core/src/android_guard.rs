@@ -19,6 +19,12 @@ pub(super) struct GuardBuild {
 
 impl AndroidRuntimePlan {
     /// Bind a signed startup graph to an independently provisioned build-private key.
+    ///
+    /// Option B: there is no client root key. The guard signing key must
+    /// still be independent of the private diversity seed material and
+    /// must not be weak. The guard *verifying* key (public) is what
+    /// ships in the runtime image; the signing key never leaves the
+    /// build machine.
     /// # Errors
     /// Rejects repeated binding, invalid policy or a weak signing key.
     pub fn bind_apk_guard(
@@ -30,18 +36,13 @@ impl AndroidRuntimePlan {
         if self.guard.is_some() {
             return Err(refuse("APK guard is already bound"));
         }
-        let mut client_root = zeroize::Zeroizing::new([0u8; 32]);
-        for (index, byte) in client_root.iter_mut().enumerate() {
-            *byte = self.image.key_share_a[index] ^ self.image.key_share_b[index];
-        }
-        if signing_key == client_root.as_ref()
-            || self
-                .diversity
-                .as_ref()
-                .is_some_and(|d| d.matches_private_material(signing_key))
+        if self
+            .diversity
+            .as_ref()
+            .is_some_and(|d| d.matches_private_material(signing_key))
         {
             return Err(refuse(
-                "APK graph signing key must be independent of client and private diversity key material",
+                "APK graph signing key must be independent of private diversity key material",
             ));
         }
         let key = SigningKey::from_bytes(signing_key);

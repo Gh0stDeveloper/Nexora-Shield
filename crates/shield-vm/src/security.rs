@@ -15,13 +15,18 @@ pub struct SecurityBenchmarkReport {
 pub struct VmSecurityBenchmark;
 
 impl VmSecurityBenchmark {
+    /// Benchmark of opcode-map diversity across builds.
+    ///
+    /// `diversity_seed` is a diversity input, not key material: the
+    /// allocation maps it produces ship in the binary. The benchmark
+    /// measures how much of a map transfers between builds, nothing more.
     pub fn opcode_diversity(
-        private_seed: &[u8],
+        diversity_seed: &[u8],
         build_ids: &[String],
     ) -> Result<SecurityBenchmarkReport> {
         let allocations = build_ids
             .iter()
-            .map(|build_id| OpcodeAllocation::derive(build_id, private_seed))
+            .map(|build_id| OpcodeAllocation::derive(build_id, diversity_seed))
             .collect::<Result<Vec<_>>>()?;
 
         let unique_opcode_maps = allocations

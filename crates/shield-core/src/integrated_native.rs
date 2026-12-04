@@ -1,4 +1,44 @@
 //! Native compilation owned by the common engine, with private bounded outputs.
+//!
+//! Option-B wiring: the native build consumes a schema-2 runtime image
+//! (`NEXORA_RUNTIME_IMAGE`), which carries plaintext bytecode/data with
+//! integrity digests and **no key material** — no root key, no key
+//! shares, no ciphertext. Nothing secret flows through this file, so
+//! there is nothing here to leak into the `.so`. `verify_library`
+//! therefore checks that the packaged `.so` bytes match the frozen
+//! plan (commitment marker once, each entry's plaintext bytes once),
+//! which is an *integrity* check on the shipped bytes, not a secrecy
+//! claim: the plaintext is readable in the `.so` by design.
+//!
+//! The packaged library file uses a discreet name that does not say
+//! where the security lives (see `DISCREET_LIBRARY_FILE_NAME`). The
+//! crate's own build output keeps its cargo name
+//! (`libnexora_shield_native.so`); only the file placed into the APK
+//! is renamed.
+
+/// Discreet file name of the runtime library inside the APK
+/// (`lib/<abi>/<name>`). It says nothing about shielding, native code or
+/// security: `nexora_runtime` reads as a generic runtime component. It
+/// is deliberately different from the discreet name Nexora Player uses
+/// (`libnexora_media.so`) so the two libraries can never collide in one
+/// APK.
+///
+/// Companion changes required for the rename to take effect end to end
+/// (files owned outside this one — do not run the integrated lane until
+/// they land, or the app will fail to load the library):
+///
+/// * `crates/shield-core/src/runtime_smali.rs` — the helper `<clinit>`
+///   loads `"nexora_shield_native"`; it must load `"nexora_runtime"`.
+/// * `crates/shield-core/src/android_runtime.rs` — the staging code
+///   expects `lib/<abi>/libnexora_shield_native.so`; it must expect
+///   this name.
+/// * `crates/shield-core/src/integrated_verify.rs` — the `.so` suffix
+///   strip must expect this name.
+///
+/// Renaming the *crate* itself (so cargo emits the discreet name
+/// directly) needs a `[lib] name` change in
+/// `crates/shield-native/Cargo.toml` and is left for that same round.
+pub(crate) const DISCREET_LIBRARY_FILE_NAME: &str = "libnexora_runtime.so";
 use super::{
     config::{read_private, BuildTools},
     workspace::Workspace,
@@ -60,7 +100,9 @@ pub(super) fn compile(
         let bytes = session.build_abi(target, abi, linker)?;
         let out = directory.join(abi);
         fs::create_dir(&out)?;
-        fs::write(out.join("libnexora_shield_native.so"), bytes)?;
+        // Packaged under the discreet name; see
+        // `DISCREET_LIBRARY_FILE_NAME` for the companion changes.
+        fs::write(out.join(DISCREET_LIBRARY_FILE_NAME), bytes)?;
     }
     if source_fingerprint(&source)? != source_sha256 {
         return Err(refuse(
@@ -212,7 +254,11 @@ pub(super) fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> R
         || image
             .entries
             .iter()
-            .any(|e| occurrences(bytes, &e.ciphertext) != 1)
+            // Option B: entries are plaintext, so this checks that the
+            // exact planned plaintext bytes occur once in the library —
+            // an integrity match against the frozen plan, not a secrecy
+            // check. The bytes are readable in the `.so` by design.
+            .any(|e| occurrences(bytes, &e.plaintext) != 1)
     {
         return Err(refuse(
             "compiled native library differs from frozen ABI/runtime payload",

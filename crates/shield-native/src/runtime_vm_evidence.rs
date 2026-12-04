@@ -1,4 +1,6 @@
-//! Public digests/counts of authenticated executable VM payloads, never their plaintext.
+//! Public digests/counts of VM payloads, never their plaintext. Option B:
+//! the payloads are plaintext bytecode by design; the evidence still
+//! reports digests only, so reports never carry program contents.
 use super::{
     validate_int_method, IntProgram, Result, RuntimeEntryKind, RuntimeError, RuntimeImage,
 };
@@ -16,7 +18,7 @@ pub struct RuntimeVmEvidence {
 }
 impl RuntimeImage {
     pub fn int_vm_evidence(&self, slot: u32) -> Result<RuntimeVmEvidence> {
-        let bytes = self.decrypt(slot, RuntimeEntryKind::IntVm)?;
+        let bytes = self.read(slot, RuntimeEntryKind::IntVm)?;
         let program: IntProgram = serde_json::from_slice(bytes.as_slice())
             .map_err(|_| RuntimeError("invalid VM evidence program"))?;
         if program.allocation.build_id() != self.build_id {
@@ -55,7 +57,7 @@ impl RuntimeImage {
             register_count: program.register_count,
             parameter_registers: program.parameters,
             constants: program.constants,
-            handlers: Vec::new(),
+            handlers: program.handlers,
             instructions,
         };
         validate_int_method(&method)?;
