@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 7, R4: plain-text strings (no resources.arsc). Two
+     values name fixture classes by their dotted name: target_class
+     names ReflectTarget (reflected, NOT renamed — stays intact);
+     widget_class names Widget (renamed — must be re-pointed by the
+     R4 linked-resource rewrite). No value contains any renamed
+     method name as a substring (O.1.3 text gate, round-6 R6.3 #14:
+     the gate matches member names as plain substrings, so even an
+     innocent word would fail the transform). -->
+<resources>
+    <string name="app_label">Reflection Fixture</string>
+    <string name="target_class">dev.nexora.shield.reflect.ReflectTarget</string>
+    <string name="widget_class">dev.nexora.shield.reflect.Widget</string>
+    <string name="welcome">hello from the fixture</string>
+</resources>

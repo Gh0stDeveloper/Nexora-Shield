@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 8, profile fixture: plain-text strings (no
+     resources.arsc). One value names a fixture class by its dotted
+     name: widget_class names Widget (renamed — must be re-pointed
+     by the R4 linked-resource rewrite). No value contains any
+     renamed method name as a substring (O.1.3 text gate, round-6
+     R6.3 #14). -->
+<resources>
+    <string name="app_label">Profile Fixture</string>
+    <string name="widget_class">dev.nexora.shield.profile.Widget</string>
+    <string name="welcome">hello from the fixture</string>
+</resources>

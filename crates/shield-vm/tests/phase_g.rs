@@ -91,40 +91,34 @@ fn metadata_seal_rejects_tampering() -> Result<(), Box<dyn std::error::Error>> {
     let method = DexLowerer::lower(&add_dex(), 0, EligibilityPolicy::default())?;
     let allocation = OpcodeAllocation::derive("seal-build", b"seed")?;
     let metadata = nexora_shield_vm::VmMetadata::from_method(&method, &allocation)?;
-    let sealed = MetadataSealer::seal(&metadata, b"metadata-key")?;
+    let sealed = MetadataSealer::seal(&metadata)?;
     let stream = OpcodeStream::encode(&method.instructions, &allocation)?;
     let wrong_allocation = OpcodeAllocation::derive("other-build", b"seed")?;
     assert_eq!(
-        MetadataSealer::verify_program(&sealed, b"metadata-key", &stream, &allocation)?,
+        MetadataSealer::verify_program(&sealed, &stream, &allocation)?,
         metadata
     );
 
     assert_eq!(
-        MetadataSealer::verify_program(&sealed, b"metadata-key", &stream, &wrong_allocation),
+        MetadataSealer::verify_program(&sealed, &stream, &wrong_allocation),
         Err(VmError::OpcodeFingerprintMismatch)
     );
 
     let mut tampered_method = method.clone();
     tampered_method.parameter_registers.reverse();
     assert_eq!(
-        MetadataSealer::verify_executable(
-            &sealed,
-            b"metadata-key",
-            &tampered_method,
-            &stream,
-            &allocation
-        ),
+        MetadataSealer::verify_executable(&sealed, &tampered_method, &stream, &allocation),
         Err(VmError::MetadataSealMismatch)
     );
 
     let mut tampered_metadata = sealed.clone();
     tampered_metadata.payload[0] ^= 1;
-    assert!(MetadataSealer::verify(&tampered_metadata, b"metadata-key").is_err());
+    assert!(MetadataSealer::verify(&tampered_metadata).is_err());
 
     let mut tampered_stream = stream;
     tampered_stream.bytes[0] ^= 1;
     assert_eq!(
-        MetadataSealer::verify_program(&sealed, b"metadata-key", &tampered_stream, &allocation),
+        MetadataSealer::verify_program(&sealed, &tampered_stream, &allocation),
         Err(VmError::BytecodeDigestMismatch)
     );
     Ok(())
@@ -427,22 +421,19 @@ fn typed_handler_uses_host_assignability_rules() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn sealed_execution_debug_redacts_key() -> Result<(), Box<dyn std::error::Error>> {
+fn sealed_execution_carries_no_key_material() -> Result<(), Box<dyn std::error::Error>> {
     let method = DexLowerer::lower(&add_dex(), 0, EligibilityPolicy::default())?;
     let allocation = OpcodeAllocation::derive("debug-redaction", b"seed")?;
     let stream = OpcodeStream::encode(&method.instructions, &allocation)?;
     let metadata = nexora_shield_vm::VmMetadata::from_method(&method, &allocation)?;
-    let sealed = MetadataSealer::seal(&metadata, b"super-secret-vm-key")?;
-    let protected = SealedExecution::new(
-        &method,
-        &stream,
-        &allocation,
-        &sealed,
-        b"super-secret-vm-key",
-    );
+    // Option B: sealing takes no key at all, so there is nothing to
+    // redact and nothing that could leak from a Debug rendering.
+    let sealed = MetadataSealer::seal(&metadata)?;
+    let protected = SealedExecution::new(&method, &stream, &allocation, &sealed);
 
     let debug = format!("{protected:?}");
-    assert!(debug.contains("[redacted]"));
-    assert!(!debug.contains("super-secret-vm-key"));
+    assert!(debug.contains("SealedExecution"));
+    assert!(!debug.contains("key"));
+    assert!(!debug.contains("secret"));
     Ok(())
 }

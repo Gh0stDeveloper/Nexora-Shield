@@ -1,0 +1,890 @@
+use super::native::{run, verify_library};
+use crate::{
+    android_runtime::AndroidAbi,
+    packer::{packed_asset_name, unpack_dex, PACKED_DEX_ASSET_DIR},
+    runtime_smali::refuse,
+    ProtectionRequest, Result,
+};
+use nexora_shield_dex::{canonical_dex_index, canonical_dex_name, DexParser};
+use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
+use nexora_shield_native::{RuntimeApkGuard, RuntimeEntryKind, RuntimeImage};
+use nexora_shield_package::{
+    is_legacy_signature_entry, read_decoded_entry, read_zip_directory, sha256_file,
+    verify_normalized_equivalence, verify_preserved_entry_payload, AndroidTools, SigningConfig,
+};
+use nexora_shield_rasp::{
+    DebugObservation, EmulatorObservation, HookInjectionObservation, PolicyMode, RaspResponse,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+/// Extract the single signer's SHA-256 digest from `apksigner verify
+/// --verbose` output.
+/// # Errors
+/// Rejects output that does not describe exactly one signer with one
+/// certificate digest, and an unparsable digest.
+pub fn signer_digest(text: &str) -> Result<Sha256Digest> {
+    let counts = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Number of signers: "))
+        .collect::<Vec<_>>();
+    let certificates = text
+        .lines()
+        .filter(|line| line.contains("certificate SHA-256 digest:"))
+        .collect::<Vec<_>>();
+    if counts != ["1"]
+        || certificates.len() != 1
+        || text
+            .lines()
+            .any(|line| line.starts_with("Signer #") && !line.starts_with("Signer #1 "))
+    {
+        return Err(refuse(
+            "integrated APK requires exactly one observed signer",
+        ));
+    }
+    // Build Tools 37 names the single v3.0 certificate by scheme instead of
+    // ordinal. Accept these exact observed layouts, never a suffix-only digest
+    // match that could conceal another signer, rotation or a source stamp.
+    let digest = certificates[0]
+        .strip_prefix("Signer #1 certificate SHA-256 digest: ")
+        .or_else(|| certificates[0].strip_prefix("V3.0 Signer: certificate SHA-256 digest: "))
+        .ok_or_else(|| refuse("unsupported integrated APK signer observation"))?;
+    digest
+        .parse()
+        .map_err(|_| refuse("invalid signer SHA-256 returned by apksigner"))
+}
+/// Assert the signed APK carries the same ZIP payloads as the unsigned
+/// one it was built from (no entry added, removed, or changed by
+/// alignment/signing).
+/// # Errors
+/// Rejects an unreadable ZIP directory and any payload difference.
+pub fn signing_payloads(before: &Path, after: &Path) -> Result<()> {
+    let a = read_zip_directory(before)?;
+    let b = read_zip_directory(after)?;
+    let expected = a
+        .entries
+        .iter()
+        .filter(|e| !is_legacy_signature_entry(&e.name))
+        .map(|e| &e.name)
+        .collect::<BTreeSet<_>>();
+    let actual = b
+        .entries
+        .iter()
+        .filter(|e| !is_legacy_signature_entry(&e.name))
+        .map(|e| &e.name)
+        .collect::<BTreeSet<_>>();
+    if expected != actual {
+        return Err(refuse("signing changed final APK payload inventory"));
+    }
+    for e in &a.entries {
+        if is_legacy_signature_entry(&e.name) {
+            continue;
+        }
+        let out = b
+            .entries
+            .iter()
+            .find(|v| v.name == e.name)
+            .ok_or_else(|| refuse("signed APK lost a verified payload"))?;
+        verify_preserved_entry_payload(before, e, after, out)?;
+    }
+    Ok(())
+}
+pub(super) fn final_guard(
+    apk: &Path,
+    image: &RuntimeImage,
+    cert: Sha256Digest,
+    version: u64,
+    mode: PolicyMode,
+) -> Result<usize> {
+    // Integrated lane: fixed four-ABI set (`AndroidAbi::ALL`, the same
+    // set `compile` builds). Byte-identical behaviour.
+    final_guard_for_abis(
+        apk,
+        image,
+        cert,
+        version,
+        mode,
+        &AndroidAbi::ALL.into_iter().collect(),
+    )
+}
+
+/// Final verification over the SIGNED final APK (never the unsigned
+/// staging artifact): the integrity graph must verify against the
+/// bound certificate/package/version, the host RASP contract must
+/// answer `Continue` for normal observations and `Report`/`Deny` for
+/// traced observations according to the mode, and every protected
+/// string must be unrecoverable from the final payloads.
+///
+/// `expected_abis` is the input APK's ABI set from `executor_abis`:
+/// the final APK must contain exactly one fingerprint-verified runtime
+/// library per expected ABI — no more, no less.
+/// # Errors
+/// Rejects a failed graph, a wrong RASP response, a recoverable
+/// protected string, or a missing/extra runtime ABI.
+pub fn final_guard_for_abis(
+    apk: &Path,
+    image: &RuntimeImage,
+    cert: Sha256Digest,
+    version: u64,
+    mode: PolicyMode,
+    expected_abis: &BTreeSet<AndroidAbi>,
+) -> Result<usize> {
+    let guard = RuntimeApkGuard::verify(
+        apk,
+        image,
+        CertificateObservation::new([cert], [])
+            .map_err(|_| refuse("invalid final signer observation"))?,
+        PackageObservation::new(&image.application_id, version, None)
+            .map_err(|_| refuse("invalid final package observation"))?,
+    )
+    .map_err(|_| refuse("signed final APK failed its actual integrity graph"))?;
+    let normal = guard.evaluate(
+        &DebugObservation::default(),
+        &EmulatorObservation::default(),
+        &HookInjectionObservation::default(),
+    );
+    if normal.effective_response != RaspResponse::Continue || normal.policy_mode != mode {
+        return Err(refuse(
+            "final RASP policy rejected normal host observations",
+        ));
+    }
+    let traced = guard.evaluate(
+        &DebugObservation {
+            tracer_pid: Some(71),
+            ..DebugObservation::default()
+        },
+        &EmulatorObservation::default(),
+        &HookInjectionObservation::default(),
+    );
+    let expected = if mode == PolicyMode::ReportOnly {
+        RaspResponse::Report
+    } else {
+        RaspResponse::DenySensitiveOperation
+    };
+    if traced.effective_response != expected {
+        return Err(refuse("final RASP response differs from selected mode"));
+    }
+    verify_payloads(apk, image, expected_abis)?;
+    Ok(guard.checks_verified)
+}
+/// Canonical packed-`.dat` load order for a protected APK built from
+/// `dex_count` input DEX units: `assets/nexora-shield/packed/classes.dat`
+/// first, then `classes2.dat`, `classes3.dat`, … — one asset per input
+/// DEX, in canonical DEX order. The loader installs the hidden DEXes in
+/// this order; the name of each asset derives from its original DEX
+/// entry (`classesN.dex` → `classesN.dat`).
+#[must_use]
+pub fn packed_load_order(dex_count: usize) -> Vec<String> {
+    (1..=dex_count)
+        .filter_map(|index| packed_asset_name(&canonical_dex_name(u32::try_from(index).ok()?)).ok())
+        .collect()
+}
+
+/// Verify the packed lane's delivery inside a finished APK, against the
+/// frozen plan's DEX count (round 6, generalised to N input DEXes).
+///
+/// The protected APK must carry exactly one visible DEX — the stub
+/// (`classes.dex`) — plus exactly one `.dat` asset per input DEX,
+/// each unpacking to a valid DEX. Fails closed when a `.dat` is
+/// missing, an unexpected `.dat` (or any other entry under the
+/// packed-asset directory) is present, or a `.dat` does not unpack
+/// to a DEX.
+///
+/// Stored order is deliberately NOT part of the invariant: since
+/// round 6 the loader opens each `.dat` by its explicit canonical
+/// name, in canonical order, so the order the entries happen to be
+/// stored in the APK (alphabetical — the ZIP writer sorts entries,
+/// so past 9 DEXes `classes10.dat` is stored before `classes2.dat`)
+/// cannot misload anything. An earlier revision of this check
+/// required canonical storage order and failed closed past 9 DEXes;
+/// that bound is gone with the explicit loader.
+///
+/// Returns the verified load order (canonical asset names).
+/// # Errors
+/// Rejects any missing, extra, out-of-order or corrupt packed unit,
+/// and any visible DEX beyond the stub.
+pub fn verify_packed_dex_assets(apk: &Path, expected_dex_count: usize) -> Result<Vec<String>> {
+    let expected = packed_load_order(expected_dex_count);
+    if expected.len() != expected_dex_count {
+        return Err(refuse(
+            "packed DEX load order cannot be built for the frozen plan",
+        ));
+    }
+    let directory = read_zip_directory(apk)?;
+    let mut visible_dex = Vec::new();
+    let mut packed_in_apk_order = Vec::new();
+    for entry in &directory.entries {
+        if canonical_dex_index(&entry.name).is_some() {
+            visible_dex.push(entry.name.clone());
+        }
+        if entry.name.starts_with(&format!("{PACKED_DEX_ASSET_DIR}/")) {
+            packed_in_apk_order.push(entry.name.clone());
+        }
+    }
+    if visible_dex != ["classes.dex"] {
+        return Err(refuse(&format!(
+            "packed APK must carry exactly the stub DEX; visible DEX entries: {}",
+            visible_dex.join(",")
+        )));
+    }
+    for asset in &expected {
+        if !packed_in_apk_order.contains(asset) {
+            return Err(refuse(&format!(
+                "packed DEX asset {asset} is missing from the protected APK"
+            )));
+        }
+    }
+    for asset in &packed_in_apk_order {
+        if !expected.contains(asset) {
+            return Err(refuse(&format!(
+                "unexpected packed DEX asset {asset} in the protected APK"
+            )));
+        }
+    }
+    // Stored order is not checked: the loader opens each `.dat` by
+    // explicit canonical name, so alphabetical storage order (which
+    // past 9 DEXes puts `classes10.dat` before `classes2.dat`) is
+    // harmless. What matters is the exact set, verified above, and
+    // that every asset unpacks to a valid DEX, verified below.
+    for asset in &expected {
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| &entry.name == asset)
+            .ok_or_else(|| refuse("packed DEX asset disappeared during verification"))?;
+        let packed = read_decoded_entry(apk, entry, 64 * 1024 * 1024)?;
+        let unpacked = unpack_dex(&packed).map_err(|error| {
+            refuse(&format!(
+                "packed DEX asset {asset} does not unpack: {error}"
+            ))
+        })?;
+        DexParser::parse(&unpacked).map_err(|error| {
+            refuse(&format!(
+                "packed DEX asset {asset} does not unpack to a valid DEX: {error}"
+            ))
+        })?;
+    }
+    Ok(expected)
+}
+
+fn verify_payloads(
+    apk: &Path,
+    image: &RuntimeImage,
+    expected_abis: &BTreeSet<AndroidAbi>,
+) -> Result<()> {
+    let directory = read_zip_directory(apk)?;
+    let strings = image
+        .entries
+        .iter()
+        .filter(|e| e.kind == RuntimeEntryKind::String)
+        .map(|e| {
+            image
+                .decrypt_string(e.slot)
+                .map_err(|_| refuse("final string authentication failed"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut abis = BTreeSet::new();
+    for e in &directory.entries {
+        let bytes = read_decoded_entry(apk, e, 64 * 1024 * 1024)?;
+        for value in &strings {
+            for p in string_encodings(value) {
+                if p.len() >= 8 && bytes.windows(p.len()).any(|v| v == p.as_slice()) {
+                    return Err(refuse(
+                        "selected plaintext string remains recoverable from final APK payloads",
+                    ));
+                }
+            }
+        }
+        if let Some(abi) = e
+            .name
+            .strip_prefix("lib/")
+            .and_then(|v| v.strip_suffix("/libnexora_runtime.so"))
+        {
+            verify_library(&bytes, abi, image)?;
+            let abi = AndroidAbi::from_name(abi).ok_or_else(|| {
+                refuse("final APK contains a runtime library for an unsupported ABI")
+            })?;
+            abis.insert(abi);
+        }
+    }
+    if &abis != expected_abis {
+        return Err(refuse("final APK is missing a verified runtime ABI"));
+    }
+    image
+        .authenticate()
+        .map_err(|_| refuse("final runtime authentication failed"))?;
+    Ok(())
+}
+fn string_encodings(value: &str) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
+    let units = zeroize::Zeroizing::new(value.encode_utf16().collect::<Vec<_>>());
+    let mut m = zeroize::Zeroizing::new(Vec::new());
+    for c in units.iter().copied() {
+        let lo = c.to_le_bytes()[0];
+        if (1..=0x7f).contains(&c) {
+            m.push(lo);
+        } else if c <= 0x7ff {
+            m.extend_from_slice(&[0xc0 | (c >> 6).to_le_bytes()[0], 0x80 | (lo & 63)]);
+        } else {
+            m.extend_from_slice(&[
+                0xe0 | (c >> 12).to_le_bytes()[0],
+                0x80 | ((c >> 6).to_le_bytes()[0] & 63),
+                0x80 | (lo & 63),
+            ]);
+        }
+    }
+    vec![
+        zeroize::Zeroizing::new(value.as_bytes().to_vec()),
+        zeroize::Zeroizing::new(units.iter().flat_map(|c| c.to_le_bytes()).collect()),
+        m,
+    ]
+}
+/// Assert the finished APK is 4-byte aligned (`zipalign -c`).
+/// # Errors
+/// Rejects a missing zipalign tool, a timeout, and any alignment
+/// failure.
+pub fn final_alignment(tools: &AndroidTools, apk: &Path, work: &Path) -> Result<()> {
+    let mut c = Command::new(&tools.zipalign);
+    c.args(["-c", "-P", "16", "4"]).arg(apk);
+    let _ = run(
+        &mut c,
+        work,
+        Duration::from_secs(60),
+        "final APK alignment verification",
+    )?;
+    Ok(())
+}
+
+/// Ordinary-executor finish: align + sign + verify INSIDE the
+/// transaction workspace (`work`), generalising the integrated lane's
+/// `finish_apk`. This is the ONLY place the executor aligns or signs:
+/// it never calls `protect_apk` (Phase A), which would re-normalise the
+/// ZIP and destroy the transformed DEX/runtime payloads' verified
+/// layout.
+///
+/// Production signing policy, re-asserted here from the frozen request
+/// (the planner already enforces it, this is defence in depth):
+/// minSdk >= 24 and APK Signature Scheme v2 or v3 — and the schemes
+/// apksigner actually verified must include the requested ones
+/// (`verify_signature_schemes`). The signer digest of the finished APK
+/// must equal the certificate bound into the integrity graph
+/// (`expected`); a mismatch fails closed with no published output.
+/// # Errors
+/// Rejects a missing signing configuration, a signing policy violation,
+/// alignment/signing/verification failures, and a signer mismatch.
+pub fn finish_production_apk(
+    request: &ProtectionRequest,
+    unsigned: &Path,
+    work: &Path,
+    expected: Sha256Digest,
+    versions: &mut BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    let signing = request
+        .signing
+        .as_ref()
+        .ok_or_else(|| refuse("production signing configuration required"))?;
+    finish_production_apk_with_tools(
+        unsigned,
+        work,
+        expected,
+        signing,
+        request.zipalign.as_deref(),
+        request.apksigner.as_deref(),
+        versions,
+    )
+}
+
+/// Same finish as `finish_production_apk`, but with the signing
+/// configuration and tool paths supplied directly instead of through a
+/// `ProtectionRequest`. The registered executor implementation is
+/// constructed from the request's material, not from the request
+/// itself, so it calls this form; the request form above is the same
+/// code path with the request's own values.
+/// # Errors
+/// Rejects a signing policy below minSdk 24 or without v2/v3, missing
+/// tools, and any alignment, signing, or final-verification failure.
+pub fn finish_production_apk_with_tools(
+    unsigned: &Path,
+    work: &Path,
+    expected: Sha256Digest,
+    signing: &SigningConfig,
+    zipalign: Option<&Path>,
+    apksigner: Option<&Path>,
+    versions: &mut BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    if signing.min_sdk < 24 || (!signing.v2 && !signing.v3) {
+        return Err(refuse(
+            "production signing requires minSdk >= 24 and APK Signature Scheme v2 or v3",
+        ));
+    }
+    let tools = AndroidTools::discover(zipalign, apksigner)?;
+    let aligned = work.join("aligned.apk");
+    tools
+        .align(unsigned, &aligned)
+        .map_err(|_| refuse("production alignment failed"))?;
+    verify_normalized_equivalence(unsigned, &aligned)?;
+    let signed = work.join("signed.apk");
+    tools
+        .sign(&aligned, &signed, signing)
+        .map_err(|_| refuse("production APK signing failed; no output published"))?;
+    let diagnostics = tools
+        .verify_signature(&signed, signing.min_sdk)
+        .map_err(|_| refuse("final APK signature verification failed"))?;
+    verify_signature_schemes(&diagnostics, signing)?;
+    if signer_digest(&diagnostics)? != expected {
+        return Err(refuse(
+            "final APK signer differs from the certificate bound into its guard",
+        ));
+    }
+    signing_payloads(unsigned, &signed)?;
+    final_alignment(&tools, &signed, work)?;
+    let mut command = Command::new(&tools.apksigner);
+    command.arg("version");
+    let version = run(
+        &mut command,
+        work,
+        Duration::from_secs(30),
+        "apksigner version",
+    )?;
+    if version.trim().is_empty() || version.trim().len() > 128 || version.trim().contains('\n') {
+        return Err(refuse("invalid apksigner version response"));
+    }
+    versions.insert("apksigner".into(), version.trim().into());
+    versions.insert(
+        "zipalign_binary_sha256".into(),
+        sha256_file(&tools.zipalign)?,
+    );
+    versions.insert(
+        "apksigner_launcher_sha256".into(),
+        sha256_file(&tools.apksigner)?,
+    );
+    Ok(signed)
+}
+
+/// Assert the signature schemes the production policy requires are the
+/// schemes apksigner actually verified. `diagnostics` is the `--verbose`
+/// output of `apksigner verify`: one
+/// `Verified using vN scheme (APK Signature Scheme vN): true` line per
+/// scheme. A requested scheme that is absent or `false` fails closed —
+/// the signature must be v2 or v3 as requested, never v1-only.
+/// # Errors
+/// Rejects a requested scheme that apksigner did not verify as `true`.
+pub fn verify_signature_schemes(diagnostics: &str, signing: &SigningConfig) -> Result<()> {
+    for (scheme, wanted) in [("v2", signing.v2), ("v3", signing.v3)] {
+        if !wanted {
+            continue;
+        }
+        let line = format!("Verified using {scheme} scheme (APK Signature Scheme {scheme}): true");
+        if !diagnostics.lines().any(|l| l.trim() == line) {
+            return Err(refuse(&format!(
+                "final APK signature scheme {scheme} was requested but not verified"
+            )));
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signer_parser_requires_one_exact_certificate_digest() {
+        let d = "a".repeat(64);
+        let legacy = format!("Number of signers: 1\nSigner #1 certificate SHA-256 digest: {d}\n");
+        assert!(signer_digest(&legacy).is_ok());
+        for text in [
+            "none".into(),
+            format!("Signer #1 certificate SHA-256 digest: {d}\n"),
+            legacy.replace("Number of signers: 1", "Number of signers: 2"),
+            format!("{legacy}Number of signers: 1\n"),
+            format!("{legacy}Signer #2 certificate SHA-256 digest: {d}\n"),
+            format!("{legacy}Signer #3 certificate DN: other\n"),
+            format!("{legacy}Signer #1 certificate SHA-256 digest: {d}\n"),
+            legacy.replace(&d, "invalid"),
+        ] {
+            assert!(signer_digest(&text).is_err());
+        }
+    }
+    #[test]
+    fn signer_parser_accepts_build_tools_37_single_v3_observation() {
+        let d = "b".repeat(64);
+        let modern =
+            format!("Number of signers: 1\nV3.0 Signer: certificate SHA-256 digest: {d}\n");
+        assert_eq!(signer_digest(&modern).ok(), d.parse().ok());
+        for text in [
+            modern.replace("Number of signers: 1", "Number of signers: 2"),
+            modern.replace("V3.0 Signer:", "V3.1 Signer:"),
+            modern.replace("V3.0 Signer:", "Unknown Signer:"),
+            modern.replace(&d, "invalid"),
+            format!("{modern}V3.0 Signer: certificate SHA-256 digest: {d}\n"),
+            format!("{modern}V3.1 Signer: certificate SHA-256 digest: {d}\n"),
+            format!("{modern}Signer #1 certificate SHA-256 digest: {d}\n"),
+            format!("{modern}Source Stamp Signer certificate SHA-256 digest: {d}\n"),
+        ] {
+            assert!(signer_digest(&text).is_err());
+        }
+    }
+    #[test]
+    fn signature_scheme_observation_requires_requested_schemes() {
+        let signing = |v2: bool, v3: bool| SigningConfig {
+            keystore: PathBuf::from("test.keystore"),
+            key_alias: "test".into(),
+            keystore_password_env: "TEST_KS_PASS".into(),
+            key_password_env: None,
+            min_sdk: 24,
+            v1: false,
+            v2,
+            v3,
+        };
+        let diagnostics = "Verifies\nVerified using v1 scheme (JAR signing): false\nVerified using v2 scheme (APK Signature Scheme v2): true\nVerified using v3 scheme (APK Signature Scheme v3): false\nVerified using v3.1 scheme (APK Signature Scheme v3.1): false\nNumber of signers: 1\n";
+        assert!(verify_signature_schemes(diagnostics, &signing(true, false)).is_ok());
+        assert!(verify_signature_schemes(diagnostics, &signing(false, false)).is_ok());
+        assert!(verify_signature_schemes(diagnostics, &signing(false, true)).is_err());
+        assert!(verify_signature_schemes(diagnostics, &signing(true, true)).is_err());
+        assert!(verify_signature_schemes("Verifies\n", &signing(true, false)).is_err());
+        let v3 = diagnostics.replace(
+            "Verified using v3 scheme (APK Signature Scheme v3): false",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+        );
+        assert!(verify_signature_schemes(&v3, &signing(true, true)).is_ok());
+    }
+    #[test]
+    fn exposure_probes_cover_dex_modified_utf8() {
+        let p = string_encodings("a\0🔒");
+        assert_eq!(
+            p[2].as_slice(),
+            &[97, 192, 128, 237, 160, 189, 237, 180, 146]
+        );
+        assert_ne!(p[0].as_slice(), p[2].as_slice());
+    }
+
+    // --- Round 6: packed multi-DEX verification ---------------------
+
+    #[test]
+    fn packed_load_order_is_canonical() {
+        assert_eq!(
+            packed_load_order(1),
+            vec!["assets/nexora-shield/packed/classes.dat".to_owned()]
+        );
+        assert_eq!(
+            packed_load_order(3),
+            vec![
+                "assets/nexora-shield/packed/classes.dat".to_owned(),
+                "assets/nexora-shield/packed/classes2.dat".to_owned(),
+                "assets/nexora-shield/packed/classes3.dat".to_owned(),
+            ]
+        );
+        assert_eq!(packed_load_order(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn loader_installs_explicit_assets_in_canonical_order_without_listing() {
+        // Structural form of the load-order test available without
+        // execution: the generated loader opens each packed asset by
+        // its explicit canonical name, in canonical DEX order, and
+        // never lists the directory — so neither the `AssetManager`
+        // listing order nor the APK storage order (alphabetical past
+        // 9 DEXes) can misload anything. The 10-unit shape pins the
+        // boundary the list-based loader got wrong: `classes10.dat`
+        // must come after `classes9.dat`, never before `classes2.dat`.
+        let smali = crate::packer::packed_dex_loader_smali(10);
+        assert!(smali.contains("nexora-shield/packed/classes.dat"));
+        assert!(!smali.contains("AssetManager;->list"));
+        assert!(!smali.contains("sort"), "loader must not reorder assets");
+        let mut previous = 0_usize;
+        for asset in [
+            "classes.dat",
+            "classes2.dat",
+            "classes3.dat",
+            "classes4.dat",
+            "classes5.dat",
+            "classes6.dat",
+            "classes7.dat",
+            "classes8.dat",
+            "classes9.dat",
+            "classes10.dat",
+        ] {
+            let position = smali.find(&format!("nexora-shield/packed/{asset}"));
+            assert!(
+                matches!(position, Some(found) if found > previous),
+                "loader must open {asset} explicitly and after the previous unit (canonical order)"
+            );
+            if let Some(found) = position {
+                previous = found;
+            }
+        }
+        assert!(smali.contains("installDex"));
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::{packed_load_order, verify_packed_dex_assets};
+    use crate::packer::{pack_dex, PACKED_DEX_ASSET_DIR};
+    use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
+    use std::fs::{self, File};
+    use std::io::{Seek, Write};
+    use std::path::{Path, PathBuf};
+
+    fn test_directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nexora-shield-core-packed-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test directory");
+        path
+    }
+
+    fn fixture_bytes(entry_name: &str) -> Vec<u8> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == entry_name)
+            .expect("fixture entry");
+        read_decoded_entry(&fixture, entry, 64 * 1024 * 1024).expect("decode fixture entry")
+    }
+
+    fn write_u16(file: &mut File, value: u16) {
+        file.write_all(&value.to_le_bytes()).expect("write u16");
+    }
+
+    fn write_u32(file: &mut File, value: u32) {
+        file.write_all(&value.to_le_bytes()).expect("write u32");
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut file = File::create(path).expect("create ZIP fixture");
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = file.stream_position().expect("local offset");
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).expect("fixture size");
+            let name_len = u16::try_from(name.len()).expect("fixture name");
+            write_u32(&mut file, 0x0403_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, crc);
+            write_u32(&mut file, size);
+            write_u32(&mut file, size);
+            write_u16(&mut file, name_len);
+            write_u16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("write name");
+            file.write_all(data).expect("write payload");
+            central.push((
+                (*name).to_owned(),
+                size,
+                crc,
+                u32::try_from(offset).expect("fixture offset"),
+            ));
+        }
+        let central_offset = file.stream_position().expect("central offset");
+        for (name, size, crc, offset) in &central {
+            write_u32(&mut file, 0x0201_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, *crc);
+            write_u32(&mut file, *size);
+            write_u32(&mut file, *size);
+            write_u16(&mut file, u16::try_from(name.len()).expect("fixture name"));
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u32(&mut file, 0);
+            write_u32(&mut file, *offset);
+            file.write_all(name.as_bytes()).expect("write name");
+        }
+        let central_end = file.stream_position().expect("central end");
+        write_u32(&mut file, 0x0605_4b50);
+        write_u16(&mut file, 0);
+        write_u16(&mut file, 0);
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_end - central_offset).expect("central size"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_offset).expect("central offset"),
+        );
+        write_u16(&mut file, 0);
+    }
+
+    /// A protected-APK-shaped ZIP: the fixture manifest, the fixture DEX
+    /// as the visible stub DEX, and `.dat` assets in the given order.
+    /// The `.dat` payloads all pack the same fixture DEX bytes — the
+    /// check under test is presence, order and validity per asset, not
+    /// distinctness of contents.
+    fn protected_apk(directory: &Path, name: &str, dats: &[Vec<u8>]) -> PathBuf {
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+        ];
+        for (index, dat) in dats.iter().enumerate() {
+            let asset = if index == 0 {
+                format!("{PACKED_DEX_ASSET_DIR}/classes.dat")
+            } else {
+                format!("{PACKED_DEX_ASSET_DIR}/classes{}.dat", index + 1)
+            };
+            entries.push((asset, dat.clone()));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let path = directory.join(name);
+        write_stored_zip(&path, &refs);
+        path
+    }
+
+    fn three_dats() -> Vec<Vec<u8>> {
+        let dex = fixture_bytes("classes.dex");
+        (0..3)
+            .map(|_| pack_dex(&dex).expect("pack fixture DEX"))
+            .collect()
+    }
+
+    #[test]
+    fn packed_assets_three_dexes_pass_in_canonical_order() {
+        let directory = test_directory("three-ok");
+        let apk = protected_apk(&directory, "protected.apk", &three_dats());
+        assert_eq!(
+            verify_packed_dex_assets(&apk, 3).expect("N=3 packed APK must verify"),
+            packed_load_order(3)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_missing_dat() {
+        let directory = test_directory("missing-dat");
+        let mut dats = three_dats();
+        dats.remove(1);
+        // The two survivors are stored as classes.dat and
+        // classes2.dat, so the missing asset is classes3.dat.
+        let apk = protected_apk(&directory, "protected.apk", &dats);
+        let error =
+            verify_packed_dex_assets(&apk, 3).expect_err("a missing classes3.dat must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("packed DEX asset assets/nexora-shield/packed/classes3.dat is missing"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_visible_second_dex() {
+        let directory = test_directory("visible-dex");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("classes2.dex", &stub),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        let error = verify_packed_dex_assets(&path, 3)
+            .expect_err("a visible classes2.dex must fail closed");
+        assert!(
+            error.to_string().contains("exactly the stub DEX"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_an_unexpected_dat() {
+        let directory = test_directory("extra-dat");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+            ("assets/nexora-shield/packed/classes9.dat", &dats[0]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        let error = verify_packed_dex_assets(&path, 3)
+            .expect_err("an unexpected classes9.dat must fail closed");
+        assert!(
+            error.to_string().contains("unexpected packed DEX asset"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_accept_stored_out_of_load_order() {
+        // Stored order is not part of the packed contract since the
+        // loader opens each `.dat` by explicit canonical name: an APK
+        // whose entries are stored alphabetically (classes2 before
+        // classes — the ZIP writer's order past 9 DEXes) still
+        // verifies, because nothing at runtime depends on storage order.
+        let directory = test_directory("shuffled-dat");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        assert_eq!(
+            verify_packed_dex_assets(&path, 3).expect("stored order must not matter"),
+            packed_load_order(3)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_corrupt_dat() {
+        let directory = test_directory("corrupt-dat");
+        let mut dats = three_dats();
+        let len = dats[1].len();
+        dats[1][len - 1] ^= 0xff;
+        let apk = protected_apk(&directory, "protected.apk", &dats);
+        let error = verify_packed_dex_assets(&apk, 3).expect_err("a corrupt .dat must fail closed");
+        assert!(
+            error.to_string().contains("does not unpack"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

@@ -26,12 +26,14 @@ pub struct ExecutionResult {
     pub steps: u64,
 }
 
+/// A sealed program ready to execute. Option B: the seal is a keyless
+/// integrity digest (`MetadataSealer`), so this carries no key material of
+/// any kind. Verification happens in `execute_sealed` before execution.
 pub struct SealedExecution<'a> {
     method: &'a VmMethod,
     stream: &'a OpcodeStream,
     allocation: &'a OpcodeAllocation,
     metadata: &'a SealedMetadata,
-    seal_key: &'a [u8],
 }
 
 impl<'a> SealedExecution<'a> {
@@ -41,14 +43,12 @@ impl<'a> SealedExecution<'a> {
         stream: &'a OpcodeStream,
         allocation: &'a OpcodeAllocation,
         metadata: &'a SealedMetadata,
-        seal_key: &'a [u8],
     ) -> Self {
         Self {
             method,
             stream,
             allocation,
             metadata,
-            seal_key,
         }
     }
 }
@@ -61,7 +61,6 @@ impl fmt::Debug for SealedExecution<'_> {
             .field("stream_len", &self.stream.bytes.len())
             .field("allocation_build_id", &self.allocation.build_id())
             .field("metadata_payload_len", &self.metadata.payload.len())
-            .field("seal_key", &"[redacted]")
             .finish()
     }
 }
@@ -260,6 +259,12 @@ impl Interpreter {
         Err(VmError::MissingReturn)
     }
 
+    /// Execute a program from its plaintext bytecode stream. This is the
+    /// option-B entry point: the stream is the ISA encoding in the clear
+    /// (no decryption step exists anywhere); the interpreter decodes it
+    /// with the per-build opcode allocation and executes it directly.
+    /// Corrupt or truncated streams are rejected by the decoder before
+    /// any instruction runs (fail-closed).
     pub fn execute_stream<H: VmHost>(
         method: &VmMethod,
         stream: &OpcodeStream,
@@ -273,6 +278,9 @@ impl Interpreter {
         Self::execute(&decoded, args, host, config)
     }
 
+    /// Verify the keyless integrity seal, then execute the plaintext
+    /// bytecode stream. No key is consulted: verification is a SHA-256
+    /// digest check plus bytecode/allocation binding (see `seal`).
     pub fn execute_sealed<H: VmHost>(
         program: &SealedExecution<'_>,
         args: &[VmValue],
@@ -281,7 +289,6 @@ impl Interpreter {
     ) -> Result<ExecutionResult> {
         MetadataSealer::verify_executable(
             program.metadata,
-            program.seal_key,
             program.method,
             program.stream,
             program.allocation,

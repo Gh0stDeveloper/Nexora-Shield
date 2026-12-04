@@ -23,13 +23,21 @@ mod analysis;
 mod cfg;
 mod checksum;
 mod compatibility;
+mod emit;
 mod error;
+mod flow;
 mod graph;
+mod hierarchy;
 mod ir;
+mod linked_classes;
+mod linked_members;
 mod model;
 mod multidex;
 mod parser;
+mod rebuild;
+mod reflection;
 mod selector;
+mod strings;
 mod transform;
 mod validator;
 
@@ -37,22 +45,39 @@ pub use analysis::{BlockTypeState, RegisterType, TypeAnalysis, TypeAnalyzer};
 pub use cfg::{BasicBlock, ControlFlowGraph};
 pub use checksum::{adler32, refresh_integrity, sha1, verify_integrity};
 pub use compatibility::{CompatibilityAnalyzer, CompatibilityReport};
+pub use emit::{emit_dex, EmitReport, OpaqueBlobCounts, RewritePlan};
 pub use error::{DexError, Result};
+pub use flow::{
+    assess_method, decode_prerequisites, rewrite_method, structurally_rewritable,
+    verify_flow_rewrite, DecodePrerequisites, FlowConfig, FlowVerification, MethodAssessment,
+    MethodFlowReport, NewCode, MAX_FLATTENED_BLOCKS, MAX_FLATTENED_INSNS, MAX_REGISTERS,
+};
 pub use graph::{EdgeKind, GraphNode, ReferenceEdge, ReferenceGraph};
 pub use ir::{IrBlock, IrInstruction, IrMethod, IrPhi, SsaValue};
+pub use linked_members::{
+    find_shared_member_name_collision, SharedMemberCollision, SHARED_MEMBER_NAME_ERROR,
+};
 pub use model::{
     CatchHandler, ClassData, ClassDef, CodeItem, DexFile, DexHeader, DexString, EncodedField,
     EncodedMethod, FieldId, Instruction, MethodId, ProtoId, PseudoInstruction, ReferenceKind,
     TryItem, TypeId, ACC_NATIVE, ACC_STATIC, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
 };
 pub use multidex::{
-    canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit,
+    canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit, FlowLayerConfig,
     MultiDexRewriteConfig, MultiDexSet,
 };
 pub use parser::DexParser;
+pub use rebuild::{rebuild_with_code, RebuildReport};
+pub use reflection::{
+    NameSource, ReflectionAllowlist, ReflectionSite, ReflectionSymbol, SiteKind, UnresolvedKind,
+};
 pub use selector::{glob_match, Selection, Selector, SelectorKind, SelectorResolver};
+pub use strings::{
+    const_string_sites, is_literal_only_string, non_code_string_refs, EncodedString,
+    StringObfuscationPlan, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN,
+};
 pub use transform::{
-    DexWriter, MetadataReducer, MetadataReductionReport, RenameConfig, RenamePass, RenameRecord,
-    RenameReport, RenameResult,
+    DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer, MetadataReductionReport,
+    RenameConfig, RenamePass, RenameRecord, RenameReport, RenameResult,
 };
 pub use validator::{DexValidator, ValidationReport};

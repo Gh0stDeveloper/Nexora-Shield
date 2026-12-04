@@ -1,0 +1,947 @@
+//! Append a private startup provider without re-linking existing Android contracts.
+use super::{
+    chunk, inspect_binary_xml, reject, u16_at, u32_at, u8_at, usize32, Result, ELEMENT_END,
+    ELEMENT_START, MAX_POOL_STRINGS, RESOURCE_MAP, STRING_POOL, TYPE_STRING,
+};
+use crate::packer::{resolve_delegate_binary_name, STUB_APPLICATION_BINARY_NAME};
+
+const PROVIDER: &str = "dev.nexora.shield.NexoraProvider";
+const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+/// Android resource id of `android:name` (`android.R.attr.name`).
+const ATTR_NAME_ID: u32 = 0x0101_0003;
+
+pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec<u8>> {
+    let mut strings = inspect_binary_xml(bytes)?;
+    if strings.iter().any(|s| s == PROVIDER || s == authority) {
+        return Err(reject("guard provider namespace collision"));
+    }
+    let original_count = strings.len();
+    let mut chunks = Vec::new();
+    let mut offset = 8;
+    let mut map = Vec::new();
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == RESOURCE_MAP {
+            if !map.is_empty() {
+                return Err(reject("multiple resource maps"));
+            }
+            map = (offset + 8..offset + item.size)
+                .step_by(4)
+                .map(|at| u32_at(bytes, at))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        if item.kind == STRING_POOL && (u32_at(bytes, offset + 12)? != 0 || item.header != 28) {
+            return Err(reject("styled/extended manifest pool unsupported"));
+        }
+        chunks.push((offset, item));
+        offset += item.size;
+    }
+    if map.len() > original_count {
+        return Err(reject("oversized resource map"));
+    }
+    map.resize(original_count, 0);
+    let tag = append(&mut strings, "provider")?;
+    let namespace = if let Some(index) = strings.iter().position(|value| value == ANDROID) {
+        u32::try_from(index).map_err(|_| reject("namespace index overflow"))?
+    } else {
+        append(&mut strings, ANDROID)?
+    };
+    let class = append(&mut strings, PROVIDER)?;
+    let authority = append(&mut strings, authority)?;
+    // New attribute-name slots prevent changing any existing resource-map binding.
+    let attrs = [
+        ("name", 0x0101_0003, TYPE_STRING, class),
+        ("exported", 0x0101_0010, 0x12, 0),
+        ("authorities", 0x0101_0018, TYPE_STRING, authority),
+        ("initOrder", 0x0101_001a, 0x10, 0x7fff_ffff),
+    ];
+    let mut attributes = Vec::new();
+    for (name, id, kind, value) in attrs {
+        let index = append(&mut strings, name)?;
+        map.resize(strings.len(), 0);
+        map[index as usize] = id;
+        attributes.push((index, kind, value));
+    }
+    let provider = provider_node(tag, namespace, &attributes)?;
+    let mut output = bytes[..8].to_vec();
+    output.extend(encode_pool(&strings)?);
+    output.extend(encode_map(&map)?);
+    let mut stack = Vec::new();
+    let mut applications = 0;
+    let mut inserted = 0;
+    for (at, item) in chunks {
+        if matches!(item.kind, STRING_POOL | RESOURCE_MAP) {
+            continue;
+        }
+        if item.kind == ELEMENT_START {
+            let name = &strings[usize32(bytes, at + 20)?];
+            if name == "application" && stack.len() == 1 {
+                applications += 1;
+            }
+            audit_process_contract(bytes, at, &strings)?;
+            stack.push(name.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, at + 20)?];
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+            if name == "application" && stack.len() == 1 {
+                output.extend_from_slice(&provider);
+                inserted += 1;
+            }
+        }
+        output.extend_from_slice(&bytes[at..at + item.size]);
+    }
+    if applications != 1 || inserted != 1 || !stack.is_empty() {
+        return Err(reject("ambiguous application element"));
+    }
+    let size = u32::try_from(output.len()).map_err(|_| reject("manifest size overflow"))?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    let result = inspect_binary_xml(&output)?;
+    if result[..original_count] != strings[..original_count] {
+        return Err(reject("manifest string identity changed"));
+    }
+    Ok(output)
+}
+
+/// Read the `<application>` element's `android:name` attribute, if any.
+///
+/// Returns the raw manifest string (for example `".App"` or
+/// `"com.example.App"`); the caller converts a relative name with the
+/// package. `None` means the app uses the default `Application`.
+/// A manifest with no (or no exactly-one) `<application>` element, or a
+/// non-string `android:name`, fails closed.
+///
+/// # Errors
+///
+/// Rejects malformed binary XML, ambiguous `<application>` elements and
+/// non-string application names.
+pub(crate) fn runtime_manifest_application(bytes: &[u8]) -> Result<Option<String>> {
+    let strings = inspect_binary_xml(bytes)?;
+    let android = strings
+        .iter()
+        .position(|value| value == ANDROID)
+        .ok_or_else(|| reject("missing android namespace"))?;
+    let mut offset = 8usize;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut applications = 0usize;
+    let mut found = None;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            if stack.len() == 1 && tag == "application" {
+                applications += 1;
+                let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+                for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                    let attr = first + n * 20;
+                    let ns = u32_at(bytes, attr)?;
+                    let name = &strings[usize32(bytes, attr + 4)?];
+                    if ns as usize == android && name == "name" {
+                        if u8_at(bytes, attr + 15)? != TYPE_STRING {
+                            return Err(reject("application name is not a string"));
+                        }
+                        let value = usize32(bytes, attr + 16)?;
+                        found = Some(
+                            strings
+                                .get(value)
+                                .ok_or_else(|| reject("invalid application name"))?
+                                .clone(),
+                        );
+                    }
+                }
+            }
+            stack.push(tag.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+        }
+        offset += item.size;
+    }
+    if applications != 1 || !stack.is_empty() {
+        return Err(reject("ambiguous application element"));
+    }
+    Ok(found)
+}
+
+/// Meta-data key under which a rewritten manifest records the original
+/// `Application` class the stub delegates to (round 6, R2). The stub
+/// Smali carries the same name as its `Class.forName` argument; this
+/// meta-data entry is the manifest-side record, so the delegation
+/// target survives a manifest-only read and the guard inventory covers
+/// it like any other manifest string.
+pub(crate) const DELEGATE_APPLICATION_META_KEY: &str = "dev.nexora.shield.delegateApplication";
+/// Android resource id of `android:value` (`android.R.attr.value`).
+const ATTR_VALUE_ID: u32 = 0x0101_0024;
+
+/// Set the `<application>` element's `android:name` to the Shield stub
+/// Application, so the packed DEX loader runs at startup. `stub_class`
+/// is the stub's BINARY name (`dev.nexora.shield.PackedApplication`):
+/// the manifest is read by Android as binary names, and the DEX
+/// descriptor form (`L…;`) can never resolve there.
+///
+/// This is the packer half of the manifest contract: the stub class is
+/// written here (the loader Smali is assembled into the stub DEX by the
+/// staging step), and the guard provider injection runs afterwards over
+/// the rewritten manifest — its audit allows exactly this stub class
+/// (see `audit_process_contract`). The rewrite follows the same
+/// pool-and-chunk rebuild as `inject_guard_provider`: the string pool
+/// gains the stub class, the resource map gains the `android:name`
+/// binding, and only the `<application>` start chunk changes; every
+/// other string, chunk size and resource binding stays byte-identical.
+///
+/// A manifest that already names its own `Application` is **not**
+/// rejected anymore (round 6, R2): the stub is a delegating
+/// `Application`, so the original name is preserved — the existing
+/// `android:name` attribute is repointed at the stub in place (no
+/// duplicate attribute is added), and a `<meta-data
+/// android:name="dev.nexora.shield.delegateApplication"
+/// android:value="<original>"/>` child is appended inside
+/// `<application>` so the manifest itself still records which class the
+/// stub delegates to. The recorded value is the delegate's BINARY
+/// name (resolved against the package: `.App` becomes
+/// `<package>.App`, a descriptor becomes its dotted form) — the same
+/// name the stub Smali passes to `Class.forName`, so the record and
+/// the stub always agree. A manifest that already names the stub refuses
+/// (rewriting twice would drop the delegation record).
+///
+/// # Errors
+///
+/// Refuses a manifest that already names the stub, styled string pools,
+/// conflicting `android:name` / `android:value` resource bindings, and
+/// any manifest the rewrite cannot verify afterwards.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec<u8>> {
+    let original_application = runtime_manifest_application(bytes)?;
+    // The package resolves the names below: the "already stub" check
+    // compares binary names, so a manifest that already names the
+    // stub in descriptor form (protected by an older build) refuses
+    // exactly like one naming it by binary name.
+    let package = crate::android_binary_xml::binary_xml_manifest_package(bytes)?;
+    if original_application
+        .as_deref()
+        .is_some_and(|current| resolve_delegate_binary_name(&package, current) == stub_class)
+    {
+        return Err(reject(
+            "stub Application is already set; refusing to rewrite the manifest twice",
+        ));
+    }
+    let mut strings = inspect_binary_xml(bytes)?;
+    let original_count = strings.len();
+    let mut chunks = Vec::new();
+    let mut offset = 8;
+    let mut map = Vec::new();
+    let mut application_at = None;
+    let mut application_end_at = None;
+    let mut stack: Vec<&str> = Vec::new();
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == RESOURCE_MAP {
+            if !map.is_empty() {
+                return Err(reject("multiple resource maps"));
+            }
+            map = (offset + 8..offset + item.size)
+                .step_by(4)
+                .map(|at| u32_at(bytes, at))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        if item.kind == STRING_POOL && (u32_at(bytes, offset + 12)? != 0 || item.header != 28) {
+            return Err(reject("styled/extended manifest pool unsupported"));
+        }
+        if item.kind == ELEMENT_START {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if name == "application" && stack.len() == 1 {
+                if application_at.is_some() {
+                    return Err(reject("ambiguous application element"));
+                }
+                application_at = Some(offset);
+            }
+            stack.push(name.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if name == "application" && stack.len() == 2 {
+                application_end_at = Some(offset);
+            }
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+        }
+        chunks.push((offset, item));
+        offset += item.size;
+    }
+    let application_at = application_at.ok_or_else(|| reject("missing application element"))?;
+    if map.len() > original_count {
+        return Err(reject("oversized resource map"));
+    }
+    map.resize(original_count, 0);
+    let namespace = match strings.iter().position(|value| value == ANDROID) {
+        Some(index) => u32::try_from(index).map_err(|_| reject("namespace index overflow"))?,
+        None => append(&mut strings, ANDROID)?,
+    };
+    let name_index = if let Some(index) = strings.iter().position(|value| value == "name") {
+        let existing = map.get(index).copied().unwrap_or(0);
+        if existing != 0 && existing != ATTR_NAME_ID {
+            return Err(reject("android:name resource binding conflict"));
+        }
+        map[index] = ATTR_NAME_ID;
+        u32::try_from(index).map_err(|_| reject("string index overflow"))?
+    } else {
+        let index = append(&mut strings, "name")?;
+        map.resize(strings.len(), 0);
+        map[index as usize] = ATTR_NAME_ID;
+        index
+    };
+    let stub_index = append(&mut strings, stub_class)?;
+    let application_size = chunks
+        .iter()
+        .find(|(at, _)| *at == application_at)
+        .map(|(_, item)| item.size)
+        .ok_or_else(|| reject("missing application chunk"))?;
+    let application = &bytes[application_at..application_at + application_size];
+    let attr_start = usize::from(u16_at(application, 24)?);
+    let attr_count = usize::from(u16_at(application, 28)?);
+    // An existing `android:name` attribute (the custom Application) is
+    // repointed at the stub in place: appending a second `android:name`
+    // would leave a duplicate attribute on one element.
+    let existing_name_attr = (0..attr_count).find(|&n| {
+        let attr = 16 + attr_start + n * 20;
+        u32_at(application, attr).is_ok_and(|ns| ns == namespace)
+            && usize32(application, attr + 4).is_ok_and(|name| name == name_index as usize)
+    });
+    let mut rewritten = application.to_vec();
+    if let Some(n) = existing_name_attr {
+        if original_application.is_none() {
+            return Err(reject(
+                "manifest names an Application the reader did not report",
+            ));
+        }
+        let attr = 16 + attr_start + n * 20;
+        // rawValue (string index for a TYPE_STRING attribute) and data.
+        rewritten[attr + 8..attr + 12].copy_from_slice(&stub_index.to_le_bytes());
+        rewritten[attr + 16..attr + 20].copy_from_slice(&stub_index.to_le_bytes());
+    } else {
+        if original_application.is_some() {
+            return Err(reject(
+                "manifest names an Application with no android:name attribute",
+            ));
+        }
+        let new_size =
+            u32::try_from(application.len() + 20).map_err(|_| reject("manifest size overflow"))?;
+        rewritten[4..8].copy_from_slice(&new_size.to_le_bytes());
+        let new_count =
+            u16::try_from(attr_count + 1).map_err(|_| reject("attribute count overflow"))?;
+        rewritten[28..30].copy_from_slice(&new_count.to_le_bytes());
+        let attr_at = 16 + attr_start + attr_count * 20;
+        debug_assert_eq!(attr_at, application.len());
+        let mut attribute = Vec::with_capacity(20);
+        for value in [namespace, name_index, stub_index] {
+            attribute.extend(value.to_le_bytes());
+        }
+        attribute.extend(8u16.to_le_bytes());
+        attribute.push(0);
+        attribute.push(TYPE_STRING);
+        attribute.extend(stub_index.to_le_bytes());
+        rewritten.extend(attribute);
+    }
+    // The manifest keeps the original Application name as the delegate:
+    // a `<meta-data>` child of `<application>` recording it, emitted
+    // just before the `</application>` end chunk.
+    let delegate_node = match &original_application {
+        Some(delegate) => {
+            if application_end_at.is_none() {
+                return Err(reject("missing application end element"));
+            }
+            let tag = intern(&mut strings, "meta-data")?;
+            let key = intern(&mut strings, DELEGATE_APPLICATION_META_KEY)?;
+            let value_index = if let Some(index) = strings.iter().position(|v| v == "value") {
+                let existing = map.get(index).copied().unwrap_or(0);
+                if existing != 0 && existing != ATTR_VALUE_ID {
+                    return Err(reject("android:value resource binding conflict"));
+                }
+                map[index] = ATTR_VALUE_ID;
+                u32::try_from(index).map_err(|_| reject("string index overflow"))?
+            } else {
+                let index = append(&mut strings, "value")?;
+                map.resize(strings.len(), 0);
+                map[index as usize] = ATTR_VALUE_ID;
+                index
+            };
+            // The delegate record carries the binary name the stub's
+            // `Class.forName` uses (same value the stub Smali
+            // carries): the manifest-side name may be relative
+            // (`.App`) or a descriptor, and the stub itself cannot
+            // resolve either form.
+            let delegate_binary = resolve_delegate_binary_name(&package, delegate);
+            let delegate_index = intern(&mut strings, &delegate_binary)?;
+            Some(element_node(
+                tag,
+                namespace,
+                &[
+                    (name_index, TYPE_STRING, key),
+                    (value_index, TYPE_STRING, delegate_index),
+                ],
+            )?)
+        }
+        None => None,
+    };
+    let mut output = bytes[..8].to_vec();
+    output.extend(encode_pool(&strings)?);
+    output.extend(encode_map(&map)?);
+    for (at, item) in chunks {
+        if matches!(item.kind, STRING_POOL | RESOURCE_MAP) {
+            continue;
+        }
+        if Some(at) == application_end_at {
+            if let Some(node) = &delegate_node {
+                output.extend_from_slice(node);
+            }
+        }
+        if at == application_at {
+            output.extend_from_slice(&rewritten);
+        } else {
+            output.extend_from_slice(&bytes[at..at + item.size]);
+        }
+    }
+    let size = u32::try_from(output.len()).map_err(|_| reject("manifest size overflow"))?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    let result = inspect_binary_xml(&output)?;
+    if result[..original_count] != strings[..original_count] {
+        return Err(reject("manifest string identity changed"));
+    }
+    if runtime_manifest_application(&output)? != Some(stub_class.to_owned()) {
+        return Err(reject("stub Application was not written to the manifest"));
+    }
+    Ok(output)
+}
+
+/// The string value of one attribute (`attr` is the offset of the
+/// attribute inside `bytes`), or a placeholder when the attribute is
+/// not a string or its index does not resolve — used only to name the
+/// offending value in a rejection, never as data.
+fn attribute_string_value<'a>(bytes: &[u8], attr: usize, strings: &'a [String]) -> &'a str {
+    if u8_at(bytes, attr + 15).unwrap_or(0) != TYPE_STRING {
+        return "<non-string>";
+    }
+    match usize32(bytes, attr + 16) {
+        Ok(value) => strings.get(value).map_or("<unresolved>", String::as_str),
+        Err(_) => "<unresolved>",
+    }
+}
+
+fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result<()> {
+    let tag = &strings[usize32(bytes, at + 20)?];
+    if tag == "instrumentation" {
+        return Err(reject(
+            "instrumentation startup requires a verified early-entry binder",
+        ));
+    }
+    let first = at + 16 + usize::from(u16_at(bytes, at + 24)?);
+    for n in 0..usize::from(u16_at(bytes, at + 28)?) {
+        let attr = first + n * 20;
+        let ns = u32_at(bytes, attr)?;
+        if ns == u32::MAX || strings.get(ns as usize).map(String::as_str) != Some(ANDROID) {
+            continue;
+        }
+        let name = &strings[usize32(bytes, attr + 4)?];
+        if tag == "application" && name == "name" {
+            // The Shield stub Application is the one custom entry point the
+            // guard allows: it is Shield's own code (it loads the packed
+            // DEX and delegates to the original Application, if any).
+            // Any other android:name means the stub was never installed
+            // as the entry point, and the guard cannot vouch for the
+            // foreign startup class behind it.
+            if u8_at(bytes, attr + 15)? == TYPE_STRING {
+                let value = usize32(bytes, attr + 16)?;
+                if strings.get(value).map(String::as_str) == Some(STUB_APPLICATION_BINARY_NAME) {
+                    continue;
+                }
+                let foreign = strings.get(value).map_or("<unresolved>", String::as_str);
+                return Err(reject(&format!(
+                    "custom Application '{foreign}' is not the Shield stub Application; the guard only vouches for the stub entry point"
+                )));
+            }
+            return Err(reject(
+                "custom Application name is not a string; the guard only vouches for the stub entry point",
+            ));
+        }
+        // `appComponentFactory` and `backupAgent` are rejected
+        // separately, never in one block: each field names its own
+        // value and its own reason. Delegating either one would need a
+        // dedicated generated class — a Shield component factory that
+        // instantiates the original factory (the framework creates the
+        // factory before any Application exists, so the stub cannot
+        // stand in for it) and a Shield backup agent (backup/restore
+        // runs outside the stub Application's lifecycle) — and neither
+        // class is generated in this round.
+        if tag == "application" && name == "appComponentFactory" {
+            return Err(reject(&format!(
+                "custom appComponentFactory '{}' requires a verified early-entry binder; Shield generates no delegating component factory in this round",
+                attribute_string_value(bytes, attr, strings)
+            )));
+        }
+        if tag == "application" && name == "backupAgent" {
+            return Err(reject(&format!(
+                "custom backupAgent '{}' requires a verified early-entry binder; Shield generates no delegating backup agent in this round",
+                attribute_string_value(bytes, attr, strings)
+            )));
+        }
+        if tag == "provider"
+            && name == "initOrder"
+            && (!matches!(u8_at(bytes, attr + 15)?, 0x10 | 0x11)
+                || u32_at(bytes, attr + 16)? == 0x7fff_ffff)
+        {
+            return Err(reject(
+                "existing provider initialization order is ambiguous",
+            ));
+        }
+        if name == "process" || (name == "directBootAware" && u32_at(bytes, attr + 16)? != 0) {
+            return Err(reject(
+                "guard startup requires a single default unlocked process",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn runtime_manifest_version(bytes: &[u8]) -> Result<u64> {
+    let strings = inspect_binary_xml(bytes)?;
+    let mut offset = 8;
+    let mut low = 0;
+    let mut high = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START && strings[usize32(bytes, offset + 20)?] == "manifest" {
+            let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+            for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                let at = first + n * 20;
+                let ns = u32_at(bytes, at)?;
+                let name = &strings[usize32(bytes, at + 4)?];
+                if ns != u32::MAX
+                    && strings[ns as usize] == ANDROID
+                    && matches!(name.as_str(), "versionCode" | "versionCodeMajor")
+                {
+                    if !seen.insert(name) || !matches!(u8_at(bytes, at + 15)?, 0x10 | 0x11) {
+                        return Err(reject("ambiguous version code"));
+                    }
+                    if name == "versionCode" {
+                        low = u32_at(bytes, at + 16)?;
+                    } else {
+                        high = u32_at(bytes, at + 16)?;
+                    }
+                }
+            }
+        }
+        offset += item.size;
+    }
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
+fn append(strings: &mut Vec<String>, value: &str) -> Result<u32> {
+    if strings.len() >= MAX_POOL_STRINGS {
+        return Err(reject("manifest string budget exceeded"));
+    }
+    let index = u32::try_from(strings.len()).map_err(|_| reject("string index overflow"))?;
+    strings.push(value.to_owned());
+    Ok(index)
+}
+
+/// The pool index of `value`, reusing the existing entry when the
+/// string is already pooled (a second copy of the same string would be
+/// legal but pointless — the delegate name, for example, is already in
+/// the pool as the old `android:name` value).
+fn intern(strings: &mut Vec<String>, value: &str) -> Result<u32> {
+    if let Some(index) = strings.iter().position(|existing| existing == value) {
+        return u32::try_from(index).map_err(|_| reject("string index overflow"));
+    }
+    append(strings, value)
+}
+fn encode_pool(strings: &[String]) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for string in strings {
+        offsets.push(u32::try_from(data.len()).map_err(|_| reject("pool size overflow"))?);
+        let units = string.encode_utf16().collect::<Vec<_>>();
+        let length = u32::try_from(units.len()).map_err(|_| reject("string overflow"))?;
+        if length > 0x7fff {
+            data.extend(
+                u16::try_from((length >> 16) | 0x8000)
+                    .map_err(|_| reject("string overflow"))?
+                    .to_le_bytes(),
+            );
+        }
+        data.extend(
+            u16::try_from(length & 0xffff)
+                .map_err(|_| reject("string overflow"))?
+                .to_le_bytes(),
+        );
+        for unit in units {
+            data.extend(unit.to_le_bytes());
+        }
+        data.extend([0, 0]);
+    }
+    while data.len() % 4 != 0 {
+        data.push(0);
+    }
+    let start = u32::try_from(28 + strings.len() * 4).map_err(|_| reject("pool overflow"))?;
+    let mut out = Vec::new();
+    out.extend(STRING_POOL.to_le_bytes());
+    out.extend(28u16.to_le_bytes());
+    out.extend(
+        (start + u32::try_from(data.len()).map_err(|_| reject("pool overflow"))?).to_le_bytes(),
+    );
+    out.extend(
+        u32::try_from(strings.len())
+            .map_err(|_| reject("pool overflow"))?
+            .to_le_bytes(),
+    );
+    out.extend(0u32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    for value in offsets {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(data);
+    Ok(out)
+}
+fn encode_map(map: &[u32]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend(RESOURCE_MAP.to_le_bytes());
+    out.extend(8u16.to_le_bytes());
+    out.extend(
+        u32::try_from(8 + map.len() * 4)
+            .map_err(|_| reject("resource map overflow"))?
+            .to_le_bytes(),
+    );
+    for value in map {
+        out.extend(value.to_le_bytes());
+    }
+    Ok(out)
+}
+fn provider_node(tag: u32, namespace: u32, attrs: &[(u32, u8, u32)]) -> Result<Vec<u8>> {
+    element_node(tag, namespace, attrs)
+}
+
+/// One binary-XML element as a start chunk immediately followed by its
+/// end chunk: `<tag ns:attr="value" .../>` with no children. `attrs`
+/// are `(attribute-name string index, data type, data)` triples; a
+/// `TYPE_STRING` attribute's raw value is its string index, anything
+/// else has no raw value. Layout is the same one `provider_node` has
+/// always emitted (36-byte start header + 20 bytes per attribute +
+/// 24-byte end chunk).
+fn element_node(tag: u32, namespace: u32, attrs: &[(u32, u8, u32)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend(ELEMENT_START.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(
+        u32::try_from(36 + attrs.len() * 20)
+            .map_err(|_| reject("provider size overflow"))?
+            .to_le_bytes(),
+    );
+    for value in [0, u32::MAX, u32::MAX, tag] {
+        out.extend(value.to_le_bytes());
+    }
+    for value in [
+        20,
+        20,
+        u16::try_from(attrs.len()).map_err(|_| reject("attribute count overflow"))?,
+        0,
+        0,
+        0,
+    ] {
+        out.extend(value.to_le_bytes());
+    }
+    for (name, kind, value) in attrs {
+        for item in [
+            namespace,
+            *name,
+            if *kind == TYPE_STRING {
+                *value
+            } else {
+                u32::MAX
+            },
+        ] {
+            out.extend(item.to_le_bytes());
+        }
+        out.extend(8u16.to_le_bytes());
+        out.push(0);
+        out.push(*kind);
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(ELEMENT_END.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(24u32.to_le_bytes());
+    for value in [0, u32::MAX, u32::MAX, tag] {
+        out.extend(value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use nexora_shield_package::{read_decoded_entry, read_zip_directory};
+
+    fn fixture_manifest() -> Vec<u8> {
+        let apk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&apk).expect("fixture ZIP directory");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "AndroidManifest.xml")
+            .expect("fixture manifest");
+        read_decoded_entry(&apk, entry, 16 * 1024 * 1024).expect("decode fixture manifest")
+    }
+
+    #[test]
+    fn fixture_application_is_default() {
+        let manifest = fixture_manifest();
+        assert_eq!(
+            runtime_manifest_application(&manifest).expect("read application"),
+            None
+        );
+        let (_, min_sdk) = crate::android_binary_xml::runtime_manifest_contract(&manifest)
+            .expect("manifest contract");
+        assert!(min_sdk >= 26, "fixture minSdk is {min_sdk}");
+    }
+
+    #[test]
+    fn stub_application_name_round_trips() {
+        let manifest = fixture_manifest();
+        let rewritten = set_application_name(&manifest, STUB_APPLICATION_BINARY_NAME)
+            .expect("set stub application name");
+        assert_eq!(
+            runtime_manifest_application(&rewritten).expect("read rewritten application"),
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
+        );
+        // The pool still parses and the original strings are intact.
+        let strings = inspect_binary_xml(&rewritten).expect("rewritten pool parses");
+        assert!(strings
+            .iter()
+            .any(|value| value == STUB_APPLICATION_BINARY_NAME));
+        // Setting it twice refuses: the stub is already there, and it is a
+        // custom Application as far as the writer is concerned.
+        assert!(set_application_name(&rewritten, STUB_APPLICATION_BINARY_NAME).is_err());
+    }
+
+    #[test]
+    fn set_application_name_keeps_custom_application_as_delegate() {
+        let manifest = fixture_manifest();
+        let foreign =
+            set_application_name(&manifest, "Lcom/example/App;").expect("set foreign application");
+        assert_eq!(
+            runtime_manifest_application(&foreign).expect("read foreign application"),
+            Some("Lcom/example/App;".to_owned())
+        );
+        let rewritten = set_application_name(&foreign, STUB_APPLICATION_BINARY_NAME)
+            .expect("a custom Application is rewritten to the delegating stub, not rejected");
+        assert_eq!(
+            runtime_manifest_application(&rewritten).expect("read rewritten application"),
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
+        );
+        // The manifest itself still records the original Application as
+        // the delegate, in a `<meta-data>` child of `<application>` —
+        // by its binary name (the descriptor the foreign app was set
+        // with resolves to `com.example.App`, the name the stub's
+        // `Class.forName` needs).
+        let children = manifest_application_children(&rewritten);
+        assert!(
+            children.iter().any(|(tag, attrs)| tag == "meta-data"
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "name" && value == DELEGATE_APPLICATION_META_KEY)
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "value" && value == "com.example.App")),
+            "rewritten manifest must carry the delegate meta-data, got {children:?}"
+        );
+        // The rewritten manifest (stub + delegate record) passes the
+        // guard provider audit.
+        let with_provider =
+            inject_guard_provider(&rewritten, "dev.nexora.shield.fixture.nexora.guard")
+                .expect("guard provider accepts the stub with a delegated Application");
+        assert_eq!(
+            runtime_manifest_application(&with_provider).expect("read guarded application"),
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
+        );
+        // And the delegate record survives the provider injection.
+        let children = manifest_application_children(&with_provider);
+        assert!(
+            children.iter().any(|(tag, attrs)| tag == "meta-data"
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "value" && value == "com.example.App")),
+            "guard provider must preserve the delegate meta-data, got {children:?}"
+        );
+    }
+
+    /// Direct children of `<application>` as `(tag, [(attribute name,
+    /// string value)])`, for asserting on the rewritten manifest's
+    /// shape without depending on chunk order.
+    fn manifest_application_children(manifest: &[u8]) -> Vec<(String, Vec<(String, String)>)> {
+        let strings = inspect_binary_xml(manifest).expect("manifest pool parses");
+        let mut children = Vec::new();
+        let mut offset = 8usize;
+        let mut stack: Vec<String> = Vec::new();
+        while offset < manifest.len() {
+            let item = chunk(manifest, offset).expect("manifest chunk parses");
+            if item.kind == ELEMENT_START {
+                let tag = strings[usize32(manifest, offset + 20).expect("tag index")].clone();
+                if stack.len() == 2 && stack[1] == "application" {
+                    let first = offset
+                        + 16
+                        + usize::from(u16_at(manifest, offset + 24).expect("attr start"));
+                    let mut attrs = Vec::new();
+                    for n in 0..usize::from(u16_at(manifest, offset + 28).expect("attr count")) {
+                        let attr = first + n * 20;
+                        if u8_at(manifest, attr + 15).expect("attr type") == TYPE_STRING {
+                            let name = strings
+                                [usize32(manifest, attr + 4).expect("attr name index")]
+                            .clone();
+                            let value = strings
+                                [usize32(manifest, attr + 16).expect("attr value index")]
+                            .clone();
+                            attrs.push((name, value));
+                        }
+                    }
+                    children.push((tag.clone(), attrs));
+                }
+                stack.push(tag);
+            } else if item.kind == ELEMENT_END {
+                stack.pop().expect("balanced manifest");
+            }
+            offset += item.size;
+        }
+        children
+    }
+
+    /// One synthetic `ELEMENT_START` chunk for `audit_process_contract`:
+    /// `attrs` are `(namespace string index, name string index, data
+    /// type, data)`; string values are resolved through `strings`.
+    fn audit_start_chunk(tag: u32, attrs: &[(u32, u32, u8, u32)]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(36 + attrs.len() * 20);
+        bytes.extend(ELEMENT_START.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(
+            u32::try_from(36 + attrs.len() * 20)
+                .expect("chunk size fits")
+                .to_le_bytes(),
+        );
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(20u16.to_le_bytes());
+        bytes.extend(20u16.to_le_bytes());
+        bytes.extend(
+            u16::try_from(attrs.len())
+                .expect("attr count fits")
+                .to_le_bytes(),
+        );
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        for (namespace, name, kind, value) in attrs {
+            bytes.extend(namespace.to_le_bytes());
+            bytes.extend(name.to_le_bytes());
+            bytes.extend(
+                if *kind == TYPE_STRING {
+                    *value
+                } else {
+                    u32::MAX
+                }
+                .to_le_bytes(),
+            );
+            bytes.extend(8u16.to_le_bytes());
+            bytes.push(0);
+            bytes.push(*kind);
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn audit_rejects_factory_and_backup_agent_separately() {
+        let strings = vec![
+            ANDROID.to_owned(),
+            "application".to_owned(),
+            "name".to_owned(),
+            STUB_APPLICATION_BINARY_NAME.to_owned(),
+            "appComponentFactory".to_owned(),
+            "com.example.Factory".to_owned(),
+            "backupAgent".to_owned(),
+            "com.example.Agent".to_owned(),
+        ];
+        let android = 0u32;
+        let application = 1u32;
+        // The stub itself is accepted.
+        let stub = audit_start_chunk(application, &[(android, 2, TYPE_STRING, 3)]);
+        assert!(audit_process_contract(&stub, 0, &strings).is_ok());
+        // A foreign Application is rejected as an Application, not as
+        // a factory/backup problem.
+        let foreign = audit_start_chunk(application, &[(android, 2, TYPE_STRING, 5)]);
+        let error = audit_process_contract(&foreign, 0, &strings)
+            .expect_err("a foreign Application must be refused");
+        assert!(
+            error.to_string().contains("custom Application"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("appComponentFactory"),
+            "Application rejection must not mention the factory: {error}"
+        );
+        // Each of factory/backupAgent is rejected with its own field
+        // name and value — never one shared block message.
+        let factory = audit_start_chunk(application, &[(android, 4, TYPE_STRING, 5)]);
+        let error = audit_process_contract(&factory, 0, &strings)
+            .expect_err("a custom appComponentFactory must be refused");
+        assert!(
+            error.to_string().contains("appComponentFactory")
+                && error.to_string().contains("com.example.Factory"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("backupAgent"),
+            "factory rejection must not mention backupAgent: {error}"
+        );
+        let backup = audit_start_chunk(application, &[(android, 6, TYPE_STRING, 7)]);
+        let error = audit_process_contract(&backup, 0, &strings)
+            .expect_err("a custom backupAgent must be refused");
+        assert!(
+            error.to_string().contains("backupAgent")
+                && error.to_string().contains("com.example.Agent"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("appComponentFactory"),
+            "backup rejection must not mention appComponentFactory: {error}"
+        );
+    }
+
+    #[test]
+    fn guard_provider_accepts_stub_but_refuses_foreign_application() {
+        let manifest = fixture_manifest();
+        let stubbed = set_application_name(&manifest, STUB_APPLICATION_BINARY_NAME)
+            .expect("set stub application name");
+        let with_provider =
+            inject_guard_provider(&stubbed, "dev.nexora.shield.fixture.nexora.guard")
+                .expect("guard provider accepts the stub Application");
+        assert_eq!(
+            runtime_manifest_application(&with_provider).expect("read guarded application"),
+            Some(STUB_APPLICATION_BINARY_NAME.to_owned())
+        );
+        let foreign = set_application_name(&manifest, "Lcom/example/App;")
+            .expect("set foreign application name");
+        let error = inject_guard_provider(&foreign, "dev.nexora.shield.fixture.nexora.guard")
+            .expect_err("guard provider must refuse a foreign Application");
+        assert!(
+            error.to_string().contains("custom Application"),
+            "unexpected error: {error}"
+        );
+    }
+}

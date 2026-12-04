@@ -82,13 +82,80 @@ pub struct AttestationVerification {
     pub provider: String,
     pub verdict: AttestationVerdict,
     pub reason_code: String,
+    /// The checks this verifier actually ran, in order, for this verdict.
+    ///
+    /// The sample HMAC verifier reports
+    /// `["challenge_validity", "evidence_binding", "provider_match",
+    /// "token_mac"]`. A rejection is reported as an `AttestationError`,
+    /// not as a `Rejected` verdict with a partial check list: a caller
+    /// must never read a half-filled check list as "mostly verified".
+    /// The `Rejected` variant is reserved for verifiers that return a
+    /// verdict object instead of an error (for example a future
+    /// Play Integrity JSON verifier that decodes the provider's own
+    /// verdict fields).
+    pub checks: Vec<String>,
     pub verified_at_unix_ms: u64,
 }
 
+/// The client-side attestation provider interface.
+///
+/// A provider asks the platform (or, in tests, a sample signer) for a
+/// verdict about this device/build and returns it as opaque evidence
+/// bound to one server challenge. It never decides whether a feature is
+/// allowed: that decision lives on the server
+/// (`AttestationEvidenceVerifier`) and in the feature policy. The
+/// interface is deliberately narrow so a real platform provider — for
+/// example Google Play Integrity — can implement it later without any
+/// change to this trait:
+///
+/// * `availability()` is a pure, side-effect-free probe. It answers
+///   whether this device/build can produce evidence at all.
+/// * `collect()` performs the one provider call: it takes the server
+///   challenge and returns evidence bound to it, or a fail-closed
+///   error. It never returns an "empty but ok" evidence value.
+/// * `report_verification()` is an optional, best-effort hook for
+///   providers that can report the server's verdict back to the
+///   platform (telemetry / error reporting). It has a no-op default,
+///   never affects the verdict, and its failure is ignored by design:
+///   reporting must never turn a verified verdict into a rejection
+///   or a rejection into an acceptance.
+///
+/// Fail-closed contract: every failure mode of this trait is an
+/// `Err(AttestationError)`. There is no `Ok` value that means
+/// "attestation was skipped". When no provider exists at all, use
+/// `NoAttestationProvider`, which always fails with
+/// `AttestationError::ProviderUnavailable`.
 pub trait AttestationProvider {
     fn availability(&self) -> EvidenceAvailability;
 
     fn collect(&self, challenge: &AttestationChallenge) -> Result<AttestationEvidence>;
+
+    /// Report the server's verification outcome back to the provider.
+    ///
+    /// Best-effort only: the default implementation does nothing, and
+    /// implementors must not let a reporting failure change the
+    /// verdict. See the trait documentation.
+    fn report_verification(&self, _verification: &AttestationVerification) {}
+}
+
+/// A provider that is always absent: no attestation service is
+/// configured or installed on this device/build.
+///
+/// It exists so "no provider" is a value the caller must handle,
+/// never a silent `Ok`. `availability()` reports `Unsupported` and
+/// `collect()` fails closed with
+/// `AttestationError::ProviderUnavailable`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoAttestationProvider;
+
+impl AttestationProvider for NoAttestationProvider {
+    fn availability(&self) -> EvidenceAvailability {
+        EvidenceAvailability::Unsupported
+    }
+
+    fn collect(&self, _challenge: &AttestationChallenge) -> Result<AttestationEvidence> {
+        Err(AttestationError::ProviderUnavailable)
+    }
 }
 
 pub trait AttestationEvidenceVerifier {

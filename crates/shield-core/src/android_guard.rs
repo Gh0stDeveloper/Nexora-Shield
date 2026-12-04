@@ -1,0 +1,415 @@
+use super::{AndroidRuntimePlan, RuntimePayloads};
+use crate::{runtime_smali::refuse, Result};
+use ed25519_dalek::SigningKey;
+use nexora_shield_crypto::hex_lower;
+use nexora_shield_dex::canonical_dex_index;
+use nexora_shield_integrity::{
+    ApkGuardPayload, ArtifactIntegrity, ArtifactKind, CertificateBinding, CertificatePolicy,
+    DexIntegrity, DistributionConfig, IntegrityManifest, IntegrityManifestInput, PackageBinding,
+    ResponsePolicy, Sha256Digest, SignedApkGuard, APK_GUARD_PATH, DEFAULT_DEX_CHUNK_BYTES,
+};
+use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
+use nexora_shield_rasp::{CompiledPolicy, PolicyMode, PolicySpec};
+use std::collections::BTreeSet;
+
+/// Where the ordinary executor obtains its APK-guard signing key.
+///
+/// The guard signing key is build-private material, exactly like the
+/// diversity seed — and the ordinary lane has no private-input contract
+/// for it either (no `.nshield-private` config). The same decision
+/// applies (see `DiversitySeedSource`):
+///
+/// * `Explicit` — caller-supplied 32 bytes. This is the only source that
+///   keeps a stable guard identity across builds; the CLI/env plumbing
+///   for it is executor-core follow-up work.
+/// * `Ephemeral` — fresh OS-entropy bytes per build. The guard still
+///   verifies: only the *verifying* key ships in the runtime image, and
+///   each build signs its own integrity manifest with its own key. The
+///   verifying key fingerprint is recorded in evidence; the signing key
+///   never leaves the build machine and is zeroized on drop.
+/// * `Absent` — no key. `IntegrityGraph` is Required in every profile, so
+///   this always fails closed; there is no skip for the guard.
+///
+/// Whatever the source, the key must be independent of the private
+/// diversity seed material and must not be weak — `bind_apk_guard`
+/// enforces both, and `resolve_guard_key` enforces them before the key
+/// is ever used.
+#[derive(Debug, Clone, Copy)]
+pub enum GuardKeySource {
+    /// Caller-supplied 32-byte Ed25519 seed.
+    Explicit([u8; 32]),
+    /// Fresh OS-entropy key per build.
+    Ephemeral,
+    /// No key supplied and none generated (always fails closed).
+    Absent,
+}
+
+/// Resolve a guard key source to 32 key bytes.
+///
+/// # Errors
+/// Rejects an absent key, a key that matches the private diversity
+/// material, a weak key, and any OS-entropy failure while generating an
+/// ephemeral key.
+pub fn resolve_guard_key(
+    source: GuardKeySource,
+    diversity: Option<&super::diversity::RuntimeDiversity>,
+) -> Result<[u8; 32]> {
+    match source {
+        GuardKeySource::Explicit(key) => {
+            check_guard_key(&key, diversity)?;
+            Ok(key)
+        }
+        GuardKeySource::Ephemeral => {
+            for _ in 0..3 {
+                let key = crate::runtime_smali::os_random::<32>()?;
+                if check_guard_key(&key, diversity).is_ok() {
+                    return Ok(key);
+                }
+            }
+            Err(refuse(
+                "ephemeral APK guard key generation failed; no signing key was produced",
+            ))
+        }
+        GuardKeySource::Absent => Err(refuse(
+            "integrity graph is required but no APK guard signing key was provided; supply an explicit key or let the executor generate an ephemeral per-build key",
+        )),
+    }
+}
+
+fn check_guard_key(
+    key: &[u8; 32],
+    diversity: Option<&super::diversity::RuntimeDiversity>,
+) -> Result<()> {
+    if diversity.is_some_and(|d| d.matches_private_material(key)) {
+        return Err(refuse(
+            "APK graph signing key must be independent of private diversity key material",
+        ));
+    }
+    if SigningKey::from_bytes(key).verifying_key().is_weak() {
+        return Err(refuse("weak APK guard key"));
+    }
+    Ok(())
+}
+
+pub(super) struct GuardBuild {
+    key: SigningKey,
+    certificate: [u8; 32],
+    policy: PolicySpec,
+}
+
+impl AndroidRuntimePlan {
+    /// Bind a signed startup graph to an independently provisioned build-private key.
+    ///
+    /// Option B: there is no client root key. The guard signing key must
+    /// still be independent of the private diversity seed material and
+    /// must not be weak. The guard *verifying* key (public) is what
+    /// ships in the runtime image; the signing key never leaves the
+    /// build machine.
+    /// # Errors
+    /// Rejects repeated binding, invalid policy or a weak signing key.
+    pub fn bind_apk_guard(
+        mut self,
+        signing_key: &[u8; 32],
+        certificate: [u8; 32],
+        mode: PolicyMode,
+    ) -> Result<Self> {
+        if self.guard.is_some() {
+            return Err(refuse("APK guard is already bound"));
+        }
+        if self
+            .diversity
+            .as_ref()
+            .is_some_and(|d| d.matches_private_material(signing_key))
+        {
+            return Err(refuse(
+                "APK graph signing key must be independent of private diversity key material",
+            ));
+        }
+        let key = SigningKey::from_bytes(signing_key);
+        if key.verifying_key().is_weak() {
+            return Err(refuse("weak APK guard key"));
+        }
+        let policy = PolicySpec {
+            mode,
+            ..PolicySpec::default()
+        };
+        CompiledPolicy::compile(policy.clone()).map_err(|_| refuse("invalid RASP policy"))?;
+        let source = self.snapshot.path();
+        let directory = read_zip_directory(&source)?;
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "AndroidManifest.xml")
+            .ok_or_else(|| refuse("missing manifest"))?;
+        let bytes = read_decoded_entry(&source, entry, 16 * 1024 * 1024)?;
+        let version = crate::android_binary_xml::runtime_manifest_version(&bytes)?;
+        let policy_bytes =
+            serde_json::to_vec(&policy).map_err(|_| refuse("invalid policy encoding"))?;
+        let binding = serde_json::to_vec(&(Sha256Digest(certificate), version, &policy_bytes))
+            .map_err(|_| refuse("invalid guard binding"))?;
+        self.image.guard_key = Some(key.verifying_key().to_bytes());
+        self.image.guard_binding = Some(Sha256Digest::of(&binding).0);
+        self.guard = Some(GuardBuild {
+            key,
+            certificate,
+            policy,
+        });
+        Ok(self)
+    }
+
+    /// Ordinary-executor guard binding: resolves the guard key source
+    /// (explicit / ephemeral / absent) and then binds exactly like
+    /// `bind_apk_guard`. `certificate` is the SHA-256 of the certificate
+    /// that will sign the final APK — the executor must obtain it from
+    /// the frozen signing configuration, and the finish step re-checks
+    /// signer-digest equality against it, so a wrong certificate fails
+    /// closed at sign time instead of shipping a guard bound to a
+    /// stranger's key.
+    ///
+    /// Hooks injected for an arbitrary app when a guard is bound (in
+    /// `stage_in_transaction` / `stage_for_executor`): the
+    /// `NexoraProvider` smali class, a `<provider>` element in the
+    /// manifest (`dev.nexora.shield.NexoraProvider`, authority
+    /// `<package>.nexora.guard`, `exported=false`, `initOrder` max), and
+    /// the signed integrity-guard entry covering every final payload.
+    /// Refused: an input that already carries the provider class or the
+    /// guard authority, a manifest with no (or no exactly-one)
+    /// `<application>` element, a manifest with `<instrumentation>`, and
+    /// an input that already contains the guard entry. The provider does
+    /// NOT replace the app's `Application` class: arbitrary apps keep
+    /// their own entry point, and the guard runs from the provider's
+    /// startup instead.
+    /// # Errors
+    /// Rejects a repeated binding, an absent key, a key that is weak or
+    /// not independent of the diversity material, and an invalid policy.
+    pub fn bind_apk_guard_for_executor(
+        self,
+        key_source: GuardKeySource,
+        certificate: [u8; 32],
+        mode: PolicyMode,
+    ) -> Result<Self> {
+        let key = resolve_guard_key(key_source, self.diversity.as_ref())?;
+        self.bind_apk_guard(&key, certificate, mode)
+    }
+
+    /// Hex of the guard verifying key bound into the runtime image
+    /// (public key only; the signing key is never exposed). The
+    /// executor records this in evidence so a build's guard identity
+    /// is observable without trusting the APK alone.
+    #[must_use]
+    pub fn guard_verifying_key_hex(&self) -> Option<String> {
+        self.image.guard_key.map(|key| hex_lower(&key))
+    }
+
+    /// SHA-256 of the certificate bound into the guard, when a guard is
+    /// bound. The executor's final verification compares the finished
+    /// APK's signer digest against this value; recovering it from the
+    /// bound plan (instead of carrying a second copy) keeps the plan
+    /// the single authority on what the guard expects.
+    #[must_use]
+    pub fn guard_certificate(&self) -> Option<[u8; 32]> {
+        self.guard.as_ref().map(|guard| guard.certificate)
+    }
+
+    /// RASP mode bound into the guard, when a guard is bound. The
+    /// executor's final verification evaluates the host RASP contract
+    /// against this mode; recovering it from the bound plan keeps the
+    /// plan the single authority on the expected response.
+    #[must_use]
+    pub fn guard_rasp_mode(&self) -> Option<PolicyMode> {
+        self.guard.as_ref().map(|guard| guard.policy.mode)
+    }
+
+    pub(super) fn add_guard(
+        &self,
+        replacements: &mut RuntimePayloads,
+        additions: &mut RuntimePayloads,
+        deletions: &BTreeSet<String>,
+    ) -> Result<()> {
+        let Some(guard) = &self.guard else {
+            return Ok(());
+        };
+        let source = self.snapshot.path();
+        let directory = read_zip_directory(&source)?;
+        if directory.entries.iter().any(|e| e.name == APK_GUARD_PATH) {
+            return Err(refuse("APK guard entry already exists"));
+        }
+        let entry = directory
+            .entries
+            .iter()
+            .find(|e| e.name == "AndroidManifest.xml")
+            .ok_or_else(|| refuse("missing manifest"))?;
+        // The guard is computed over the STAGED manifest: when the packer
+        // already rewrote `android:name` to the stub Application, that
+        // rewrite is part of the guarded payload (rewriting it afterwards
+        // would invalidate the guard inventory). Without packing, no
+        // replacement exists and the source manifest is used, as before.
+        let original = match replacements.get("AndroidManifest.xml") {
+            Some(bytes) => bytes.clone(),
+            None => read_decoded_entry(&source, entry, 16 * 1024 * 1024)?,
+        };
+        let version = crate::android_binary_xml::runtime_manifest_version(&original)?;
+        let authority = format!("{}.nexora.guard", self.image.application_id);
+        let manifest = crate::android_binary_xml::inject_guard_provider(&original, &authority)?;
+        replacements.insert("AndroidManifest.xml".into(), manifest);
+        let original_names = directory
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut payloads = Vec::new();
+        for entry in &directory.entries {
+            if is_legacy_signature_entry(&entry.name) || deletions.contains(&entry.name) {
+                continue;
+            }
+            let bytes = if let Some(bytes) = replacements.get(&entry.name) {
+                bytes.clone()
+            } else {
+                read_decoded_entry(&source, entry, 64 * 1024 * 1024)?
+            };
+            payloads.push((entry.name.clone(), bytes));
+        }
+        if additions
+            .keys()
+            .any(|name| original_names.contains(name.as_str()))
+        {
+            return Err(refuse("guard addition collision"));
+        }
+        payloads.extend(
+            additions
+                .iter()
+                .map(|(name, bytes)| (name.clone(), bytes.clone())),
+        );
+        let (dex_files, artifacts) = guard_artifacts(payloads)?;
+        let mut manifest = IntegrityManifest::build(IntegrityManifestInput {
+            build_id: self.image.build_id.clone(),
+            certificate: CertificateBinding::new(
+                CertificatePolicy::ExactCurrent,
+                [Sha256Digest(guard.certificate)],
+                [],
+            )
+            .map_err(|_| refuse("invalid signer binding"))?,
+            package: PackageBinding::new(&self.image.application_id, version, None)
+                .map_err(|_| refuse("invalid package binding"))?,
+            dex_files,
+            artifacts,
+            distribution: DistributionConfig::new(
+                self.image
+                    .fingerprint()
+                    .map_err(|_| refuse("invalid guard seed"))?
+                    .into_bytes(),
+                5,
+                2,
+            ),
+            response_policy: ResponsePolicy::default(),
+        })
+        .map_err(|_| refuse("APK graph generation failed"))?;
+        if let Some(diversity) = &self.diversity {
+            manifest = diversity.integrity_manifest(manifest)?;
+        }
+        let payload = ApkGuardPayload {
+            schema: 1,
+            manifest,
+            runtime_policy: serde_json::to_vec(&guard.policy)
+                .map_err(|_| refuse("RASP policy encoding failed"))?,
+        };
+        let signed = SignedApkGuard::sign(&payload, &guard.key)
+            .map_err(|_| refuse("APK graph signing failed"))?;
+        SignedApkGuard::verify(&signed, &guard.key.verifying_key().to_bytes())
+            .map_err(|_| refuse("APK graph signature verification failed"))?;
+        additions.insert(APK_GUARD_PATH.into(), signed);
+        Ok(())
+    }
+}
+
+fn guard_artifacts(
+    payloads: Vec<(String, Vec<u8>)>,
+) -> Result<(Vec<DexIntegrity>, Vec<ArtifactIntegrity>)> {
+    let mut dex_files = Vec::new();
+    let mut artifacts = Vec::new();
+    let mut total = 0usize;
+    for (name, bytes) in payloads {
+        total = total
+            .checked_add(bytes.len())
+            .ok_or_else(|| refuse("guard budget overflow"))?;
+        if total > 256 * 1024 * 1024 {
+            return Err(refuse("guard decoded APK budget exceeded"));
+        }
+        if canonical_dex_index(&name).is_some() {
+            dex_files.push(
+                DexIntegrity::build(name, &bytes, DEFAULT_DEX_CHUNK_BYTES)
+                    .map_err(|_| refuse("invalid guard DEX"))?,
+            );
+        } else {
+            let kind = if name.starts_with("lib/") {
+                ArtifactKind::Native
+            } else {
+                ArtifactKind::Resource
+            };
+            artifacts.push(
+                ArtifactIntegrity::build(name, kind, &bytes)
+                    .map_err(|_| refuse("unsupported guard artifact"))?,
+            );
+        }
+    }
+    Ok((dex_files, artifacts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexora_shield_crypto::BuildIdentity;
+    use nexora_shield_diversity::{DiversityMode, PrivateBuildSeed};
+
+    fn test_diversity() -> Result<super::super::diversity::RuntimeDiversity> {
+        let private = PrivateBuildSeed::new(vec![39; 32]).map_err(|_| refuse("seed"))?;
+        let identity =
+            BuildIdentity::new("dev.nexora.runtime", "unit").map_err(|_| refuse("identity"))?;
+        super::super::diversity::RuntimeDiversity::derive(
+            &private,
+            &identity,
+            "input-sha",
+            DiversityMode::UniqueBuild {
+                nonce: "private-nonce".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn ephemeral_guard_key_is_fresh_and_strong() -> Result<()> {
+        let first = resolve_guard_key(GuardKeySource::Ephemeral, None)?;
+        let second = resolve_guard_key(GuardKeySource::Ephemeral, None)?;
+        assert_ne!(first, second);
+        assert!(!SigningKey::from_bytes(&first).verifying_key().is_weak());
+        assert!(!SigningKey::from_bytes(&second).verifying_key().is_weak());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_guard_key_fails_closed() {
+        let error = resolve_guard_key(GuardKeySource::Absent, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("integrity graph is required but no APK guard signing key was provided")
+        );
+    }
+
+    #[test]
+    fn explicit_guard_key_must_be_independent_of_diversity_material() -> Result<()> {
+        let diversity = test_diversity()?;
+        // The diversity seed bytes themselves must never double as the
+        // guard signing key.
+        let error = resolve_guard_key(GuardKeySource::Explicit([39; 32]), Some(&diversity))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("must be independent of private diversity key material"));
+        // An independent explicit key resolves.
+        assert!(resolve_guard_key(GuardKeySource::Explicit([7; 32]), Some(&diversity)).is_ok());
+        // An ephemeral key is generated independently of the seed.
+        assert!(resolve_guard_key(GuardKeySource::Ephemeral, Some(&diversity)).is_ok());
+        Ok(())
+    }
+}

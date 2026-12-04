@@ -5,18 +5,81 @@
 
 #![forbid(unsafe_code)]
 
+mod android_binary_xml;
+mod android_jni;
+mod android_resources;
+mod android_runtime;
+mod apk_compat;
+mod attestation_executor;
+mod dex_preflight;
+mod dex_selection;
+mod dex_stage;
 mod error;
+mod executor;
+mod input_snapshot;
+mod integrated;
+// The packer is wired into data-protection by the registered executor
+// (round 4): `AndroidRuntimePlan::pack_transformed_dex` packs the
+// transformed DEX units and `with_packed_dex_for_executor` attaches the
+// delivery to the plan; staging packs the call-site-rewritten bytes.
+pub mod packer;
 mod pipeline;
 mod plan;
+mod policy;
+mod production;
+mod profile;
+mod registered_executor;
 mod report;
+mod runtime_smali;
 
 use core::fmt;
 use core::str::FromStr;
 
+pub use android_runtime::{
+    foreign_native_libraries, resolve_executor_runtime_selection, verify_foreign_libraries,
+    AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence, DiversitySeedSource,
+    ForeignNativeLibrary, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
+    SmaliTools,
+};
+pub use attestation_executor::{
+    verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
+    AttestationCheckVerdict, AttestationVerifier, NO_ATTESTATION_PROVIDER,
+};
+pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
+pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
+pub use dex_stage::{
+    DexTransformReport, DexTransformUnit, OpaqueBlobCounts, ReflectionAllowlistReport,
+    ReflectionSiteReport, StagedDexResult, StagedDexUnit,
+};
 pub use error::{CoreError, Result};
+pub use executor::{
+    check_o1_eligibility, check_production_evidence, default_transform_config,
+    execute_production_apk, FinalVerification, NativeBuild, NativeBuildEvidence,
+    ProductionEvidence, ProductionExecutor, RebuildOutcome, StageEvidence, StageSelection,
+    TransformedDex, UnregisteredProductionExecutor,
+};
+pub use integrated::{
+    compile_for_executor, final_alignment, final_guard_for_abis, finish_production_apk,
+    finish_production_apk_with_tools, packed_load_order, private_write, protect_integrated_apk,
+    publish, signer_digest, signing_payloads, verify_library, verify_packed_dex_assets,
+    verify_signature_schemes, IntegratedBuildResult, NativeBuild as IntegratedNativeBuild,
+    NativeToolchain, Workspace,
+};
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;
-pub use report::{apk_inspection_json, write_report_atomic, PrivateBuildReport, PublicBuildReport};
+pub use policy::{EffectiveProductionPolicy, ProductionControl, ProductionOverrides};
+pub use production::{
+    protect_production_apk, protect_production_apk_with_overrides,
+    protect_production_apk_with_selection, PlannedStage, ProductionBuildContext, ProductionStage,
+    StageIntegration, StageRequirement,
+};
+pub use profile::{parse_user_profile, ProfileBase, ResolvedUserProfile, UserProfile};
+pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
+pub use report::{
+    apk_inspection_json, applied_stage_names, build_production_evidence, derive_profile_evidence,
+    write_report_atomic, PrivateBuildReport, ProductionEvidenceInput, ProductionStageEvidence,
+    ProfileDegradation, ProfileEvidence, PublicBuildReport,
+};
 
 /// Current configuration schema supported by the foundation.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;

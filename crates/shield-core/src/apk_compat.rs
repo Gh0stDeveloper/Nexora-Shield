@@ -1,0 +1,2339 @@
+//! Phase O.1.3 fail-closed APK-level binding gate.
+//!
+//! Until Android's compiled resource table/XML and native registration are
+//! parsed and linked, the DEX-only fixed-layout writer MUST NOT publish
+//! renamed symbols whose non-DEX ABI contracts cannot be rewritten.
+use crate::{CoreError, Result};
+use nexora_shield_dex::{
+    CompatibilityAnalyzer, DexRewriteOutput, MultiDexSet, ReflectionAllowlist, ReflectionSymbol,
+};
+use nexora_shield_package::{read_decoded_entry, ZipDirectory, ZipEntry};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const MAX_CONTRACT_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTRACT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    Class,
+    Member,
+}
+
+fn name_kind(symbols: &[String]) -> NameKind {
+    if symbols
+        .iter()
+        .any(|name| name.starts_with("class:") || name.starts_with("global-type-ref:"))
+    {
+        NameKind::Class
+    } else {
+        NameKind::Member
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChangedName {
+    old: String,
+    new: String,
+    kind: NameKind,
+}
+
+/// One class-name change applied to a compiled XML entry, for the
+/// manifest/resource diff in the evidence (UNIVERSAL-PLAN §1.8.1:
+/// the guard records *what* changed, not just the Application name).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClassReferenceChange {
+    /// APK entry, e.g. `AndroidManifest.xml` or `res/layout/main.xml`.
+    pub entry: String,
+    /// Field that named the class, e.g. `activity android:name` or
+    /// `meta-data android:value (dev.nexora.shield.delegateApplication)`.
+    pub field: String,
+    /// The name as written before the rewrite (relative spellings kept).
+    pub old: String,
+    /// The name as written after the rewrite, in the same spelling.
+    pub new: String,
+}
+
+/// Linked (rewritten) non-DEX entries plus the class-reference diff.
+/// `entries` is what the staging step commits; the diffs are what
+/// the evidence records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinkedEntries {
+    pub entries: BTreeMap<String, Vec<u8>>,
+    pub manifest_diff: Vec<ClassReferenceChange>,
+    pub resource_diff: Vec<ClassReferenceChange>,
+}
+
+/// Class names a `resources.arsc` table binds, so they must not be
+/// renamed (round 7, R4): the table rewriter can only relink a
+/// same-length global-pool `TYPE_STRING` value, and the replacement
+/// length is not knowable before the rename runs. Any DEX class whose
+/// dotted name, descriptor or slash form appears as an exact string
+/// in the table is therefore excluded from renaming up front — the
+/// conservative allowlist — instead of failing the whole protect
+/// after the rename when the relink proves unsafe.
+///
+/// Returns the excluded class descriptors (`Lcom/example/App;`).
+pub(crate) fn arsc_allowlisted_classes(
+    path: &Path,
+    directory: &ZipDirectory,
+    set: &MultiDexSet,
+) -> Result<BTreeSet<String>> {
+    let Some(entry) = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case("resources.arsc"))
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let bytes = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
+    let by_dotted: BTreeMap<String, String> = set
+        .units
+        .iter()
+        .flat_map(|unit| unit.dex.classes.iter().map(move |class| (unit, class)))
+        .filter_map(|(unit, class)| {
+            unit.dex.type_descriptor(class.class_idx).map(|descriptor| {
+                (
+                    descriptor
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .replace('/', "."),
+                    descriptor.to_owned(),
+                )
+            })
+        })
+        .collect();
+    let bound = crate::android_resources::arsc_bound_class_names(
+        &bytes,
+        &by_dotted.keys().cloned().collect(),
+    )?;
+    Ok(bound
+        .iter()
+        .filter_map(|dotted| by_dotted.get(dotted).cloned())
+        .collect())
+}
+
+fn checked_aliases(changed: &[ChangedName], package: &str) -> Result<BTreeMap<String, String>> {
+    let mut aliases = BTreeMap::new();
+    for record in changed
+        .iter()
+        .filter(|record| record.kind == NameKind::Class)
+    {
+        let old = record
+            .old
+            .strip_prefix('L')
+            .and_then(|name| name.strip_suffix(';'));
+        let new = record
+            .new
+            .strip_prefix('L')
+            .and_then(|name| name.strip_suffix(';'));
+        let (Some(old), Some(new)) = (old, new) else {
+            return Err(CoreError::InvalidRequest(
+                "O.1.3 requires canonical class descriptors for compiled XML relinking".into(),
+            ));
+        };
+        let old_simple = old.rsplit('/').next().unwrap_or(old);
+        let new_simple = new.rsplit('/').next().unwrap_or(new);
+        let package_slash = package.replace('.', "/");
+        let mut forms = vec![
+            (record.old.clone(), record.new.clone()),
+            (old.replace('/', "."), new.replace('/', ".")),
+        ];
+        // Package-relative spellings (`.App`, `.ui.DetailActivity`):
+        // a resource table or manifest may spell the class relative
+        // to the package, and the exact-match relinkers only see the
+        // spelling as written. The bare `.Simple` form is only valid
+        // when the class sits directly in the package — for a
+        // sub-package class `.Simple` would resolve to a different
+        // class (`package.Simple`), so it must not be emitted there.
+        if let (Some(old_rest), Some(new_rest)) = (
+            old.strip_prefix(&format!("{package_slash}/")),
+            new.strip_prefix(&format!("{package_slash}/")),
+        ) {
+            forms.push((
+                format!(".{}", old_rest.replace('/', ".")),
+                format!(".{}", new_rest.replace('/', ".")),
+            ));
+            if !old_rest.contains('/') {
+                forms.push((format!(".{old_simple}"), format!(".{new_simple}")));
+            }
+        }
+        for (before, after) in forms {
+            if aliases
+                .insert(before.clone(), after.clone())
+                .is_some_and(|previous| previous != after)
+            {
+                return Err(CoreError::InvalidRequest(format!(
+                    "O.1.3 conflicting compiled XML alias for '{before}'"
+                )));
+            }
+        }
+    }
+    Ok(aliases)
+}
+
+fn guard_text_reference(content: &str, changed: &[ChangedName], source: &str) -> Result<()> {
+    let values = reference_values(content, source);
+    for name in changed {
+        let old = name.old.as_str();
+        // Each alias carries whether it is a full form (a class
+        // descriptor or dotted class name). Simple class names
+        // (`.Simple`, `Simple`) are only bindings in a quoted value
+        // position; a bare XML element name such as `Button` must not
+        // match a renamed class's simple name.
+        let mut aliases: Vec<(String, bool)> = vec![(old.to_owned(), false)];
+        if name.kind == NameKind::Class {
+            let core = old
+                .trim_start_matches('[')
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'));
+            if let Some(core) = core {
+                let dotted = core.replace('/', ".");
+                aliases.push((dotted, true));
+                if let Some(simple) = core.rsplit('/').next() {
+                    // Android manifests permit both .Relative and bare Class
+                    // spellings. False positives are safer than breaking
+                    // launcher/service/provider entrypoints.
+                    aliases.push((format!(".{simple}"), false));
+                    aliases.push((simple.to_owned(), false));
+                }
+            }
+        }
+        let referenced = values.iter().any(|value| {
+            aliases.iter().any(|(candidate, full_form)| {
+                (!value.full_form_only || *full_form) && value_matches(&value.text, candidate)
+            })
+        });
+        if referenced {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 external Android binding in {source} needs a keep rule or linked resource rewrite"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `candidate` occurs in `value` as a complete token: the
+/// whole value, or delimited on both sides by a character that cannot
+/// be part of a Java identifier. A token character is an alphanumeric
+/// (any script), `_` or `$`; anything else delimits. A name inside
+/// another word never matches: `mul` in `multidex-fixture`, `version`
+/// as a JSON key, `Main` in `com.example.MainActivity`.
+fn is_token_char(value: char) -> bool {
+    value.is_alphanumeric() || value == '_' || value == '$'
+}
+
+fn value_matches(value: &str, candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let mut start = 0_usize;
+    while let Some(relative) = value[start..].find(candidate) {
+        let at = start + relative;
+        let before_ok = at == 0
+            || value[..at]
+                .chars()
+                .last()
+                .map_or(true, |before| !is_token_char(before));
+        let after = at + candidate.len();
+        let after_ok = after == value.len()
+            || value[after..]
+                .chars()
+                .next()
+                .map_or(true, |after| !is_token_char(after));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
+/// One reference-carrying value extracted from a non-DEX text entry.
+struct ReferenceValue {
+    text: String,
+    /// Only full-form aliases (a class descriptor or dotted class
+    /// name) may match this value. Set for XML element names, which
+    /// are bare type references, never quoted values.
+    full_form_only: bool,
+}
+
+fn plain_value(text: String) -> ReferenceValue {
+    ReferenceValue {
+        text,
+        full_form_only: false,
+    }
+}
+
+/// The reference-carrying values of a non-DEX text entry, by asset
+/// type. Structured assets are parsed so a renamed name only matches
+/// where it can actually bind: JSON string values (keys are data
+/// labels, not bindings), XML attribute values and text nodes,
+/// `.properties` values. Anything without a known structure — and any
+/// content the structured parser cannot read — falls back to the
+/// whole content as one value, still under the complete-token rule,
+/// never a plain substring.
+fn reference_values(content: &str, source: &str) -> Vec<ReferenceValue> {
+    let extension = Path::new(source)
+        .extension()
+        .and_then(|suffix| suffix.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "json" => json_reference_values(content)
+            .into_iter()
+            .map(plain_value)
+            .collect(),
+        "xml" => {
+            xml_reference_values(content).unwrap_or_else(|| vec![plain_value(content.to_owned())])
+        }
+        "properties" => properties_reference_values(content)
+            .into_iter()
+            .map(plain_value)
+            .collect(),
+        _ => vec![plain_value(content.to_owned())],
+    }
+}
+
+/// JSON string values only. A string is a key when the next
+/// non-whitespace character after its closing quote is `:`; every
+/// other string is a value. On malformed input the scan errs toward
+/// values (a key misread as a value can only reject, never miss a
+/// binding). Content with no quoted string at all is not JSON-shaped
+/// and falls back to the whole content as one value.
+fn json_reference_values(content: &str) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let mut values = Vec::new();
+    let mut found_string = false;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        found_string = true;
+        let (value, next) = read_json_string(content, index);
+        let mut after = next;
+        while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'\n' | b'\r') {
+            after += 1;
+        }
+        if after >= bytes.len() || bytes[after] != b':' {
+            values.push(value);
+        }
+        index = next;
+    }
+    if found_string {
+        values
+    } else {
+        vec![content.to_owned()]
+    }
+}
+
+/// Read one JSON string literal starting at the `"` at `open`,
+/// honouring `\` escapes. Returns the unescaped value and the byte
+/// index just past the closing quote (`content.len()` when the
+/// string is unterminated). Byte scanning is safe here: `"` and `\`
+/// are ASCII, so they never occur inside a multi-byte character.
+fn read_json_string(content: &str, open: usize) -> (String, usize) {
+    let bytes = content.as_bytes();
+    let mut index = open + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return (unescape_json(&content[open + 1..index]), index + 1),
+            b'\\' => index += 2,
+            _ => index += 1,
+        }
+    }
+    (unescape_json(&content[open + 1..]), content.len())
+}
+
+/// Unescape a JSON string body (without the surrounding quotes).
+/// Unknown escapes and malformed `\u` sequences stay literal.
+fn unescape_json(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') | None => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() == 4 {
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                            continue;
+                        }
+                    }
+                }
+                out.push_str("\\u");
+                out.push_str(&hex);
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// XML reference values: element names, attribute values and text
+/// nodes (including CDATA). Element names only match full-form
+/// aliases (see `ReferenceValue::full_form_only`). Returns `None`
+/// when the document is malformed, so the caller falls back to the
+/// whole content under the complete-token rule. Content that is not
+/// a document at all — a single bare value, which is what the
+/// binary-XML and resource call sites pass — is returned as that one
+/// value.
+fn xml_reference_values(content: &str) -> Option<Vec<ReferenceValue>> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('<') {
+        return Some(vec![plain_value(trimmed.to_owned())]);
+    }
+    let bytes = content.as_bytes();
+    let mut values = Vec::new();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'<' {
+                index += 1;
+            }
+            let text = content[start..index].trim();
+            if !text.is_empty() {
+                values.push(plain_value(unescape_xml(text)));
+            }
+            continue;
+        }
+        let rest = &content[index..];
+        if let Some(after) = rest.strip_prefix("<?") {
+            let end = after.find("?>")?;
+            index += 2 + end + 2;
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after.find("-->")?;
+            index += 4 + end + 3;
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            values.push(plain_value(after[..end].to_owned()));
+            index += 9 + end + 3;
+        } else if let Some(after) = rest.strip_prefix("<!") {
+            // DOCTYPE and other declarations: skip to `>`, honouring
+            // an internal `[...]` subset.
+            let inner = after.as_bytes();
+            let mut depth = 0_i32;
+            let mut cursor = 0_usize;
+            let mut end = None;
+            while cursor < inner.len() {
+                match inner[cursor] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    b'>' if depth <= 0 => {
+                        end = Some(cursor);
+                        break;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            let end = end?;
+            index += 2 + end + 1;
+        } else if rest.starts_with("</") {
+            let end = rest.find('>')?;
+            index += end + 1;
+        } else {
+            index = parse_xml_open_tag(content, index, &mut values)?;
+        }
+    }
+    Some(values)
+}
+
+/// Parse one `<name attr="value" ...>` open tag starting at `index`
+/// (which points at `<`). Records the element name (full-form
+/// aliases only) and every attribute value. Returns the index just
+/// past the tag, or `None` when the tag is malformed.
+fn parse_xml_open_tag(
+    content: &str,
+    index: usize,
+    values: &mut Vec<ReferenceValue>,
+) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let mut cursor = index + 1;
+    let name_start = cursor;
+    while cursor < bytes.len()
+        && !matches!(bytes[cursor], b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+    {
+        cursor += 1;
+    }
+    if cursor == name_start {
+        return None;
+    }
+    values.push(ReferenceValue {
+        text: unescape_xml(&content[name_start..cursor]),
+        full_form_only: true,
+    });
+    loop {
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\n' | b'\r') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return None;
+        }
+        if bytes[cursor] == b'>' {
+            return Some(cursor + 1);
+        }
+        if bytes[cursor] == b'/' {
+            if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'>' {
+                return Some(cursor + 2);
+            }
+            return None;
+        }
+        let attr_start = cursor;
+        while cursor < bytes.len()
+            && !matches!(
+                bytes[cursor],
+                b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'/' | b'>'
+            )
+        {
+            cursor += 1;
+        }
+        if cursor == attr_start {
+            return None;
+        }
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\n' | b'\r') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'=' {
+            return None;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\n' | b'\r') {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || !matches!(bytes[cursor], b'"' | b'\'') {
+            return None;
+        }
+        let quote = bytes[cursor];
+        cursor += 1;
+        let value_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != quote {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() {
+            return None;
+        }
+        values.push(plain_value(unescape_xml(&content[value_start..cursor])));
+        cursor += 1;
+    }
+}
+
+/// Unescape the five predefined XML entities plus numeric character
+/// references. Unknown entities are kept verbatim.
+fn unescape_xml(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
+                    })
+                    .and_then(char::from_u32);
+                if let Some(code) = code {
+                    out.push(code);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `.properties` values only: each logical line's value after the
+/// first unescaped `=`, `:` or whitespace separator. Keys are data
+/// labels, not bindings. Comment and blank lines carry no value. A
+/// trailing unescaped `\` continues the line.
+fn properties_reference_values(content: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut logical = String::new();
+    for raw_line in content.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        logical.push_str(line);
+        if ends_with_unescaped_backslash(&logical) {
+            logical.pop();
+            continue;
+        }
+        if let Some(value) = properties_line_value(&logical) {
+            values.push(value);
+        }
+        logical.clear();
+    }
+    if !logical.is_empty() {
+        if let Some(value) = properties_line_value(&logical) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn ends_with_unescaped_backslash(line: &str) -> bool {
+    let mut count = 0_usize;
+    for byte in line.as_bytes().iter().rev() {
+        if *byte == b'\\' {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count % 2 == 1
+}
+
+fn properties_line_value(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut index = 0_usize;
+    // The key: up to the first unescaped `=`, `:` or whitespace.
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'=' | b':' | b' ' | b'\t' | b'\n' | b'\r' => break,
+            _ => index += 1,
+        }
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    // Skip the separator run: whitespace, then one `=`/`:` if
+    // present, then whitespace.
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'=' | b':') {
+        index += 1;
+    }
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    Some(unescape_properties(&trimmed[index..]))
+}
+
+/// Unescape a `.properties` value: `\` + any character yields that
+/// character, except `\n`, `\r`, `\t` and `\uXXXX`.
+fn unescape_properties(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if hex.len() == 4 {
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                            continue;
+                        }
+                    }
+                }
+                out.push_str("\\u");
+                out.push_str(&hex);
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Validate every proposed rename against opaque, non-DEX APK contracts.
+/// This is intentionally restrictive: no class/name rewrite is treated as
+/// Android-installable merely because the DEX checksum and CFG are intact.
+pub(crate) fn verify_apk_compatibility(
+    path: &Path,
+    directory: &ZipDirectory,
+    set: &MultiDexSet,
+    outputs: &[DexRewriteOutput],
+) -> Result<LinkedEntries> {
+    let mut changed = Vec::new();
+    for output in outputs {
+        if let Some(report) = &output.rename_report {
+            for record in &report.records {
+                changed.push(ChangedName {
+                    old: record.old.clone(),
+                    new: record.new.clone(),
+                    kind: name_kind(&record.symbols),
+                });
+            }
+        }
+    }
+    if changed.is_empty() {
+        return Ok(LinkedEntries::default());
+    }
+
+    // Reflection API method IDs can exist without literal "forName" strings;
+    // the dynamic target is not statically provable from a DEX name table.
+    //
+    // Round 7 (R3): reflection no longer blocks relinking wholesale.
+    // The allowlist protects exactly the symbols a reflective call can
+    // name, so relinking is safe when renaming ran under it. Fail
+    // closed only when the allowlist reports rename disabled (an
+    // unresolvable name — renaming should not have run) or when a
+    // renamed record renames an allowlisted symbol (a planner or
+    // wiring bug).
+    let allowlist = ReflectionAllowlist::analyze_set(set);
+    for unit in &set.units {
+        let report = CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, &allowlist)
+            .map_err(|e| CoreError::InvalidRequest(format!("O.1.3 reflection analysis: {e}")))?;
+        if !report.native_methods.is_empty() {
+            return Err(CoreError::InvalidRequest(
+                "O.1.3 DEX native-method linkage needs verified JNI registration".into(),
+            ));
+        }
+    }
+    if allowlist.rename_disabled {
+        return Err(CoreError::InvalidRequest(format!(
+            "O.1.3 dynamic reflection prevents safe static symbol relinking: {}",
+            allowlist
+                .rename_disabled_reason
+                .as_deref()
+                .unwrap_or("reflection name not statically resolvable")
+        )));
+    }
+    for change in &changed {
+        for symbol in &allowlist.symbols {
+            if renamed_allowlisted_symbol(change, symbol) {
+                return Err(CoreError::InvalidRequest(format!(
+                    "O.1.3 renamed an allowlisted reflected symbol: {}",
+                    symbol.describe()
+                )));
+            }
+        }
+    }
+
+    verify_non_dex_entries(path, directory, &changed, set)
+}
+
+/// True when a rename record renamed an allowlisted symbol: a class
+/// record carries the descriptor, a member record the bare name.
+fn renamed_allowlisted_symbol(change: &ChangedName, symbol: &ReflectionSymbol) -> bool {
+    match symbol {
+        ReflectionSymbol::Class(descriptor) => change.old == *descriptor,
+        ReflectionSymbol::Method { name, .. } | ReflectionSymbol::Field { name, .. } => {
+            change.old == *name
+        }
+    }
+}
+
+/// Dotted rename map (`com.example.Old` → `com.example.New`) for the
+/// renamed classes, for the package-aware XML relinkers.
+fn dotted_renames(changed: &[ChangedName]) -> BTreeMap<String, String> {
+    changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .filter_map(|change| {
+            let old = change
+                .old
+                .strip_prefix('L')
+                .and_then(|name| name.strip_suffix(';'))?;
+            let new = change
+                .new
+                .strip_prefix('L')
+                .and_then(|name| name.strip_suffix(';'))?;
+            Some((old.replace('/', "."), new.replace('/', ".")))
+        })
+        .collect()
+}
+
+fn descriptor_to_dotted(descriptor: &str) -> String {
+    descriptor
+        .trim_start_matches('L')
+        .trim_end_matches(';')
+        .replace('/', ".")
+}
+
+/// DEX classes after the rename, dotted: renamed classes under their
+/// new names, untouched classes under their old names. The manifest
+/// and resource verifiers check every class reference against this
+/// set (plus the framework and the Shield stub).
+fn expected_dex_classes(set: &MultiDexSet, changed: &[ChangedName]) -> BTreeSet<String> {
+    let renamed: BTreeMap<&str, &str> = changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .map(|change| (change.old.as_str(), change.new.as_str()))
+        .collect();
+    let mut out = BTreeSet::new();
+    for unit in &set.units {
+        for class in &unit.dex.classes {
+            if let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) {
+                if let Some(new) = renamed.get(descriptor) {
+                    out.insert(descriptor_to_dotted(new));
+                } else {
+                    out.insert(descriptor_to_dotted(descriptor));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Framework packages: a manifest/resource class reference to one of
+/// these is not a DEX class and needs no rename.
+const FRAMEWORK_CLASS_PREFIXES: [&str; 8] = [
+    "android.",
+    "java.",
+    "javax.",
+    "kotlin.",
+    "dalvik.",
+    "com.android.",
+    "sun.",
+    "jdk.",
+];
+
+/// Verify that every class a rewritten manifest or resource file
+/// names exists: in the renamed DEX set, in the framework, or as the
+/// Shield stub. A schema slot (a component attribute, a layout tag)
+/// that names anything else would dangle after renaming, so it fails
+/// closed with the exact field. Candidate slots (meta-data values,
+/// CDATA text) are data unless they name a class, so an unresolvable
+/// candidate is left alone.
+fn verify_xml_class_bindings(
+    bytes: &[u8],
+    package: &str,
+    kind: crate::android_binary_xml::XmlClassKind,
+    expected: &BTreeSet<String>,
+    source: &str,
+) -> Result<()> {
+    let refs = crate::android_binary_xml::binary_xml_class_references(bytes, package, kind)?;
+    for reference in refs {
+        let resolved = reference.resolved.as_str();
+        if FRAMEWORK_CLASS_PREFIXES
+            .iter()
+            .any(|prefix| resolved.starts_with(prefix))
+            || resolved == "dev.nexora.shield.PackedApplication"
+            || expected.contains(&reference.resolved)
+        {
+            continue;
+        }
+        if !reference.schema_class {
+            continue;
+        }
+        return Err(CoreError::InvalidRequest(format!(
+            "O.1.3 {source} names class '{resolved}' ({}) that is not in the renamed DEX set, the framework or the Shield stub; the reference would dangle after renaming",
+            reference.field
+        )));
+    }
+    Ok(())
+}
+
+/// Rewrite class names in plain-text XML (`res/**/*.xml` left
+/// uncompiled): only complete quoted attribute values are replaced,
+/// so free text never changes. Bare simple names are deliberately
+/// not spellings here — a quoted `"App"` could be a label, while a
+/// dotted, descriptor or relative spelling cannot be anything but a
+/// class name.
+fn rewrite_text_xml_classes(
+    text: &str,
+    package: &str,
+    renames: &BTreeMap<String, String>,
+) -> (String, Vec<(String, String, String)>) {
+    let mut out = text.to_owned();
+    let mut changes = Vec::new();
+    for (old_dotted, new_dotted) in renames {
+        let mut spellings = vec![
+            (old_dotted.clone(), new_dotted.clone()),
+            (
+                format!("L{};", old_dotted.replace('.', "/")),
+                format!("L{};", new_dotted.replace('.', "/")),
+            ),
+        ];
+        if let Some(rest) = old_dotted.strip_prefix(&format!("{package}.")) {
+            let new_rest = new_dotted
+                .strip_prefix(&format!("{package}."))
+                .unwrap_or(new_dotted.as_str());
+            spellings.push((format!(".{rest}"), format!(".{new_rest}")));
+        }
+        for (old, new) in spellings {
+            for quote in ['"', '\''] {
+                let from = format!("{quote}{old}{quote}");
+                let to = format!("{quote}{new}{quote}");
+                let count = out.matches(&from).count();
+                if count > 0 {
+                    out = out.replace(&from, &to);
+                    for _ in 0..count {
+                        changes.push(("text attribute value".to_owned(), old.clone(), new.clone()));
+                    }
+                }
+            }
+        }
+        // Plain-text XML also binds classes outside quoted values:
+        // custom-view element tag names and dotted names inside text
+        // nodes (see `rewrite_text_xml_structure`).
+        let (rewritten, tags, texts) = rewrite_text_xml_structure(&out, old_dotted, new_dotted);
+        out = rewritten;
+        for _ in 0..tags {
+            changes.push((
+                "text element name".to_owned(),
+                old_dotted.clone(),
+                new_dotted.clone(),
+            ));
+        }
+        for _ in 0..texts {
+            changes.push((
+                "text node value".to_owned(),
+                old_dotted.clone(),
+                new_dotted.clone(),
+            ));
+        }
+    }
+    (out, changes)
+}
+
+/// Whether a byte can end a custom-view element tag name: whitespace,
+/// a self-closing `/`, or the closing `>`. Anything else (a `.`, a
+/// letter, `_`, `$`, …) means the name continues — `WidgetFactory`
+/// is not `Widget`.
+fn is_tag_name_terminator(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+}
+
+/// Replace whole-token occurrences of `old` with `new` in `text`,
+/// using the same token rule as the O.1.3 gate (`value_matches`):
+/// the occurrence must be delimited on both sides by a character
+/// that cannot be part of a Java identifier (or a text boundary).
+/// Returns the rewritten text and the replacement count.
+fn replace_whole_tokens(text: &str, old: &str, new: &str) -> (String, usize) {
+    if old.is_empty() || !text.contains(old) {
+        return (text.to_owned(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0_usize;
+    let mut start = 0_usize;
+    while let Some(relative) = text[start..].find(old) {
+        let at = start + relative;
+        let before_ok = at == 0
+            || text[..at]
+                .chars()
+                .last()
+                .map_or(true, |before| !is_token_char(before));
+        let after = at + old.len();
+        let after_ok = after == text.len()
+            || text[after..]
+                .chars()
+                .next()
+                .map_or(true, |after| !is_token_char(after));
+        if before_ok && after_ok {
+            out.push_str(&text[start..at]);
+            out.push_str(new);
+            count += 1;
+            start = after;
+        } else {
+            out.push_str(&text[start..after]);
+            start = after;
+        }
+    }
+    out.push_str(&text[start..]);
+    (out, count)
+}
+
+/// Rewrite the class references a plain-text resource XML can carry
+/// outside quoted attribute values: custom-view element tag names
+/// (`<pkg.Widget …>` / `</pkg.Widget>`) and whole-token occurrences
+/// of the dotted class name inside text nodes (including CDATA).
+/// Comments, processing instructions and DOCTYPE declarations are
+/// copied verbatim — the O.1.3 gate does not read them either, so a
+/// name mentioned there neither binds nor needs relinking. Returns
+/// the rewritten text plus the number of tag and text replacements.
+/// Only the full dotted form is rewritten: a bare simple name in
+/// prose (`Widget` as a word) is ambiguous and still fails closed
+/// in the gate — relinking it would corrupt user-visible strings.
+fn rewrite_text_xml_structure(text: &str, old: &str, new: &str) -> (String, usize, usize) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut tag_count = 0_usize;
+    let mut text_count = 0_usize;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            // A text run: up to the next `<`. Replace whole-token
+            // occurrences of the dotted name inside it.
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'<' {
+                index += 1;
+            }
+            let (rewritten, count) = replace_whole_tokens(&text[start..index], old, new);
+            text_count += count;
+            out.push_str(&rewritten);
+            continue;
+        }
+        let (next, replaced, handled) = copy_xml_non_element(&mut out, text, index, old, new);
+        if handled {
+            text_count += replaced;
+            index = next;
+            continue;
+        }
+        // An element tag: `<name …>` or `</name>`. Rewrite the name
+        // when it is exactly the renamed class (terminator-checked,
+        // so `WidgetFactory` never matches `Widget`).
+        let rest = &text[index..];
+        let (prefix_len, name_start) = if rest.starts_with("</") {
+            (2_usize, index + 2)
+        } else {
+            (1_usize, index + 1)
+        };
+        if text[name_start..].starts_with(old) {
+            let after = name_start + old.len();
+            let terminated = after >= bytes.len() || is_tag_name_terminator(bytes[after]);
+            if terminated {
+                out.push_str(&text[index..index + prefix_len]);
+                out.push_str(new);
+                index = after;
+                tag_count += 1;
+                continue;
+            }
+        }
+        // Any other tag: copy through its closing `>` verbatim
+        // (attribute values were already relinked by the quoted
+        // pass). An unterminated tag copies the rest.
+        let start = index;
+        index = xml_tag_end(text, index);
+        out.push_str(&text[start..index]);
+    }
+    (out, tag_count, text_count)
+}
+
+/// Append `text[index..end]` to `out`, where `end` is just past
+/// `terminator` searching from `index + skip`; when unterminated
+/// append the rest of the text. Returns the new index.
+fn copy_delimited(
+    out: &mut String,
+    text: &str,
+    index: usize,
+    skip: usize,
+    terminator: &str,
+) -> usize {
+    if let Some(end) = text[index + skip..].find(terminator) {
+        let end = index + skip + end + terminator.len();
+        out.push_str(&text[index..end]);
+        end
+    } else {
+        out.push_str(&text[index..]);
+        text.len()
+    }
+}
+
+/// Copy one XML construct that is not an element tag starting at
+/// `index` (`<!-- … -->`, `<![CDATA[ … ]]>`, `<? … ?>`,
+/// `<! … >`). Appends to `out` and returns the new index, the
+/// number of text replacements made (CDATA content only), and
+/// whether the text at `index` was such a construct at all. An
+/// unterminated construct copies the rest of the text.
+fn copy_xml_non_element(
+    out: &mut String,
+    text: &str,
+    index: usize,
+    old: &str,
+    new: &str,
+) -> (usize, usize, bool) {
+    let rest = &text[index..];
+    if rest.starts_with("<!--") {
+        return (copy_delimited(out, text, index, 4, "-->"), 0, true);
+    }
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        if let Some(end) = after.find("]]>") {
+            out.push_str("<![CDATA[");
+            let (rewritten, count) = replace_whole_tokens(&after[..end], old, new);
+            out.push_str(&rewritten);
+            out.push_str("]]>");
+            return (index + 9 + end + 3, count, true);
+        }
+        out.push_str(&text[index..]);
+        return (text.len(), 0, true);
+    }
+    if rest.starts_with("<?") {
+        return (copy_delimited(out, text, index, 2, "?>"), 0, true);
+    }
+    if rest.starts_with("<!") {
+        // DOCTYPE and other declarations: copy through `>`,
+        // honouring an internal `[...]` subset (same rule as the
+        // O.1.3 gate's XML scan).
+        let inner = &text.as_bytes()[index + 2..];
+        let mut depth = 0_i32;
+        let mut cursor = 0_usize;
+        let mut end = None;
+        while cursor < inner.len() {
+            match inner[cursor] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                b'>' if depth <= 0 => {
+                    end = Some(cursor);
+                    break;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if let Some(end) = end {
+            let end = index + 2 + end + 1;
+            out.push_str(&text[index..end]);
+            return (end, 0, true);
+        }
+        out.push_str(&text[index..]);
+        return (text.len(), 0, true);
+    }
+    (index, 0, false)
+}
+
+/// The end index (just past `>`) of the tag starting at `index`,
+/// honouring quotes so a `>` inside an attribute value does not
+/// split the tag; `text.len()` when the tag is unterminated.
+fn xml_tag_end(text: &str, index: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut cursor = index + 1;
+    let mut quote = None;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'"' | b'\'' if quote.is_none() => quote = Some(bytes[cursor]),
+            q if Some(q) == quote => quote = None,
+            b'>' if quote.is_none() => return cursor + 1,
+            _ => {}
+        }
+        cursor += 1;
+    }
+    text.len()
+}
+
+/// Byte search with a first-byte pre-filter, so a scan over a native
+/// library stays cheap: the position loop only compares a full window
+/// where the needle's first byte actually occurs.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut offset = 0_usize;
+    while let Some(relative) = haystack[offset..].iter().position(|byte| *byte == first) {
+        let at = offset + relative;
+        if haystack.len() - at < needle.len() {
+            return false;
+        }
+        if &haystack[at..at + needle.len()] == needle {
+            return true;
+        }
+        offset = at + 1;
+    }
+    false
+}
+
+/// Audit one native library against DEX renaming. It blocks renaming
+/// when the library registers natives dynamically (`JNI_OnLoad`),
+/// exports a static JNI binding for any of `class_descriptors`, or
+/// contains any of those descriptors as bytes (a `FindClass` string
+/// literal, full `L...;` form or slash form). Returns the blocking
+/// reason, or `None` when the library is inert for renaming. Short
+/// descriptors (fewer than 4 bytes in the scanned form) are not
+/// byte-scanned: they would match everywhere, and their JNI binding
+/// is still caught by the export check above.
+pub(crate) fn audit_native_library_bytes(
+    bytes: &[u8],
+    name: &str,
+    class_descriptors: &[&str],
+) -> Option<String> {
+    let Ok(evidence) = crate::android_jni::inspect_native_elf(bytes, name) else {
+        return Some(format!(
+            "native library {name} cannot be parsed as an ELF; renaming refused"
+        ));
+    };
+    if evidence.has_jni_onload {
+        return Some(format!(
+            "native library {name} has JNI_OnLoad (dynamic registration); renaming refused"
+        ));
+    }
+    for binding in &evidence.static_jni {
+        for descriptor in class_descriptors {
+            if crate::android_jni::references_renamed_class(binding, descriptor) {
+                return Some(format!(
+                    "native library {name} binds DEX class {descriptor} via JNI; renaming refused"
+                ));
+            }
+        }
+    }
+    for descriptor in class_descriptors {
+        let slash = descriptor.trim_start_matches('L').trim_end_matches(';');
+        for candidate in [*descriptor, slash] {
+            if candidate.len() < 4 {
+                continue;
+            }
+            if contains_bytes(bytes, candidate.as_bytes()) {
+                return Some(format!(
+                    "native library {name} references DEX class {descriptor}; renaming refused"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Audit one native library entry from an APK against DEX renaming
+/// (read + [`audit_native_library_bytes`]). Returns the blocking
+/// reason, or `None` when the library is inert for renaming. An
+/// unreadable or oversized entry blocks renaming (fail closed).
+pub(crate) fn native_library_blocks_rename(
+    path: &Path,
+    entry: &ZipEntry,
+    class_descriptors: &[&str],
+) -> Option<String> {
+    let Ok(bytes) = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES) else {
+        return Some(format!(
+            "native library {} cannot be inspected; renaming refused",
+            entry.name
+        ));
+    };
+    audit_native_library_bytes(&bytes, &entry.name, class_descriptors)
+}
+
+fn guard_native_archive_entry(
+    path: &Path,
+    entry: &ZipEntry,
+    total: &mut usize,
+    changed: &[ChangedName],
+) -> Result<()> {
+    let name = entry.name.as_str();
+    let size = usize::try_from(entry.uncompressed_size)
+        .map_err(|_| CoreError::InvalidRequest("O.1.3 native library size overflow".into()))?;
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| CoreError::InvalidRequest("O.1.3 native library budget overflow".into()))?;
+    if size > MAX_CONTRACT_ENTRY_BYTES || *total > MAX_CONTRACT_TOTAL_BYTES {
+        return Err(CoreError::InvalidRequest(
+            "O.1.3 native ELF exceeds bounded inspection budget".into(),
+        ));
+    }
+    let elf = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
+    // The renamed class descriptors: a renamed class is unsafe when
+    // the library binds it (static JNI or `FindClass` bytes) or
+    // registers natives dynamically (JNI_OnLoad). A library that
+    // touches none of them is inert for renaming and passes.
+    let renamed_classes: Vec<&str> = changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .map(|change| change.old.as_str())
+        .collect();
+    if let Some(reason) = audit_native_library_bytes(&elf, name, &renamed_classes) {
+        return Err(CoreError::InvalidRequest(format!("O.1.3 {reason}")));
+    }
+    Ok(())
+}
+
+fn inspect_resource_entry(
+    path: &Path,
+    entry: &ZipEntry,
+    total: &mut usize,
+    changed: &[ChangedName],
+    aliases: &BTreeMap<String, String>,
+) -> Result<Option<Vec<u8>>> {
+    let size = usize::try_from(entry.uncompressed_size)
+        .map_err(|_| CoreError::InvalidRequest("O.1.3 resource table size overflow".into()))?;
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| CoreError::InvalidRequest("O.1.3 resource table budget overflow".into()))?;
+    if size > MAX_CONTRACT_ENTRY_BYTES || *total > MAX_CONTRACT_TOTAL_BYTES {
+        return Err(CoreError::InvalidRequest(
+            "O.1.3 resource table exceeds bounded inspection budget".into(),
+        ));
+    }
+    let bytes = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
+    let rewritten = crate::android_resources::rewrite_resource_string_aliases(&bytes, aliases)?;
+    for value in crate::android_resources::inspect_resource_table(&rewritten)? {
+        // Reject unresolved class-name bindings in resource keys or values.
+        guard_text_reference(&format!("\"{value}\""), changed, &entry.name)?;
+    }
+    if rewritten == bytes {
+        Ok(None)
+    } else {
+        Ok(Some(rewritten))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_non_dex_entries(
+    path: &Path,
+    directory: &ZipDirectory,
+    changed: &[ChangedName],
+    set: &MultiDexSet,
+) -> Result<LinkedEntries> {
+    // The package resolves relative class spellings (`.App`,
+    // `.ui.DetailActivity`). A text manifest has no package to read —
+    // relative names then simply do not resolve and the old
+    // fail-closed behaviour stands.
+    let package = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name == "AndroidManifest.xml")
+        .and_then(|entry| read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES).ok())
+        .and_then(|bytes| crate::android_binary_xml::binary_xml_manifest_package(&bytes).ok())
+        .unwrap_or_default();
+    let aliases = checked_aliases(changed, &package)?;
+    let dotted = dotted_renames(changed);
+    let expected = expected_dex_classes(set, changed);
+    // A manifest value can only bind a class: `android:name` (and
+    // the other component attributes) always name a class. A member
+    // name (method/field) can never be a manifest binding, so
+    // checking members against manifest strings is a false positive
+    // — a renamed method called `Main` would "match" the class value
+    // `com.example.MainActivity` and refuse an otherwise safe rename.
+    // Other text contracts keep the full list: a layout's
+    // `android:onClick`, for example, really does bind a method.
+    let manifest_changed: Vec<ChangedName> = changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .cloned()
+        .collect();
+    let mut linked = LinkedEntries::default();
+    let mut total = 0_usize;
+    let mut found_manifest = false;
+    for entry in &directory.entries {
+        let name = entry.name.as_str();
+        let checked = if name == "AndroidManifest.xml" {
+            &manifest_changed
+        } else {
+            changed
+        };
+        if name == "AndroidManifest.xml" {
+            found_manifest = true;
+        }
+        if nexora_shield_dex::canonical_dex_index(name).is_some() {
+            continue;
+        }
+        let extension = Path::new(name)
+            .extension()
+            .and_then(|suffix| suffix.to_str());
+        if extension.is_some_and(|suffix| suffix.eq_ignore_ascii_case("so"))
+            && name.starts_with("lib/")
+        {
+            // Round 6 carve-out: the guard audits the library against
+            // the renamed classes (no JNI_OnLoad, no static JNI
+            // binding, no FindClass reference to a renamed class). A
+            // library that touches no renamed class is inert for
+            // renaming and passes; it is copied byte-for-byte below.
+            // Renaming is only enabled when `decide_rename` already
+            // proved every library unrelated, so this is the second
+            // line of defence, not a blind opt-in.
+            guard_native_archive_entry(path, entry, &mut total, changed)?;
+            continue;
+        }
+        if name.eq_ignore_ascii_case("resources.arsc") {
+            if let Some(rewritten) =
+                inspect_resource_entry(path, entry, &mut total, changed, &aliases)?
+            {
+                linked.entries.insert(name.to_owned(), rewritten);
+            }
+            continue;
+        }
+        let is_xml = name == "AndroidManifest.xml"
+            || extension.is_some_and(|suffix| suffix.eq_ignore_ascii_case("xml"));
+        let is_text = is_xml
+            || extension.is_some_and(|suffix| {
+                ["json", "txt", "properties", "cfg", "ini", "pro"]
+                    .iter()
+                    .any(|candidate| suffix.eq_ignore_ascii_case(candidate))
+            });
+        if !is_text {
+            // All other entries are copied byte-for-byte. Their dynamic code
+            // references cannot be certified by this diagnostic gate.
+            continue;
+        }
+        let size = usize::try_from(entry.uncompressed_size)
+            .map_err(|_| CoreError::InvalidRequest("O.1.3 external entry size overflow".into()))?;
+        total = total.checked_add(size).ok_or_else(|| {
+            CoreError::InvalidRequest("O.1.3 external contract total size overflow".into())
+        })?;
+        if size > MAX_CONTRACT_ENTRY_BYTES || total > MAX_CONTRACT_TOTAL_BYTES {
+            return Err(CoreError::InvalidRequest(
+                "O.1.3 external Android contracts exceed safe scan limits".into(),
+            ));
+        }
+        let bytes = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
+        if is_xml && bytes.starts_with(&[0x03, 0x00, 0x08, 0x00]) {
+            if name == "AndroidManifest.xml" {
+                // Round 7 (R4): every manifest field that names a class
+                // is relinked through the pool rebuild (any length,
+                // relative spellings resolved against the package),
+                // then verified: each named class must exist in the
+                // renamed DEX set, the framework or the Shield stub.
+                let (rewritten, diff) = crate::android_binary_xml::rewrite_binary_xml_classes(
+                    &bytes,
+                    &package,
+                    &dotted,
+                    crate::android_binary_xml::XmlClassKind::Manifest,
+                )?;
+                verify_xml_class_bindings(
+                    &rewritten,
+                    &package,
+                    crate::android_binary_xml::XmlClassKind::Manifest,
+                    &expected,
+                    name,
+                )?;
+                let strings = crate::android_binary_xml::inspect_binary_xml(&rewritten)?;
+                for value in strings {
+                    guard_text_reference(&format!("\"{value}\""), checked, name)?;
+                }
+                for (field, old, new) in diff {
+                    linked.manifest_diff.push(ClassReferenceChange {
+                        entry: name.to_owned(),
+                        field,
+                        old,
+                        new,
+                    });
+                }
+                if rewritten != bytes {
+                    linked.entries.insert(name.to_owned(), rewritten);
+                }
+                continue;
+            }
+            if name.starts_with("res/") {
+                // Round 7 (R4): resource XML relinks the same way —
+                // custom-view tags, `android:name`, `class`
+                // attributes and class-valued CDATA — and is verified
+                // the same way. Only the pool changes; every other
+                // chunk stays byte-identical.
+                let (rewritten, diff) = crate::android_binary_xml::rewrite_binary_xml_classes(
+                    &bytes,
+                    &package,
+                    &dotted,
+                    crate::android_binary_xml::XmlClassKind::Resource,
+                )?;
+                verify_xml_class_bindings(
+                    &rewritten,
+                    &package,
+                    crate::android_binary_xml::XmlClassKind::Resource,
+                    &expected,
+                    name,
+                )?;
+                let strings = crate::android_binary_xml::inspect_binary_xml(&rewritten)?;
+                for value in strings {
+                    guard_text_reference(&format!("\"{value}\""), checked, name)?;
+                }
+                for (field, old, new) in diff {
+                    linked.resource_diff.push(ClassReferenceChange {
+                        entry: name.to_owned(),
+                        field,
+                        old,
+                        new,
+                    });
+                }
+                if rewritten != bytes {
+                    linked.entries.insert(name.to_owned(), rewritten);
+                }
+                continue;
+            }
+            // Any other compiled XML has no eligible linker: fail
+            // closed on a renamed reference, exactly as before.
+            let strings = crate::android_binary_xml::inspect_binary_xml(&bytes)?;
+            for value in strings {
+                guard_text_reference(&format!("\"{value}\""), checked, name)?;
+            }
+            continue;
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            CoreError::InvalidRequest(
+                "O.1.3 non-UTF8 XML/configuration needs a verified reference remapper".into(),
+            )
+        })?;
+        if is_xml && !text.trim_start().starts_with('<') {
+            return Err(CoreError::InvalidRequest(
+                "O.1.3 unrecognized Android XML format".into(),
+            ));
+        }
+        if is_xml && name.starts_with("res/") {
+            // Plain-text resource XML: only complete quoted attribute
+            // values are replaced (see `rewrite_text_xml_classes`).
+            let (rewritten, diff) = rewrite_text_xml_classes(text, &package, &dotted);
+            for (field, old, new) in diff {
+                linked.resource_diff.push(ClassReferenceChange {
+                    entry: name.to_owned(),
+                    field,
+                    old,
+                    new,
+                });
+            }
+            guard_text_reference(&rewritten, checked, name)?;
+            if rewritten != text {
+                linked
+                    .entries
+                    .insert(name.to_owned(), rewritten.into_bytes());
+            }
+            continue;
+        }
+        guard_text_reference(text, checked, name)?;
+    }
+    if !found_manifest {
+        return Err(CoreError::InvalidRequest(
+            "O.1.3 AndroidManifest.xml is missing".into(),
+        ));
+    }
+    Ok(linked)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+    use super::{
+        guard_text_reference, rewrite_text_xml_classes, verify_non_dex_entries, ChangedName,
+        NameKind,
+    };
+    use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn write_u16(file: &mut fs::File, value: u16) {
+        use std::io::Write as _;
+        file.write_all(&value.to_le_bytes())
+            .expect("write test ZIP");
+    }
+
+    fn write_u32(file: &mut fs::File, value: u32) {
+        use std::io::Write as _;
+        file.write_all(&value.to_le_bytes())
+            .expect("write test ZIP");
+    }
+
+    /// Minimal stored (uncompressed) ZIP with the given entries, in
+    /// order — enough for `read_zip_directory` + `read_decoded_entry`.
+    fn write_stored_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let mut file = fs::File::create(path).expect("create test ZIP");
+        let mut central: Vec<u8> = Vec::new();
+        let mut offset = 0_u32;
+        for (name, data) in entries {
+            let crc = crc32_ieee(data);
+            let len = u32::try_from(data.len()).expect("entry len");
+            file.write_all(&0x0403_4b50_u32.to_le_bytes())
+                .expect("write test ZIP");
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0x0800);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u32(&mut file, crc);
+            write_u32(&mut file, len);
+            write_u32(&mut file, len);
+            write_u16(&mut file, u16::try_from(name.len()).expect("name len"));
+            write_u16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("write test ZIP");
+            file.write_all(data).expect("write test ZIP");
+            central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0x0800_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central
+                .extend_from_slice(&(u16::try_from(name.len()).expect("name len")).to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+            offset += 30 + u32::try_from(name.len()).expect("name len") + len;
+        }
+        let central_offset = offset;
+        let central_len = u32::try_from(central.len()).expect("central len");
+        file.write_all(&central).expect("write test ZIP");
+        file.write_all(&0x0605_4b50_u32.to_le_bytes())
+            .expect("write test ZIP");
+        write_u16(&mut file, 0);
+        write_u16(&mut file, 0);
+        write_u16(
+            &mut file,
+            u16::try_from(entries.len()).expect("entry count"),
+        );
+        write_u16(
+            &mut file,
+            u16::try_from(entries.len()).expect("entry count"),
+        );
+        write_u32(&mut file, central_len);
+        write_u32(&mut file, central_offset);
+        write_u16(&mut file, 0);
+    }
+
+    fn class() -> Vec<ChangedName> {
+        vec![ChangedName {
+            old: "Lcom/test/A;".into(),
+            new: "Lcom/test/Z;".into(),
+            kind: NameKind::Class,
+        }]
+    }
+
+    #[test]
+    fn o13_manifest_application_and_relative_activity_are_rejected() {
+        assert!(guard_text_reference(
+            r#"<manifest package="com.test"><application android:name=".A"/></manifest>"#,
+            &class(),
+            "AndroidManifest.xml"
+        )
+        .is_err());
+        assert!(guard_text_reference(
+            r#"<manifest><activity android:name="com.test.A"/></manifest>"#,
+            &class(),
+            "AndroidManifest.xml"
+        )
+        .is_err());
+        assert!(guard_text_reference(
+            r#"<manifest><provider android:name="Lcom/test/A;"/></manifest>"#,
+            &class(),
+            "AndroidManifest.xml"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn o13_xml_callback_and_config_class_reference_are_rejected() {
+        let member = [ChangedName {
+            old: "submit".into(),
+            new: "abcdxy".into(),
+            kind: NameKind::Member,
+        }];
+        assert!(guard_text_reference(
+            r#"<Button android:onClick="submit"/>"#,
+            &member,
+            "res/layout/login.xml"
+        )
+        .is_err());
+        assert!(
+            guard_text_reference(r#"{"class":"com.test.A"}"#, &class(), "assets/config.json")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn o13_unreferenced_plain_manifest_is_allowed() {
+        assert!(guard_text_reference(
+            r#"<manifest package="com.example"><application android:label="Title"/></manifest>"#,
+            &class(),
+            "AndroidManifest.xml"
+        )
+        .is_ok());
+    }
+
+    fn fixture_apk_bytes(relative: &str, entry_name: &str) -> Vec<u8> {
+        let apk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(relative);
+        let zip = read_zip_directory(&apk).expect("read fixture ZIP");
+        let entry = zip
+            .entries
+            .iter()
+            .find(|entry| entry.name == entry_name)
+            .expect("fixture entry");
+        read_decoded_entry(&apk, entry, 16 * 1024 * 1024).expect("decode fixture entry")
+    }
+
+    fn fixture_dex_set(relative: &str, dex_names: &[&str]) -> nexora_shield_dex::MultiDexSet {
+        let apk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(relative);
+        let zip = read_zip_directory(&apk).expect("read fixture ZIP");
+        let mut inputs = Vec::new();
+        for name in dex_names {
+            let entry = zip
+                .entries
+                .iter()
+                .find(|entry| entry.name == *name)
+                .expect("fixture DEX entry");
+            inputs.push(nexora_shield_dex::DexInput {
+                name: (*name).to_owned(),
+                bytes: read_decoded_entry(&apk, entry, 16 * 1024 * 1024)
+                    .expect("decode fixture DEX"),
+            });
+        }
+        nexora_shield_dex::MultiDexSet::parse(inputs).expect("parse fixture DEX set")
+    }
+
+    fn write_test_apk(directory: &PathBuf, entries: &[(&str, &[u8])]) -> PathBuf {
+        if directory.exists() {
+            let _ = fs::remove_dir_all(directory);
+        }
+        fs::create_dir_all(directory).expect("create test directory");
+        let apk = directory.join("test.apk");
+        write_stored_zip(&apk, entries);
+        apk
+    }
+
+    /// Round 7 (R4): a binary manifest with a relative Application and
+    /// a relative activity relinks both — including a rename to a much
+    /// shorter name — and the diff names each field.
+    #[test]
+    fn r7_binary_manifest_rewrites_relative_names_and_records_diff() {
+        let manifest = fixture_apk_bytes(
+            "multidex_delegating/multidex_delegating.apk",
+            "AndroidManifest.xml",
+        );
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-r7-manifest-{}", std::process::id()));
+        let apk = write_test_apk(&directory, &[("AndroidManifest.xml", &manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let set = fixture_dex_set(
+            "multidex_delegating/multidex_delegating.apk",
+            &["classes.dex", "classes2.dex", "classes3.dex"],
+        );
+        let changed = [
+            ChangedName {
+                old: "Ldev/nexora/shield/multidex/App;".into(),
+                new: "Ldev/nexora/shield/multidex/psh;".into(),
+                kind: NameKind::Class,
+            },
+            ChangedName {
+                old: "Ldev/nexora/shield/multidex/MainActivity;".into(),
+                new: "Ldev/nexora/shield/multidex/M;".into(),
+                kind: NameKind::Class,
+            },
+        ];
+        let linked = verify_non_dex_entries(&apk, &zip, &changed, &set)
+            .expect("relative manifest names relink");
+        assert_eq!(
+            linked.manifest_diff.len(),
+            2,
+            "diff: {:?}",
+            linked.manifest_diff
+        );
+        assert!(
+            linked
+                .manifest_diff
+                .iter()
+                .any(|change| change.field.contains("application")
+                    && change.old == ".App"
+                    && change.new == ".psh"),
+            "diff names the Application field: {:?}",
+            linked.manifest_diff
+        );
+        assert!(
+            linked
+                .manifest_diff
+                .iter()
+                .any(|change| change.field.contains("activity")
+                    && change.old == ".MainActivity"
+                    && change.new == ".M"),
+            "diff names the activity field: {:?}",
+            linked.manifest_diff
+        );
+        let rewritten = linked
+            .entries
+            .get("AndroidManifest.xml")
+            .expect("rewritten manifest is linked");
+        let strings =
+            crate::android_binary_xml::inspect_binary_xml(rewritten).expect("rewritten parses");
+        assert!(strings.iter().any(|value| value == ".psh"));
+        assert!(strings.iter().any(|value| value == ".M"));
+        assert!(!strings.iter().any(|value| value == ".App"));
+        assert!(!strings.iter().any(|value| value == ".MainActivity"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Round 7 (R4): a manifest that names a class no DEX in the set
+    /// defines fails closed with the exact field, instead of leaving
+    /// a dangling reference behind.
+    #[test]
+    fn r7_manifest_dangling_class_reference_fails_closed() {
+        let manifest = fixture_apk_bytes(
+            "multidex_delegating/multidex_delegating.apk",
+            "AndroidManifest.xml",
+        );
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-r7-dangling-{}", std::process::id()));
+        let apk = write_test_apk(&directory, &[("AndroidManifest.xml", &manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        // A DEX set from another package: none of the manifest's
+        // classes is defined there.
+        let set = fixture_dex_set("universal_fixture/universal_fixture.apk", &["classes.dex"]);
+        let changed = [ChangedName {
+            old: "Ldev/nexora/shield/multidex/App;".into(),
+            new: "Ldev/nexora/shield/multidex/psh;".into(),
+            kind: NameKind::Class,
+        }];
+        let error = verify_non_dex_entries(&apk, &zip, &changed, &set)
+            .expect_err("a manifest naming an undefined class must fail closed");
+        assert!(
+            error.to_string().contains("dev.nexora.shield.multidex.psh"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Round 7 (R4): a compiled XML entry under `res/` relinks the
+    /// same way as the manifest and lands in the resource diff, not
+    /// the manifest diff.
+    #[test]
+    fn r7_resource_xml_rewrites_and_records_resource_diff() {
+        let manifest = fixture_apk_bytes(
+            "multidex_delegating/multidex_delegating.apk",
+            "AndroidManifest.xml",
+        );
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-r7-resource-{}", std::process::id()));
+        let apk = write_test_apk(
+            &directory,
+            &[
+                ("AndroidManifest.xml", &manifest),
+                ("res/layout/main.xml", &manifest),
+            ],
+        );
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let set = fixture_dex_set(
+            "multidex_delegating/multidex_delegating.apk",
+            &["classes.dex", "classes2.dex", "classes3.dex"],
+        );
+        let changed = [ChangedName {
+            old: "Ldev/nexora/shield/multidex/MainActivity;".into(),
+            new: "Ldev/nexora/shield/multidex/M;".into(),
+            kind: NameKind::Class,
+        }];
+        let linked =
+            verify_non_dex_entries(&apk, &zip, &changed, &set).expect("resource XML relinks");
+        assert!(
+            linked
+                .resource_diff
+                .iter()
+                .any(|change| change.entry == "res/layout/main.xml"
+                    && change.old == ".MainActivity"
+                    && change.new == ".M"),
+            "resource diff: {:?}",
+            linked.resource_diff
+        );
+        assert!(
+            linked
+                .manifest_diff
+                .iter()
+                .any(|change| change.entry == "AndroidManifest.xml"),
+            "manifest diff: {:?}",
+            linked.manifest_diff
+        );
+        assert!(linked.entries.contains_key("res/layout/main.xml"));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Round 7 (R4 follow-up, e2e failure): a plain-text layout binds
+    /// its custom views as element tag names, not quoted attributes —
+    /// the quoted-only rewrite missed them and the O.1.3 gate then
+    /// (correctly) refused the rename. Tag names and text-node
+    /// values must relink too; comments stay byte-identical and a
+    /// longer class name sharing the prefix (`WidgetFactory`) is
+    /// never touched.
+    #[test]
+    fn r7_plain_text_xml_relinks_tags_and_text_nodes() {
+        let package = "dev.nexora.shield.reflect";
+        let mut renames = std::collections::BTreeMap::new();
+        renames.insert(
+            "dev.nexora.shield.reflect.Widget".to_owned(),
+            "dev.nexora.shield.reflect.W".to_owned(),
+        );
+        let layout = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- <dev.nexora.shield.reflect.Widget /> in a comment stays -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+    <dev.nexora.shield.reflect.Widget
+        android:layout_width="match_parent" />
+    <dev.nexora.shield.reflect.Widget></dev.nexora.shield.reflect.Widget>
+    <dev.nexora.shield.reflect.WidgetFactory
+        android:layout_width="match_parent" />
+</LinearLayout>
+"#;
+        let (rewritten, changes) = rewrite_text_xml_classes(layout, package, &renames);
+        assert!(
+            rewritten.contains("<dev.nexora.shield.reflect.W\n"),
+            "opening tag relinked: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("</dev.nexora.shield.reflect.W>"),
+            "closing tag relinked: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("<dev.nexora.shield.reflect.WidgetFactory"),
+            "prefix decoy untouched: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("<!-- <dev.nexora.shield.reflect.Widget /> in a comment stays -->"),
+            "comment untouched: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("<dev.nexora.shield.reflect.Widget\n"),
+            "no old opening tag left: {rewritten}"
+        );
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|(field, _, _)| field == "text element name")
+                .count(),
+            3,
+            "three tag relinks: {changes:?}"
+        );
+        // A text node carrying the dotted name relinks; a bare simple
+        // name in prose does NOT (ambiguous — still fails closed in
+        // the gate by design, it is not a binding).
+        let strings = r#"<resources>
+    <string name="widget_class">dev.nexora.shield.reflect.Widget</string>
+    <string name="welcome">hello Widget world</string>
+</resources>"#;
+        let (rewritten, changes) = rewrite_text_xml_classes(strings, package, &renames);
+        assert!(
+            rewritten.contains(">dev.nexora.shield.reflect.W<"),
+            "text-node value relinked: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("hello Widget world"),
+            "prose simple name untouched: {rewritten}"
+        );
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|(field, _, _)| field == "text node value")
+                .count(),
+            1,
+            "one text-node relink: {changes:?}"
+        );
+    }
+
+    /// Round 7 (R4 follow-up, e2e failure): the real
+    /// `reflection_resources` fixture files — plain-text layout with
+    /// custom-view tags + plain-text strings with a dotted class
+    /// value — relink end to end through `verify_non_dex_entries`
+    /// instead of failing the O.1.3 gate.
+    #[test]
+    fn r7_plain_text_fixture_files_relink() {
+        let manifest = fixture_apk_bytes(
+            "multidex_delegating/multidex_delegating.apk",
+            "AndroidManifest.xml",
+        );
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/reflection_resources");
+        let layout =
+            fs::read(fixture_dir.join("res/layout/reflect_main.xml")).expect("fixture layout");
+        let strings =
+            fs::read(fixture_dir.join("res/values/strings.xml")).expect("fixture strings");
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-r7-plaintext-{}", std::process::id()));
+        let apk = write_test_apk(
+            &directory,
+            &[
+                ("AndroidManifest.xml", &manifest),
+                ("res/layout/reflect_main.xml", &layout),
+                ("res/values/strings.xml", &strings),
+            ],
+        );
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let set = fixture_dex_set(
+            "multidex_delegating/multidex_delegating.apk",
+            &["classes.dex", "classes2.dex", "classes3.dex"],
+        );
+        let changed = [
+            ChangedName {
+                old: "Ldev/nexora/shield/multidex/MainActivity;".into(),
+                new: "Ldev/nexora/shield/multidex/M;".into(),
+                kind: NameKind::Class,
+            },
+            ChangedName {
+                old: "Ldev/nexora/shield/reflect/Widget;".into(),
+                new: "Ldev/nexora/shield/reflect/W;".into(),
+                kind: NameKind::Class,
+            },
+        ];
+        let linked =
+            verify_non_dex_entries(&apk, &zip, &changed, &set).expect("plain-text files relink");
+        assert!(
+            linked
+                .resource_diff
+                .iter()
+                .any(|change| change.entry == "res/layout/reflect_main.xml"
+                    && change.field == "text element name"
+                    && change.old == "dev.nexora.shield.reflect.Widget"
+                    && change.new == "dev.nexora.shield.reflect.W"),
+            "layout tag diff: {:?}",
+            linked.resource_diff
+        );
+        assert!(
+            linked
+                .resource_diff
+                .iter()
+                .any(|change| change.entry == "res/values/strings.xml"
+                    && change.field == "text node value"
+                    && change.old == "dev.nexora.shield.reflect.Widget"
+                    && change.new == "dev.nexora.shield.reflect.W"),
+            "strings text-node diff: {:?}",
+            linked.resource_diff
+        );
+        let rewritten_layout = linked
+            .entries
+            .get("res/layout/reflect_main.xml")
+            .expect("rewritten layout entry");
+        let rewritten_layout =
+            std::str::from_utf8(rewritten_layout).expect("rewritten layout is UTF-8");
+        assert!(
+            rewritten_layout.contains("<dev.nexora.shield.reflect.W\n"),
+            "layout tag relinked: {rewritten_layout}"
+        );
+        assert!(
+            rewritten_layout.contains("dev.nexora.shield.reflect.ReflectTarget"),
+            "reflected class untouched in layout: {rewritten_layout}"
+        );
+        assert!(
+            rewritten_layout.contains("<!-- Round 7, R4: plain-text layout"),
+            "layout comment untouched: {rewritten_layout}"
+        );
+        let rewritten_strings = linked
+            .entries
+            .get("res/values/strings.xml")
+            .expect("rewritten strings entry");
+        let rewritten_strings =
+            std::str::from_utf8(rewritten_strings).expect("rewritten strings is UTF-8");
+        assert!(
+            rewritten_strings.contains(">dev.nexora.shield.reflect.W<"),
+            "strings value relinked: {rewritten_strings}"
+        );
+        assert!(
+            rewritten_strings.contains(">dev.nexora.shield.reflect.ReflectTarget<"),
+            "reflected class untouched in strings: {rewritten_strings}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn o13_manifest_member_substring_is_not_a_binding() {
+        // A renamed method called `Main` is a substring of the
+        // manifest class value `com.example.MainActivity` — that must
+        // not refuse the rename (a manifest value can only bind a
+        // class). A real class binding in the same manifest still
+        // refuses.
+        let manifest = b"<manifest package=\"com.example\"><application android:name=\"com.example.MainActivity\"/></manifest>";
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-o13-manifest-{}", std::process::id()));
+        if directory.exists() {
+            let _ = fs::remove_dir_all(&directory);
+        }
+        fs::create_dir_all(&directory).expect("create test directory");
+        let apk = directory.join("test.apk");
+        write_stored_zip(&apk, &[("AndroidManifest.xml", manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        // The DEX set the class bindings are verified against: the
+        // executor fixture's own DEX (its classes are the only ones
+        // that can be "expected" here; the text manifest below names
+        // a class that is not in it, so a real class binding still
+        // refuses through the text guard).
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let fixture_zip = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let fixture_dex = fixture_zip
+            .entries
+            .iter()
+            .find(|entry| entry.name == "classes.dex")
+            .expect("fixture DEX");
+        let dex_bytes =
+            read_decoded_entry(&fixture, fixture_dex, 16 * 1024 * 1024).expect("decode DEX");
+        let set = nexora_shield_dex::MultiDexSet::parse(vec![nexora_shield_dex::DexInput {
+            name: "classes.dex".into(),
+            bytes: dex_bytes,
+        }])
+        .expect("parse fixture DEX set");
+        let member = [ChangedName {
+            old: "Main".into(),
+            new: "x".into(),
+            kind: NameKind::Member,
+        }];
+        assert!(
+            verify_non_dex_entries(&apk, &zip, &member, &set).is_ok(),
+            "a member name that is a substring of a manifest class value must not refuse the rename"
+        );
+        let class = [ChangedName {
+            old: "Lcom/example/MainActivity;".into(),
+            new: "Lcom/example/Z;".into(),
+            kind: NameKind::Class,
+        }];
+        assert!(
+            verify_non_dex_entries(&apk, &zip, &class, &set).is_err(),
+            "a real class binding in the manifest must still refuse the rename"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // --- Round 7, R6.3 #14: structured asset parsing -------------
+
+    fn member(name: &str) -> ChangedName {
+        ChangedName {
+            old: name.into(),
+            new: "zz".into(),
+            kind: NameKind::Member,
+        }
+    }
+
+    #[test]
+    fn o14_json_common_words_do_not_reject() {
+        // The exact R6.3 #14 fixture content, before its values were
+        // de-collided: `mul` occurs only inside the longer word
+        // `multidex`, and `version` is only a key — neither is a
+        // binding, so neither may refuse the rename.
+        let content =
+            r#"{"app":"multidex-fixture","endpoint":"config.multidex.local","version":3}"#;
+        let changed = [member("mul"), member("version")];
+        assert!(
+            guard_text_reference(content, &changed, "assets/multidex/config.json").is_ok(),
+            "a common word inside another word, and a JSON key, must not refuse the rename"
+        );
+    }
+
+    #[test]
+    fn o14_json_exact_value_still_rejects() {
+        // A JSON value that IS a renamed member name is a binding
+        // (or needs a keep rule): it still refuses.
+        let submit = [member("submit")];
+        assert!(
+            guard_text_reference(r#"{"handler":"submit"}"#, &submit, "assets/config.json").is_err(),
+            "a JSON value equal to a renamed member must still refuse"
+        );
+        assert!(
+            guard_text_reference(r#"{"items":["submit"]}"#, &submit, "assets/config.json").is_err(),
+            "a JSON array value equal to a renamed member must still refuse"
+        );
+        assert!(
+            guard_text_reference(r#"{"class":"com.test.A"}"#, &class(), "assets/config.json")
+                .is_err(),
+            "a JSON value equal to a renamed class must still refuse"
+        );
+    }
+
+    #[test]
+    fn o14_json_value_token_still_rejects_but_word_inside_word_does_not() {
+        let submit = [member("submit")];
+        assert!(
+            guard_text_reference(
+                r#"{"label":"press submit to continue"}"#,
+                &submit,
+                "assets/config.json"
+            )
+            .is_err(),
+            "a renamed member as a delimited token inside a JSON value must still refuse"
+        );
+        assert!(
+            guard_text_reference(r#"{"label":"submitted"}"#, &submit, "assets/config.json").is_ok(),
+            "a renamed member inside another word must not refuse"
+        );
+    }
+
+    #[test]
+    fn o14_plain_text_token_match_only() {
+        let mul = [member("mul")];
+        assert!(
+            guard_text_reference("call mul now", &mul, "assets/notes.txt").is_err(),
+            "a renamed member as a whole token in plain text must still refuse"
+        );
+        assert!(
+            guard_text_reference("multiply the total", &mul, "assets/notes.txt").is_ok(),
+            "a renamed member inside another word in plain text must not refuse"
+        );
+        assert!(
+            guard_text_reference("multidex-fixture", &mul, "assets/notes.txt").is_ok(),
+            "a renamed member as a word prefix in plain text must not refuse"
+        );
+    }
+
+    #[test]
+    fn o14_properties_value_only() {
+        // Keys are data labels; only the value binds. The R6.3 #14
+        // `version` case in properties form must not refuse.
+        let changed = [member("version"), member("mul")];
+        assert!(
+            guard_text_reference(
+                "version=3\napp=fixture-three-dex",
+                &changed,
+                "assets/app.properties"
+            )
+            .is_ok(),
+            "a properties key equal to a renamed member must not refuse"
+        );
+        let submit = [member("submit")];
+        assert!(
+            guard_text_reference("handler=submit", &submit, "assets/app.properties").is_err(),
+            "a properties value equal to a renamed member must still refuse"
+        );
+        assert!(
+            guard_text_reference("submit=true", &submit, "assets/app.properties").is_ok(),
+            "a properties key alone must not refuse"
+        );
+        assert!(
+            guard_text_reference("# submit\nversion=3", &submit, "assets/app.properties").is_ok(),
+            "a properties comment must not refuse"
+        );
+    }
+
+    #[test]
+    fn o14_xml_attribute_value_and_text() {
+        let submit = [member("submit")];
+        assert!(
+            guard_text_reference(
+                r#"<Button android:onClick="submit"/>"#,
+                &submit,
+                "res/layout/login.xml"
+            )
+            .is_err(),
+            "an XML attribute value equal to a renamed member must still refuse"
+        );
+        assert!(
+            guard_text_reference(
+                r#"<TextView android:text="press submit"/>"#,
+                &submit,
+                "res/layout/login.xml"
+            )
+            .is_err(),
+            "a renamed member as a token in XML text must still refuse"
+        );
+        assert!(
+            guard_text_reference(
+                r#"<TextView android:text="submitted"/>"#,
+                &submit,
+                "res/layout/login.xml"
+            )
+            .is_ok(),
+            "a renamed member inside another word in XML text must not refuse"
+        );
+        // An element name is a type reference, not a quoted value: a
+        // custom-view tag in dotted form still binds the class, but a
+        // bare framework tag must not match the class's simple name.
+        assert!(
+            guard_text_reference("<com.test.A/>", &class(), "res/layout/main.xml").is_err(),
+            "a custom-view tag naming the renamed class must still refuse"
+        );
+        let button = [ChangedName {
+            old: "Lcom/test/Button;".into(),
+            new: "Lcom/test/Z;".into(),
+            kind: NameKind::Class,
+        }];
+        assert!(
+            guard_text_reference("<Button/>", &button, "res/layout/main.xml").is_ok(),
+            "a bare framework tag must not match a renamed class's simple name"
+        );
+    }
+
+    #[test]
+    fn o14_binary_xml_single_value_still_rejects() {
+        // The binary-XML and resource call sites pass one quoted
+        // value, not a document: it is still checked as a value.
+        let submit = [member("submit")];
+        assert!(
+            guard_text_reference("\"submit\"", &submit, "res/layout/main.xml").is_err(),
+            "a single binary-XML value equal to a renamed member must still refuse"
+        );
+        let main = [member("Main")];
+        assert!(
+            guard_text_reference("\"com.example.MainActivity\"", &main, "res/layout/main.xml")
+                .is_ok(),
+            "a renamed member inside a dotted class value must not refuse"
+        );
+    }
+
+    #[test]
+    fn o14_config_json_end_to_end() {
+        // The R6.3 #14 case through the whole non-DEX gate: the
+        // fixture's own `config.json` values no longer refuse, while
+        // a JSON value that really is a renamed member still does.
+        let manifest = b"<manifest/>";
+        let config =
+            br#"{"app":"multidex-fixture","endpoint":"config.multidex.local","version":3}"#;
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-o14-config-{}", std::process::id()));
+        let apk = write_test_apk(
+            &directory,
+            &[
+                ("AndroidManifest.xml", manifest),
+                ("assets/config.json", config),
+            ],
+        );
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let fixture_zip = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let fixture_dex = fixture_zip
+            .entries
+            .iter()
+            .find(|entry| entry.name == "classes.dex")
+            .expect("fixture DEX");
+        let dex_bytes =
+            read_decoded_entry(&fixture, fixture_dex, 16 * 1024 * 1024).expect("decode DEX");
+        let set = nexora_shield_dex::MultiDexSet::parse(vec![nexora_shield_dex::DexInput {
+            name: "classes.dex".into(),
+            bytes: dex_bytes,
+        }])
+        .expect("parse fixture DEX set");
+        let changed = [member("mul"), member("version")];
+        assert!(
+            verify_non_dex_entries(&apk, &zip, &changed, &set).is_ok(),
+            "the R6.3 #14 config.json values must not refuse the rename"
+        );
+        let binding = [member("submit")];
+        let bound = write_test_apk(
+            &directory,
+            &[
+                ("AndroidManifest.xml", manifest),
+                ("assets/config.json", br#"{"handler":"submit"}"#),
+            ],
+        );
+        let bound_zip = read_zip_directory(&bound).expect("read test ZIP");
+        assert!(
+            verify_non_dex_entries(&bound, &bound_zip, &binding, &set).is_err(),
+            "a JSON value equal to a renamed member must still refuse"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+}

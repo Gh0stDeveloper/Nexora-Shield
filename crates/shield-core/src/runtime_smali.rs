@@ -1,0 +1,747 @@
+use crate::{CoreError, Result};
+use nexora_shield_package::sha256_file;
+pub(crate) fn provider() -> String {
+    include_str!("runtime_provider.smali").to_owned()
+}
+use std::fmt::Write as _;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub(crate) const HELPER: &str = "Ldev/nexora/shield/NativeShield;";
+
+#[derive(Debug, Clone)]
+pub struct SmaliTools {
+    java: PathBuf,
+    classpath: std::ffi::OsString,
+}
+
+impl SmaliTools {
+    /// Validate pinned tool jars before executing them; never resolve an ambient classpath.
+    /// # Errors
+    /// Rejects missing executables, jars or checksum mismatches.
+    pub fn new(java: &Path, directory: &Path) -> Result<Self> {
+        let java = fs::canonicalize(java)?;
+        if !java.is_file() {
+            return Err(refuse("Java tool is not a file"));
+        }
+        let lock: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tools/smali-3.0.9.json"))
+                .map_err(|_| refuse("invalid pinned smali inventory"))?;
+        let mut paths = Vec::new();
+        for entry in lock["artifacts"]
+            .as_array()
+            .ok_or_else(|| refuse("invalid tool inventory"))?
+        {
+            let path = directory.join(
+                entry["name"]
+                    .as_str()
+                    .ok_or_else(|| refuse("invalid tool name"))?,
+            );
+            if sha256_file(&path)? != entry["sha256"].as_str().unwrap_or("") {
+                return Err(refuse("smali jar checksum mismatch"));
+            }
+            paths.push(fs::canonicalize(path)?);
+        }
+        let classpath =
+            std::env::join_paths(paths).map_err(|_| refuse("invalid smali classpath"))?;
+        Ok(Self { java, classpath })
+    }
+
+    pub(crate) fn disassemble(&self, dex: &Path, directory: &Path) -> Result<()> {
+        self.run(
+            "baksmali",
+            &[
+                "disassemble".as_ref(),
+                dex.as_os_str(),
+                "--api".as_ref(),
+                "24".as_ref(),
+                "--output".as_ref(),
+                directory.as_os_str(),
+            ],
+        )
+    }
+
+    pub(crate) fn assemble(&self, directory: &Path, dex: &Path) -> Result<()> {
+        self.run(
+            "smali",
+            &[
+                "assemble".as_ref(),
+                directory.as_os_str(),
+                "--jobs".as_ref(),
+                "1".as_ref(),
+                "--api".as_ref(),
+                "24".as_ref(),
+                "--output".as_ref(),
+                dex.as_os_str(),
+            ],
+        )
+    }
+
+    fn run(&self, tool: &str, arguments: &[&std::ffi::OsStr]) -> Result<()> {
+        let class = format!("com.android.tools.smali.{tool}.Main");
+        // Parser errors may contain original strings; never copy tool output into public logs.
+        let mut child = Command::new(&self.java)
+            .arg("-Xmx512m")
+            .arg("-cp")
+            .arg(&self.classpath)
+            .arg(class)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(refuse("bounded smali operation failed"))
+                };
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(refuse("smali operation timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+pub(crate) fn refuse(message: &str) -> CoreError {
+    CoreError::InvalidRequest(message.to_owned())
+}
+
+/// Read `N` bytes of operating-system entropy for build-private material
+/// (ephemeral diversity seeds, ephemeral guard keys).
+///
+/// Unix reads `/dev/urandom` directly: no new dependency, no userspace
+/// PRNG state, no deterministic fallback. A caller that needs private
+/// build material must fail closed when the OS entropy source is
+/// unavailable — it must never substitute time, a process id, or any
+/// other predictable value. The returned bytes are private build
+/// material: they must never be written to evidence, reports, or the APK.
+#[cfg(unix)]
+pub(crate) fn os_random<const N: usize>() -> Result<[u8; N]> {
+    use std::io::Read as _;
+    let mut file = fs::File::open("/dev/urandom")?;
+    let mut bytes = [0u8; N];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// No OS entropy source is wired on this platform: private build
+/// material cannot be generated here, so every caller fails closed.
+#[cfg(not(unix))]
+pub(crate) fn os_random<const N: usize>() -> Result<[u8; N]> {
+    Err(refuse(
+        "operating-system entropy is unavailable on this host; private build material cannot be generated",
+    ))
+}
+
+pub(crate) fn replace_method(source: &str, signature: &str, body: &str) -> Result<String> {
+    let lines = source.lines().collect::<Vec<_>>();
+    let starts = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let line = line.trim();
+            (line.starts_with(".method ") && line.split_whitespace().last() == Some(signature))
+                .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    let [start] = starts.as_slice() else {
+        return Err(refuse("selected smali method is absent or ambiguous"));
+    };
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find_map(|(i, line)| (line.trim() == ".end method").then_some(i))
+        .ok_or_else(|| refuse("unterminated smali method"))?;
+    if lines[start + 1..end]
+        .iter()
+        .any(|line| line.trim().starts_with(".annotation") || line.trim().starts_with(".param"))
+    {
+        return Err(refuse(
+            "selected method annotations/parameter contracts require a verified binder",
+        ));
+    }
+    let mut output = lines[..=*start].join("\n");
+    output.push('\n');
+    output.push_str(body);
+    output.push_str("\n.end method\n");
+    output.push_str(&lines[end + 1..].join("\n"));
+    output.push('\n');
+    Ok(output)
+}
+
+pub(crate) fn constant_stub(slot: u32, kind: char) -> Result<String> {
+    let (class, unbox, wide) = match kind {
+        'Z' => ("Boolean", "booleanValue()Z", false),
+        'I' => ("Integer", "intValue()I", false),
+        'J' => ("Long", "longValue()J", true),
+        'F' => ("Float", "floatValue()F", false),
+        'D' => ("Double", "doubleValue()D", true),
+        _ => return Err(refuse("unsupported constant stub type")),
+    };
+    let result = if wide {
+        "move-result-wide"
+    } else {
+        "move-result"
+    };
+    let ret = if wide { "return-wide" } else { "return" };
+    Ok(format!("    .registers 2\n    const v0, 0x{slot:x}\n    invoke-static {{v0}}, {HELPER}->constant(I)Ljava/lang/Object;\n    move-result-object v0\n    check-cast v0, Ljava/lang/{class};\n    invoke-virtual {{v0}}, Ljava/lang/{class};->{unbox}\n    {result} v0\n    {ret} v0"))
+}
+
+pub(crate) fn string_stub(slot: u32) -> String {
+    format!("    .registers 2\n    const v0, 0x{slot:x}\n    invoke-static {{v0}}, {HELPER}->string(I)Ljava/lang/String;\n    move-result-object v0\n    return-object v0")
+}
+
+pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
+    let mut code = format!(
+        "    .registers {}\n    const v0, 0x{arguments:x}\n    new-array v0, v0, [I\n",
+        arguments + 2
+    );
+    for index in 0..arguments {
+        let _ = write!(
+            code,
+            "    const v1, 0x{index:x}\n    aput p{index}, v0, v1\n"
+        );
+    }
+    let _ = write!(code,"    const v1, 0x{slot:x}\n    invoke-static {{v1, v0}}, {HELPER}->run(I[I)I\n    move-result v0\n    return v0");
+    code
+}
+
+pub(crate) fn helper(fingerprint: &str) -> String {
+    format!(
+        r#".class public final Ldev/nexora/shield/NativeShield;
+.super Ljava/lang/Object;
+
+.field public static guardStatus:I
+
+.method static constructor <clinit>()V
+    .registers 1
+    const-string v0, "nexora_runtime"
+    invoke-static {{v0}}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
+    const-string v0, "NEXORA_RUNTIME_V1:{fingerprint}"
+    invoke-static {{v0}}, Ldev/nexora/shield/NativeShield;->nBind(Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public static openAsset(Landroid/content/res/AssetManager;Ljava/lang/String;)Ljava/io/InputStream;
+    .registers 3
+    const/4 v0, 0x2
+    invoke-static {{p0, p1, v0}}, Ldev/nexora/shield/NativeShield;->nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public static openAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
+    .registers 3
+    invoke-static {{p0, p1, p2}}, Ldev/nexora/shield/NativeShield;->nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
+    move-result-object p0
+    return-object p0
+.end method
+
+.method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
+.end method
+
+.method private static native nBind(Ljava/lang/String;)V
+.end method
+
+.method private static native nConstant(I)Ljava/lang/Object;
+.end method
+
+.method private static native nInt(I[I)I
+.end method
+
+.method private static native nString(I)Ljava/lang/String;
+.end method
+
+.method private static native nStart(Landroid/content/Context;)I
+.end method
+
+.method public static constant(I)Ljava/lang/Object;
+    .registers 1
+    invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nConstant(I)Ljava/lang/Object;
+    move-result-object p0
+    return-object p0
+.end method
+
+.method public static install(Landroid/content/Context;)V
+    .registers 3
+    invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
+    move-result v0
+    sput v0, Ldev/nexora/shield/NativeShield;->guardStatus:I
+    invoke-static {{v0}}, Ljava/lang/Integer;->toString(I)Ljava/lang/String;
+    move-result-object v0
+    const-string v1, "NEXORA_GUARD_STATUS="
+    invoke-virtual {{v1, v0}}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v0
+    const-string v1, "NexoraGuard"
+    invoke-static {{v1, v0}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    return-void
+.end method
+
+.method public static run(I[I)I
+    .registers 2
+    invoke-static {{p0, p1}}, Ldev/nexora/shield/NativeShield;->nInt(I[I)I
+    move-result p0
+    return p0
+.end method
+
+.method public static string(I)Ljava/lang/String;
+    .registers 1
+    invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nString(I)Ljava/lang/String;
+    move-result-object p0
+    invoke-virtual {{p0}}, Ljava/lang/String;->intern()Ljava/lang/String;
+    move-result-object p0
+    return-object p0
+.end method
+"#
+    )
+}
+
+pub(crate) fn source_inventory(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let mut output = BTreeMap::new();
+    for (relative, source) in read_smali_tree(root)? {
+        let normalized = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        output.insert(relative, normalized);
+    }
+    Ok(output)
+}
+
+/// Smali inventory with method order and label spelling normalized away.
+///
+/// `assemble_verified` compares the Smali source a stage intends to ship
+/// with the Smali baksmali renders from the assembled DEX. Two spellings
+/// of the same code must compare equal there:
+///
+/// * method order inside a file carries no semantics — the DEX orders
+///   methods canonically, so generated Smali (the packer's stub/loader,
+///   written in file order) disassembles in a different method order;
+/// * label spelling carries no semantics either — a hand-written `:loop`
+///   disassembles as an offset label (`:goto_5`), and `:done` as
+///   `:cond_a`; only the branch TARGETS matter, which the normalized
+///   form preserves (labels map by first appearance within each method,
+///   so a retargeted branch still changes the normalized text).
+///
+/// Anything else — instructions, registers, constants, signatures,
+/// annotations — compares literally, so a real alteration still fails
+/// the round-trip check.
+pub(crate) fn normalized_inventory(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let mut output = BTreeMap::new();
+    for (relative, source) in read_smali_tree(root)? {
+        output.insert(relative, normalize_smali_source(&source));
+    }
+    Ok(output)
+}
+
+/// Read every `.smali` file under `root` (relative path + raw content),
+/// refusing symlinks, non-Smali files and oversized trees.
+fn read_smali_tree(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut output = Vec::new();
+    let mut queue = vec![root.to_path_buf()];
+    let mut total = 0usize;
+    while let Some(directory) = queue.pop() {
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            if kind.is_symlink() {
+                return Err(refuse("smali tree contains a symlink"));
+            }
+            if kind.is_dir() {
+                queue.push(item.path());
+                continue;
+            }
+            if item.path().extension().and_then(|s| s.to_str()) != Some("smali") {
+                return Err(refuse("unexpected smali output"));
+            }
+            let source = String::from_utf8(read_bounded(&item.path(), 256 * 1024 * 1024 - total)?)
+                .map_err(|_| refuse("invalid smali text"))?;
+            total = total
+                .checked_add(source.len())
+                .ok_or_else(|| refuse("smali inventory too large"))?;
+            if total > 256 * 1024 * 1024 || output.len() >= 65535 {
+                return Err(refuse("smali inventory too large"));
+            }
+            let relative = item
+                .path()
+                .strip_prefix(root)
+                .map_err(|_| refuse("invalid smali path"))?
+                .to_path_buf();
+            output.push((relative, source));
+        }
+    }
+    output.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(output)
+}
+
+/// Normalize one Smali source for round-trip comparison: trimmed,
+/// non-empty, non-comment lines; method blocks sorted canonically;
+/// labels renamed by first appearance within each method; numeric
+/// literals rendered as baksmali renders them.
+/// Sort the `.field` declarations of a Smali prefix (the lines before
+/// the first `.method`), keeping each field's annotation block with
+/// it and every other line in place. See `normalize_smali_source`
+/// for why field order is not compared.
+fn sort_field_declarations(prefix: Vec<String>) -> Vec<String> {
+    // A group is one `.field` line plus its annotation block (if the
+    // next line starts an `.annotation`, through its `.end annotation`).
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut first_field_at: Option<usize> = None;
+    let mut index = 0_usize;
+    while index < prefix.len() {
+        let line = &prefix[index];
+        if line.starts_with(".field ") {
+            if first_field_at.is_none() {
+                first_field_at = Some(rest.len());
+            }
+            let mut group = vec![line.clone()];
+            index += 1;
+            if index < prefix.len() && prefix[index].starts_with(".annotation") {
+                while index < prefix.len() {
+                    let annotation_line = prefix[index].clone();
+                    let ends = annotation_line == ".end annotation";
+                    group.push(annotation_line);
+                    index += 1;
+                    if ends {
+                        break;
+                    }
+                }
+            }
+            groups.push(group);
+        } else {
+            rest.push(line.clone());
+            index += 1;
+        }
+    }
+    if groups.len() < 2 {
+        return prefix;
+    }
+    groups.sort_by(|a, b| a[0].cmp(&b[0]));
+    let at = first_field_at.unwrap_or(rest.len());
+    let mut merged: Vec<String> = Vec::with_capacity(prefix.len());
+    merged.extend(rest[..at].iter().cloned());
+    for group in groups {
+        merged.extend(group);
+    }
+    merged.extend(rest[at..].iter().cloned());
+    merged
+}
+
+fn normalize_smali_source(source: &str) -> String {
+    let mut prefix: Vec<String> = Vec::new();
+    let mut methods: Vec<String> = Vec::new();
+    let mut block = String::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let normalized = normalize_smali_line(trimmed);
+        if trimmed.starts_with(".method ") || !block.is_empty() {
+            block.push_str(&normalized);
+            block.push('\n');
+            if trimmed == ".end method" {
+                methods.push(std::mem::take(&mut block));
+            }
+        } else {
+            prefix.push(normalized);
+        }
+    }
+    if !block.is_empty() {
+        // Unterminated method: keep the partial block so the comparison
+        // still sees it (the assembler would refuse it anyway).
+        methods.push(block);
+    }
+    methods.sort_by_key(|method| method_order_key(method.lines().next().unwrap_or("")));
+    // Field declarations are compared as a set, not in order: the DEX
+    // writer preserves field_ids order from the original DEX (sorted by
+    // the ORIGINAL names), while smali re-sorts field_ids by the
+    // CURRENT names on assembly — so after renaming, a round-trip can
+    // legitimately reorder two fields of one class (e.g. `age`/`name`
+    // renamed to `gn7`/`cb0g`). Field order is not semantic (fields
+    // are referenced by index), so only the multiset of field
+    // declarations is compared. A field keeps its annotation block
+    // with it (the lines from `.annotation` to `.end annotation`
+    // directly after the `.field` line); every other prefix line
+    // keeps its order.
+    let prefix = sort_field_declarations(prefix);
+    let mut out = prefix.join("\n");
+    for method in methods {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&normalize_method_labels(&method));
+    }
+    out
+}
+
+/// Normalize one Smali line for round-trip comparison.
+///
+/// baksmali canonicalizes numeric literals when it renders them, and the
+/// source a stage writes need not match that spelling:
+/// * `0x811c9dc5` renders as `-0x7ee3623b` (high bit set → negative
+///   two's-complement form) and `0x01000193` as `0x1000193` (no leading
+///   zeros);
+/// * a `const` whose value is a plausible float gains a trailing comment
+///   (`const v2, 0x4b50584e    # 1.3654094E7f`).
+///
+/// Neither changes the code, so the check compares the canonical form.
+/// `const-string` lines are left alone: their content is literal text,
+/// not a number.
+fn normalize_smali_line(trimmed: &str) -> String {
+    if trimmed.starts_with("const-string") {
+        return trimmed.to_owned();
+    }
+    let mut line = trimmed.to_owned();
+    if trimmed.starts_with("const") {
+        if let Some(index) = line.find(" #") {
+            line.truncate(index);
+        }
+    }
+    line.split_whitespace()
+        .map(canonicalize_hex_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Render one whitespace-delimited token the way baksmali renders a hex
+/// literal: no leading zeros, high-bit-set 32-bit values in negative
+/// two's-complement form. Non-hex tokens pass through unchanged.
+fn canonicalize_hex_token(token: &str) -> String {
+    let (base, comma) = match token.strip_suffix(',') {
+        Some(stripped) => (stripped, ","),
+        None => (token, ""),
+    };
+    let (negative, digits) = if let Some(rest) = base
+        .strip_prefix("-0x")
+        .or_else(|| base.strip_prefix("-0X"))
+    {
+        (true, rest)
+    } else if let Some(rest) = base.strip_prefix("0x").or_else(|| base.strip_prefix("0X")) {
+        (false, rest)
+    } else {
+        return token.to_owned();
+    };
+    let (digits, wide) = match digits.strip_suffix('L') {
+        Some(stripped) => (stripped, true),
+        None => (digits, false),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return token.to_owned();
+    }
+    let Ok(value) = u64::from_str_radix(digits, 16) else {
+        return token.to_owned();
+    };
+    let rendered = if wide {
+        if negative || value & (1 << 63) != 0 {
+            let magnitude = if negative {
+                value
+            } else {
+                0u64.wrapping_sub(value)
+            };
+            format!("-0x{magnitude:x}L")
+        } else {
+            format!("0x{value:x}L")
+        }
+    } else if negative {
+        format!("-0x{value:x}")
+    } else if value & 0x8000_0000 != 0 && value <= 0xFFFF_FFFF {
+        format!("-0x{:x}", 0x1_0000_0000u64 - value)
+    } else {
+        format!("0x{value:x}")
+    };
+    format!("{rendered}{comma}")
+}
+
+/// Canonical order of a method block: direct methods (constructors,
+/// statics, privates) first, then by signature — the same key
+/// `ordered_methods` uses, so normalized sources and ordered sources
+/// agree.
+fn method_order_key(header: &str) -> (bool, String) {
+    let direct = header.contains(" static ")
+        || header.contains(" private ")
+        || header.contains(" constructor ");
+    (
+        !direct,
+        header.split_whitespace().last().unwrap_or("").to_owned(),
+    )
+}
+
+/// Rename every `:label` in one method body by first appearance
+/// (`:loop` → `:L0`, `:done` → `:L1`, …). A label definition and its
+/// uses map to the same index because the scan runs in source order;
+/// identical instruction streams therefore normalize identically, and
+/// any retargeted branch changes the normalized text.
+fn normalize_method_labels(method: &str) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(method.len());
+    let mut chars = method.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != ':' {
+            out.push(ch);
+            continue;
+        }
+        let mut name = String::from(":");
+        while let Some(&next) = chars.peek() {
+            if next.is_ascii_alphanumeric() || next == '_' {
+                if let Some(taken) = chars.next() {
+                    name.push(taken);
+                }
+            } else {
+                break;
+            }
+        }
+        if name.len() == 1 {
+            // Bare ':' (not a label): keep it as-is.
+            out.push(':');
+            continue;
+        }
+        let index = if let Some(index) = labels.iter().position(|label| label == &name) {
+            index
+        } else {
+            labels.push(name.clone());
+            labels.len() - 1
+        };
+        let _ = write!(out, ":L{index}");
+    }
+    out
+}
+
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(refuse("runtime input must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(limit).map_err(|_| refuse("invalid runtime budget"))? + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(refuse("runtime input exceeds budget"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn ordered_methods(source: &str) -> String {
+    let mut prefix = String::new();
+    let mut methods = Vec::new();
+    let mut block = String::new();
+    for line in source.lines() {
+        if line.starts_with(".method ") || !block.is_empty() {
+            block.push_str(line);
+            block.push('\n');
+            if line == ".end method" {
+                methods.push(std::mem::take(&mut block));
+            }
+        } else if methods.is_empty() {
+            prefix.push_str(line);
+            prefix.push('\n');
+        }
+    }
+    methods.sort_by_key(|method| method_order_key(method.lines().next().unwrap_or("")));
+    for method in methods {
+        prefix.push_str(&method);
+        prefix.push('\n');
+    }
+    prefix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_preserves_owner_flags_and_other_methods() -> Result<()> {
+        let source = ".class Ltest/A;\n.method public static value()I\n.registers 1\nconst/4 v0, 0x1\nreturn v0\n.end method\n.method public static keep()V\n.registers 0\nreturn-void\n.end method\n";
+        let updated = replace_method(source, "value()I", &int_stub(7, 0))?;
+        assert!(updated.contains(".method public static value()I"));
+        assert!(updated.contains("NativeShield;->run(I[I)I"));
+        assert!(updated
+            .ends_with(".method public static keep()V\n.registers 0\nreturn-void\n.end method\n"));
+        assert!(!updated.contains("const/4 v0, 0x1"));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_refuses_ambiguous_or_annotated_contracts() {
+        let method = ".method public static value()I\n.annotation runtime Ltest/Keep;\n.end annotation\n.end method\n";
+        assert!(replace_method(method, "value()I", &int_stub(0, 0)).is_err());
+        assert!(replace_method(&method.repeat(2), "value()I", "").is_err());
+        assert!(replace_method(method, "missing()I", "").is_err());
+    }
+
+    #[test]
+    fn normalized_inventory_ignores_label_spelling_and_method_order() {
+        let named = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.method public static loop()V\n.registers 2\nconst/4 v0, 0x0\n:loop\nif-ge v0, v1, :done\nadd-int/lit8 v0, v0, 0x1\ngoto :loop\n:done\nreturn-void\n.end method\n.method public static first()V\n.registers 0\nreturn-void\n.end method\n";
+        let offset = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.method public static first()V\n.registers 0\nreturn-void\n.end method\n.method public static loop()V\n.registers 2\nconst/4 v0, 0x0\n:goto_5\nif-ge v0, v1, :cond_11\nadd-int/lit8 v0, v0, 0x1\ngoto :goto_5\n:cond_11\nreturn-void\n.end method\n";
+        assert_eq!(
+            normalize_smali_source(named),
+            normalize_smali_source(offset)
+        );
+    }
+
+    #[test]
+    fn normalized_inventory_ignores_field_declaration_order() {
+        // Round 6: after renaming, a round-trip can reorder two
+        // fields of one class (the DEX writer keeps field_ids order
+        // by the original names, smali re-sorts by the new ones).
+        // An annotated field keeps its block with it when sorted.
+        let a = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:I\n.annotation runtime Ljava/lang/Deprecated;\n.end annotation\n.field private name:Ljava/lang/String;\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let b = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private name:Ljava/lang/String;\n.field private age:I\n.annotation runtime Ljava/lang/Deprecated;\n.end annotation\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_eq!(normalize_smali_source(a), normalize_smali_source(b));
+    }
+
+    #[test]
+    fn normalized_inventory_still_catches_a_changed_field() {
+        let a = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:I\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let b = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:J\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_ne!(normalize_smali_source(a), normalize_smali_source(b));
+    }
+
+    #[test]
+    fn normalized_inventory_still_catches_a_retargeted_branch() {
+        let a = ".class public Ltest/A;\n.method public static loop()V\n.registers 2\n:loop\ngoto :loop\n:done\nreturn-void\n.end method\n";
+        let b = ".class public Ltest/A;\n.method public static loop()V\n.registers 2\n:loop\ngoto :done\n:done\nreturn-void\n.end method\n";
+        assert_ne!(normalize_smali_source(a), normalize_smali_source(b));
+    }
+
+    #[test]
+    fn normalized_inventory_still_catches_a_changed_instruction() {
+        let a = ".class public Ltest/A;\n.method public static value()I\n.registers 1\nconst/4 v0, 0x1\nreturn v0\n.end method\n";
+        let b = a.replace("0x1", "0x2");
+        assert_ne!(normalize_smali_source(a), normalize_smali_source(&b));
+    }
+
+    #[test]
+    fn normalized_inventory_ignores_baksmali_literal_spelling() {
+        let source = ".class public Ltest/A;\n.method public static value()I\n.registers 1\nconst v0, 0x811c9dc5\nconst v1, 0x01000193\nconst v2, 0x4b50584e\nreturn v0\n.end method\n";
+        let rendered = ".class public Ltest/A;\n.method public static value()I\n.registers 1\nconst v0, -0x7ee3623b\nconst v1, 0x1000193\nconst v2, 0x4b50584e    # 1.3654094E7f\nreturn v0\n.end method\n";
+        assert_eq!(
+            normalize_smali_source(source),
+            normalize_smali_source(rendered)
+        );
+    }
+
+    #[test]
+    fn normalized_inventory_keeps_string_contents_literal() {
+        let a = ".class public Ltest/A;\n.method public static value()V\n.registers 1\nconst-string v0, \"0x811c9dc5\"\nreturn-void\n.end method\n";
+        let b = a.replace("0x811c9dc5", "-0x7ee3623b");
+        assert_ne!(normalize_smali_source(a), normalize_smali_source(&b));
+    }
+}

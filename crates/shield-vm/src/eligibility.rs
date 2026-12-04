@@ -1,3 +1,58 @@
+//! Option-B eligibility: what the VM layer can lower and execute, and what
+//! it refuses.
+//!
+//! Eligibility is judged at two different layers, and the distinction
+//! matters:
+//!
+//! | Layer | Rule | Where it lives |
+//! |---|---|---|
+//! | VM layer (`EligibilityAnalyzer` + `DexLowerer`) | Any method whose DEX
+//! instructions lower to the VM IR: integer arithmetic, moves, constants,
+//! strings, types, branches (forward *and* backward), calls, field
+//! access, exceptions with handlers. | This crate |
+//! | Native int-VM tier (`RuntimeImage::validate_int_method`,
+//! `shield-native`) | The subset the native runtime actually executes
+//! today without a host: pure integer ops, `Div`/`Rem`, forward and
+//! backward branches (loops, step-limited), `Throw`, exception handlers,
+//! integer constants only, no calls, no field access, no `long`/`float`/
+//! `double` arithmetic. | `nexora-shield-native` |
+//!
+//! The O1 experimental recipe was narrower still: static methods only,
+//! `allow_calls: false, allow_fields: false, allow_exceptions: false`,
+//! at most 128 registers, literal-only string getters and pure-int VM
+//! methods with forward branches only. That recipe is preserved verbatim
+//! as [`EligibilityPolicy::o1_narrow`] so the old envelope stays testable.
+//! Option B widens the VM layer to [`EligibilityPolicy::option_b`]:
+//!
+//! * **Eligible at the VM layer (option B):** static *and* instance
+//!   methods (an instance method's `this` arrives as a `Ref` parameter;
+//!   the host supplies the object); up to 256 registers and 8,192
+//!   instructions; calls (dispatched to an explicit `VmHost`); field
+//!   loads/stores (via `VmHost`); exceptions with typed and catch-all
+//!   handlers; backward branches (loops), bounded at execution by the
+//!   interpreter step limit; `Div`/`Rem` (division by zero dispatches to
+//!   a handler or fails closed as `UnhandledException`).
+//! * **Still not eligible anywhere:** wide (64-bit) values (`long`,
+//!   `double`, `Wide` registers); `float` arithmetic (the interpreter
+//!   has no float ops); `invoke-dynamic` / `invoke-polymorphic`;
+//!   payload opcodes (`packed-switch`, `sparse-switch`, `fill-array-data`)
+//!   as executable instructions; orphan `move-result` /
+//!   `move-exception`; wide field access (`iget-wide` family);
+//!   `move-result-wide`; methods without code; methods whose DEX fails
+//!   IR construction or type analysis.
+//! * **Eligible at the VM layer but NOT executable by the native int-VM
+//!   tier:** methods with calls, field access, or non-integer values.
+//!   They lower and execute correctly under an explicit host
+//!   (`Interpreter::execute` with a `VmHost` implementation), but the
+//!   native runtime's `execute_int_vm` refuses them — it runs with
+//!   `NullHost`, so any host operation fails closed instead of silently
+//!   producing a value. A future JNI stub that supplies a host could
+//!   promote this tier; until then the refusal is the contract.
+//!
+//! The default policy (`Default`) is unchanged: 128 registers, 4,096
+//! instructions, calls/fields/exceptions allowed. It is the historical
+//! VM-layer default, not the O1 recipe and not the option-B preset.
+
 use nexora_shield_dex::{DexFile, IrMethod, RegisterType, TypeAnalyzer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -16,6 +71,41 @@ impl Default for EligibilityPolicy {
         Self {
             max_registers: 128,
             max_instructions: 4_096,
+            allow_calls: true,
+            allow_fields: true,
+            allow_exceptions: true,
+        }
+    }
+}
+
+impl EligibilityPolicy {
+    /// The O1 experimental recipe, frozen for reference and tests:
+    /// static-only callers used this policy with the runtime's own
+    /// static-method gate on top. Pure integer methods, no calls, no
+    /// fields, no exceptions, at most 128 registers. Anything outside
+    /// it was refused even though the VM layer could have lowered it.
+    #[must_use]
+    pub const fn o1_narrow() -> Self {
+        Self {
+            max_registers: 128,
+            max_instructions: 4_096,
+            allow_calls: false,
+            allow_fields: false,
+            allow_exceptions: false,
+        }
+    }
+
+    /// The option-B expanded preset: the full VM-layer envelope. Up to
+    /// 256 registers and 8,192 instructions; calls, fields and
+    /// exceptions allowed (they execute through an explicit `VmHost`).
+    /// This is the policy new virtualization work should use. Note it
+    /// widens *lowering* eligibility only: the native int-VM tier still
+    /// refuses calls/fields/non-integer values at execution time.
+    #[must_use]
+    pub const fn option_b() -> Self {
+        Self {
+            max_registers: 256,
+            max_instructions: 8_192,
             allow_calls: true,
             allow_fields: true,
             allow_exceptions: true,

@@ -61,6 +61,15 @@ pub struct OpcodeAllocation {
 }
 
 impl OpcodeAllocation {
+    /// Derive the per-build opcode permutation.
+    ///
+    /// `private_seed` is a *diversity* input, not key material and not a
+    /// secret: the resulting encode/decode maps are compiled into the
+    /// shipped binary (the interpreter must decode the bytecode), so the
+    /// seed buys per-build variation only, never confidentiality. Callers
+    /// that have no diversity seed must use [`Self::derive_public`].
+    /// Two builds with the same `build_id` and seed get the same map;
+    /// different `build_id`s get different maps.
     pub fn derive(build_id: &str, private_seed: &[u8]) -> Result<Self> {
         if build_id.trim().is_empty() {
             return Err(VmError::EmptyBuildId);
@@ -93,6 +102,14 @@ impl OpcodeAllocation {
             decode,
             fingerprint,
         })
+    }
+
+    /// Derive the opcode permutation from the build id alone, with no
+    /// seed of any kind. This is the option-B default: the map varies
+    /// per build (different `build_id` => different permutation) and
+    /// depends on nothing that must be kept private.
+    pub fn derive_public(build_id: &str) -> Result<Self> {
+        Self::derive(build_id, b"nexora-shield/vm-opcode-allocation/public-v1")
     }
 
     pub fn encode(&self, semantic: SemanticOpcode) -> Result<u8> {

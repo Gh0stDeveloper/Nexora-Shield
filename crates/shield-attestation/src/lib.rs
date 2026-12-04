@@ -25,7 +25,7 @@ mod session;
 
 pub use attestation::{
     AttestationEvidence, AttestationEvidenceVerifier, AttestationProvider, AttestationVerdict,
-    AttestationVerification, EvidenceAvailability,
+    AttestationVerification, EvidenceAvailability, NoAttestationProvider,
 };
 pub use error::{AttestationError, Result};
 pub use policy::{
@@ -38,7 +38,7 @@ pub use policy::{
 pub use privacy::{PrivacyAudit, PrivacyAuditReport, PrivacyDataCategory};
 pub use server::{
     AttestationRequest, SampleHmacEvidenceAuthenticator, SampleRemotePolicyServer,
-    ServerAttestationResponse,
+    ServerAttestationResponse, SAMPLE_TOKEN_DOMAIN, SAMPLE_TOKEN_LEN,
 };
 pub use session::{
     AttestationChallenge, ChallengeDeriver, ChallengeNonce, ReplayGuard, SessionId,

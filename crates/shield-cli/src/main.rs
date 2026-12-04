@@ -18,7 +18,10 @@ use phase_k_cli::{
 };
 
 use nexora_shield_core::{
-    apk_inspection_json, protect_apk, ProtectionProfile, ProtectionRequest, CONFIG_SCHEMA_VERSION,
+    apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
+    protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
+    ProductionBuildContext, ProductionControl, ProductionOverrides, ProtectionProfile,
+    ProtectionRequest, StageIntegration, StageRequirement, CONFIG_SCHEMA_VERSION,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -27,6 +30,7 @@ use nexora_shield_dex::{
 };
 use nexora_shield_package::{inspect_apk, verify_apk_structure, AndroidTools, SigningConfig};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -60,7 +64,8 @@ fn run() -> Result<(), String> {
         }
         "inspect" => run_inspect(&args),
         "verify" => run_verify(&args),
-        "protect" => run_protect(&args),
+        "protect" => run_protect(&args, false),
+        "package-apk" => run_protect(&args, true),
         "aab-inspect" => run_aab_inspect(&args),
         "aab-verify" => run_aab_verify(&args),
         "aar-inspect" => run_aar_inspect(&args),
@@ -422,7 +427,7 @@ fn run_verify(args: &[String]) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_protect(args: &[String]) -> Result<(), String> {
+fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
     if args.is_empty() || args.iter().any(|value| value == "--help" || value == "-h") {
         print_protect_help();
         return Ok(());
@@ -431,6 +436,8 @@ fn run_protect(args: &[String]) -> Result<(), String> {
     let input = PathBuf::from(&args[0]);
     let mut output = None;
     let mut profile = ProtectionProfile::Hardened;
+    let mut profile_explicit = false;
+    let mut profile_file = None;
     let mut align = true;
     let mut allow_unsigned = false;
     let mut overwrite = false;
@@ -443,6 +450,10 @@ fn run_protect(args: &[String]) -> Result<(), String> {
     let mut min_sdk = 24_u32;
     let mut public_report = None;
     let mut private_report = None;
+    let mut plan_only = false;
+    let mut integrated_config = None;
+    let mut overrides = ProductionOverrides::default();
+    let mut dex_selectors = DexSelectorPolicy::default();
     let mut index = 1_usize;
 
     while index < args.len() {
@@ -455,6 +466,14 @@ fn run_protect(args: &[String]) -> Result<(), String> {
                 let value = require_value(args, index, "--profile")?;
                 profile = ProtectionProfile::from_str(value)
                     .map_err(|error| format!("{error}: '{value}'"))?;
+                profile_explicit = true;
+                index += 2;
+            }
+            "--profile-file" => {
+                if profile_file.is_some() {
+                    return Err("duplicate --profile-file".into());
+                }
+                profile_file = Some(PathBuf::from(require_value(args, index, "--profile-file")?));
                 index += 2;
             }
             "--no-align" => {
@@ -464,6 +483,60 @@ fn run_protect(args: &[String]) -> Result<(), String> {
             "--unsigned" => {
                 allow_unsigned = true;
                 index += 1;
+            }
+            "--plan-only" => {
+                plan_only = true;
+                index += 1;
+            }
+            "--engine-config" => {
+                if integrated_config.is_some() {
+                    return Err("duplicate --engine-config".into());
+                }
+                integrated_config = Some(PathBuf::from(require_value(
+                    args,
+                    index,
+                    "--engine-config",
+                )?));
+                index += 2;
+            }
+            "--enable-control" | "--disable-control" => {
+                let enable = args[index] == "--enable-control";
+                let name = require_value(args, index, args[index].as_str())?;
+                let control =
+                    ProductionControl::from_str(name).map_err(|error| error.to_string())?;
+                overrides
+                    .set(control, enable)
+                    .map_err(|error| error.to_string())?;
+                index += 2;
+            }
+            "--class" | "--method" | "--field" | "--exclude-class" | "--exclude-method"
+            | "--exclude-field" => {
+                let option = args[index].as_str();
+                let value = require_value(args, index, option)?;
+                let excluded = option.starts_with("--exclude-");
+                let kind = if option.ends_with("class") {
+                    SelectorKind::Class
+                } else if option.ends_with("method") {
+                    SelectorKind::Method
+                } else {
+                    SelectorKind::Field
+                };
+                let selector = match kind {
+                    SelectorKind::Class => Selector::new(kind, value, None),
+                    SelectorKind::Method | SelectorKind::Field => {
+                        let (class, member) = split_member_selector(value, option)?;
+                        Selector::new(kind, class, Some(member.to_owned()))
+                    }
+                    SelectorKind::Any => unreachable!(),
+                }
+                .map_err(|error| error.to_string())?;
+                if excluded {
+                    dex_selectors.add_exclude(selector)
+                } else {
+                    dex_selectors.add_include(selector)
+                }
+                .map_err(|error| error.to_string())?;
+                index += 2;
             }
             "--force" => {
                 overwrite = true;
@@ -517,6 +590,52 @@ fn run_protect(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // Round 8 user profile file (UNIVERSAL-PLAN.md §R5). `--profile` keeps
+    // its stable named-profile contract and is NOT overloaded to accept a
+    // path: a file could legitimately be named "hardened", and overloading
+    // would make the error messages ambiguous. The file resolves to the
+    // named base plus control overrides the production lane already
+    // accepts, so no production code changes here.
+    if let Some(path) = profile_file {
+        if profile_explicit {
+            return Err("--profile-file cannot be combined with --profile".into());
+        }
+        if overrides != ProductionOverrides::default() {
+            return Err(
+                "--profile-file cannot be combined with --enable-control/--disable-control".into(),
+            );
+        }
+        if integrated_config.is_some() {
+            return Err("--profile-file cannot be combined with --engine-config".into());
+        }
+        if phase_a_only {
+            return Err("--profile-file cannot be used with package-apk".into());
+        }
+        let text = if path.as_os_str() == "-" {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|error| error.to_string())?;
+            text
+        } else {
+            fs::read_to_string(&path).map_err(|error| error.to_string())?
+        };
+        let user_profile = parse_user_profile(&text).map_err(|error| error.to_string())?;
+        let resolved = user_profile.resolve().map_err(|error| error.to_string())?;
+        let (carrier, file_overrides) = resolved.production_inputs();
+        // Round 8, R5: the DEX layer toggles travel on the selector
+        // policy the production lane already carries, so the transform
+        // runs exactly the layers the profile asked for and records
+        // the exact reason for any layer it skipped.
+        dex_selectors.set_dex_layers(resolved.rename, resolved.control_flow);
+        println!("User profile file: {}", path.display());
+        println!("Base profile: {}", resolved.base);
+        println!("DEX rename: {}", resolved.rename);
+        println!("DEX control-flow: {}", resolved.control_flow);
+        profile = carrier;
+        overrides = file_overrides;
+    }
+
     let output = output.ok_or_else(|| "protect requires --output <apk>".to_owned())?;
 
     if allow_unsigned && keystore.is_some() {
@@ -535,7 +654,14 @@ fn run_protect(args: &[String]) -> Result<(), String> {
             keystore_password_env,
             key_password_env,
             min_sdk,
-            v1: true,
+            // No v1 (JAR) signature in the production lane: minSdk >= 24
+            // is required and v2 covers every device the APK can install
+            // on, while v1 would create META-INF/MANIFEST.MF + .SF +
+            // .RSA entries that the evidence check rejects as stale
+            // signature entries (it cannot tell a fresh v1 signature
+            // from a stale pre-protection one, and v1 does not cover
+            // the whole APK the way v2/v3 do).
+            v1: false,
             v2: true,
             v3: true,
         })
@@ -560,17 +686,157 @@ fn run_protect(args: &[String]) -> Result<(), String> {
         private_report,
     };
 
-    let result = protect_apk(&request).map_err(|error| error.to_string())?;
-    println!("Nexora Shield Phase A protection pipeline: OK");
-    println!("Build ID: {}", result.plan.build_id);
-    println!("Output: {}", result.plan.output.display());
-    println!("SHA-256: {}", result.output_inspection.sha256);
-    println!("DEX files: {}", result.output_inspection.dex_files.len());
-    println!("Aligned: {}", result.aligned);
-    println!("Signed: {}", result.signed);
+    if let Some(configuration) = integrated_config {
+        if phase_a_only
+            || plan_only
+            || overrides != ProductionOverrides::default()
+            || !dex_selectors.is_empty()
+        {
+            return Err("--engine-config cannot be combined with legacy packaging, plan-only or separate control/selector overrides".into());
+        }
+        let result = protect_integrated_apk(&request, &configuration).map_err(|e| e.to_string())?;
+        println!("O.1 integrated experimental protection; production_protected=false");
+        println!("Output SHA-256: {}", result.output_sha256);
+        println!("Evidence SHA-256: {}", result.evidence_sha256);
+        println!(
+            "Protected strings/constants/resources/VM: {}/{}/{}/{}",
+            result.protected_strings,
+            result.protected_constants,
+            result.protected_resources,
+            result.virtualized_methods
+        );
+        return Ok(());
+    }
+
+    if plan_only && phase_a_only {
+        return Err("package-apk does not support --plan-only; use protect --plan-only".into());
+    }
+    if phase_a_only && (overrides != ProductionOverrides::default() || !dex_selectors.is_empty()) {
+        return Err(
+            "package-apk cannot accept production protection or DEX selector options".into(),
+        );
+    }
+
+    if plan_only {
+        let context =
+            ProductionBuildContext::prepare_with_selection(&request, &overrides, &dex_selectors)
+                .map_err(|error| error.to_string())?;
+        let dex = context.inspect_dex().map_err(|error| error.to_string())?;
+        println!("Phase O.1 production plan: READ-ONLY, NOT PROTECTED");
+        println!("Input SHA-256: {}", dex.inspected_input_sha256);
+        println!("Profile: {}", context.profile());
+        for control in [
+            ProductionControl::DataProtection,
+            ProductionControl::NativeShield,
+            ProductionControl::VmShield,
+            ProductionControl::Diversity,
+            ProductionControl::IntegrityGraph,
+            ProductionControl::RaspRuntime,
+            ProductionControl::Attestation,
+        ] {
+            println!(
+                "Effective control {}: {}",
+                control.as_str(),
+                context.policy().enabled(control)
+            );
+        }
+        println!("DEX units: {}", dex.units.len());
+        println!("Total decoded DEX bytes: {}", dex.total_decoded_bytes);
+        println!(
+            "Cross-DEX reflection risk: {}",
+            dex.cross_dex_reflection_risk
+        );
+        for unit in &dex.units {
+            println!(
+                "  {}: classes={}, methods={}, fields={}, selected={}/{}/{}, reflection={}, native={}, protected-names={}",
+                unit.name, unit.class_count, unit.method_count, unit.field_count,
+                unit.selected_classes, unit.selected_methods, unit.selected_fields,
+                unit.reflection_detected, unit.native_method_count, unit.protected_string_count
+            );
+        }
+        for stage in context.stages() {
+            // Round 4: the thirteen Required stages are covered by the
+            // registered production executor, so the plan shows them as
+            // production-integrated; the executor still promotes each
+            // stage on verified evidence during the run. WhenSelected
+            // and Disabled stages keep the frozen graph's label.
+            let integration = if stage.requirement == StageRequirement::Required {
+                StageIntegration::ProductionIntegrated
+            } else {
+                stage.integration
+            };
+            println!(
+                "Stage {}: {:?}, {:?}",
+                stage.stage.as_str(),
+                stage.requirement,
+                integration
+            );
+        }
+        // Readiness for the REGISTERED executor (round 4): the thirteen
+        // `Required` stages are covered by the ordinary production
+        // executor, so "Production ready" is decided by the input's
+        // eligibility for the O1 lane (same gate the run applies) and
+        // by attestation, which has an executor but needs a provider
+        // configured for the run; plan-only cannot attach one, so an
+        // attestation selection means "not ready" here. Coverage does not depend on the input: an ineligible
+        // input is "not ready" because of its own reason, not because
+        // stages are missing, so both branches report 0 not integrated.
+        let eligibility = check_o1_eligibility(&request.input, &dex, context.policy());
+        let attestation_selected = context.policy().enabled(ProductionControl::Attestation);
+        let ready = eligibility.is_ok() && !attestation_selected;
+        println!("Production ready: {ready}");
+        println!(
+            "Required stages not integrated: 0 (all Required stages are covered by the registered production executor)"
+        );
+        if !ready {
+            match &eligibility {
+                Err(error) => println!("Not ready: {error}"),
+                Ok(()) => println!("Not ready: attestation is selected but no attestation provider is configured for this run"),
+            }
+        }
+        println!("No APK, signing data or build reports were created.");
+        return Ok(());
+    }
+
+    if phase_a_only {
+        let result = protect_apk(&request).map_err(|error| error.to_string())?;
+        println!("Nexora Shield Phase A packaging ONLY — NOT FULL PROTECTION");
+        println!("Build ID: {}", result.plan.build_id);
+        println!("Output: {}", result.plan.output.display());
+        println!("SHA-256: {}", result.output_inspection.sha256);
+        println!("DEX files: {}", result.output_inspection.dex_files.len());
+        println!("Aligned: {}", result.aligned);
+        println!("Signed: {}", result.signed);
+        println!(
+            "Removed stale signature entries: {}",
+            result.normalization.stripped_signature_entries.len()
+        );
+        return Ok(());
+    }
+    // Production lane. The receipt is printed only from verified
+    // production evidence: `production_protected == true` for the final
+    // artifact hash. An Ok without it is an internal error, not a success
+    // (core already rejects that contradiction; this is defence in depth).
+    // package-apk keeps its own honest packaging-only receipt above; this
+    // arm never prints it.
+    let evidence = protect_production_apk_with_selection(&request, &overrides, &dex_selectors)
+        .map_err(|error| error.to_string())?;
+    if !evidence.production_protected {
+        return Err(
+            "production executor returned success without verified protection evidence".into(),
+        );
+    }
+    println!("Nexora Shield production protection: OK — production_protected=true");
+    println!("Output SHA-256: {}", evidence.output_sha256);
+    println!("Input SHA-256: {}", evidence.input_sha256);
     println!(
-        "Removed stale signature entries: {}",
-        result.normalization.stripped_signature_entries.len()
+        "Stages integrated: {}/{}",
+        evidence
+            .stages
+            .iter()
+            .filter(|stage| stage.integration == "production-integrated")
+            .count(),
+        evidence.stages.len()
     );
     Ok(())
 }
@@ -650,7 +916,8 @@ fn print_help() {
 Android application protection and RASP platform.\n\n\
 USAGE:\n  nexora-shield <COMMAND> [OPTIONS]\n\n\
 COMMANDS:\n\
-  protect      Normalize, align, sign and verify an APK\n\
+  protect      Production protection (fails closed until all required controls exist)\n\
+  package-apk  Legacy Phase A normalization, alignment and signing ONLY\n\
   inspect      Inspect APK structure, manifest and multi-DEX layout\n\
   verify           Verify APK structure and optionally Android signatures\n\
   data-protect     Protect one string/constant/resource/generic data item\n\
@@ -693,10 +960,14 @@ OPTIONS:\n\
 fn print_protect_help() {
     println!(
         "USAGE:\n  nexora-shield protect <input.apk> --output <output.apk> [OPTIONS]\n\n\
-By default Nexora Shield requires signing and alignment. Use --unsigned only when an unsigned artifact is intentional.\n\n\
+Production protection fails closed while O.1 is unfinished. Use --plan-only for\n\
+read-only inspection. package-apk is legacy Phase A packaging ONLY.\n\
+Signing and alignment are required unless disabled explicitly.\n\n\
 OPTIONS:\n\
+  --engine-config <file>      Execute the integrated experimental O.1 engine\n\
   -o, --output <apk>          Output APK\n\
   --profile <name>            standard|hardened|maximum (default: hardened)\n\
+  --profile-file <path>       Read a user profile YAML file (use - for stdin); cannot be combined with --profile, --enable-control, --disable-control or --engine-config\n\
   --keystore <file>           Signing keystore\n\
   --alias <name>              Signing key alias\n\
   --ks-pass-env <name>        Environment variable containing keystore password\n\
@@ -707,6 +978,15 @@ OPTIONS:\n\
   --no-align                  Skip zipalign explicitly\n\
   --unsigned                  Explicitly allow an unsigned output\n\
   --force                     Replace an existing output transactionally\n\
+  --plan-only                 Read-only O.1 DEX preflight; does NOT protect or write output\n\
+  --enable-control <name>     Require an optional production control (repeatable)\n\
+  --disable-control <name>    Refuse a control; required controls cannot be disabled\n\
+  --class <dex-glob>          Include matching defined classes (DEX descriptors)\n\
+  --method <class#member>     Include matching defined methods\n\
+  --field <class#member>      Include matching defined fields\n\
+  --exclude-class <glob>     Exclude matching classes\n\
+  --exclude-method <c#m>     Exclude matching methods\n\
+  --exclude-field <c#f>      Exclude matching fields\n\
   --public-report <file>      Write non-sensitive JSON report\n\
   --private-report <file>     Write private build JSON report"
     );

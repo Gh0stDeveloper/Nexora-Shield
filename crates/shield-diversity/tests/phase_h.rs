@@ -172,6 +172,7 @@ fn h1_domains_are_separated_and_private_material_is_redacted(
         DiversityDomain::StringPartition,
         DiversityDomain::VmMap,
         DiversityDomain::NativeConstants,
+        DiversityDomain::Flow,
     ]
     .into_iter()
     .map(|domain| seed.domain_key(domain))

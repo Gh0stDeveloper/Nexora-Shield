@@ -1,0 +1,213 @@
+//! Immutable, bounded include/exclude selectors for APK DEX preflight.
+//! A selector that matches nothing across all DEX units is a configuration error.
+
+use crate::{CoreError, Result};
+use nexora_shield_dex::Selector;
+
+pub const MAX_DEX_SELECTOR_RULES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexSelectorPolicy {
+    includes: Vec<Selector>,
+    excludes: Vec<Selector>,
+    /// Whether the `dex-transform` stage renames symbols (round 8, R5).
+    /// `true` by default; a user profile may turn it off, in which case
+    /// the transform re-emits the DEX units without renaming and records
+    /// the exact reason (`rename_disabled_reason`). This is a layer
+    /// toggle, not a selector rule, so it does not affect `is_empty`.
+    rename: bool,
+    /// Whether the `dex-transform` stage runs the control-flow +
+    /// string-encoding layers (round 8, R5). `true` by default; a user
+    /// profile may turn them off, in which case the transform runs
+    /// without the layers and records the exact reason
+    /// (`flow_disabled_reason`). Like `rename`, not a selector rule.
+    control_flow: bool,
+}
+
+impl Default for DexSelectorPolicy {
+    fn default() -> Self {
+        Self {
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            // Layer toggles default to ON: existing callers (and every
+            // profile that does not mention them) keep the round-7
+            // behaviour exactly.
+            rename: true,
+            control_flow: true,
+        }
+    }
+}
+impl DexSelectorPolicy {
+    /// Set the `dex-transform` layer toggles from a resolved user
+    /// profile. Both default to `true` (`Default`); calling this with
+    /// `false` asks the transform to skip that layer, never to
+    /// silently protect more than asked.
+    pub fn set_dex_layers(&mut self, rename: bool, control_flow: bool) {
+        self.rename = rename;
+        self.control_flow = control_flow;
+    }
+
+    /// Whether DEX renaming is requested for this run.
+    #[must_use]
+    pub const fn rename_enabled(&self) -> bool {
+        self.rename
+    }
+
+    /// Whether the control-flow + string-encoding layers are requested.
+    #[must_use]
+    pub const fn control_flow_enabled(&self) -> bool {
+        self.control_flow
+    }
+    /// Add one positive selector. Duplicate and oversized policies fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid patterns, duplicates and more than 128 rules.
+    pub fn add_include(&mut self, selector: Selector) -> Result<()> {
+        self.add(selector, false)
+    }
+
+    /// Add one negative selector. It is applied after all positive selectors.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid patterns, duplicates and more than 128 rules.
+    pub fn add_exclude(&mut self, selector: Selector) -> Result<()> {
+        self.add(selector, true)
+    }
+
+    fn add(&mut self, selector: Selector, excluded: bool) -> Result<()> {
+        // Re-validate public Selector fields: callers may construct a Selector
+        // without using Selector::new.
+        nexora_shield_dex::Selector::new(
+            selector.kind,
+            selector.class_pattern.clone(),
+            selector.member_pattern.clone(),
+        )
+        .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
+        if self.includes.len() + self.excludes.len() >= MAX_DEX_SELECTOR_RULES {
+            return Err(CoreError::InvalidRequest(format!(
+                "maximum {MAX_DEX_SELECTOR_RULES} DEX selector rules exceeded"
+            )));
+        }
+        let target = if excluded {
+            &mut self.excludes
+        } else {
+            &mut self.includes
+        };
+        if target.contains(&selector) {
+            return Err(CoreError::InvalidRequest(
+                "duplicate DEX selector rule".into(),
+            ));
+        }
+        target.push(selector);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn includes(&self) -> &[Selector] {
+        &self.includes
+    }
+
+    #[must_use]
+    pub fn excludes(&self) -> &[Selector] {
+        &self.excludes
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.includes.is_empty() && self.excludes.is_empty()
+    }
+}
+
+/// Options for the `dex-transform` stage (`ProductionBuildContext::transform_dex`).
+///
+/// The stage is option B: no key material anywhere. String "protection" is
+/// honest encoding, never encryption (see `nexora_shield_dex::strings`); the
+/// report records that explicitly. Renaming is disabled, with a recorded
+/// reason, whenever the input cannot prove that no non-DEX contract can
+/// observe a renamed symbol — most importantly when the APK contains any
+/// native `.so` (Nexora Player does), because dynamic JNI registration
+/// (`RegisterNatives`, `FindClass` strings, `dlsym`) cannot be relinked by a
+/// DEX-only writer.
+// The four layer toggles are the stage's contract; a builder would hide
+// them, so the bools stay explicit.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexTransformOptions {
+    /// Rename classes/methods/fields (disabled with a recorded reason when
+    /// the native-library, reflection or native-method guards trip).
+    pub rename: bool,
+    /// Flatten control flow of selected methods.
+    pub flatten_control_flow: bool,
+    /// Encode `const-string` literals (honest obfuscation, not encryption).
+    pub obfuscate_strings: bool,
+    /// Rename `assets/*` files referenced only by DEX string literals.
+    pub obfuscate_assets: bool,
+    /// Deterministic seed for generated names, block order and string keys.
+    pub seed: u64,
+}
+
+impl Default for DexTransformOptions {
+    fn default() -> Self {
+        Self {
+            rename: true,
+            flatten_control_flow: true,
+            obfuscate_strings: true,
+            obfuscate_assets: true,
+            seed: 0x4e45_584f_5241_5348,
+        }
+    }
+}
+
+impl DexTransformOptions {
+    /// At least one layer must be enabled; a stage that does nothing must
+    /// not claim a transform.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an all-disabled option set.
+    pub fn validate(&self) -> Result<()> {
+        if !self.rename
+            && !self.flatten_control_flow
+            && !self.obfuscate_strings
+            && !self.obfuscate_assets
+        {
+            return Err(CoreError::InvalidRequest(
+                "dex-transform requires at least one enabled layer".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DexSelectorPolicy, MAX_DEX_SELECTOR_RULES};
+    use nexora_shield_dex::{Selector, SelectorKind};
+
+    #[test]
+    fn accepts_unique_bounded_rules_and_rejects_duplicates() {
+        let mut policy = DexSelectorPolicy::default();
+        let selector = Selector::new(SelectorKind::Class, "Lcom/example/*;", None)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(policy.add_include(selector.clone()).is_ok());
+        assert!(policy.add_include(selector).is_err());
+        assert_eq!(policy.includes().len(), 1);
+        assert!(policy
+            .add_exclude(Selector {
+                kind: SelectorKind::Class,
+                class_pattern: "bad\0pattern".into(),
+                member_pattern: None,
+            })
+            .is_err());
+        for i in 1..MAX_DEX_SELECTOR_RULES {
+            let selector = Selector::new(SelectorKind::Class, format!("Lcom/example/C{i};"), None)
+                .unwrap_or_else(|_| unreachable!());
+            assert!(policy.add_include(selector).is_ok());
+        }
+        let overflow = Selector::new(SelectorKind::Class, "Lcom/example/Extra;", None)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(policy.add_include(overflow).is_err());
+    }
+}

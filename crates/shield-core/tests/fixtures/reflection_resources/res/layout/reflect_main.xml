@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 7, R4: plain-text layout (no resources.arsc in this
+     fixture — the protector copies res/ through and the O.1.3 text
+     gate scans it). Two custom views from the fixture's own
+     package: ReflectTarget is reflected, so it is NOT renamed and
+     this reference stays byte-identical; Widget is never reflected,
+     so the rename renames it and this reference MUST be re-pointed
+     to the new name by the R4 linked-resource rewrite. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+    <dev.nexora.shield.reflect.ReflectTarget
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+    <dev.nexora.shield.reflect.Widget
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+</LinearLayout>

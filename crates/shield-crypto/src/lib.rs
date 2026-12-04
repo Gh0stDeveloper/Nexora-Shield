@@ -19,10 +19,12 @@
 mod benchmark;
 mod constant;
 mod container;
+mod entry_obfuscation;
 mod error;
 mod key;
 mod metadata;
 mod resource;
+mod retrace;
 mod runtime;
 mod sensitivity;
 
@@ -35,6 +37,7 @@ pub use container::{
     inspect as inspect_container, open, seal, ContainerInfo, ContainerKind, CONTAINER_HEADER_LEN,
     CONTAINER_MAGIC, CONTAINER_VERSION, DEFAULT_MAX_PLAINTEXT_BYTES,
 };
+pub use entry_obfuscation::{obscure_entry_bytes, reveal_entry_bytes};
 pub use error::{DataProtectionError, Result};
 pub use key::{
     hex_lower, sha256, BuildIdentity, KeyDomain, KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN,
@@ -46,6 +49,10 @@ pub use metadata::{
 pub use resource::{
     build_resource_bundle, normalize_resource_path, ProtectedResourceRecord, ResourceBundle,
     ResourceBundleBuild, ResourceDecision, ResourceInput, ResourceSelector,
+};
+pub use retrace::{
+    open_retrace_map, seal_retrace_map, RetraceMap, RetraceRecord, MAX_RETRACE_PLAINTEXT,
+    MAX_RETRACE_RECORDS, RETRACE_SCHEMA,
 };
 pub use runtime::{CachePolicy, DecryptRuntime, SensitiveBytes, SensitiveString};
 pub use sensitivity::{

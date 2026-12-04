@@ -17,6 +17,7 @@
 
 mod debug;
 mod emulator;
+mod frida;
 mod hook;
 mod instrumentation;
 mod integrity_fusion;
@@ -29,6 +30,11 @@ mod signal;
 
 pub use debug::{DebugEvaluator, DebugObservation};
 pub use emulator::{EmulatorEvaluator, EmulatorObservation};
+pub use frida::{
+    detect_frida_in_maps, detect_frida_port, detect_writable_executable_mapping, evaluate_frida,
+    evaluate_tamper, may_continue_sensitive_work, parse_tracer_pid, read_procfs_observation,
+    FridaObservation, FRIDA_DEFAULT_PORT, FRIDA_MAP_MARKERS,
+};
 pub use hook::{HookInjectionEvaluator, HookInjectionObservation};
 pub use instrumentation::{InstrumentationEvaluator, InstrumentationObservation};
 pub use integrity_fusion::IntegritySignalFusion;

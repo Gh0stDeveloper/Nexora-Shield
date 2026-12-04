@@ -1,5 +1,9 @@
+use crate::android_runtime::{DiversitySeedEvidence, RuntimeStageEvidence};
+use crate::dex_stage::StagedDexResult;
 use crate::pipeline::{PipelineResult, PipelineStage};
+use crate::production::{ProductionStage, StageIntegration, StageRequirement};
 use nexora_shield_package::ApkInspection;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -73,6 +77,8 @@ impl PublicBuildReport {
                 "  \"aligned\": {},\n",
                 "  \"signed\": {},\n",
                 "  \"stripped_signature_entries\": {},\n",
+                "  \"protection_scope\": \"phase-a-packaging-only\",\n",
+                "  \"production_protected\": false,\n",
                 "  \"stages\": {}\n",
                 "}}\n"
             ),
@@ -124,6 +130,8 @@ impl PrivateBuildReport {
                 "  \"created_unix_ms\": {},\n",
                 "  \"dex_files\": {},\n",
                 "  \"stripped_signature_entries\": {},\n",
+                "  \"protection_scope\": \"phase-a-packaging-only\",\n",
+                "  \"production_protected\": false,\n",
                 "  \"stages\": {}\n",
                 "}}\n"
             ),
@@ -210,6 +218,341 @@ pub fn write_report_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One production stage with its requirement, its integration, and the
+/// evidence that verified it against the final artifact.
+///
+/// This is the per-stage field the Phase A report shape cannot express:
+/// a flat stage-name list cannot say "this stage ran and verified"
+/// versus "this stage was only planned". `evidence` names what verified
+/// the stage (a hash, a count, or a check name); a Required stage with
+/// no evidence is not verified, and the production builder refuses to
+/// emit a report for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProductionStageEvidence {
+    pub stage: String,
+    pub requirement: String,
+    pub integration: String,
+    pub evidence: Option<String>,
+}
+
+impl ProductionStageEvidence {
+    #[must_use]
+    pub fn new(
+        stage: ProductionStage,
+        requirement: StageRequirement,
+        integration: StageIntegration,
+        evidence: Option<String>,
+    ) -> Self {
+        Self {
+            stage: stage.as_str().to_owned(),
+            requirement: requirement_label(requirement).to_owned(),
+            integration: integration_label(integration).to_owned(),
+            evidence,
+        }
+    }
+
+    /// Build from plain strings — the mapping the executor's own stage
+    /// evidence uses (`stage` / `requirement` / `integration` /
+    /// `detail` as the evidence text).
+    #[must_use]
+    pub fn from_strings(
+        stage: String,
+        requirement: String,
+        integration: String,
+        evidence: Option<String>,
+    ) -> Self {
+        Self {
+            stage,
+            requirement,
+            integration,
+            evidence,
+        }
+    }
+}
+
+/// One profile deviation: a stage the requested profile asked for that
+/// ran differently — or did not run at all — with the exact reason the
+/// guard or stage recorded. The reason is copied verbatim from the
+/// record that decided it (`StagedDexResult::rename_disabled_reason`,
+/// `StagedDexResult::flow_disabled_reason`, or the stage's own
+/// decision); it is never paraphrased, so the evidence names the same
+/// reason the run itself saw.
+///
+/// A degradation entry does NOT mean the stage is absent from
+/// `applied_stages`: a stage can run partially (for example
+/// `dex-transform` without renaming) and still be applied, with the
+/// deviation recorded here. A stage that did not run at all is absent
+/// from `applied_stages` instead.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProfileDegradation {
+    /// Stage name (`ProductionStage::as_str()`).
+    pub stage: String,
+    /// Exact reason the stage degraded, as recorded by the guard.
+    pub reason: String,
+}
+
+impl ProfileDegradation {
+    #[must_use]
+    pub fn new(stage: &str, reason: &str) -> Self {
+        Self {
+            stage: stage.to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// What a profile asked for versus what the build actually applied.
+///
+/// `requested_profile` is the profile as asked for — the profile name
+/// today, the YAML profile name (or content label) once user profiles
+/// land. `applied_profile` is the profile the run executed under.
+/// `applied_stages` lists ONLY the stages that actually ran and
+/// verified against the final artifact — never a stage that was
+/// planned but did not run. `degradations` explains every difference
+/// between the two; `additions` lists stages that ran although the
+/// requested profile did not ask for them (for example a dependency
+/// auto-included by the executor), with the reason for each.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProfileEvidence {
+    pub requested_profile: String,
+    pub applied_profile: String,
+    pub applied_stages: Vec<String>,
+    pub degradations: Vec<ProfileDegradation>,
+    pub additions: Vec<ProfileDegradation>,
+}
+
+/// Names of the stages that actually ran and verified, in graph order.
+///
+/// The summary evidence (the public report) must list only these: a
+/// stage whose integration is anything other than
+/// `"production-integrated"` was planned but did not run, and must
+/// never appear in the summary's stage list.
+#[must_use]
+pub fn applied_stage_names(stages: &[ProductionStageEvidence]) -> Vec<String> {
+    stages
+        .iter()
+        .filter(|stage| stage.integration == "production-integrated")
+        .map(|stage| stage.stage.clone())
+        .collect()
+}
+
+/// Derive the profile evidence for a build from the records the run
+/// already produced. No reason is invented: every degradation comes
+/// from a record the run itself wrote.
+///
+/// * the DEX rename guard (`dex.rename_disabled_reason`) — the round-4
+///   rename guard reason, elevated here to a profile contract: the
+///   `dex-transform` stage ran without renaming, with the guard's
+///   exact reason;
+/// * the flow/string layers (`dex.flow_disabled_reason`) — the
+///   `dex-transform` stage ran without the flow and string layers,
+///   with the exact reason (today: no provisioned diversity seed).
+///   The layers live in the DEX staging step, so the degradation is
+///   attributed to `dex-transform`, the stage that recorded it;
+/// * a `when-selected` stage whose control is enabled in the frozen
+///   policy (`executed_controls`) but which has no verified evidence
+///   against the final artifact. Today this branch is unreachable in
+///   a built document — the orchestrator fails the run closed first
+///   when an enabled stage does not verify — but if that ever
+///   changes, the evidence records the gap instead of staying silent.
+///
+/// Stages the requested profile simply did not select (control
+/// disabled, requirement `when-selected` or `disabled`) are NOT
+/// degradations: they were never asked for, so their absence from
+/// `applied_stages` needs no reason. `additions` is supplied by the
+/// caller: stages the executor added on its own, with the reason for
+/// each (round 8, R5: the native runtime library, installed in every
+/// run of this round although the profile may not have asked for
+/// native-shield, vm-shield or rasp).
+#[must_use]
+pub fn derive_profile_evidence(
+    requested_profile: &str,
+    applied_profile: &str,
+    stages: &[ProductionStageEvidence],
+    executed_controls: &BTreeMap<String, bool>,
+    dex: &StagedDexResult,
+    additions: Vec<ProfileDegradation>,
+) -> ProfileEvidence {
+    let mut degradations = Vec::new();
+    if let Some(reason) = &dex.rename_disabled_reason {
+        degradations.push(ProfileDegradation::new("dex-transform", reason));
+    }
+    if let Some(reason) = &dex.flow_disabled_reason {
+        degradations.push(ProfileDegradation::new("dex-transform", reason));
+    }
+    for stage in stages {
+        if stage.requirement == "when-selected"
+            && executed_controls
+                .get(&stage.stage)
+                .copied()
+                .unwrap_or(false)
+            && stage.integration != "production-integrated"
+        {
+            degradations.push(ProfileDegradation::new(
+                &stage.stage,
+                "control enabled in the requested profile but the stage has no verified evidence against the final artifact",
+            ));
+        }
+    }
+    ProfileEvidence {
+        requested_profile: requested_profile.to_owned(),
+        applied_profile: applied_profile.to_owned(),
+        applied_stages: applied_stage_names(stages),
+        degradations,
+        additions,
+    }
+}
+const fn requirement_label(requirement: StageRequirement) -> &'static str {
+    match requirement {
+        StageRequirement::Required => "required",
+        StageRequirement::WhenSelected => "when-selected",
+        StageRequirement::Disabled => "disabled",
+    }
+}
+
+/// Canonical label for a stage integration (see `requirement_label`).
+const fn integration_label(integration: StageIntegration) -> &'static str {
+    match integration {
+        StageIntegration::ReadOnlyPlanning => "read-only-planning",
+        StageIntegration::DiagnosticOnly => "diagnostic-only",
+        StageIntegration::NotIntegrated => "not-integrated",
+        StageIntegration::ProductionIntegrated => "production-integrated",
+    }
+}
+
+/// Inputs to the production evidence builder. Every value here is
+/// measured against the final signed APK, never against a staging
+/// artifact.
+#[derive(Debug)]
+pub struct ProductionEvidenceInput<'a> {
+    pub build_id: &'a str,
+    pub application_id: &'a str,
+    pub profile: &'a str,
+    pub input: &'a ApkInspection,
+    pub output: &'a ApkInspection,
+    pub stages: Vec<ProductionStageEvidence>,
+    pub executed_controls: BTreeMap<String, bool>,
+    pub dex: &'a StagedDexResult,
+    pub runtime: &'a RuntimeStageEvidence,
+    pub native_source_sha256: &'a str,
+    pub native_libraries: &'a BTreeMap<String, String>,
+    pub tool_versions: &'a BTreeMap<String, String>,
+    pub diversity: DiversitySeedEvidence,
+    pub signer_sha256: &'a str,
+    pub graph_checks_verified: usize,
+    pub rasp_mode: &'a str,
+    pub host_rasp_policy_verified: bool,
+    pub aligned: bool,
+    pub signed: bool,
+    /// The profile name as asked for (round 8, R5): the YAML file's
+    /// base name, or `None` when the run came from a named `--profile`
+    /// (then the requested profile is `profile`).
+    pub requested_profile: Option<&'a str>,
+    /// Stages that ran although the requested profile did not ask for
+    /// them, with the reason for each (round 8, R5: the native runtime
+    /// library, installed in every run of this round).
+    pub additions: &'a [ProfileDegradation],
+}
+
+/// The attestation record for the rich evidence document (round 9,
+/// R10): the verified stage's own detail — provider, server, verdict,
+/// reason, time and final APK hash — when attestation ran and
+/// verified; `"disabled"` when it was not selected. The evidence
+/// lists only what ran: an unselected control is not a claim, and a
+/// selected-but-unverified attestation can never reach this document
+/// (the orchestrator fails the run closed first).
+fn attestation_record(stages: &[ProductionStageEvidence]) -> String {
+    stages
+        .iter()
+        .find(|stage| stage.stage == "attestation" && stage.integration == "production-integrated")
+        .and_then(|stage| stage.evidence.clone())
+        .unwrap_or_else(|| "disabled".to_owned())
+}
+
+/// Required stages without verified final-artifact evidence.
+fn missing_required_evidence(stages: &[ProductionStageEvidence]) -> Vec<String> {
+    stages
+        .iter()
+        .filter(|stage| {
+            stage.requirement == "required"
+                && (stage.integration != "production-integrated" || stage.evidence.is_none())
+        })
+        .map(|stage| stage.stage.clone())
+        .collect()
+}
+
+/// Build the production evidence document (scope `"production"`).
+///
+/// The document is bound to the final APK hash: `output_sha256` is the
+/// published APK's hash, and every Required stage carries evidence
+/// verified against that artifact. `production_protected` is `true`
+/// ONLY when every Required stage verified — the builder refuses to
+/// emit a production-scope document otherwise, naming the missing
+/// stages, instead of emitting a report that claims protection it did
+/// not verify. `release_decision` is always `"no-go"`: the release gate
+/// is a release-process decision outside this round, and no code here
+/// may write `"go"`.
+///
+/// The document is emitted ONLY on success, atomically with the APK:
+/// the caller writes it after the APK is published and verified (or
+/// publishes both together through the grouped publication), and a
+/// failed run writes no evidence at all. A consumer must treat a
+/// missing `production_protected` as `false`. A build that fails
+/// closed before protecting (invalid profile, ineligible input, any
+/// stage without verified evidence) produces NO success document:
+/// this builder returns the error instead of bytes, so there is never
+/// a `production_protected: true` document for a build that did not
+/// happen.
+///
+/// The document records the profile faithfully: `requested_profile`
+/// (the YAML file's base name when the run came from a profile file,
+/// otherwise the frozen named profile) and `applied_profile` (the
+/// profile the run executed under), `applied_stages` (only the stages
+/// that actually ran and verified), and `degradations` / `additions`
+/// (see `derive_profile_evidence`). The summary (public report) is
+/// built from the same pieces by `build_rich_evidence`, so the two
+/// documents can never disagree about what was applied.
+///
+/// # Errors
+/// Rejects an incomplete stage list (a Required stage without verified
+/// evidence) and any encoding failure.
+pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Result<Vec<u8>> {
+    let missing = missing_required_evidence(&input.stages);
+    if !missing.is_empty() {
+        return Err(crate::CoreError::InvalidRequest(format!(
+            "production evidence requires every Required stage verified; missing: {}",
+            missing.join(", ")
+        )));
+    }
+    // Profile fidelity, derived from the records this run produced
+    // (see `derive_profile_evidence`). The requested profile is the
+    // YAML file's base name when the run came from a profile file,
+    // otherwise the frozen named profile; the additions are the stages
+    // the executor added on its own, with the reason for each.
+    let profile_evidence = derive_profile_evidence(
+        input.requested_profile.unwrap_or(input.profile),
+        input.profile,
+        &input.stages,
+        &input.executed_controls,
+        input.dex,
+        input.additions.to_vec(),
+    );
+    let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
+ "requested_profile":profile_evidence.requested_profile,"applied_profile":profile_evidence.applied_profile,
+ "applied_stages":profile_evidence.applied_stages,"degradations":profile_evidence.degradations,"additions":profile_evidence.additions,
+ "protection_scope":"production","production_protected":true,"release_decision":"no-go",
+ "input_sha256":input.input.sha256,"input_size":input.input.file_size,"output_sha256":input.output.sha256,"output_size":input.output.file_size,
+ "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
+ "aligned":input.aligned,"signed":input.signed,"signer_sha256":input.signer_sha256,
+ "graph_checks_verified":input.graph_checks_verified,"rasp_mode":input.rasp_mode,"host_rasp_policy_verified":input.host_rasp_policy_verified,
+ "android_execution":"not-run","attestation":attestation_record(&input.stages),"executed_controls":input.executed_controls,"stages":input.stages,
+ "dex":input.dex,"runtime":input.runtime,"native_source_sha256":input.native_source_sha256,"native_libraries":input.native_libraries,
+ "tool_versions":input.tool_versions,"diversity":input.diversity,
+ "source_commit":option_env!("NEXORA_SOURCE_COMMIT").unwrap_or("not-recorded")});
+    serde_json::to_vec_pretty(&value)
+        .map_err(|_| crate::CoreError::InvalidRequest("production evidence encoding failed".into()))
+}
+
 fn stage_names(stages: &[PipelineStage]) -> Vec<String> {
     stages
         .iter()
@@ -247,9 +590,227 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::json_escape;
+    use super::{
+        build_production_evidence, missing_required_evidence, ProductionEvidenceInput,
+        ProductionStageEvidence,
+    };
+    use crate::android_runtime::{DiversitySeedEvidence, RuntimeStageEvidence};
+    use crate::dex_stage::{OpaqueBlobCounts, StagedDexResult};
+    use crate::production::{ProductionStage, StageIntegration, StageRequirement};
+    use nexora_shield_package::{
+        ApkInspection, DexFileInspection, ManifestFormat, ManifestInspection,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn json_escape_covers_control_characters() {
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+    }
+
+    fn stage(stage: ProductionStage, verified: bool) -> ProductionStageEvidence {
+        ProductionStageEvidence::new(
+            stage,
+            StageRequirement::Required,
+            if verified {
+                StageIntegration::ProductionIntegrated
+            } else {
+                StageIntegration::NotIntegrated
+            },
+            if verified {
+                Some("verified".to_owned())
+            } else {
+                None
+            },
+        )
+    }
+
+    fn test_inspection(sha256: &str) -> ApkInspection {
+        ApkInspection {
+            file_size: 42,
+            sha256: sha256.to_owned(),
+            entry_count: 3,
+            manifest: ManifestInspection {
+                format: ManifestFormat::BinaryXml,
+                compression_method: 0,
+                compressed_size: 1,
+                uncompressed_size: 1,
+                crc32: 0,
+                content_sha256: None,
+            },
+            dex_files: vec![DexFileInspection {
+                name: "classes.dex".to_owned(),
+                index: 0,
+                compressed_size: 1,
+                uncompressed_size: 1,
+                crc32: 0,
+            }],
+            dex_sequence_contiguous: true,
+            legacy_signature_entries: Vec::new(),
+        }
+    }
+
+    fn complete_input() -> ProductionEvidenceInput<'static> {
+        // `input`/`output`/`dex`/`runtime` are owned by the helper so
+        // the returned input borrows locals: leak them into statics
+        // for the test only (the test binary never frees them anyway).
+        let input = Box::leak(Box::new(test_inspection("aa")));
+        let output = Box::leak(Box::new(test_inspection("bb")));
+        let dex = Box::leak(Box::new(StagedDexResult {
+            dex_units: 1,
+            changed_dex_units: 1,
+            skipped_cross_dex_rename_units: 0,
+            source_files_removed: 0,
+            debug_info_detached: 0,
+            name_records: 1,
+            verified_code_items: 1,
+            flattened_methods: 0,
+            strings_obfuscated: 0,
+            rename_disabled_reason: None,
+            flow_disabled_reason: None,
+            opaque_blobs_copied: OpaqueBlobCounts::default(),
+            verifications_passed: vec!["dex-verified".to_owned()],
+            output_sha256: "bb".to_owned(),
+            // Round 6 per-DEX evidence: this fixture predates it.
+            manifest_diff: Vec::new(),
+            resource_diff: Vec::new(),
+            arsc_allowlisted_classes: Vec::new(),
+            units: Vec::new(),
+            reflection_allowlist: None,
+        }));
+        let runtime = Box::leak(Box::new(RuntimeStageEvidence {
+            input_sha256: "aa".to_owned(),
+            output_sha256: "bb".to_owned(),
+            runtime_fingerprint: "fp".to_owned(),
+            protected_strings: 0,
+            protected_constants: 0,
+            protected_resources: 0,
+            asset_calls: 0,
+            virtualized_methods: 0,
+            dex_units: 1,
+            packed_dex_units: 0,
+            native_sha256: BTreeMap::new(),
+            foreign_libraries: Vec::new(),
+            diversity: None,
+        }));
+        let native_libraries = Box::leak(Box::new(BTreeMap::new()));
+        let tool_versions = Box::leak(Box::new(BTreeMap::new()));
+        ProductionEvidenceInput {
+            build_id: "test-build",
+            application_id: "com.test.app",
+            profile: "standard",
+            input,
+            output,
+            stages: vec![
+                stage(ProductionStage::DexTransform, true),
+                stage(ProductionStage::DataProtection, true),
+                stage(ProductionStage::VmShield, true),
+                stage(ProductionStage::NativeShield, true),
+                stage(ProductionStage::IntegrityGraph, true),
+                stage(ProductionStage::RaspRuntime, true),
+                stage(ProductionStage::Rebuild, true),
+                stage(ProductionStage::Align, true),
+                stage(ProductionStage::Sign, true),
+                stage(ProductionStage::FinalVerify, true),
+                stage(ProductionStage::Evidence, true),
+            ],
+            executed_controls: BTreeMap::new(),
+            dex,
+            runtime,
+            native_source_sha256: "cc",
+            native_libraries,
+            tool_versions,
+            diversity: DiversitySeedEvidence::skipped(),
+            signer_sha256: "dd",
+            graph_checks_verified: 2,
+            rasp_mode: "monitor",
+            host_rasp_policy_verified: true,
+            aligned: true,
+            signed: true,
+            requested_profile: None,
+            additions: &[],
+        }
+    }
+
+    #[test]
+    fn missing_required_evidence_names_unverified_stages() {
+        let stages = vec![
+            stage(ProductionStage::DexTransform, true),
+            stage(ProductionStage::NativeShield, false),
+        ];
+        let missing = missing_required_evidence(&stages);
+        assert_eq!(missing, vec!["native-shield".to_owned()]);
+        let optional = ProductionStageEvidence::new(
+            ProductionStage::Diversity,
+            StageRequirement::WhenSelected,
+            StageIntegration::NotIntegrated,
+            None,
+        );
+        assert_eq!(missing_required_evidence(&[optional]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn production_evidence_document_is_protected_and_no_go() -> crate::Result<()> {
+        let input = complete_input();
+        let bytes = build_production_evidence(&input)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::CoreError::InvalidRequest("evidence JSON invalid".into()))?;
+        assert_eq!(value["protection_scope"], "production");
+        assert_eq!(value["production_protected"], true);
+        assert_eq!(value["release_decision"], "no-go");
+        assert_eq!(value["input_sha256"], "aa");
+        assert_eq!(value["output_sha256"], "bb");
+        assert_eq!(value["diversity"]["seed_source"], "skipped");
+        assert_eq!(value["attestation"], "disabled");
+        assert_eq!(value["android_execution"], "not-run");
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_record_carries_the_verified_stage_detail() -> crate::Result<()> {
+        // Round 9 (R10): when the attestation stage ran and verified,
+        // the rich document carries its detail (provider, server,
+        // verdict, reason, time, final APK hash) instead of
+        // "disabled" — and the stage joins `applied_stages`, so the
+        // evidence lists attestation only when it was applied.
+        let mut input = complete_input();
+        input.stages.push(ProductionStageEvidence::new(
+            ProductionStage::Attestation,
+            StageRequirement::Required,
+            StageIntegration::ProductionIntegrated,
+            Some(
+                "provider=sample-hmac server=https://attestation.example.invalid/v1/verify verdict=verified reason_code=sample_token_verified verified_at_unix_ms=1700000000000 application_id=com.test.app build_id=test-build output_sha256=bb"
+                    .to_owned(),
+            ),
+        ));
+        let bytes = build_production_evidence(&input)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::CoreError::InvalidRequest("evidence JSON invalid".into()))?;
+        assert!(
+            value["attestation"]
+                .as_str()
+                .is_some_and(|record| record.contains("provider=sample-hmac")
+                    && record.contains("verdict=verified")),
+            "attestation record must carry the verification: {}",
+            value["attestation"]
+        );
+        assert!(
+            value["applied_stages"]
+                .as_array()
+                .is_some_and(|stages| stages.iter().any(|stage| stage == "attestation")),
+            "applied stages must list attestation when it ran"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_evidence_refuses_incomplete_required_stages() {
+        let mut input = complete_input();
+        input.stages = vec![
+            stage(ProductionStage::DexTransform, true),
+            stage(ProductionStage::NativeShield, false),
+        ];
+        assert!(
+            matches!(build_production_evidence(&input), Err(error) if error.to_string().contains("native-shield"))
+        );
     }
 }
