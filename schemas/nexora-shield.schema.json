@@ -6,8 +6,7 @@
   "additionalProperties": false,
   "required": [
     "schema",
-    "application",
-    "profile"
+    "application"
   ],
   "properties": {
     "schema": {
@@ -34,11 +33,56 @@
     },
     "profile": {
       "type": "string",
+      "description": "Base profile the explicit protections start from. Omitted means standard. custom means no named base: every protection is chosen explicitly and anything omitted stays off (except the integrity guard, which is always required).",
       "enum": [
         "standard",
         "hardened",
-        "maximum"
+        "maximum",
+        "custom"
       ]
+    },
+    "protections": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Explicit per-protection choices, in plain words. Each option overrides the base profile default; an omitted option keeps the base default.",
+      "properties": {
+        "rename": {
+          "type": "boolean",
+          "description": "Rename DEX classes, methods and fields so names no longer reveal what the code does."
+        },
+        "control-flow": {
+          "type": "boolean",
+          "description": "Rewrite method control flow so the shape of the code is harder to follow."
+        },
+        "strings": {
+          "type": "boolean",
+          "description": "Encrypt string literals so readable text is not visible in the DEX."
+        },
+        "packer": {
+          "type": "boolean",
+          "description": "Hide the DEX inside the APK (pack it) so it is not directly readable."
+        },
+        "vm": {
+          "type": "boolean",
+          "description": "Run selected methods inside the Shield virtual machine instead of as plain DEX."
+        },
+        "guard": {
+          "type": "boolean",
+          "description": "Check the APK integrity at runtime (the integrity guard); the app refuses to run tampered code."
+        },
+        "rasp": {
+          "type": "boolean",
+          "description": "Runtime application self-protection: detect root, hooks, debuggers and tampering while the app runs."
+        },
+        "diversity": {
+          "type": "boolean",
+          "description": "Make each build different so one cracked build does not crack all builds."
+        },
+        "attestation": {
+          "type": "boolean",
+          "description": "Ask a remote attestation service to confirm the device and app are genuine before sensitive work runs."
+        }
+      }
     },
     "build": {
       "type": "object",

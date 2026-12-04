@@ -18,10 +18,10 @@ use phase_k_cli::{
 };
 
 use nexora_shield_core::{
-    apk_inspection_json, check_o1_eligibility, protect_apk, protect_integrated_apk,
-    protect_production_apk_with_selection, DexSelectorPolicy, ProductionBuildContext,
-    ProductionControl, ProductionOverrides, ProtectionProfile, ProtectionRequest, StageIntegration,
-    StageRequirement, CONFIG_SCHEMA_VERSION,
+    apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
+    protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
+    ProductionBuildContext, ProductionControl, ProductionOverrides, ProtectionProfile,
+    ProtectionRequest, StageIntegration, StageRequirement, CONFIG_SCHEMA_VERSION,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -30,6 +30,7 @@ use nexora_shield_dex::{
 };
 use nexora_shield_package::{inspect_apk, verify_apk_structure, AndroidTools, SigningConfig};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -435,6 +436,8 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
     let input = PathBuf::from(&args[0]);
     let mut output = None;
     let mut profile = ProtectionProfile::Hardened;
+    let mut profile_explicit = false;
+    let mut profile_file = None;
     let mut align = true;
     let mut allow_unsigned = false;
     let mut overwrite = false;
@@ -463,6 +466,14 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
                 let value = require_value(args, index, "--profile")?;
                 profile = ProtectionProfile::from_str(value)
                     .map_err(|error| format!("{error}: '{value}'"))?;
+                profile_explicit = true;
+                index += 2;
+            }
+            "--profile-file" => {
+                if profile_file.is_some() {
+                    return Err("duplicate --profile-file".into());
+                }
+                profile_file = Some(PathBuf::from(require_value(args, index, "--profile-file")?));
                 index += 2;
             }
             "--no-align" => {
@@ -577,6 +588,52 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             }
             option => return Err(format!("unknown protect option '{option}'")),
         }
+    }
+
+    // Round 8 user profile file (UNIVERSAL-PLAN.md §R5). `--profile` keeps
+    // its stable named-profile contract and is NOT overloaded to accept a
+    // path: a file could legitimately be named "hardened", and overloading
+    // would make the error messages ambiguous. The file resolves to the
+    // named base plus control overrides the production lane already
+    // accepts, so no production code changes here.
+    if let Some(path) = profile_file {
+        if profile_explicit {
+            return Err("--profile-file cannot be combined with --profile".into());
+        }
+        if overrides != ProductionOverrides::default() {
+            return Err(
+                "--profile-file cannot be combined with --enable-control/--disable-control".into(),
+            );
+        }
+        if integrated_config.is_some() {
+            return Err("--profile-file cannot be combined with --engine-config".into());
+        }
+        if phase_a_only {
+            return Err("--profile-file cannot be used with package-apk".into());
+        }
+        let text = if path.as_os_str() == "-" {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|error| error.to_string())?;
+            text
+        } else {
+            fs::read_to_string(&path).map_err(|error| error.to_string())?
+        };
+        let user_profile = parse_user_profile(&text).map_err(|error| error.to_string())?;
+        let resolved = user_profile.resolve().map_err(|error| error.to_string())?;
+        let (carrier, file_overrides) = resolved.production_inputs();
+        // Round 8, R5: the DEX layer toggles travel on the selector
+        // policy the production lane already carries, so the transform
+        // runs exactly the layers the profile asked for and records
+        // the exact reason for any layer it skipped.
+        dex_selectors.set_dex_layers(resolved.rename, resolved.control_flow);
+        println!("User profile file: {}", path.display());
+        println!("Base profile: {}", resolved.base);
+        println!("DEX rename: {}", resolved.rename);
+        println!("DEX control-flow: {}", resolved.control_flow);
+        profile = carrier;
+        overrides = file_overrides;
     }
 
     let output = output.ok_or_else(|| "protect requires --output <apk>".to_owned())?;
@@ -909,6 +966,7 @@ OPTIONS:\n\
   --engine-config <file>      Execute the integrated experimental O.1 engine\n\
   -o, --output <apk>          Output APK\n\
   --profile <name>            standard|hardened|maximum (default: hardened)\n\
+  --profile-file <path>       Read a user profile YAML file (use - for stdin); cannot be combined with --profile, --enable-control, --disable-control or --engine-config\n\
   --keystore <file>           Signing keystore\n\
   --alias <name>              Signing key alias\n\
   --ks-pass-env <name>        Environment variable containing keystore password\n\

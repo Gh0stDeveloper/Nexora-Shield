@@ -119,6 +119,13 @@ pub struct ProductionBuildContext {
     input_sha256: String,
     dex_count: usize,
     profile: ProtectionProfile,
+    /// The profile name as asked for (round 8, R5). When the run came
+    /// from a YAML profile file this is the file's base name
+    /// (`custom` when the file chose every protection explicitly);
+    /// otherwise it is the named `--profile`. The evidence records
+    /// this as `requested_profile`, next to the `applied_profile`
+    /// the run executed under.
+    requested_profile: String,
     policy: EffectiveProductionPolicy,
     selectors: DexSelectorPolicy,
     stages: Vec<PlannedStage>,
@@ -411,6 +418,13 @@ impl ProductionBuildContext {
         self.profile
     }
 
+    /// The profile name as asked for (round 8, R5): the YAML file's
+    /// base name, or the named `--profile` when no file was used.
+    #[must_use]
+    pub fn requested_profile(&self) -> &str {
+        &self.requested_profile
+    }
+
     #[must_use]
     pub const fn policy(&self) -> EffectiveProductionPolicy {
         self.policy
@@ -459,7 +473,15 @@ impl ProductionBuildContext {
         selectors: &DexSelectorPolicy,
     ) -> Result<Self> {
         let policy = EffectiveProductionPolicy::resolve(request.profile, overrides)?;
-        Self::prepare_with_resolved_policy(request, policy, selectors)
+        Self::prepare_with_resolved_policy(
+            request,
+            policy,
+            selectors,
+            overrides
+                .requested_profile
+                .as_deref()
+                .unwrap_or_else(|| request.profile.as_str()),
+        )
     }
 
     /// Freeze a plan against an already-resolved effective policy.
@@ -477,6 +499,7 @@ impl ProductionBuildContext {
         request: &ProtectionRequest,
         policy: EffectiveProductionPolicy,
         selectors: &DexSelectorPolicy,
+        requested_profile: &str,
     ) -> Result<Self> {
         if policy.profile != request.profile {
             return Err(CoreError::InvalidRequest(
@@ -532,6 +555,7 @@ impl ProductionBuildContext {
             input_sha256: inspected.sha256,
             dex_count: inspected.dex_files.len(),
             profile: request.profile,
+            requested_profile: requested_profile.to_owned(),
             policy,
             selectors: selectors.clone(),
             stages: Self::stage_graph_for_policy(policy, request.align, request.signing.is_some()),
@@ -875,6 +899,7 @@ mod tests {
                 input_sha256: "fixture".into(),
                 dex_count: 1,
                 profile,
+                requested_profile: profile.as_str().to_owned(),
                 policy: EffectiveProductionPolicy::resolve(
                     profile,
                     &ProductionOverrides::default(),

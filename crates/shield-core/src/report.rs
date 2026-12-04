@@ -270,9 +270,138 @@ impl ProductionStageEvidence {
     }
 }
 
-/// Canonical label for a stage requirement. The executor-core lane
-/// also defines `StageRequirement::as_str`; this local mapping keeps
-/// the report builder independent of which tree revision carries it.
+/// One profile deviation: a stage the requested profile asked for that
+/// ran differently — or did not run at all — with the exact reason the
+/// guard or stage recorded. The reason is copied verbatim from the
+/// record that decided it (`StagedDexResult::rename_disabled_reason`,
+/// `StagedDexResult::flow_disabled_reason`, or the stage's own
+/// decision); it is never paraphrased, so the evidence names the same
+/// reason the run itself saw.
+///
+/// A degradation entry does NOT mean the stage is absent from
+/// `applied_stages`: a stage can run partially (for example
+/// `dex-transform` without renaming) and still be applied, with the
+/// deviation recorded here. A stage that did not run at all is absent
+/// from `applied_stages` instead.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProfileDegradation {
+    /// Stage name (`ProductionStage::as_str()`).
+    pub stage: String,
+    /// Exact reason the stage degraded, as recorded by the guard.
+    pub reason: String,
+}
+
+impl ProfileDegradation {
+    #[must_use]
+    pub fn new(stage: &str, reason: &str) -> Self {
+        Self {
+            stage: stage.to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// What a profile asked for versus what the build actually applied.
+///
+/// `requested_profile` is the profile as asked for — the profile name
+/// today, the YAML profile name (or content label) once user profiles
+/// land. `applied_profile` is the profile the run executed under.
+/// `applied_stages` lists ONLY the stages that actually ran and
+/// verified against the final artifact — never a stage that was
+/// planned but did not run. `degradations` explains every difference
+/// between the two; `additions` lists stages that ran although the
+/// requested profile did not ask for them (for example a dependency
+/// auto-included by the executor), with the reason for each.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProfileEvidence {
+    pub requested_profile: String,
+    pub applied_profile: String,
+    pub applied_stages: Vec<String>,
+    pub degradations: Vec<ProfileDegradation>,
+    pub additions: Vec<ProfileDegradation>,
+}
+
+/// Names of the stages that actually ran and verified, in graph order.
+///
+/// The summary evidence (the public report) must list only these: a
+/// stage whose integration is anything other than
+/// `"production-integrated"` was planned but did not run, and must
+/// never appear in the summary's stage list.
+#[must_use]
+pub fn applied_stage_names(stages: &[ProductionStageEvidence]) -> Vec<String> {
+    stages
+        .iter()
+        .filter(|stage| stage.integration == "production-integrated")
+        .map(|stage| stage.stage.clone())
+        .collect()
+}
+
+/// Derive the profile evidence for a build from the records the run
+/// already produced. No reason is invented: every degradation comes
+/// from a record the run itself wrote.
+///
+/// * the DEX rename guard (`dex.rename_disabled_reason`) — the round-4
+///   rename guard reason, elevated here to a profile contract: the
+///   `dex-transform` stage ran without renaming, with the guard's
+///   exact reason;
+/// * the flow/string layers (`dex.flow_disabled_reason`) — the
+///   `dex-transform` stage ran without the flow and string layers,
+///   with the exact reason (today: no provisioned diversity seed).
+///   The layers live in the DEX staging step, so the degradation is
+///   attributed to `dex-transform`, the stage that recorded it;
+/// * a `when-selected` stage whose control is enabled in the frozen
+///   policy (`executed_controls`) but which has no verified evidence
+///   against the final artifact. Today this branch is unreachable in
+///   a built document — the orchestrator fails the run closed first
+///   when an enabled stage does not verify — but if that ever
+///   changes, the evidence records the gap instead of staying silent.
+///
+/// Stages the requested profile simply did not select (control
+/// disabled, requirement `when-selected` or `disabled`) are NOT
+/// degradations: they were never asked for, so their absence from
+/// `applied_stages` needs no reason. `additions` is supplied by the
+/// caller: stages the executor added on its own, with the reason for
+/// each (round 8, R5: the native runtime library, installed in every
+/// run of this round although the profile may not have asked for
+/// native-shield, vm-shield or rasp).
+#[must_use]
+pub fn derive_profile_evidence(
+    requested_profile: &str,
+    applied_profile: &str,
+    stages: &[ProductionStageEvidence],
+    executed_controls: &BTreeMap<String, bool>,
+    dex: &StagedDexResult,
+    additions: Vec<ProfileDegradation>,
+) -> ProfileEvidence {
+    let mut degradations = Vec::new();
+    if let Some(reason) = &dex.rename_disabled_reason {
+        degradations.push(ProfileDegradation::new("dex-transform", reason));
+    }
+    if let Some(reason) = &dex.flow_disabled_reason {
+        degradations.push(ProfileDegradation::new("dex-transform", reason));
+    }
+    for stage in stages {
+        if stage.requirement == "when-selected"
+            && executed_controls
+                .get(&stage.stage)
+                .copied()
+                .unwrap_or(false)
+            && stage.integration != "production-integrated"
+        {
+            degradations.push(ProfileDegradation::new(
+                &stage.stage,
+                "control enabled in the requested profile but the stage has no verified evidence against the final artifact",
+            ));
+        }
+    }
+    ProfileEvidence {
+        requested_profile: requested_profile.to_owned(),
+        applied_profile: applied_profile.to_owned(),
+        applied_stages: applied_stage_names(stages),
+        degradations,
+        additions,
+    }
+}
 const fn requirement_label(requirement: StageRequirement) -> &'static str {
     match requirement {
         StageRequirement::Required => "required",
@@ -315,6 +444,14 @@ pub struct ProductionEvidenceInput<'a> {
     pub host_rasp_policy_verified: bool,
     pub aligned: bool,
     pub signed: bool,
+    /// The profile name as asked for (round 8, R5): the YAML file's
+    /// base name, or `None` when the run came from a named `--profile`
+    /// (then the requested profile is `profile`).
+    pub requested_profile: Option<&'a str>,
+    /// Stages that ran although the requested profile did not ask for
+    /// them, with the reason for each (round 8, R5: the native runtime
+    /// library, installed in every run of this round).
+    pub additions: &'a [ProfileDegradation],
 }
 
 /// Required stages without verified final-artifact evidence.
@@ -345,7 +482,21 @@ fn missing_required_evidence(stages: &[ProductionStageEvidence]) -> Vec<String> 
 /// the caller writes it after the APK is published and verified (or
 /// publishes both together through the grouped publication), and a
 /// failed run writes no evidence at all. A consumer must treat a
-/// missing `production_protected` as `false`.
+/// missing `production_protected` as `false`. A build that fails
+/// closed before protecting (invalid profile, ineligible input, any
+/// stage without verified evidence) produces NO success document:
+/// this builder returns the error instead of bytes, so there is never
+/// a `production_protected: true` document for a build that did not
+/// happen.
+///
+/// The document records the profile faithfully: `requested_profile`
+/// (the YAML file's base name when the run came from a profile file,
+/// otherwise the frozen named profile) and `applied_profile` (the
+/// profile the run executed under), `applied_stages` (only the stages
+/// that actually ran and verified), and `degradations` / `additions`
+/// (see `derive_profile_evidence`). The summary (public report) is
+/// built from the same pieces by `build_rich_evidence`, so the two
+/// documents can never disagree about what was applied.
 ///
 /// # Errors
 /// Rejects an incomplete stage list (a Required stage without verified
@@ -358,7 +509,22 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
             missing.join(", ")
         )));
     }
+    // Profile fidelity, derived from the records this run produced
+    // (see `derive_profile_evidence`). The requested profile is the
+    // YAML file's base name when the run came from a profile file,
+    // otherwise the frozen named profile; the additions are the stages
+    // the executor added on its own, with the reason for each.
+    let profile_evidence = derive_profile_evidence(
+        input.requested_profile.unwrap_or(input.profile),
+        input.profile,
+        &input.stages,
+        &input.executed_controls,
+        input.dex,
+        input.additions.to_vec(),
+    );
     let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
+ "requested_profile":profile_evidence.requested_profile,"applied_profile":profile_evidence.applied_profile,
+ "applied_stages":profile_evidence.applied_stages,"degradations":profile_evidence.degradations,"additions":profile_evidence.additions,
  "protection_scope":"production","production_protected":true,"release_decision":"no-go",
  "input_sha256":input.input.sha256,"input_size":input.input.file_size,"output_sha256":input.output.sha256,"output_size":input.output.file_size,
  "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
@@ -545,6 +711,8 @@ mod tests {
             host_rasp_policy_verified: true,
             aligned: true,
             signed: true,
+            requested_profile: None,
+            additions: &[],
         }
     }
 

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 8, profile fixture: plain-text layout (no resources.arsc
+     in this fixture — the protector copies res/ through and the
+     O.1.3 text gate scans it). One custom view from the fixture's
+     own package: Widget is never reflected, so the rename renames
+     it and this reference MUST be re-pointed to the new name by the
+     R4 linked-resource rewrite. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+    <dev.nexora.shield.profile.Widget
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+</LinearLayout>

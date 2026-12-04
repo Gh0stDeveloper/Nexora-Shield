@@ -28,8 +28,8 @@ use nexora_shield_core::{
     FinalVerification, NativeBuild, NativeBuildEvidence, ProductionBuildContext, ProductionControl,
     ProductionEvidence, ProductionExecutor, ProductionOverrides, ProductionStage,
     ProtectionProfile, ProtectionRequest, RebuildOutcome, RuntimeDiversityEvidence,
-    RuntimeStageEvidence, StageEvidence, StageIntegration, StageRequirement, StagedDexResult,
-    TransformedDex, UnregisteredProductionExecutor,
+    RuntimeStageEvidence, StageEvidence, StageIntegration, StageRequirement, StageSelection,
+    StagedDexResult, TransformedDex, UnregisteredProductionExecutor,
 };
 use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{
@@ -296,6 +296,9 @@ struct FakeExecutor {
     bad_transform_hash: bool,
     changed_dex_units: usize,
     skipped_rename_units: usize,
+    /// Renamed symbols the fake transform claims (round 8): the
+    /// orchestrator's rename / foreign-library re-check reads this.
+    renamed_symbols: usize,
     no_protected_payloads: bool,
     diversity_mismatch: bool,
     graph_checks: usize,
@@ -320,6 +323,7 @@ impl FakeExecutor {
             bad_transform_hash: false,
             changed_dex_units: 1,
             skipped_rename_units: 0,
+            renamed_symbols: 0,
             no_protected_payloads: false,
             diversity_mismatch: false,
             graph_checks: 1,
@@ -408,7 +412,7 @@ impl ProductionExecutor for FakeExecutor {
                 skipped_cross_dex_rename_units: self.skipped_rename_units,
                 source_files_removed: 0,
                 debug_info_detached: 0,
-                name_records: 0,
+                name_records: self.renamed_symbols,
                 verified_code_items,
                 flattened_methods: 0,
                 strings_obfuscated: 0,
@@ -458,6 +462,7 @@ impl ProductionExecutor for FakeExecutor {
             &request,
             context.policy(),
             context.selectors(),
+            context.requested_profile(),
         )?;
         let identity = BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build")
             .map_err(invalid)?;
@@ -1190,10 +1195,22 @@ fn ordinary_protect_with_ineligible_input_fails_closed_and_creates_nothing() {
     cleanup(&directory);
 }
 
-/// The executor-fixture APK rebuilt with one extra `lib/<abi>/` entry,
-/// so the eligibility gate can be exercised per ABI without touching
-/// the repo fixture.
+/// The executor-fixture APK rebuilt with one extra `lib/<abi>/` entry
+/// of the given bytes, so the eligibility gate can be exercised per ABI
+/// without touching the repo fixture.
 fn fixture_with_lib_entry(directory: &Path, name: &str, abi: &str) -> PathBuf {
+    fixture_with_lib_bytes(
+        directory,
+        name,
+        &format!("lib/{abi}/libfoo.so"),
+        b"fake native library",
+    )
+}
+
+/// The executor-fixture APK rebuilt with one extra native-library
+/// entry of the given bytes (round 8: a library that references a DEX
+/// class blocks renaming).
+fn fixture_with_lib_bytes(directory: &Path, name: &str, entry_name: &str, bytes: &[u8]) -> PathBuf {
     let source = fixture_input(directory, "base.apk");
     let zip = read_zip_directory(&source).expect("read fixture ZIP directory");
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1202,10 +1219,7 @@ fn fixture_with_lib_entry(directory: &Path, name: &str, abi: &str) -> PathBuf {
             read_decoded_entry(&source, entry, 64 * 1024 * 1024).expect("decode fixture entry");
         entries.push((entry.name.clone(), bytes));
     }
-    entries.push((
-        format!("lib/{abi}/libfoo.so"),
-        b"fake native library".to_vec(),
-    ));
+    entries.push((entry_name.to_owned(), bytes.to_vec()));
     let refs: Vec<(&str, &[u8])> = entries
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
@@ -1355,6 +1369,7 @@ fn prepare_with_resolved_policy_rejects_profile_mismatch() {
         &standard_request,
         maximum.policy(),
         &selectors,
+        "standard",
     );
     assert!(mismatch.is_err(), "profile mismatch must be rejected");
     let standard = ProductionBuildContext::prepare_with_selection(
@@ -1367,6 +1382,7 @@ fn prepare_with_resolved_policy_rejects_profile_mismatch() {
         &standard_request,
         standard.policy(),
         &selectors,
+        "standard",
     );
     assert!(matching.is_ok(), "matching policy must be accepted");
     cleanup(&directory);
@@ -1466,5 +1482,234 @@ fn promotion_rules_are_idempotent_and_scoped() {
     assert!(no_align
         .promote_executor_stage(ProductionStage::Align, &align)
         .is_err());
+    cleanup(&directory);
+}
+
+/// Round 8 (R5) — user-chosen profiles: the executor runs only the
+/// stages the profile selects, and refuses a stage without its
+/// dependency before any executor method runs.
+///
+/// (6) Guard-only (Standard) runs only the selected stages: the six
+/// structural executor methods run — they serve stages that are
+/// `Required` in every profile — but no protection stage the profile
+/// did not select promotes, and the evidence records the unselected
+/// controls as not selected.
+#[test]
+fn guard_only_standard_profile_runs_only_the_selected_stages() {
+    let directory = test_directory("guard-only-standard");
+    let fake = FakeExecutor::standard();
+    let (context, evidence) = run_happy_path(&directory, ProtectionProfile::Standard, &fake);
+    // The public selection contract agrees with the run: nothing
+    // beyond DEX obfuscation, the guard, rebuild and verification.
+    let selection = StageSelection::resolve(context.policy(), true, false);
+    assert!(!selection.data_protection);
+    assert!(!selection.vm_shield);
+    assert!(!selection.diversity);
+    assert!(!selection.native_shield);
+    assert!(!selection.rasp_runtime);
+    assert_eq!(
+        fake.calls(),
+        [
+            "transform_dex",
+            "protect_data_and_runtime",
+            "bind_integrity_and_rasp",
+            "build_native",
+            "rebuild_align_sign",
+            "final_verify",
+        ]
+    );
+    for stage in [
+        ProductionStage::DexTransform,
+        ProductionStage::IntegrityGraph,
+        ProductionStage::Rebuild,
+        ProductionStage::Align,
+        ProductionStage::FinalVerify,
+        ProductionStage::Evidence,
+    ] {
+        assert_eq!(
+            integration_of(&context, stage),
+            StageIntegration::ProductionIntegrated,
+            "{stage:?}"
+        );
+    }
+    for stage in [
+        ProductionStage::DataProtection,
+        ProductionStage::VmShield,
+        ProductionStage::Diversity,
+        ProductionStage::NativeShield,
+        ProductionStage::RaspRuntime,
+    ] {
+        assert_ne!(
+            integration_of(&context, stage),
+            StageIntegration::ProductionIntegrated,
+            "{stage:?}"
+        );
+        // Round 8, R5 (H2): the summary lists only the stages that
+        // actually ran — an unselected stage is ABSENT from the
+        // evidence entirely, not listed with a "not selected" detail
+        // (the rich document still carries the full graph with that
+        // detail; the summary is the public report).
+        assert!(
+            evidence
+                .stages
+                .iter()
+                .find(|recorded| recorded.stage == stage.as_str())
+                .is_none(),
+            "{stage:?} must be absent from the summary evidence"
+        );
+    }
+    // Unpacked lane: the packer did not run.
+    let rebuild = evidence
+        .stages
+        .iter()
+        .find(|recorded| recorded.stage == "rebuild")
+        .expect("rebuild present in evidence");
+    assert!(
+        rebuild.detail.contains("packed_load_order=[]"),
+        "unexpected rebuild detail: {}",
+        rebuild.detail
+    );
+    drop(evidence);
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// (6) VM without the packer fails closed with the exact reason
+/// before any executor method runs: no stage, no output, no workspace.
+#[test]
+fn executor_rejects_vm_without_packer_before_any_stage_runs() {
+    let directory = test_directory("vm-without-packer");
+    let input = fixture_input(&directory, "input.apk");
+    let output = directory.join("output.apk");
+    let mut overrides = ProductionOverrides::default();
+    overrides
+        .set(ProductionControl::VmShield, true)
+        .expect("enable vm-shield override");
+    let (mut context, preflight) = ready_context(
+        &input,
+        &output,
+        ProtectionProfile::Standard,
+        &overrides,
+        &fixture_selectors(),
+    );
+    let fake = FakeExecutor::standard();
+    let error = execute_production_apk(&mut context, &preflight, &fake)
+        .expect_err("vm-shield without data-protection must fail closed");
+    let message = error.to_string();
+    assert!(
+        message.contains("vm-shield requires data-protection"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(!output.exists());
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// (6) VM with the packer is the valid combination: both stages run
+/// and promote.
+#[test]
+fn executor_accepts_vm_with_packer() {
+    let directory = test_directory("vm-with-packer");
+    let input = fixture_input(&directory, "input.apk");
+    let output = directory.join("output.apk");
+    let mut overrides = ProductionOverrides::default();
+    overrides
+        .set(ProductionControl::VmShield, true)
+        .expect("enable vm-shield override");
+    overrides
+        .set(ProductionControl::DataProtection, true)
+        .expect("enable data-protection override");
+    let (mut context, preflight) = ready_context(
+        &input,
+        &output,
+        ProtectionProfile::Standard,
+        &overrides,
+        &fixture_selectors(),
+    );
+    let fake = FakeExecutor::standard();
+    let evidence = execute_production_apk(&mut context, &preflight, &fake)
+        .expect("vm-shield with data-protection must run");
+    assert!(evidence.production_protected);
+    assert_eq!(
+        integration_of(&context, ProductionStage::VmShield),
+        StageIntegration::ProductionIntegrated
+    );
+    assert_eq!(
+        integration_of(&context, ProductionStage::DataProtection),
+        StageIntegration::ProductionIntegrated
+    );
+    drop(evidence);
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// (6) Renaming that ran although a foreign native library blocks it
+/// fails closed right after the transform, with the exact reason: no
+/// JNI re-link exists, so the shipped DEX names would no longer
+/// resolve for the native library.
+#[test]
+fn executor_rejects_rename_that_ran_despite_a_blocking_foreign_library() {
+    let directory = test_directory("rename-blocked-foreign-lib");
+    // Foreign library referencing a DEX class descriptor: the rename
+    // gate blocks on it.
+    let mut library = common::build_minimal_elf(183, 2);
+    library.extend_from_slice(b"Ldev/nexora/shield/fixture/Secrets;");
+    let input =
+        fixture_with_lib_bytes(&directory, "input.apk", "lib/arm64-v8a/libfoo.so", &library);
+    let output = directory.join("output.apk");
+    let (mut context, preflight) = ready_context(
+        &input,
+        &output,
+        ProtectionProfile::Standard,
+        &ProductionOverrides::default(),
+        &fixture_selectors(),
+    );
+    let mut fake = FakeExecutor::standard();
+    fake.renamed_symbols = 1;
+    let error = execute_production_apk(&mut context, &preflight, &fake)
+        .expect_err("rename despite a blocking foreign library must fail closed");
+    let message = error.to_string();
+    assert!(
+        message
+            .contains("DEX renaming renamed 1 symbols although a foreign native library blocks it"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("renaming without a JNI re-link"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(fake.calls(), ["transform_dex"]);
+    assert!(!output.exists());
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// (6) Renaming with no foreign library at all is legitimate: the
+/// re-check does not false-positive, and the run completes.
+#[test]
+fn executor_allows_rename_without_a_foreign_library() {
+    let directory = test_directory("rename-without-foreign-lib");
+    let input = fixture_input(&directory, "input.apk");
+    let output = directory.join("output.apk");
+    let (mut context, preflight) = ready_context(
+        &input,
+        &output,
+        ProtectionProfile::Standard,
+        &ProductionOverrides::default(),
+        &fixture_selectors(),
+    );
+    let mut fake = FakeExecutor::standard();
+    fake.renamed_symbols = 1;
+    let evidence = execute_production_apk(&mut context, &preflight, &fake)
+        .expect("rename with no foreign library must run");
+    assert!(evidence.production_protected);
+    drop(evidence);
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
     cleanup(&directory);
 }

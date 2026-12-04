@@ -64,12 +64,15 @@ use crate::{
     android_binary_xml::{runtime_manifest_application, runtime_manifest_contract},
     android_runtime::AndroidAbi,
     integrated::{private_write, publish, Workspace},
-    report::{build_production_evidence, ProductionEvidenceInput, ProductionStageEvidence},
+    report::{
+        build_production_evidence, ProductionEvidenceInput, ProductionStageEvidence,
+        ProfileDegradation,
+    },
     AndroidRuntimePlan, CoreError, DexPreflight, DiversitySeedEvidence, EffectiveProductionPolicy,
     ProductionBuildContext, ProductionControl, ProductionStage, Result, RuntimeStageEvidence,
     StageIntegration, StageRequirement, StagedDexResult,
 };
-use nexora_shield_dex::{canonical_dex_index, MultiDexRewriteConfig};
+use nexora_shield_dex::{canonical_dex_index, DexInput, MultiDexRewriteConfig, MultiDexSet};
 use nexora_shield_native::RuntimeImage;
 use nexora_shield_package::{
     read_decoded_entry, read_zip_directory, sha256_file, verify_apk_structure,
@@ -314,10 +317,31 @@ fn build_rich_evidence(
         PolicyMode::Enforce => "enforce",
         PolicyMode::ReportOnly => "report-only",
     };
+    // Round 8, R5 (D-F2): the native runtime library is installed in
+    // every run of this round, although the profile may not have asked
+    // for it. When the profile requested none of native-shield,
+    // vm-shield or rasp, record the installation as an addition with
+    // the reason — the rich document must list what the run actually
+    // added, not only what was asked for. The signal is the runtime
+    // evidence itself (`native_sha256` non-empty means a runtime
+    // library landed in the final APK), never the plan.
+    let mut additions = Vec::new();
+    if !rebuild.runtime.native_sha256.is_empty()
+        && !context.policy().enabled(ProductionControl::NativeShield)
+        && !context.policy().enabled(ProductionControl::VmShield)
+        && !context.policy().enabled(ProductionControl::RaspRuntime)
+    {
+        additions.push(ProfileDegradation::new(
+            "native-runtime",
+            "native runtime library (libnexora_runtime.so) installed although the requested profile did not ask for native-shield, vm-shield or rasp; this round installs the runtime in every run",
+        ));
+    }
     build_production_evidence(&ProductionEvidenceInput {
         build_id: &rebuild.image.build_id,
         application_id: &rebuild.image.application_id,
         profile: context.profile().as_str(),
+        requested_profile: Some(context.requested_profile()),
+        additions: &additions,
         input: &input,
         output: &output,
         stages,
@@ -735,6 +759,254 @@ pub fn default_transform_config() -> MultiDexRewriteConfig {
     }
 }
 
+/// Which executor stages a run executes, resolved once from the frozen
+/// effective policy before any executor method runs (round 8, R5:
+/// user-chosen profiles).
+///
+/// The resolution is the contract of "the executor executes only the
+/// stages the user chose": the orchestrator resolves it at the top of
+/// [`execute_production_apk`], validates the stage dependencies
+/// fail-closed ([`StageSelection::validate_dependencies`]), and only
+/// then runs the executor. A stage that is not selected never runs
+/// its protection work — its graph stage stays unpromoted and the
+/// evidence records the default "control not selected" detail.
+///
+/// Stage map (protection stages are the policy controls; the rest are
+/// structural — they serve a stage that is `Required` in every
+/// profile, so they always run):
+///
+/// * `dex_transform` — always: `DexTransform` is `Required` in every
+///   profile, and the packer hides the already-obfuscated DEX.
+/// * `data_protection` — iff `DataProtection` is enabled: the packer
+///   runs inside `protect_data_and_runtime`.
+/// * `vm_shield` — iff `VmShield` is enabled: the VM lowering runs
+///   inside `protect_data_and_runtime`. Requires `data_protection`
+///   (see `validate_dependencies`).
+/// * `diversity` — iff `Diversity` is enabled: the runtime-plan
+///   diversity (slot permutation, native constants, diversity
+///   evidence). The DEX-transform rename/flow layers are
+///   `DexTransform` work provisioned from diversity *material*, not
+///   this stage — see the note on `validate_dependencies`.
+/// * `native_shield` — iff `NativeShield` is enabled: the
+///   `NativeShield` graph stage promotes on the verified native
+///   build. The native build itself (`native_build`) always runs:
+///   the `.so` hosts the integrity guard, so it is structural, not
+///   the stage.
+/// * `integrity_graph` — always: `Required` in every profile; the
+///   guard binding runs inside `bind_integrity_and_rasp`.
+/// * `rasp_runtime` — iff `RaspRuntime` is enabled: the guard is
+///   bound in `Enforce` mode; otherwise `ReportOnly` (the guard
+///   still binds — integrity needs it — but takes no enforcement
+///   action for a control the user did not choose).
+/// * `rebuild`, `final_verify` — always: `Rebuild` and `FinalVerify`
+///   are `Required` in every profile.
+/// * `align`, `sign` — iff the frozen graph requires them.
+///
+/// What this selection does NOT yet split is the guard-only vs
+/// data/VM runtime plan (PLAN-ROUND-4 §6.8): the runtime plan still
+/// binds every runtime-eligible method even in a guard-only profile,
+/// and only the promotion — not the binding work — is policy-gated.
+/// A guard-only plan with no bindings needs `prepare_runtime` to
+/// accept an empty selection and `RuntimeImage::validate` to accept
+/// an imageless guard, plus staging/final-verify invariants for a
+/// binding-less plan; that change does not fit without breaking the
+/// existing suite, so it stays pending (see the round-8 report).
+/// The selection above is the contract the split will hang off when
+/// it lands: guard-only will resolve `data_protection` and
+/// `vm_shield` to false and the plan preparation will take the
+/// selection instead of re-deriving it.
+///
+/// The twelve booleans are the selection itself: one flag per stage,
+/// not a state machine, so the excessive-bools lint does not apply
+/// here.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageSelection {
+    /// DEX obfuscation (`DexTransform`). Always `true`.
+    pub dex_transform: bool,
+    /// Packer (`DataProtection`). Iff the policy enables it.
+    pub data_protection: bool,
+    /// VM lowering (`VmShield`). Iff the policy enables it.
+    pub vm_shield: bool,
+    /// Runtime-plan diversity (`Diversity`). Iff the policy enables it.
+    pub diversity: bool,
+    /// Native-shield stage (`NativeShield`). Iff the policy enables it.
+    pub native_shield: bool,
+    /// Integrity graph (`IntegrityGraph`). Always `true`.
+    pub integrity_graph: bool,
+    /// RASP (`RaspRuntime`). Iff the policy enables it.
+    pub rasp_runtime: bool,
+    /// Native runtime build (`.so` guard host). Always `true`.
+    pub native_build: bool,
+    /// Rebuild / align / sign (`Rebuild`). Always `true`.
+    pub rebuild: bool,
+    /// Alignment (`Align`). Iff the frozen graph requires it.
+    pub align: bool,
+    /// Signing (`Sign`). Iff the frozen graph requires it.
+    pub sign: bool,
+    /// Final verification (`FinalVerify`). Always `true`.
+    pub final_verify: bool,
+}
+
+impl StageSelection {
+    /// Resolve the selection from the frozen effective policy and the
+    /// frozen graph's align/sign requirements.
+    #[must_use]
+    pub fn resolve(
+        policy: EffectiveProductionPolicy,
+        align_required: bool,
+        sign_required: bool,
+    ) -> Self {
+        Self {
+            dex_transform: true,
+            data_protection: policy.enabled(ProductionControl::DataProtection),
+            vm_shield: policy.enabled(ProductionControl::VmShield),
+            diversity: policy.enabled(ProductionControl::Diversity),
+            native_shield: policy.enabled(ProductionControl::NativeShield),
+            integrity_graph: true,
+            rasp_runtime: policy.enabled(ProductionControl::RaspRuntime),
+            native_build: true,
+            rebuild: true,
+            align: align_required,
+            sign: sign_required,
+            final_verify: true,
+        }
+    }
+
+    /// Validate the stage dependencies, fail-closed (round 8, rule
+    /// (a)): when the user asks for a stage without its dependency,
+    /// the run is refused with the exact reason before any executor
+    /// method runs — the dependency is never silently auto-included,
+    /// because auto-inclusion would change the artifact's shape
+    /// (packed DEX, minSdk 26, stub `Application`) behind the user's
+    /// back, and the evidence contract is "profile requested ==
+    /// profile applied".
+    ///
+    /// The dependencies:
+    ///
+    /// * VM needs the packer: the VM lowers methods of the packed
+    ///   DEX; virtualizing the visible DEX would leave the lowered
+    ///   bodies where the packer was supposed to hide them.
+    /// * RASP needs the native runtime `.so`: the RASP policy is
+    ///   enforced by the guard hosted in the runtime library. The
+    ///   build always runs (it is structural), so this arm is a
+    ///   defensive invariant, not a reachable refusal.
+    /// * The packer needs the DEX transform: the DEX that is hidden
+    ///   is the already-obfuscated one. The transform always runs,
+    ///   so this arm is likewise a defensive invariant.
+    /// * Native-shield needs the native build: same structural
+    ///   invariant as RASP.
+    /// * Integrity needs the guard binding, which always runs, and a
+    ///   certificate binding: the signed lane binds the real signer
+    ///   digest; the unsigned lane binds the zero digest — a
+    ///   content-only binding, explicitly consented at plan time
+    ///   (`prepare_with_resolved_policy` refuses an unsigned run
+    ///   without `allow_unsigned`) and recorded in the evidence as
+    ///   `signed: false`. The unsigned lane is therefore a recorded
+    ///   substitute, not a missing dependency, and no refusal fires
+    ///   for it here.
+    ///
+    /// What is deliberately NOT a dependency here: DEX renaming
+    /// (a `DexTransform` sub-layer provisioned from diversity
+    /// material, not a policy stage) against a foreign `.so`
+    /// without a JNI re-link. That combination is refused where it
+    /// is decided — `decide_rename` disables renaming with the
+    /// exact reason, recorded on the staged result — and the
+    /// orchestrator re-checks it after the transform with
+    /// [`validate_rename_against_foreign_libraries`]: renaming must
+    /// never have run while a foreign library blocked it. The
+    /// recorded degradation (rename off, reason in evidence) is
+    /// the pre-profile behaviour for a combination real apps hit
+    /// legitimately (foreign libraries passed through, renaming
+    /// skipped); failing the whole run for it would break the
+    /// foreign-library passthrough, so the fail-closed arm is the
+    /// invariant re-check, not the degradation itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact missing-dependency reason.
+    pub fn validate_dependencies(&self) -> Result<()> {
+        if self.vm_shield && !self.data_protection {
+            return Err(CoreError::InvalidRequest(
+                "vm-shield requires data-protection: the VM lowers methods of the packed DEX; enable data-protection or disable vm-shield — no protected APK was created"
+                    .into(),
+            ));
+        }
+        if self.rasp_runtime && !self.native_build {
+            return Err(CoreError::InvalidRequest(
+                "rasp-runtime requires the native runtime (.so): the RASP policy is enforced by the guard hosted in the runtime library; enable the native build or disable rasp-runtime — no protected APK was created"
+                    .into(),
+            ));
+        }
+        if self.data_protection && !self.dex_transform {
+            return Err(CoreError::InvalidRequest(
+                "data-protection requires dex-transform: the packer hides the already-obfuscated DEX; enable dex-transform or disable data-protection — no protected APK was created"
+                    .into(),
+            ));
+        }
+        if self.native_shield && !self.native_build {
+            return Err(CoreError::InvalidRequest(
+                "native-shield requires the native runtime build; enable the native build or disable native-shield — no protected APK was created"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed re-check of the rename / foreign-`.so` combination
+/// after the DEX transform (round 8, rule (a) — see
+/// [`StageSelection::validate_dependencies`]).
+///
+/// When the transform renamed symbols (`name_records > 0`), the input
+/// is re-examined with the same three foreign-library predicates
+/// `decide_rename` applies: a DEX that loads a native library, a
+/// `NativeActivity`, or a `.so` that binds or references a DEX class.
+/// If any of them blocks renaming, the run fails closed with the
+/// exact reason: renaming ran although a foreign native library
+/// blocks it, and without a JNI re-link the shipped DEX names would
+/// no longer resolve for the native library. The verdict is
+/// re-derived from the input instead of trusting the executor
+/// implementation's report, so an implementation that ignored the
+/// rename decision fails here instead of shipping a broken APK.
+/// Renaming with foreign libraries present but proven unrelated is
+/// legitimate and passes: the predicates only fire on a real block.
+///
+/// # Errors
+///
+/// Returns the exact blocking reason when renaming ran although a
+/// foreign native library blocks it, or when the input cannot be
+/// re-examined.
+pub(crate) fn validate_rename_against_foreign_libraries(
+    input: &Path,
+    transformed: &TransformedDex,
+) -> Result<()> {
+    if transformed.result.name_records == 0 {
+        return Ok(());
+    }
+    let directory = read_zip_directory(input)?;
+    let mut inputs = Vec::new();
+    for entry in &directory.entries {
+        if canonical_dex_index(&entry.name).is_none() {
+            continue;
+        }
+        let bytes = read_decoded_entry(input, entry, crate::MAX_DEX_BYTES)?;
+        inputs.push(DexInput {
+            name: entry.name.clone(),
+            bytes,
+        });
+    }
+    let set = MultiDexSet::parse(inputs)
+        .map_err(|error| CoreError::InvalidRequest(format!("DEX transform validation: {error}")))?;
+    if let Some(reason) = crate::dex_stage::foreign_library_blocks_rename(&set, &directory, input) {
+        return Err(CoreError::InvalidRequest(format!(
+            "DEX renaming renamed {} symbols although a foreign native library blocks it ({reason}); renaming without a JNI re-link would ship DEX names the native library no longer resolves — no protected APK was created",
+            transformed.result.name_records
+        )));
+    }
+    Ok(())
+}
+
 /// Execute the production stages against the frozen plan and return
 /// evidence bound to the final APK hash.
 ///
@@ -790,6 +1062,20 @@ pub fn execute_production_apk(
         ));
     }
 
+    // Round 8 (R5): resolve which stages this run executes from the
+    // frozen effective policy, and validate the stage dependencies
+    // fail-closed — before any executor method runs, before the
+    // workspace exists. A profile that asks for a stage without its
+    // dependency (VM without the packer) is refused here with the
+    // exact reason; the executor never starts a run it cannot
+    // execute as requested.
+    let selection = StageSelection::resolve(
+        context.policy(),
+        requirement_of(context, ProductionStage::Align) == StageRequirement::Required,
+        requirement_of(context, ProductionStage::Sign) == StageRequirement::Required,
+    );
+    selection.validate_dependencies()?;
+
     let workspace = Rc::new(Workspace::create(
         context.output().parent().unwrap_or_else(|| Path::new(".")),
     )?);
@@ -798,6 +1084,10 @@ pub fn execute_production_apk(
     // DexTransform.
     let transformed = executor.transform_dex(context, &default_transform_config(), work)?;
     verify_transformed_dex(context, work, &transformed)?;
+    // Round 8 (R5): renaming must never have run while a foreign
+    // native library blocks it (no JNI re-link exists). The verdict
+    // is re-derived from the input, not trusted from the report.
+    validate_rename_against_foreign_libraries(context.input(), &transformed)?;
     let transform_detail = format!(
         "dex_units={} changed={} renamed={} output_sha256={} units=[{}]",
         transformed.result.dex_units,
@@ -940,6 +1230,17 @@ pub fn execute_production_apk(
         &rebuild,
         &verification,
     )?;
+    // Round 8, R5 (H2): the summary (public report) lists only the
+    // stages that actually ran and verified — a stage whose
+    // integration is anything other than `production-integrated` was
+    // planned but did not run. The rich document above was built from
+    // the full graph first, so the filter cannot hide anything the
+    // rich document records; and every Required stage is integrated
+    // (checked above), so the filtered summary still passes
+    // `check_production_evidence` in the caller.
+    evidence
+        .stages
+        .retain(|stage| stage.integration == StageIntegration::ProductionIntegrated.as_str());
     Ok(evidence)
 }
 
@@ -2234,6 +2535,239 @@ mod tests {
             packed_rebuild(&context, &work, &dexes, &[1, 0, 2], false);
         let _ = verify_rebuild(&context, &work, &transformed, &native_libraries, &rebuild)
             .expect("stored .dat order must not matter: the loader opens each asset by name");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // --- Round 8 (R5): stage selection + dependency validation -----
+
+    fn resolve_for(profile: ProtectionProfile, overrides: &ProductionOverrides) -> StageSelection {
+        let policy = EffectiveProductionPolicy::resolve(profile, overrides)
+            .expect("resolve policy for selection test");
+        StageSelection::resolve(policy, true, false)
+    }
+
+    #[test]
+    fn stage_selection_resolves_only_the_selected_stages_per_profile() {
+        let standard = resolve_for(ProtectionProfile::Standard, &ProductionOverrides::default());
+        assert!(standard.dex_transform);
+        assert!(!standard.data_protection);
+        assert!(!standard.vm_shield);
+        assert!(!standard.diversity);
+        assert!(!standard.native_shield);
+        assert!(standard.integrity_graph);
+        assert!(!standard.rasp_runtime);
+        assert!(standard.native_build);
+        assert!(standard.rebuild);
+        assert!(standard.align);
+        assert!(!standard.sign);
+        assert!(standard.final_verify);
+        standard
+            .validate_dependencies()
+            .expect("standard selection is valid");
+
+        let hardened = resolve_for(ProtectionProfile::Hardened, &ProductionOverrides::default());
+        assert!(hardened.data_protection);
+        assert!(!hardened.vm_shield);
+        assert!(hardened.diversity);
+        assert!(!hardened.native_shield);
+        assert!(hardened.rasp_runtime);
+        hardened
+            .validate_dependencies()
+            .expect("hardened selection is valid");
+
+        let maximum = resolve_for(ProtectionProfile::Maximum, &ProductionOverrides::default());
+        assert!(maximum.data_protection);
+        assert!(maximum.vm_shield);
+        assert!(maximum.diversity);
+        assert!(maximum.native_shield);
+        assert!(maximum.rasp_runtime);
+        maximum
+            .validate_dependencies()
+            .expect("maximum selection is valid");
+    }
+
+    #[test]
+    fn stage_selection_rejects_vm_without_packer_with_the_exact_reason() {
+        let mut overrides = ProductionOverrides::default();
+        overrides
+            .set(ProductionControl::VmShield, true)
+            .expect("enable vm-shield override");
+        let selection = resolve_for(ProtectionProfile::Standard, &overrides);
+        assert!(selection.vm_shield);
+        assert!(!selection.data_protection);
+        let error = selection
+            .validate_dependencies()
+            .expect_err("vm-shield without data-protection must fail closed");
+        assert!(
+            error.to_string().contains(
+                "vm-shield requires data-protection: the VM lowers methods of the packed DEX"
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn stage_selection_accepts_vm_with_packer() {
+        let mut overrides = ProductionOverrides::default();
+        overrides
+            .set(ProductionControl::VmShield, true)
+            .expect("enable vm-shield override");
+        overrides
+            .set(ProductionControl::DataProtection, true)
+            .expect("enable data-protection override");
+        let selection = resolve_for(ProtectionProfile::Standard, &overrides);
+        assert!(selection.vm_shield && selection.data_protection);
+        selection
+            .validate_dependencies()
+            .expect("vm-shield with data-protection is valid");
+    }
+
+    #[test]
+    fn stage_selection_structural_invariants_fail_closed() {
+        // RASP without the native runtime that hosts it.
+        let mut selection =
+            resolve_for(ProtectionProfile::Hardened, &ProductionOverrides::default());
+        selection.native_build = false;
+        let error = selection
+            .validate_dependencies()
+            .expect_err("rasp-runtime without a native build must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("rasp-runtime requires the native runtime (.so)"),
+            "unexpected error: {error}"
+        );
+        // Packer without the DEX transform it hides.
+        let mut selection =
+            resolve_for(ProtectionProfile::Hardened, &ProductionOverrides::default());
+        selection.dex_transform = false;
+        let error = selection
+            .validate_dependencies()
+            .expect_err("data-protection without dex-transform must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("data-protection requires dex-transform"),
+            "unexpected error: {error}"
+        );
+        // Native-shield without the native build it promotes (RASP
+        // cleared so this arm, not the RASP arm, is the one that fires).
+        let mut selection =
+            resolve_for(ProtectionProfile::Maximum, &ProductionOverrides::default());
+        selection.native_build = false;
+        selection.rasp_runtime = false;
+        let error = selection
+            .validate_dependencies()
+            .expect_err("native-shield without a native build must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("native-shield requires the native runtime build"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A staged result that claims `name_records` renames, for the
+    /// rename re-check: only the count is read, so the remaining
+    /// fields are inert.
+    fn renamed_result(name_records: usize) -> StagedDexResult {
+        StagedDexResult {
+            dex_units: 1,
+            changed_dex_units: 1,
+            skipped_cross_dex_rename_units: 0,
+            source_files_removed: 0,
+            debug_info_detached: 0,
+            name_records,
+            verified_code_items: 0,
+            flattened_methods: 0,
+            strings_obfuscated: 0,
+            rename_disabled_reason: None,
+            flow_disabled_reason: None,
+            opaque_blobs_copied: OpaqueBlobCounts::default(),
+            verifications_passed: Vec::new(),
+            output_sha256: String::new(),
+            units: Vec::new(),
+            manifest_diff: Vec::new(),
+            resource_diff: Vec::new(),
+            arsc_allowlisted_classes: Vec::new(),
+            reflection_allowlist: None,
+        }
+    }
+
+    #[test]
+    fn rename_recheck_passes_when_no_rename_ran() {
+        // No rename claimed: the input is never re-examined, so even
+        // an input carrying a foreign library passes here (renaming
+        // off is the recorded degradation, not a violation).
+        let directory = test_directory("rename-recheck-pass");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let dex = fixture_bytes("classes.dex");
+        let input = directory.join("input.apk");
+        write_stored_zip(
+            &input,
+            &[
+                ("AndroidManifest.xml", &manifest),
+                ("classes.dex", &dex),
+                ("lib/arm64-v8a/libfoo.so", b"not an ELF at all"),
+            ],
+        );
+        let transformed = TransformedDex {
+            staged_apk: input.clone(),
+            result: renamed_result(0),
+        };
+        validate_rename_against_foreign_libraries(&input, &transformed)
+            .expect("no rename ran, so no foreign-library block applies");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_recheck_fails_closed_when_rename_ran_despite_a_foreign_library() {
+        // The foreign library cannot even be parsed as an ELF, so the
+        // rename gate blocks on it; a transform that still renamed
+        // symbols fails closed here with the exact reason.
+        let directory = test_directory("rename-recheck-block");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let dex = fixture_bytes("classes.dex");
+        let input = directory.join("input.apk");
+        write_stored_zip(
+            &input,
+            &[
+                ("AndroidManifest.xml", &manifest),
+                ("classes.dex", &dex),
+                ("lib/arm64-v8a/libfoo.so", b"not an ELF at all"),
+            ],
+        );
+        let transformed = TransformedDex {
+            staged_apk: input.clone(),
+            result: renamed_result(3),
+        };
+        let error = validate_rename_against_foreign_libraries(&input, &transformed)
+            .expect_err("rename despite a blocking foreign library must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains(
+                "DEX renaming renamed 3 symbols although a foreign native library blocks it"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("renaming without a JNI re-link"),
+            "unexpected error: {message}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rename_recheck_passes_when_rename_ran_without_a_foreign_library() {
+        // Renaming with no foreign library at all is legitimate.
+        let directory = test_directory("rename-recheck-clean");
+        let input = fixture_apk();
+        let transformed = TransformedDex {
+            staged_apk: input.clone(),
+            result: renamed_result(3),
+        };
+        validate_rename_against_foreign_libraries(&input, &transformed)
+            .expect("rename with no foreign library must pass");
         let _ = fs::remove_dir_all(&directory);
     }
 }

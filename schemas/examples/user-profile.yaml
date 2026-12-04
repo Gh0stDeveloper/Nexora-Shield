@@ -1,0 +1,38 @@
+# Example Nexora Shield user profile (round 8).
+#
+# Base profile: standard | hardened | maximum | custom.
+# Omit `profile` for the Standard default. Omit any protection to keep the
+# base default. `custom` means no named base: every protection is chosen
+# explicitly and anything omitted stays off (except the integrity guard,
+# which is always required).
+#
+# Plain-language meaning of each option:
+#   rename       - rename DEX classes, methods and fields so names no longer
+#                  reveal what the code does.
+#   control-flow - rewrite method control flow so the shape of the code is
+#                  harder to follow.
+#   strings      - encrypt string literals so readable text is not visible
+#                  in the DEX.
+#   packer       - hide the DEX inside the APK (pack it) so it is not
+#                  directly readable.
+#   vm           - run selected methods inside the Shield virtual machine
+#                  instead of as plain DEX.
+#   guard        - check the APK integrity at runtime; the app refuses to
+#                  run tampered code.
+#   rasp         - runtime application self-protection: detect root, hooks,
+#                  debuggers and tampering while the app runs.
+#   diversity    - make each build different so one cracked build does not
+#                  crack all builds.
+#   attestation  - ask a remote attestation service to confirm the device
+#                  and app are genuine before sensitive work runs.
+profile: hardened
+protections:
+  rename: true
+  control-flow: true
+  strings: true
+  packer: true
+  vm: false
+  guard: true
+  rasp: true
+  diversity: true
+  attestation: false

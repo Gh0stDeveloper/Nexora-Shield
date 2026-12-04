@@ -1441,34 +1441,15 @@ pub(crate) fn decide_rename(
             }
         }
     }
-    // Round 6 carve-out: renaming is allowed with native libraries
-    // present when the libraries are proven unrelated to the DEX —
-    // no DEX loads a library, no NativeActivity, and no library
-    // binds or references any DEX class. Each guard below fails
-    // closed; the default stays "rename disabled".
-    if let Some(reference) = dex_loads_native_libraries(set) {
+    // Foreign-library gate: renaming is refused when the DEX loads a
+    // native library, a NativeActivity is in use, or a `.so` binds or
+    // references a DEX class (see `foreign_library_blocks_rename` —
+    // the orchestrator re-checks the same verdict after the transform
+    // as a fail-closed invariant).
+    if let Some(reason) = foreign_library_blocks_rename(set, directory, source) {
         return RenameDecision {
             enabled: false,
-            reason: Some(format!(
-                "DEX renaming disabled: DEX loads a native library ({reference})"
-            )),
-            reflection_allowlist: Some(allowlist),
-        };
-    }
-    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(
-                "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
-                    .into(),
-            ),
-            reflection_allowlist: Some(allowlist),
-        };
-    }
-    if let Some(reason) = native_library_blocks_rename_for_set(source, directory, set) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(format!("DEX renaming disabled: {reason}")),
+            reason: Some(reason),
             reflection_allowlist: Some(allowlist),
         };
     }
@@ -1609,6 +1590,46 @@ fn manifest_names_native_activity(directory: &ZipDirectory, source: &Path) -> bo
 /// registers natives dynamically, binds a DEX class, or contains a
 /// class descriptor as bytes. Returns the blocking reason, or `None`
 /// when every library is inert for renaming.
+/// Whether a foreign native library blocks DEX renaming for this input,
+/// using exactly the three predicates `decide_rename` applies (same
+/// order, same reasons): the DEX loads a native library, a
+/// `NativeActivity` is in use, or a `.so` binds or references a DEX
+/// class. `None` means renaming is not blocked on foreign-library
+/// grounds (it may still be disabled for reflection, native methods or
+/// a shared member name — those are `decide_rename`'s other gates, not
+/// this one).
+///
+/// The orchestrator (`crate::executor`) re-checks this after the DEX
+/// transform as a fail-closed invariant: renaming must never have run
+/// while a foreign library blocked it. The check re-derives the verdict
+/// from the input instead of trusting the executor implementation's
+/// report, so an implementation that ignored the decision fails closed
+/// here instead of shipping a DEX whose JNI names no longer resolve.
+/// A run whose rename was disabled by this gate proceeds with renaming
+/// off and the exact reason recorded on the staged result
+/// (`StagedDexResult::rename_disabled_reason`); that recorded
+/// degradation — never silence — is the pre-profile behaviour this
+/// re-check preserves.
+pub(crate) fn foreign_library_blocks_rename(
+    set: &MultiDexSet,
+    directory: &ZipDirectory,
+    source: &Path,
+) -> Option<String> {
+    if let Some(reference) = dex_loads_native_libraries(set) {
+        return Some(format!(
+            "DEX renaming disabled: DEX loads a native library ({reference})"
+        ));
+    }
+    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
+        return Some(
+            "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
+                .to_owned(),
+        );
+    }
+    native_library_blocks_rename_for_set(source, directory, set)
+        .map(|reason| format!("DEX renaming disabled: {reason}"))
+}
+
 fn native_library_blocks_rename_for_set(
     source: &Path,
     directory: &ZipDirectory,

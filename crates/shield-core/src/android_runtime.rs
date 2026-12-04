@@ -703,6 +703,16 @@ impl AndroidRuntimePlan {
     pub fn image(&self) -> &RuntimeImage {
         &self.image
     }
+
+    /// The frozen effective policy the plan's context was re-prepared
+    /// with (round 8): the executor stages that run after the plan
+    /// (guard binding, RASP mode) read the policy from the plan
+    /// itself, so the plan stays the single authority on what was
+    /// selected instead of the executor re-deriving it.
+    #[must_use]
+    pub(crate) fn policy(&self) -> crate::EffectiveProductionPolicy {
+        self.context.policy()
+    }
     pub(crate) fn stage_in_transaction(
         &self,
         destination: &Path,
@@ -1730,6 +1740,35 @@ pub fn resolve_executor_runtime_selection(
     let directory = read_zip_directory(source)?;
     let set = read_runtime_dex(source, &directory)?;
     crate::dex_preflight::resolve_effective_selection(&set, policy)
+}
+
+/// The executor's single runtime-selection path (round 8, PLAN-ROUND-4
+/// §6.8): one classification pass that returns BOTH the eligible
+/// method selection and the explicit selector policy built from it.
+///
+/// Before this, the two halves were resolved separately — the
+/// transform-config provisioning classified the eligible methods for
+/// the flow reservation, and the runtime-plan preparation classified
+/// them again and then built the selectors from the second result —
+/// so the two halves could disagree (and each re-read and re-parsed
+/// the DEX set). Both executor call sites now use this one function:
+/// the flow reservation takes the selection and ignores the policy;
+/// the runtime plan takes both. The two call sites still resolve on
+/// different APKs — the reservation on the input, the plan on the
+/// transformed APK — because the reservation must be computed before
+/// staging and staging leaves eligible method bodies untouched, so
+/// the later selection agrees; that is inherent to the pipeline
+/// order, not a second selection path.
+///
+/// # Errors
+/// Rejects an unreadable DEX set and an input with no runtime-eligible
+/// method at all (same as the selection it wraps).
+pub(crate) fn resolve_runtime_selection(
+    source: &Path,
+) -> Result<(Vec<Selection>, DexSelectorPolicy)> {
+    let selected = resolve_eligible_runtime_selection(source)?;
+    let selectors = eligible_runtime_selectors(source, &selected)?;
+    Ok((selected, selectors))
 }
 
 /// Derive a methods-only runtime selection for the default (empty)

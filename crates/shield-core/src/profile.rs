@@ -1,0 +1,444 @@
+//! User-supplied protection profiles (round 8, `UNIVERSAL-PLAN.md` §R5).
+//!
+//! A profile is a small YAML document with two top-level keys:
+//!
+//! ```yaml
+//! profile: hardened
+//! protections:
+//!   rename: true
+//!   vm: false
+//! ```
+//!
+//! `profile` is the optional base (`standard`, `hardened`, `maximum` or
+//! `custom`; omitted means `standard`). Each entry under `protections` is
+//! one protection the user asks for in plain words; an omitted entry keeps
+//! the base default. The profile resolves to the existing
+//! [`EffectiveProductionPolicy`] plus the two DEX-transform selections
+//! (`rename`, `control-flow`) that no production control covers: they
+//! travel on the `DexSelectorPolicy` the CLI sets from the resolved
+//! profile, and the transform records the exact reason when a layer is
+//! off instead of refusing the profile.
+//!
+//! Only a strict subset of YAML is accepted on purpose: the workspace builds
+//! offline with `--locked` and no YAML crate is in `Cargo.lock`, so the
+//! parser below accepts exactly the shape above (two-space block mappings,
+//! `true`/`false` scalars, `#` comments, quoted strings for the base name)
+//! and rejects anything else with an exact error instead of guessing.
+
+use crate::{
+    CoreError, EffectiveProductionPolicy, ProductionControl, ProductionOverrides,
+    ProtectionProfile, Result,
+};
+
+/// Base profile a user profile starts from.
+///
+/// `Custom` means no named base: every protection is chosen explicitly and
+/// anything omitted stays off (except the integrity guard, which the
+/// effective policy requires in every profile).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum ProfileBase {
+    #[default]
+    Standard,
+    Hardened,
+    Maximum,
+    Custom,
+}
+
+impl ProfileBase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Hardened => "hardened",
+            Self::Maximum => "maximum",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl core::fmt::Display for ProfileBase {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A user-supplied protection profile, as parsed from YAML.
+///
+/// Every option is `None` when omitted, which means "keep the base default".
+/// The plain-language meaning of each option:
+///
+/// * `rename` — rename DEX classes, methods and fields so names no longer
+///   reveal what the code does.
+/// * `control-flow` — rewrite method control flow so the shape of the code
+///   is harder to follow.
+/// * `strings` — encrypt string literals so readable text is not visible in
+///   the DEX.
+/// * `packer` — hide the DEX inside the APK (pack it) so it is not directly
+///   readable.
+/// * `vm` — run selected methods inside the Shield virtual machine instead
+///   of as plain DEX.
+/// * `guard` — check the APK integrity at runtime; the app refuses to run
+///   tampered code.
+/// * `rasp` — runtime application self-protection: detect root, hooks,
+///   debuggers and tampering while the app runs.
+/// * `diversity` — make each build different so one cracked build does not
+///   crack all builds.
+/// * `attestation` — ask a remote attestation service to confirm the device
+///   and app are genuine before sensitive work runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UserProfile {
+    pub base: ProfileBase,
+    pub rename: Option<bool>,
+    pub control_flow: Option<bool>,
+    pub strings: Option<bool>,
+    pub packer: Option<bool>,
+    pub vm: Option<bool>,
+    pub guard: Option<bool>,
+    pub rasp: Option<bool>,
+    pub diversity: Option<bool>,
+    pub attestation: Option<bool>,
+}
+
+/// A user profile resolved to the executable contract.
+///
+/// `policy` is the existing effective policy; `rename` and `control_flow`
+/// are DEX-transform selections that no [`ProductionControl`] covers yet,
+/// so they travel alongside the policy instead of being silently dropped.
+/// The native shield has no à-la-carte option in this round: it follows
+/// the base profile (`Maximum` only) or `--enable-control`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUserProfile {
+    /// Base the profile started from (`custom` means no named base).
+    pub base: ProfileBase,
+    /// Effective production policy: the executable contract.
+    pub policy: EffectiveProductionPolicy,
+    /// Whether DEX renaming is requested.
+    pub rename: bool,
+    /// Whether control-flow rewriting is requested.
+    pub control_flow: bool,
+    carrier: ProtectionProfile,
+    overrides: ProductionOverrides,
+}
+
+impl UserProfile {
+    /// Resolve the profile to the effective policy.
+    ///
+    /// Options override the base defaults through the existing control
+    /// overrides, so a request that disables a base-mandatory control fails
+    /// with the policy's own exact error. `strings` and `packer` both feed
+    /// the single data-protection control: either one set to `true` enables
+    /// it (the packer is wired into data-protection), and it is disabled
+    /// only when both are explicitly `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an explicit option disables a control the base
+    /// profile requires.
+    pub fn resolve(&self) -> Result<ResolvedUserProfile> {
+        let carrier = match self.base {
+            ProfileBase::Standard | ProfileBase::Custom => ProtectionProfile::Standard,
+            ProfileBase::Hardened => ProtectionProfile::Hardened,
+            ProfileBase::Maximum => ProtectionProfile::Maximum,
+        };
+        let mut overrides = ProductionOverrides::default();
+        let selections = [
+            (
+                ProductionControl::DataProtection,
+                either_enabled(self.strings, self.packer),
+            ),
+            (ProductionControl::VmShield, self.vm),
+            (ProductionControl::Diversity, self.diversity),
+            (ProductionControl::IntegrityGraph, self.guard),
+            (ProductionControl::RaspRuntime, self.rasp),
+            (ProductionControl::Attestation, self.attestation),
+        ];
+        for (control, value) in selections {
+            if let Some(enabled) = value {
+                overrides.set(control, enabled)?;
+            }
+        }
+        let policy = EffectiveProductionPolicy::resolve(carrier, &overrides)?;
+        Ok(ResolvedUserProfile {
+            base: self.base,
+            policy,
+            rename: self.rename.unwrap_or(true),
+            control_flow: self.control_flow.unwrap_or(true),
+            carrier,
+            overrides,
+        })
+    }
+
+    fn set_protection(&mut self, key: &str, enabled: bool) -> Result<()> {
+        let slot = match key {
+            "rename" => &mut self.rename,
+            "control-flow" => &mut self.control_flow,
+            "strings" => &mut self.strings,
+            "packer" => &mut self.packer,
+            "vm" => &mut self.vm,
+            "guard" => &mut self.guard,
+            "rasp" => &mut self.rasp,
+            "diversity" => &mut self.diversity,
+            "attestation" => &mut self.attestation,
+            _ => {
+                return Err(CoreError::InvalidRequest(format!(
+                    "unknown protection '{key}'"
+                )));
+            }
+        };
+        if slot.is_some() {
+            return Err(CoreError::InvalidRequest(format!(
+                "duplicate protection '{key}'"
+            )));
+        }
+        *slot = Some(enabled);
+        Ok(())
+    }
+}
+
+impl ResolvedUserProfile {
+    /// Translate the resolved profile into the inputs the production lane
+    /// already accepts: a named base profile plus control overrides.
+    ///
+    /// This cannot fail: every fail-closed check already happened at
+    /// parse (`parse_user_profile`) and resolve (`UserProfile::resolve`).
+    /// The DEX-transform selections (`rename`, `control-flow`) travel
+    /// separately, on the `DexSelectorPolicy` the CLI sets from this
+    /// resolved profile (round 8, R5: the `DexTransform` stage runs
+    /// with the requested layers off and records the exact reason,
+    /// instead of refusing the profile). The requested base name is
+    /// recorded on the returned overrides (`requested_profile`) so the
+    /// evidence can tell the profile as asked for from the profile the
+    /// run executed under.
+    #[must_use]
+    pub fn production_inputs(&self) -> (ProtectionProfile, ProductionOverrides) {
+        let mut overrides = self.overrides.clone();
+        overrides.requested_profile = Some(self.base.as_str().to_owned());
+        (self.carrier, overrides)
+    }
+}
+
+/// Parse a user profile YAML document.
+///
+/// An empty document (or one with only comments) is a valid minimal
+/// profile: the `Standard` base with every default.
+///
+/// # Errors
+///
+/// Returns an exact [`CoreError::InvalidRequest`] for an unknown field,
+/// unknown protection, unknown base profile, invalid value, duplicate key
+/// or malformed YAML (with line number). Nothing is guessed: a document
+/// that is not exactly the documented shape is rejected.
+pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
+    let mut parsed = UserProfile::default();
+    let mut seen_profile = false;
+    let mut seen_protections = false;
+    let mut in_protections = false;
+
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let without_comment =
+            strip_comment(raw_line).map_err(|()| malformed(line_no, "unbalanced quote"))?;
+        if without_comment.trim().is_empty() {
+            continue;
+        }
+        if without_comment.starts_with('\t') {
+            return Err(malformed(line_no, "tabs are not allowed for indentation"));
+        }
+        let indent = without_comment.len() - without_comment.trim_start_matches(' ').len();
+        let content = without_comment.trim();
+        if indent == 0 {
+            in_protections = false;
+            let (key, value) = split_key_value(content, line_no)?;
+            match key {
+                "profile" => {
+                    if seen_profile {
+                        return Err(CoreError::InvalidRequest(
+                            "duplicate profile field 'profile'".into(),
+                        ));
+                    }
+                    seen_profile = true;
+                    let scalar = parse_scalar(value, line_no)?;
+                    parsed.base = match scalar.as_str() {
+                        "standard" => ProfileBase::Standard,
+                        "hardened" => ProfileBase::Hardened,
+                        "maximum" => ProfileBase::Maximum,
+                        "custom" => ProfileBase::Custom,
+                        _ => {
+                            return Err(CoreError::InvalidRequest(format!(
+                                "unknown base profile '{scalar}'"
+                            )));
+                        }
+                    };
+                }
+                "protections" => {
+                    if seen_protections {
+                        return Err(CoreError::InvalidRequest(
+                            "duplicate profile field 'protections'".into(),
+                        ));
+                    }
+                    seen_protections = true;
+                    if value.is_empty() {
+                        in_protections = true;
+                    } else if value != "{}" {
+                        return Err(malformed(
+                            line_no,
+                            "protections must use a block mapping with two-space indented entries",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(CoreError::InvalidRequest(format!(
+                        "unknown profile field '{key}'"
+                    )));
+                }
+            }
+        } else {
+            if !in_protections {
+                return Err(malformed(
+                    line_no,
+                    "unexpected indentation; only 'protections' entries may be indented",
+                ));
+            }
+            if indent != 2 {
+                return Err(malformed(
+                    line_no,
+                    "protections entries must be indented with two spaces",
+                ));
+            }
+            let (key, value) = split_key_value(content, line_no)?;
+            if value.is_empty() {
+                return Err(malformed(
+                    line_no,
+                    &format!("protection '{key}' requires a value"),
+                ));
+            }
+            let enabled = match value {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(CoreError::InvalidRequest(format!(
+                        "invalid value for protection '{key}': expected 'true' or 'false', got '{value}'"
+                    )));
+                }
+            };
+            parsed.set_protection(key, enabled)?;
+        }
+    }
+    Ok(parsed)
+}
+
+/// `true` when either option enables the shared control, `false` when
+/// either explicitly disables it and neither enables it, `None` when both
+/// are omitted.
+fn either_enabled(first: Option<bool>, second: Option<bool>) -> Option<bool> {
+    match (first, second) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+fn invalid_request(message: String) -> CoreError {
+    CoreError::InvalidRequest(message)
+}
+
+fn malformed(line: usize, detail: &str) -> CoreError {
+    invalid_request(format!("malformed profile YAML at line {line}: {detail}"))
+}
+
+/// Remove a `#` comment; the `#` must be outside quotes. A quoted scalar
+/// may not contain its own quote character.
+fn strip_comment(line: &str) -> std::result::Result<String, ()> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                out.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                out.push(ch);
+            }
+            '#' if !in_single && !in_double => break,
+            _ => out.push(ch),
+        }
+    }
+    if in_single || in_double {
+        return Err(());
+    }
+    Ok(out)
+}
+
+fn split_key_value(content: &str, line: usize) -> Result<(&str, &str)> {
+    let (key, value) = content
+        .split_once(':')
+        .ok_or_else(|| malformed(line, "expected 'key: value'"))?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return Err(malformed(line, "expected 'key: value'"));
+    }
+    Ok((key, value.trim()))
+}
+
+/// Parse a bare or quoted scalar for the `profile` value.
+fn parse_scalar(value: &str, line: usize) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(malformed(line, "profile requires a value"));
+    }
+    for quote in ['"', '\''] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|stripped| stripped.strip_suffix(quote))
+        {
+            if inner.contains(quote) {
+                return Err(malformed(line, "unbalanced quote in profile value"));
+            }
+            return Ok(inner.to_owned());
+        }
+    }
+    if value.starts_with('"') || value.starts_with('\'') {
+        return Err(malformed(line, "unbalanced quote in profile value"));
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{either_enabled, parse_user_profile, ProfileBase};
+    use crate::ProductionControl;
+
+    #[test]
+    fn empty_document_is_the_standard_default() {
+        let parsed = parse_user_profile("# only a comment\n").unwrap_or_else(|_| unreachable!());
+        assert_eq!(parsed.base, ProfileBase::Standard);
+        assert_eq!(parsed, super::UserProfile::default());
+    }
+
+    #[test]
+    fn either_enabled_prefers_an_explicit_true() {
+        assert_eq!(either_enabled(Some(true), Some(false)), Some(true));
+        assert_eq!(either_enabled(Some(false), None), Some(false));
+        assert_eq!(either_enabled(None, None), None);
+    }
+
+    #[test]
+    fn custom_base_with_everything_on_enables_six_of_seven_controls() {
+        let parsed = parse_user_profile(
+            "profile: custom\nprotections:\n  rename: true\n  control-flow: true\n  strings: true\n  packer: true\n  vm: true\n  guard: true\n  rasp: true\n  diversity: true\n  attestation: true\n",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let resolved = parsed.resolve().unwrap_or_else(|_| unreachable!());
+        assert!(resolved.policy.enabled(ProductionControl::DataProtection));
+        assert!(resolved.policy.enabled(ProductionControl::VmShield));
+        assert!(resolved.policy.enabled(ProductionControl::Diversity));
+        assert!(resolved.policy.enabled(ProductionControl::IntegrityGraph));
+        assert!(resolved.policy.enabled(ProductionControl::RaspRuntime));
+        assert!(resolved.policy.enabled(ProductionControl::Attestation));
+        // No a-la-carte option maps to the native shield in this round.
+        assert!(!resolved.policy.enabled(ProductionControl::NativeShield));
+    }
+}

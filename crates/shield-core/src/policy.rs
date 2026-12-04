@@ -73,6 +73,15 @@ pub struct ProductionOverrides {
     pub integrity_graph: Option<bool>,
     pub rasp_runtime: Option<bool>,
     pub attestation: Option<bool>,
+    /// The user-profile base name as asked for (round 8, R5: "custom",
+    /// "standard", "hardened" or "maximum"), when the run came from a
+    /// YAML profile file. `None` means the run came from the named
+    /// `--profile` instead, so the requested profile is that name.
+    /// This is a label for the evidence, not a control override: it
+    /// never changes which controls resolve. Set by
+    /// `ResolvedUserProfile::production_inputs`, read by
+    /// `ProductionBuildContext::prepare_with_resolved_policy`.
+    pub requested_profile: Option<String>,
 }
 
 impl ProductionOverrides {

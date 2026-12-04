@@ -51,22 +51,23 @@
 //! executor: the guard key is build-private (signing key never leaves
 //! the build machine, only the verifying key ships), the diversity seed
 //! is ephemeral, and the packed DEX is obfuscated, not encrypted. The
-//! RASP mode on the production lane is `Enforce`.
+//! RASP mode follows the frozen policy (round 8): `Enforce` only when
+//! the user selected `RaspRuntime`, `ReportOnly` otherwise — the guard
+//! binds either way (integrity needs it), but enforces only a chosen
+//! control.
 
 use crate::{
     android_binary_xml::{
         runtime_manifest_application, runtime_manifest_contract, runtime_manifest_version,
     },
-    android_runtime::{
-        eligible_runtime_selectors, resolve_diversity_seed, resolve_eligible_runtime_selection,
-    },
+    android_runtime::{resolve_diversity_seed, resolve_runtime_selection},
     dex_stage::decide_rename,
     executor::{check_o1_eligibility, requirement_of},
     runtime_smali::refuse,
-    AndroidAbi, AndroidRuntimePlan, CoreError, DiversitySeedSource, FinalVerification,
-    GuardKeySource, NativeBuild, NativeToolchain, ProductionBuildContext, ProductionControl,
-    ProductionExecutor, ProductionStage, ProtectionRequest, RebuildOutcome, Result, SmaliTools,
-    StageRequirement, TransformedDex,
+    AndroidAbi, AndroidRuntimePlan, CoreError, DiversitySeedSource, EffectiveProductionPolicy,
+    FinalVerification, GuardKeySource, NativeBuild, NativeToolchain, ProductionBuildContext,
+    ProductionControl, ProductionExecutor, ProductionStage, ProtectionRequest, RebuildOutcome,
+    Result, SmaliTools, StageRequirement, TransformedDex,
 };
 use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{
@@ -349,18 +350,35 @@ impl OrdinaryProductionExecutor {
     ///
     /// Rejects a required-but-absent diversity seed, an unreadable
     /// input manifest or DEX set, and a failed seed derivation.
+    #[allow(clippy::too_many_lines)] // one coherent provisioning flow (seeds + rename decision + flow layers)
     fn provision_transform_config(
         &self,
         context: &ProductionBuildContext,
         base: &MultiDexRewriteConfig,
     ) -> Result<(MultiDexRewriteConfig, Option<String>)> {
+        // Round 8, R5: the user profile's DEX layer toggles. A profile
+        // that turns a layer off records the exact reason instead of
+        // refusing the run: renaming off means the rename itself is
+        // skipped (the reflection decision still runs, so the flow
+        // layer keeps the allowlist it needs); flow off means no flow
+        // config.
+        let rename_enabled = context.selectors().rename_enabled();
+        let flow_enabled = context.selectors().control_flow_enabled();
         let diversity_required = context.policy().enabled(ProductionControl::Diversity);
         let Some(resolved) = resolve_diversity_seed(
             self.material.diversity_seed_source.clone(),
             diversity_required,
         )?
         else {
-            return Ok((base.clone(), None));
+            // No seed: the layers stay off exactly as the base config
+            // says. A profile-disabled rename still records its own
+            // reason (the operative one), not the missing-seed reason.
+            let reason = if rename_enabled {
+                None
+            } else {
+                Some("DEX renaming disabled by the requested user profile".to_owned())
+            };
+            return Ok((base.clone(), reason));
         };
         // Derive per-build seeds. The build id binds the derivation
         // to this input (its hash), so the same private seed still
@@ -424,7 +442,17 @@ impl OrdinaryProductionExecutor {
         // rewrite config both take it, so the per-unit rename pass,
         // the cross-DEX skip and the string layer protect the same
         // symbols the decision computed.
-        let (rename, rename_disabled_reason) = if decision.enabled {
+        //
+        // Round 8, R5: the decision still runs when the profile turns
+        // renaming off — the flow + string layers need its allowlist —
+        // but only the rename itself is skipped, with the profile
+        // reason recorded instead of the decision's.
+        let (rename, rename_disabled_reason) = if !rename_enabled {
+            (
+                None,
+                Some("DEX renaming disabled by the requested user profile".to_owned()),
+            )
+        } else if decision.enabled {
             let mut candidate = rename_candidate;
             candidate
                 .reflection_allowlist
@@ -436,24 +464,37 @@ impl OrdinaryProductionExecutor {
         // Reserve the runtime-eligible methods. Nothing eligible is
         // not an error here — it just reserves nothing (the runtime
         // stage later fails closed on its own terms when it covers
-        // nothing).
-        let excluded_methods = resolve_eligible_runtime_selection(context.input())
+        // nothing). The selection comes from the executor's single
+        // runtime-selection path (`resolve_runtime_selection`); the
+        // explicit selector policy it also returns is not needed
+        // here, only the method sets.
+        let excluded_methods = resolve_runtime_selection(context.input())
             .unwrap_or_default()
+            .0
             .iter()
             .map(|selection| selection.methods.clone())
             .collect::<Vec<_>>();
-        let flow = FlowLayerConfig {
-            seed: flow_seed,
-            flatten_control_flow: true,
-            obfuscate_strings: true,
-            excluded_methods,
+        // Round 8, R5: the flow + string layers run only when the
+        // profile asks for them. A disabled layer is a plain `None`,
+        // and staging reports the exact reason (`transform_dex`
+        // overrides the no-seed reason with the profile reason when
+        // the profile is the cause).
+        let flow = if flow_enabled {
+            Some(FlowLayerConfig {
+                seed: flow_seed,
+                flatten_control_flow: true,
+                obfuscate_strings: true,
+                excluded_methods,
+            })
+        } else {
+            None
         };
         Ok((
             MultiDexRewriteConfig {
                 rename,
                 strip_metadata: base.strip_metadata,
                 conservative_cross_dex_reflection: base.conservative_cross_dex_reflection,
-                flow: Some(flow),
+                flow,
                 reflection_allowlist: decision.reflection_allowlist,
             },
             rename_disabled_reason,
@@ -494,6 +535,13 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // decision lives here (staging never sees the guard), so the
         // reason is recorded on the result the orchestrator reports.
         result.rename_disabled_reason = rename_disabled_reason;
+        // Round 8, R5: when the profile turned the flow + string
+        // layers off, the reason is the profile, not the missing
+        // seed staging reports for a `None` flow config.
+        if !context.selectors().control_flow_enabled() {
+            result.flow_disabled_reason =
+                Some("control-flow rewriting disabled by the requested user profile".into());
+        }
         Ok(TransformedDex {
             staged_apk: staged,
             result,
@@ -526,12 +574,15 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         };
         // Eligible methods first (fail-closed when nothing is covered),
         // then the explicit selector policy the runtime context requires.
-        let selected = resolve_eligible_runtime_selection(transformed_apk)?;
-        let selectors = eligible_runtime_selectors(transformed_apk, &selected)?;
+        // Both halves come from the executor's single runtime-selection
+        // path (`resolve_runtime_selection`), so the selection and the
+        // policy can never disagree.
+        let (selected, selectors) = resolve_runtime_selection(transformed_apk)?;
         let runtime_context = ProductionBuildContext::prepare_with_resolved_policy(
             &request,
             context.policy(),
             &selectors,
+            context.requested_profile(),
         )?;
         // Identity: the transformed APK's own package, plus a build id
         // derived from the transformed bytes — stable within the run,
@@ -615,14 +666,14 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
 
     fn bind_integrity_and_rasp(&self, plan: AndroidRuntimePlan) -> Result<AndroidRuntimePlan> {
         let certificate = self.guard_certificate()?;
-        // Production lane RASP mode is Enforce; the guard key is
+        // RASP mode follows the frozen policy (round 8): `Enforce`
+        // only when the user selected `RaspRuntime`, `ReportOnly`
+        // otherwise — the guard binds either way (integrity needs
+        // it), but enforces only a chosen control. The guard key is
         // ephemeral per build unless the construction material says
         // otherwise.
-        plan.bind_apk_guard_for_executor(
-            self.material.guard_key_source,
-            certificate,
-            PolicyMode::Enforce,
-        )
+        let rasp_mode = rasp_mode_for(plan.policy());
+        plan.bind_apk_guard_for_executor(self.material.guard_key_source, certificate, rasp_mode)
     }
 
     fn rebuild_align_sign(
@@ -770,7 +821,22 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
     }
 }
 
-/// Find the DER certificate in `keytool -exportcert` stdout.
+/// RASP mode for a run, from the frozen policy (round 8, R5: the
+/// executor executes only the stages the user chose).
+///
+/// `Enforce` only when the `RaspRuntime` control is selected; otherwise
+/// `ReportOnly` — the guard still binds (integrity needs it), but it
+/// takes no enforcement action for a control the user did not choose.
+/// The mode is read from the runtime plan's own frozen policy
+/// (`AndroidRuntimePlan::policy`), so the plan stays the single
+/// authority on what was selected.
+fn rasp_mode_for(policy: EffectiveProductionPolicy) -> PolicyMode {
+    if policy.enabled(ProductionControl::RaspRuntime) {
+        PolicyMode::Enforce
+    } else {
+        PolicyMode::ReportOnly
+    }
+}
 ///
 /// keytool writes the raw DER certificate to stdout, but some JDKs
 /// prefix it with a banner on the same stream (Temurin prints
@@ -869,6 +935,39 @@ mod tests {
         assert_eq!(
             extract_der_certificate(&bannered).unwrap_or_default(),
             der.as_slice()
+        );
+    }
+
+    /// Round 8 (R5): the RASP mode follows the frozen policy — the
+    /// guard enforces only a chosen control, and reports otherwise.
+    #[test]
+    fn rasp_mode_follows_the_frozen_policy() {
+        use crate::{ProductionOverrides, ProtectionProfile};
+        for profile in [
+            ProtectionProfile::Standard,
+            ProtectionProfile::Hardened,
+            ProtectionProfile::Maximum,
+        ] {
+            let policy =
+                EffectiveProductionPolicy::resolve(profile, &ProductionOverrides::default())
+                    .unwrap_or_else(|_| unreachable!());
+            let expected = if policy.enabled(ProductionControl::RaspRuntime) {
+                PolicyMode::Enforce
+            } else {
+                PolicyMode::ReportOnly
+            };
+            assert_eq!(rasp_mode_for(policy), expected, "{profile:?}");
+        }
+        assert_eq!(
+            rasp_mode_for(
+                EffectiveProductionPolicy::resolve(
+                    ProtectionProfile::Standard,
+                    &ProductionOverrides::default()
+                )
+                .unwrap_or_else(|_| unreachable!())
+            ),
+            PolicyMode::ReportOnly,
+            "guard-only Standard must not enforce RASP"
         );
     }
 }

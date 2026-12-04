@@ -26,6 +26,7 @@ mod pipeline;
 mod plan;
 mod policy;
 mod production;
+mod profile;
 mod registered_executor;
 mod report;
 mod runtime_smali;
@@ -42,15 +43,15 @@ pub use android_runtime::{
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
 pub use dex_stage::{
-    DexTransformReport, DexTransformUnit, ReflectionAllowlistReport, ReflectionSiteReport,
-    StagedDexResult, StagedDexUnit,
+    DexTransformReport, DexTransformUnit, OpaqueBlobCounts, ReflectionAllowlistReport,
+    ReflectionSiteReport, StagedDexResult, StagedDexUnit,
 };
 pub use error::{CoreError, Result};
 pub use executor::{
     check_o1_eligibility, check_production_evidence, default_transform_config,
     execute_production_apk, FinalVerification, NativeBuild, NativeBuildEvidence,
-    ProductionEvidence, ProductionExecutor, RebuildOutcome, StageEvidence, TransformedDex,
-    UnregisteredProductionExecutor,
+    ProductionEvidence, ProductionExecutor, RebuildOutcome, StageEvidence, StageSelection,
+    TransformedDex, UnregisteredProductionExecutor,
 };
 pub use integrated::{
     compile_for_executor, final_alignment, final_guard_for_abis, finish_production_apk,
@@ -67,10 +68,12 @@ pub use production::{
     protect_production_apk_with_selection, PlannedStage, ProductionBuildContext, ProductionStage,
     StageIntegration, StageRequirement,
 };
+pub use profile::{parse_user_profile, ProfileBase, ResolvedUserProfile, UserProfile};
 pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
 pub use report::{
-    apk_inspection_json, build_production_evidence, write_report_atomic, PrivateBuildReport,
-    ProductionEvidenceInput, ProductionStageEvidence, PublicBuildReport,
+    apk_inspection_json, applied_stage_names, build_production_evidence, derive_profile_evidence,
+    write_report_atomic, PrivateBuildReport, ProductionEvidenceInput, ProductionStageEvidence,
+    ProfileDegradation, ProfileEvidence, PublicBuildReport,
 };
 
 /// Current configuration schema supported by the foundation.
