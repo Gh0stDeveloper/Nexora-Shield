@@ -18,7 +18,15 @@ image = json.loads(args.image.read_text())
 fingerprint = hashlib.sha256(json.dumps([image['schema'], image['application_id'], image['build_id'], image['entries'], image.get('guard_key'), image.get('guard_binding')], sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 string_slot = next(e['slot'] for e in image['entries'] if e['kind']=='String')
 vm_slot = next(e['slot'] for e in image['entries'] if e['kind']=='IntVm')
-constant_slots=[e['slot'] for e in image['entries'] if e['kind']=='Constant']
+# The five typed fixture constants are the method-derived ones: method
+# slots live in 0..256 (diversity permutes them inside that range;
+# crates/shield-core/src/runtime_diversity.rs). The image also carries
+# four diversified native constants at the reserved slots 4096..4099
+# (RuntimeDiversity::NATIVE_CONSTANT_SLOTS, bound by
+# bind_native_constants) — diversified build words, not typed fixture
+# constants — so they must not be counted here. The check stays exact:
+# exactly five method constants, whose values the JVM side verifies.
+constant_slots=[e['slot'] for e in image['entries'] if e['kind']=='Constant' and e['slot']<256]
 if len(constant_slots)!=5: raise SystemExit('Five typed constants are required by this JNI fixture')
 with tempfile.TemporaryDirectory(prefix='nexora-jni-') as tmp:
     root = Path(tmp)
@@ -64,9 +72,15 @@ public final class NativeShield {
     clean=subprocess.run(command+[str(args.library.resolve())],check=True,capture_output=True,text=True)
     if 'HOST_JNI_OK' not in clean.stdout: raise SystemExit('JNI positive execution evidence missing')
     binary=args.library.read_bytes()
-    payload=bytes(image['entries'][0]['ciphertext'])
+    # Schema 2 (Option B) has no ciphertext: entries carry `plaintext`
+    # plus an integrity digest. Only non-String entries are embedded
+    # verbatim — String entries are stored obfuscated (digest-pad XOR,
+    # crates/shield-native/build.rs) — so tamper with the first entry
+    # whose bytes the library actually contains.
+    tampered=next(e for e in image['entries'] if e['kind']!='String')
+    payload=bytes(tampered['plaintext'])
     at=binary.find(payload)
-    if at<0 or binary.find(payload,at+1)>=0: raise SystemExit('Encrypted native entry location is absent or ambiguous')
+    if at<0 or binary.find(payload,at+1)>=0: raise SystemExit('Embedded native entry location is absent or ambiguous')
     damaged=bytearray(binary);damaged[at+len(payload)-1]^=1
     corrupt=root/'corrupt.so';corrupt.write_bytes(damaged)
     rejected=subprocess.run(command+[str(corrupt),'reject'],check=True,capture_output=True,text=True)
