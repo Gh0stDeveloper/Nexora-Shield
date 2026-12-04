@@ -61,6 +61,10 @@ use crate::{
         runtime_manifest_application, runtime_manifest_contract, runtime_manifest_version,
     },
     android_runtime::{resolve_diversity_seed, resolve_runtime_selection},
+    attestation_executor::{
+        AttestationCheckOutcome, AttestationCheckRequest, AttestationVerifier,
+        NO_ATTESTATION_PROVIDER,
+    },
     dex_stage::decide_rename,
     executor::{check_o1_eligibility, requirement_of},
     runtime_smali::refuse,
@@ -84,6 +88,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 /// Construction material for the ordinary production executor.
 ///
@@ -146,16 +151,29 @@ impl OrdinaryExecutorMaterial {
 /// executor holds no per-run state: every method derives what it needs
 /// from its arguments plus the construction material, so a run cannot
 /// leak state into the next one.
+///
+/// Attestation (round 9, R10) is the one piece that does not come from
+/// the material: the provider is attached by the caller with
+/// [`with_attestation_verifier`](Self::with_attestation_verifier).
+/// `from_request_and_environment` attaches none — no provider is
+/// configured from the environment in this round, because the real
+/// provider is Pedro's G0 decision and its server lives outside this
+/// repository. Selecting attestation on an executor without a provider
+/// fails closed at the orchestrator's gate.
 #[derive(Debug, Clone)]
 pub struct OrdinaryProductionExecutor {
     material: OrdinaryExecutorMaterial,
+    attestation: Option<Rc<dyn AttestationVerifier>>,
 }
 
 impl OrdinaryProductionExecutor {
     /// Build the executor from explicit construction material.
     #[must_use]
     pub fn new(material: OrdinaryExecutorMaterial) -> Self {
-        Self { material }
+        Self {
+            material,
+            attestation: None,
+        }
     }
 
     /// Build the executor for a request, with tool locations from the
@@ -165,6 +183,18 @@ impl OrdinaryProductionExecutor {
         Self::new(OrdinaryExecutorMaterial::from_request_and_environment(
             request,
         ))
+    }
+
+    /// Attach an attestation provider to this executor (round 9, R10).
+    ///
+    /// The provider implements [`AttestationVerifier`] — the minimal
+    /// interface the executor evaluates — and is normally an adapter
+    /// over `shield-attestation` (analyst B) against the configured
+    /// server. Without it, selecting attestation fails closed.
+    #[must_use]
+    pub fn with_attestation_verifier(mut self, verifier: Rc<dyn AttestationVerifier>) -> Self {
+        self.attestation = Some(verifier);
+        self
     }
 
     /// Resolve the native-source checkout: explicit material, else the
@@ -819,6 +849,22 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             rasp_host_verified: true,
         })
     }
+
+    fn has_attestation_provider(&self) -> bool {
+        self.attestation.is_some()
+    }
+
+    fn attest(&self, request: &AttestationCheckRequest) -> Result<AttestationCheckOutcome> {
+        // Round 9 (R10): the provider was attached at construction
+        // (`with_attestation_verifier`); without one the run fails
+        // closed with the exact no-provider reason. A `Rejected`
+        // verdict is returned as-is — the orchestrator turns it into
+        // the fail-closed refusal.
+        let Some(verifier) = &self.attestation else {
+            return Err(CoreError::InvalidRequest(NO_ATTESTATION_PROVIDER.into()));
+        };
+        verifier.verify_build(request)
+    }
 }
 
 /// RASP mode for a run, from the frozen policy (round 8, R5: the
@@ -969,5 +1015,122 @@ mod tests {
             PolicyMode::ReportOnly,
             "guard-only Standard must not enforce RASP"
         );
+    }
+
+    /// Round 9 (R10): a minimal attestation provider for the `attest`
+    /// tests — a fixed verdict, no network, no server.
+    #[derive(Debug)]
+    struct FakeAttestationVerifier {
+        verdict: crate::AttestationCheckVerdict,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl AttestationVerifier for FakeAttestationVerifier {
+        fn provider_name(&self) -> &str {
+            "sample-hmac"
+        }
+
+        fn server(&self) -> &str {
+            "https://attestation.example.invalid/v1/verify"
+        }
+
+        fn verify_build(
+            &self,
+            _request: &AttestationCheckRequest,
+        ) -> Result<AttestationCheckOutcome> {
+            Ok(AttestationCheckOutcome {
+                provider: self.provider_name().to_owned(),
+                server: self.server().to_owned(),
+                verdict: self.verdict,
+                reason_code: "sample_token_verified".to_owned(),
+                verified_at_unix_ms: 1_700_000_000_000,
+            })
+        }
+    }
+
+    fn attestation_request() -> AttestationCheckRequest {
+        AttestationCheckRequest {
+            application_id: "dev.nexora.runtime".to_owned(),
+            build_id: "shield-0123456789abcdef".to_owned(),
+            output_sha256: "aa".repeat(32),
+        }
+    }
+
+    fn attestation_executor() -> OrdinaryProductionExecutor {
+        let request = ProtectionRequest {
+            input: PathBuf::from("input.apk"),
+            output: PathBuf::from("output.apk"),
+            profile: crate::ProtectionProfile::Standard,
+            align: false,
+            allow_unsigned: true,
+            overwrite: false,
+            signing: None,
+            zipalign: None,
+            apksigner: None,
+            public_report: None,
+            private_report: None,
+        };
+        OrdinaryProductionExecutor::from_request_and_environment(&request)
+    }
+
+    #[test]
+    fn attest_without_provider_fails_closed_with_the_exact_reason() {
+        let executor = attestation_executor();
+        assert!(!executor.has_attestation_provider());
+        let result = executor.attest(&attestation_request());
+        assert!(
+            result.is_err(),
+            "attestation without a provider must fail closed"
+        );
+        if let Err(error) = result {
+            assert!(
+                error.to_string().contains(NO_ATTESTATION_PROVIDER),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn attest_with_provider_returns_the_verified_outcome() -> Result<()> {
+        let executor =
+            attestation_executor().with_attestation_verifier(Rc::new(FakeAttestationVerifier {
+                verdict: crate::AttestationCheckVerdict::Verified,
+            }));
+        assert!(executor.has_attestation_provider());
+        let request = attestation_request();
+        let outcome = executor.attest(&request)?;
+        assert_eq!(outcome.verdict, crate::AttestationCheckVerdict::Verified);
+        assert_eq!(outcome.provider, "sample-hmac");
+        let detail = crate::verify_attestation_outcome(&request, &outcome)?;
+        assert!(detail.contains("verdict=verified"), "{detail}");
+        assert!(
+            detail.contains("server=https://attestation.example.invalid/v1/verify"),
+            "{detail}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn attest_returns_a_rejection_for_the_orchestrator_to_refuse() -> Result<()> {
+        let executor =
+            attestation_executor().with_attestation_verifier(Rc::new(FakeAttestationVerifier {
+                verdict: crate::AttestationCheckVerdict::Rejected,
+            }));
+        let request = attestation_request();
+        // `attest` returns the outcome as-is; the orchestrator turns
+        // a rejection into the fail-closed refusal.
+        let outcome = executor.attest(&request)?;
+        assert_eq!(outcome.verdict, crate::AttestationCheckVerdict::Rejected);
+        let result = crate::verify_attestation_outcome(&request, &outcome);
+        assert!(result.is_err(), "a rejected verdict must fail closed");
+        if let Err(error) = result {
+            assert!(
+                error
+                    .to_string()
+                    .contains("attestation verification rejected the protected APK"),
+                "unexpected error: {error}"
+            );
+        }
+        Ok(())
     }
 }

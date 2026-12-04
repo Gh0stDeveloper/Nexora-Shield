@@ -39,9 +39,15 @@
 //!   against the final signed bytes.
 //! * `Evidence` — promote last, only when every other `Required` stage is
 //!   already promoted; the evidence is then bound to the final APK hash.
-//! * `Attestation` — **never promotes.** There is no attestation code to
-//!   wire (`shield-core` does not depend on `shield-attestation`); selecting
-//!   attestation fails closed before any executor method runs.
+//! * `Attestation` — promotes only when the control is enabled in the
+//!   frozen policy **and** the executor's configured attestation
+//!   provider verified the final signed APK (`attest`, round 9, R10).
+//!   Selecting attestation without a configured provider fails closed
+//!   before any executor method runs, with the exact reason
+//!   (`NO_ATTESTATION_PROVIDER`); a rejected verdict fails closed
+//!   after final verification, before any publication. Without
+//!   attestation selected the stage stays `WhenSelected` and never
+//!   blocks `ensure_ready()`.
 //!
 //! Guardrails (`PROTECT_DESIGN.md` §3.3):
 //!
@@ -63,6 +69,10 @@
 use crate::{
     android_binary_xml::{runtime_manifest_application, runtime_manifest_contract},
     android_runtime::AndroidAbi,
+    attestation_executor::{
+        verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
+        NO_ATTESTATION_PROVIDER,
+    },
     integrated::{private_write, publish, Workspace},
     report::{
         build_production_evidence, ProductionEvidenceInput, ProductionStageEvidence,
@@ -680,6 +690,37 @@ pub trait ProductionExecutor {
         rebuild: &RebuildOutcome,
         work: &Path,
     ) -> Result<FinalVerification>;
+
+    /// Whether this executor has an attestation provider configured.
+    ///
+    /// The default is `false`: an executor that was not given a
+    /// provider cannot evaluate attestation, so selecting the control
+    /// fails closed at the orchestrator's gate before any executor
+    /// method runs. An implementation with a provider returns `true`
+    /// here and implements [`attest`](Self::attest).
+    fn has_attestation_provider(&self) -> bool {
+        false
+    }
+
+    /// Verify the final signed APK against the configured attestation
+    /// provider and return the provider's outcome (who verified, where,
+    /// with what verdict and why). Runs after `final_verify`: the
+    /// artifact the server is asked about is the artifact that ships.
+    ///
+    /// The default fails closed with [`NO_ATTESTATION_PROVIDER`]: no
+    /// provider, no verification, no silent pass. An implementation
+    /// with a provider returns the outcome as-is — a `Rejected`
+    /// verdict is a legitimate outcome here, and the orchestrator
+    /// turns it into the fail-closed refusal.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when no provider is configured, and when the check
+    /// cannot be evaluated (transport failure, malformed challenge,
+    /// expired session).
+    fn attest(&self, _request: &AttestationCheckRequest) -> Result<AttestationCheckOutcome> {
+        Err(CoreError::InvalidRequest(NO_ATTESTATION_PROVIDER.into()))
+    }
 }
 
 /// The ordinary lane has no production executor implementation registered:
@@ -801,6 +842,13 @@ pub fn default_transform_config() -> MultiDexRewriteConfig {
 /// * `rebuild`, `final_verify` — always: `Rebuild` and `FinalVerify`
 ///   are `Required` in every profile.
 /// * `align`, `sign` — iff the frozen graph requires them.
+/// * `attestation` — iff `Attestation` is enabled: the final signed
+///   APK is verified against the executor's configured provider
+///   (`attest`, round 9, R10). It has no stage dependency — the
+///   provider check is the orchestrator's gate, not a selection rule:
+///   selecting attestation without a provider fails closed before
+///   any executor method runs, so a selection that cannot run never
+///   reaches the workspace.
 ///
 /// What this selection does NOT yet split is the guard-only vs
 /// data/VM runtime plan (PLAN-ROUND-4 §6.8): the runtime plan still
@@ -816,7 +864,7 @@ pub fn default_transform_config() -> MultiDexRewriteConfig {
 /// `vm_shield` to false and the plan preparation will take the
 /// selection instead of re-deriving it.
 ///
-/// The twelve booleans are the selection itself: one flag per stage,
+/// The thirteen booleans are the selection itself: one flag per stage,
 /// not a state machine, so the excessive-bools lint does not apply
 /// here.
 #[allow(clippy::struct_excessive_bools)]
@@ -836,6 +884,8 @@ pub struct StageSelection {
     pub integrity_graph: bool,
     /// RASP (`RaspRuntime`). Iff the policy enables it.
     pub rasp_runtime: bool,
+    /// Attestation (`Attestation`). Iff the policy enables it.
+    pub attestation: bool,
     /// Native runtime build (`.so` guard host). Always `true`.
     pub native_build: bool,
     /// Rebuild / align / sign (`Rebuild`). Always `true`.
@@ -865,6 +915,7 @@ impl StageSelection {
             native_shield: policy.enabled(ProductionControl::NativeShield),
             integrity_graph: true,
             rasp_runtime: policy.enabled(ProductionControl::RaspRuntime),
+            attestation: policy.enabled(ProductionControl::Attestation),
             native_build: true,
             rebuild: true,
             align: align_required,
@@ -1020,15 +1071,18 @@ pub(crate) fn validate_rename_against_foreign_libraries(
 ///
 /// # Errors
 ///
-/// Returns a specific `InvalidRequest` for attestation selection, for a
-/// preflight that does not belong to this plan, for input substitution
-/// during the run, and for any stage whose evidence fails verification.
+/// Returns a specific `InvalidRequest` for attestation selected
+/// without a configured provider, for a rejected attestation
+/// verdict, for a preflight that does not belong to this plan, for
+/// input substitution during the run, and for any stage whose
+/// evidence fails verification.
 /// Never returns `Ok` with `production_protected == false`.
 ///
 /// The orchestration is deliberately one linear pipeline (preflight,
 /// attestation gate, the six executor stages, final verification,
-/// promotion) so the order — and the fail-closed point of each step —
-/// reads top to bottom; splitting it would hide that order.
+/// attestation evaluation against the final APK, promotion) so the
+/// order — and the fail-closed point of each step — reads top to
+/// bottom; splitting it would hide that order.
 #[allow(clippy::too_many_lines)]
 pub fn execute_production_apk(
     context: &mut ProductionBuildContext,
@@ -1053,13 +1107,17 @@ pub fn execute_production_apk(
         details.insert(stage, preflight_detail.clone());
     }
 
-    // Attestation gate: no code to wire, so selecting it fails closed
-    // before any executor method runs. It is never promoted.
-    if context.policy().enabled(ProductionControl::Attestation) {
-        return Err(CoreError::InvalidRequest(
-            "selected attestation has no production executor; attestation requires a remote verifier design that does not exist yet — no APK created"
-                .into(),
-        ));
+    // Attestation gate (round 9, R10): the wiring exists now, but only
+    // a provider-backed executor can evaluate it. Selecting
+    // attestation without a configured provider fails closed before
+    // any executor method runs — and before the workspace exists —
+    // with the exact reason; it is never promoted, never silent,
+    // never "ok". Without attestation selected this gate does nothing
+    // and the stage stays `WhenSelected`.
+    if context.policy().enabled(ProductionControl::Attestation)
+        && !executor.has_attestation_provider()
+    {
+        return Err(CoreError::InvalidRequest(NO_ATTESTATION_PROVIDER.into()));
     }
 
     // Round 8 (R5): resolve which stages this run executes from the
@@ -1138,6 +1196,24 @@ pub fn execute_production_apk(
         verification.rasp_host_verified
     );
     details.insert(ProductionStage::FinalVerify, final_detail);
+
+    // Attestation (round 9, R10): evaluated against the FINAL signed
+    // APK — the artifact the server is asked about is the artifact
+    // that ships. The outcome's detail is the evidence (provider,
+    // server, verdict, reason, time, APK hash); a rejected verdict
+    // or a nameless outcome fails closed here, before any
+    // publication. Without attestation selected nothing runs and the
+    // stage stays `WhenSelected`.
+    if context.policy().enabled(ProductionControl::Attestation) {
+        let request = AttestationCheckRequest {
+            application_id: rebuild.image.application_id.clone(),
+            build_id: rebuild.image.build_id.clone(),
+            output_sha256: rebuild.sha256.clone(),
+        };
+        let outcome = executor.attest(&request)?;
+        let detail = verify_attestation_outcome(&request, &outcome)?;
+        details.insert(ProductionStage::Attestation, detail);
+    }
 
     // The input must still be byte-identical after all the work: a
     // substitution mid-run invalidates every verification above.
@@ -1290,6 +1366,7 @@ fn artifact_for_stage(stage: ProductionStage, rebuild: &RebuildOutcome) -> Optio
         | ProductionStage::Align
         | ProductionStage::Sign
         | ProductionStage::FinalVerify
+        | ProductionStage::Attestation
         | ProductionStage::Evidence => Some(rebuild.sha256.clone()),
         ProductionStage::DataProtection
         | ProductionStage::VmShield
@@ -1795,6 +1872,29 @@ fn promote_runtime_stages(
             ProductionStage::RaspRuntime,
             Some(&runtime.output_sha256),
             "host RASP contract verified against the final APK",
+            details,
+        )?;
+    }
+    if policy.enabled(ProductionControl::Attestation) {
+        // Round 9 (R10): the outcome was verified by the orchestrator
+        // after final verification (provider, server, verdict, reason,
+        // time, final APK hash); the detail must be present here, or
+        // the run fails closed instead of promoting an unverified
+        // attestation. The artifact is the final signed APK.
+        let detail = details
+            .get(&ProductionStage::Attestation)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidRequest(
+                    "attestation was selected but produced no verified outcome; no protection claimed"
+                        .into(),
+                )
+            })?;
+        promote_verified(
+            context,
+            ProductionStage::Attestation,
+            Some(&rebuild.sha256),
+            &detail,
             details,
         )?;
     }

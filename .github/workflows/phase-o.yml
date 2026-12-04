@@ -115,6 +115,164 @@ jobs:
         if: always()
         run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'
 
+  # Round 9 (R1): boot a PRODUCTION-PROTECTED APK in the emulator.
+  #
+  # What this job proves that `o1-android-runtime` does not: the APK
+  # installed here is the output of the production executor
+  # (`nexora-shield protect`, Standard profile), not the runtime
+  # fixture matrix (`dev.nexora.runtime`, `production_protected:
+  # false`). The boot assertions are the fixture's own markers
+  # (`NEXORA_RUNTIME_OK` on success) plus the absence of the three
+  # loader/linker crash classes. Attestation is NOT selected in this
+  # job (Standard has no provider configured; selecting it would fail
+  # the run closed — see `NO_ATTESTATION_PROVIDER`).
+  #
+  # Runner requirements (the job cannot run anywhere else):
+  # * KVM: `/dev/kvm` must exist — the emulator runs with `-accel
+  #   on`. GitHub-hosted `ubuntu-latest` runners do NOT expose
+  #   `/dev/kvm`; this job needs a KVM-capable runner (self-hosted,
+  #   or a cloud runner with nested virtualization). The
+  #   "Require a KVM-capable runner" step fails with this requirement
+  #   instead of letting the emulator fail obscurely.
+  # * RAM: 8 GB minimum (16 GB recommended) — the emulator takes
+  #   2 GB, plus the native build, Gradle and the JDK.
+  # * JDK 21 (Temurin): the production executor requires JDK 21+,
+  #   unlike `o1-android-runtime`, which uses JDK 17.
+  #
+  # NOT YET RUN: this job was written in round 9 and has never run in
+  # CI. This VM cannot run it either: no `/dev/kvm`, no `adb`, no
+  # emulator, no Android SDK. The `protect` step below was validated
+  # locally only through the gated executor e2e (same executor, same
+  # Standard profile shape); the emulator half is CI-only by design.
+  o1-protected-boot:
+    name: O.1 protected APK boot in emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install pinned Android runtime build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "emulator" "system-images;android-35;aosp_atd;x86_64"
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
+      - name: Require a KVM-capable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo 'o1-protected-boot needs a KVM-capable runner: /dev/kvm is missing.' >&2
+            echo 'GitHub-hosted ubuntu-latest runners do not expose /dev/kvm.' >&2
+            echo 'Run this job on a self-hosted runner (or a cloud runner with nested virtualization) with at least 8 GB of RAM.' >&2
+            exit 1
+          fi
+          echo "KVM available: $(ls -l /dev/kvm)"
+          free -h
+      - name: Build installable runtime fixture baseline
+        run: |
+          python scripts/testing/fetch-smali.py build/tools/smali
+          python scripts/testing/make-runtime-fixture.py build/o1-runtime \
+            --smali build/tools/smali --aapt2 "$BUILD_TOOLS/aapt2" \
+            --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
+          python scripts/testing/runtime_signing.py build/o1-runtime
+          python scripts/testing/runtime_diversity.py prepare build/o1-runtime
+      - name: Protect the baseline with the production executor
+        shell: bash
+        env:
+          NEXORA_SHIELD_NATIVE_SOURCE: ${{ github.workspace }}
+          NEXORA_SHIELD_SMALI_DIR: ${{ github.workspace }}/build/tools/smali
+        run: |
+          set -euo pipefail
+          mkdir -p build/o1-protected
+          cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime/baseline-unsigned.apk \
+            --output build/o1-protected/protected.apk \
+            --profile standard --unsigned --no-align \
+            --public-report build/o1-protected/evidence-public.json \
+            --private-report build/o1-protected/evidence-private.json \
+            > build/o1-protected/protect.log 2>&1
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("build/o1-protected")
+          public = json.loads((root / "evidence-public.json").read_text())
+          private = json.loads((root / "evidence-private.json").read_text())
+          assert public["production_protected"] is True, "protected APK evidence must verify"
+          assert public["profile"] == "standard", "job protects with the Standard profile"
+          assert public["output_sha256"] != public["input_sha256"], "protect must change the APK"
+          assert public["release_decision"] == "no-go", "release decision stays no-go"
+          # Standard selects no attestation: the rich evidence records
+          # it as disabled, and the public summary lists only the
+          # stages that actually ran.
+          assert private["executed_controls"]["attestation"] is False
+          assert private["attestation"] == "disabled"
+          assert "attestation" not in [stage["stage"] for stage in public["stages"]]
+          print(f'PROTECTED_OK: output_sha256={public["output_sha256"]}')
+          PY
+      - name: Boot representative Android device
+        run: bash scripts/testing/start-runtime-emulator.sh
+      - name: Install protected APK, launch, assert boot marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          ADB="$SDK_ROOT/platform-tools/adb"
+          "$ADB" uninstall dev.nexora.runtime || true
+          "$ADB" install build/o1-protected/protected.apk
+          "$ADB" logcat -c
+          "$ADB" shell am start -n dev.nexora.runtime/.MainActivity
+          for _ in $(seq 1 120); do
+            "$ADB" logcat -d > build/o1-protected/logcat.txt || true
+            if grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt; then
+              echo 'Protected APK booted: NEXORA_RUNTIME_OK'
+              break
+            fi
+            sleep 0.5
+          done
+          grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt || {
+            echo 'Protected APK never reached its main screen; last logcat:' >&2
+            tail -n 80 build/o1-protected/logcat.txt >&2
+            exit 1
+          }
+          if grep -q 'NEXORA_RUNTIME_REJECTED' build/o1-protected/logcat.txt; then
+            echo 'Protected APK was rejected by its own guard' >&2
+            exit 1
+          fi
+          if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
+            echo 'Protected APK failed unexpectedly at startup' >&2
+            exit 1
+          fi
+          if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' build/o1-protected/logcat.txt; then
+            echo 'Protected APK crashed with a loader/linker error' >&2
+            exit 1
+          fi
+      - name: Publish protected-boot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: o1-protected-boot-evidence
+          path: |
+            build/o1-protected/evidence-public.json
+            build/o1-protected/evidence-private.json
+            build/o1-protected/protect.log
+            build/o1-protected/logcat.txt
+            build/o1-runtime/emulator.log
+          if-no-files-found: error
+      - name: Stop Android emulator
+        if: always()
+        run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'
+
   o1-dex-preflight:
     name: O.1 APK DEX preflight (read-only E2E)
     runs-on: ubuntu-latest

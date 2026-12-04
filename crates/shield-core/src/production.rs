@@ -668,11 +668,15 @@ impl ProductionBuildContext {
     /// evidence (see the promotion rules in `crate::executor`).
     ///
     /// The evidence must name this stage and claim `ProductionIntegrated`.
-    /// `Attestation` can never promote: there is no attestation executor
-    /// and no design for one. A `Disabled` stage, or a `WhenSelected`
-    /// stage whose control is not enabled in the frozen policy, can never
-    /// promote either. Promoting is idempotent: calling it again with
-    /// still-matching evidence succeeds and leaves the stage promoted.
+    /// `Attestation` promotes like any other `WhenSelected` stage (round
+    /// 9, R10): only when the control is enabled in the frozen policy
+    /// and the executor's provider verified the final signed APK — the
+    /// orchestrator is the only caller that promotes it, after
+    /// `verify_attestation_outcome` passed. A `Disabled` stage, or a
+    /// `WhenSelected` stage whose control is not enabled in the frozen
+    /// policy, can never promote either. Promoting is idempotent:
+    /// calling it again with still-matching evidence succeeds and
+    /// leaves the stage promoted.
     ///
     /// # Errors
     ///
@@ -683,12 +687,6 @@ impl ProductionBuildContext {
         stage: ProductionStage,
         evidence: &StageEvidence,
     ) -> Result<()> {
-        if stage == ProductionStage::Attestation {
-            return Err(CoreError::InvalidRequest(
-                "attestation has no production executor; it can never be marked ProductionIntegrated"
-                    .into(),
-            ));
-        }
         if evidence.stage != stage.as_str() {
             return Err(CoreError::InvalidRequest(
                 "stage evidence does not name the stage it would promote".into(),
@@ -821,7 +819,10 @@ impl ProductionBuildContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProductionBuildContext, ProductionStage as S, StageRequirement as R};
+    use super::{
+        ProductionBuildContext, ProductionStage as S, StageEvidence, StageIntegration,
+        StageRequirement as R,
+    };
     use crate::{EffectiveProductionPolicy, ProductionOverrides, ProtectionProfile};
 
     #[test]
@@ -876,6 +877,69 @@ mod tests {
         assert!(graph
             .iter()
             .any(|s| s.stage == S::VmShield && s.requirement == R::Required));
+    }
+
+    #[test]
+    fn attestation_promotes_only_when_the_profile_selects_it() {
+        // Round 9 (R10): attestation promotes like any other
+        // `WhenSelected` stage once the control is enabled and the
+        // evidence is verified — and is still refused when the
+        // profile did not select it. The orchestrator is the only
+        // caller that promotes it, after `verify_attestation_outcome`
+        // passed; this test pins the graph rule it relies on.
+        let overrides = ProductionOverrides {
+            attestation: Some(true),
+            ..ProductionOverrides::default()
+        };
+        let policy = EffectiveProductionPolicy::resolve(ProtectionProfile::Standard, &overrides)
+            .unwrap_or_else(|_| unreachable!());
+        let mut selected = ProductionBuildContext {
+            input: "input.apk".into(),
+            output: "out.apk".into(),
+            input_sha256: "fixture".into(),
+            dex_count: 1,
+            profile: ProtectionProfile::Standard,
+            requested_profile: "standard".to_owned(),
+            policy,
+            stages: ProductionBuildContext::stage_graph_for_policy(policy, true, true),
+            selectors: crate::DexSelectorPolicy::default(),
+        };
+        assert!(selected
+            .stages()
+            .iter()
+            .any(|s| s.stage == S::Attestation && s.requirement == R::Required));
+        let evidence = StageEvidence {
+            stage: "attestation".to_owned(),
+            requirement: "required".to_owned(),
+            integration: "production-integrated".to_owned(),
+            artifact_sha256: Some("bb".to_owned()),
+            detail: "provider=sample-hmac server=https://attestation.example.invalid/v1/verify verdict=verified reason_code=sample_token_verified verified_at_unix_ms=1700000000000 application_id=com.test.app build_id=test-build output_sha256=bb"
+                .to_owned(),
+        };
+        assert!(selected
+            .promote_executor_stage(S::Attestation, &evidence)
+            .is_ok());
+        assert!(selected.stages().iter().any(|s| s.stage == S::Attestation
+            && s.integration == StageIntegration::ProductionIntegrated));
+
+        let mut unselected = ProductionBuildContext {
+            input: "input.apk".into(),
+            output: "out.apk".into(),
+            input_sha256: "fixture".into(),
+            dex_count: 1,
+            profile: ProtectionProfile::Standard,
+            requested_profile: "standard".to_owned(),
+            policy: EffectiveProductionPolicy::resolve(
+                ProtectionProfile::Standard,
+                &ProductionOverrides::default(),
+            )
+            .unwrap_or_else(|_| unreachable!()),
+            stages: ProductionBuildContext::stage_graph(ProtectionProfile::Standard, true, true),
+            selectors: crate::DexSelectorPolicy::default(),
+        };
+        assert!(unselected
+            .promote_executor_stage(S::Attestation, &evidence)
+            .is_err());
     }
 
     #[test]

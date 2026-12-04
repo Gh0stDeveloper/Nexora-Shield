@@ -1,3 +1,46 @@
+//! Server side of the attestation sample: a deterministic, local,
+//! network-free verifier for the sample HMAC token format.
+//!
+//! # Sample token format (v1, tests/CI only)
+//!
+//! A token is exactly 32 bytes: one HMAC-SHA256 tag, with no plaintext
+//! payload. The tag is computed over length-prefixed components, in
+//! this order:
+//!
+//! 1. domain string `nexora-shield/sample-attestation-token/v1`
+//!    (`SAMPLE_TOKEN_DOMAIN`)
+//! 2. `application_id`
+//! 3. `build_id`
+//! 4. `purpose`
+//! 5. `session_id` (16 raw bytes)
+//! 6. `nonce` (32 raw bytes)
+//! 7. `issued_unix_ms` (little-endian `u64`)
+//! 8. `expires_unix_ms` (little-endian `u64`)
+//!
+//! Each component is prefixed with its length as a little-endian
+//! `u64`, so two different field splits can never collide into the
+//! same MAC input. The token carries no verdict by itself: the
+//! challenge fields it is bound to (application, build, purpose,
+//! session, nonce, validity window) are supplied separately by the
+//! server-issued `AttestationChallenge`, and the verifier re-checks
+//! every one of them before comparing the tag in constant time.
+//!
+//! # What the sample verifier is — and is not
+//!
+//! The key is a test-only shared secret passed in by the caller. It
+//! is zeroized on drop and must never be a production key: a shared
+//! HMAC key cannot authenticate a device, it only proves that the
+//! token was minted by somebody holding the key. A real deployment
+//! replaces `SampleHmacEvidenceAuthenticator` with a provider
+//! verifier (for example Play Integrity, whose token the server
+//! validates against the provider's own keys and verdict fields)
+//! implementing the same `AttestationEvidenceVerifier` trait, without
+//! changing the `SampleRemotePolicyServer` flow: register the
+//! challenge, consume it exactly once, then verify.
+//!
+//! Nothing here touches the network. The stub is local and
+//! deterministic so CI can exercise the full request/verify path.
+
 use crate::attestation::{
     AttestationEvidence, AttestationEvidenceVerifier, AttestationProvider, AttestationVerdict,
     AttestationVerification, EvidenceAvailability,
@@ -12,6 +55,13 @@ use std::fmt;
 use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Domain string for the sample token format v1. Changing it
+/// invalidates every token minted under the old domain, by design.
+pub const SAMPLE_TOKEN_DOMAIN: &[u8] = b"nexora-shield/sample-attestation-token/v1";
+
+/// Length in bytes of a sample token: exactly one HMAC-SHA256 tag.
+pub const SAMPLE_TOKEN_LEN: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestationRequest {
@@ -124,7 +174,7 @@ impl SampleHmacEvidenceAuthenticator {
     fn token_for(&self, challenge: &AttestationChallenge) -> Result<Vec<u8>> {
         let mut mac = HmacSha256::new_from_slice(&self.key)
             .map_err(|error| AttestationError::Authentication(error.to_string()))?;
-        append_component(&mut mac, b"nexora-shield/sample-attestation-token/v1");
+        append_component(&mut mac, SAMPLE_TOKEN_DOMAIN);
         append_component(&mut mac, challenge.application_id.as_bytes());
         append_component(&mut mac, challenge.build_id.as_bytes());
         append_component(&mut mac, challenge.purpose.as_bytes());
@@ -170,7 +220,7 @@ impl AttestationEvidenceVerifier for SampleHmacEvidenceAuthenticator {
 
         let mut mac = HmacSha256::new_from_slice(&self.key)
             .map_err(|error| AttestationError::Authentication(error.to_string()))?;
-        append_component(&mut mac, b"nexora-shield/sample-attestation-token/v1");
+        append_component(&mut mac, SAMPLE_TOKEN_DOMAIN);
         append_component(&mut mac, challenge.application_id.as_bytes());
         append_component(&mut mac, challenge.build_id.as_bytes());
         append_component(&mut mac, challenge.purpose.as_bytes());
@@ -185,6 +235,12 @@ impl AttestationEvidenceVerifier for SampleHmacEvidenceAuthenticator {
             provider: self.provider.clone(),
             verdict: AttestationVerdict::Verified,
             reason_code: "sample_token_verified".into(),
+            checks: vec![
+                "challenge_validity".to_owned(),
+                "evidence_binding".to_owned(),
+                "provider_match".to_owned(),
+                "token_mac".to_owned(),
+            ],
             verified_at_unix_ms: now_unix_ms,
         })
     }

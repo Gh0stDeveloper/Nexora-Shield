@@ -19,11 +19,20 @@ pub enum AttestationError {
     EvidenceBindingMismatch,
     EvidenceRejected(String),
     EvidenceUnavailable,
+    /// No attestation provider is configured or available on this device.
+    ///
+    /// This is distinct from `EvidenceUnavailable`: it means there is no
+    /// provider at all to ask, so the caller must fail closed instead of
+    /// treating "no provider" as "no evidence needed".
+    ProviderUnavailable,
     SessionCapacityExceeded,
     SignatureKeyMismatch,
     SignatureAlgorithmMismatch,
     InvalidPolicySignature,
-    PolicySequenceRollback { minimum: u64, observed: u64 },
+    PolicySequenceRollback {
+        minimum: u64,
+        observed: u64,
+    },
     PolicyApplicationMismatch,
     PolicyNotYetValid,
     PolicySerialization(String),
@@ -60,6 +69,9 @@ impl fmt::Display for AttestationError {
                 write!(formatter, "attestation evidence was rejected: {message}")
             }
             Self::EvidenceUnavailable => formatter.write_str("attestation evidence is unavailable"),
+            Self::ProviderUnavailable => {
+                formatter.write_str("no attestation provider is available")
+            }
             Self::SessionCapacityExceeded => {
                 formatter.write_str("attestation replay-guard capacity is exhausted")
             }

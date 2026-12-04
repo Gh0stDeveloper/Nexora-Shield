@@ -776,8 +776,9 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         // `Required` stages are covered by the ordinary production
         // executor, so "Production ready" is decided by the input's
         // eligibility for the O1 lane (same gate the run applies) and
-        // by attestation, which still has no implementation and never
-        // promotes. Coverage does not depend on the input: an ineligible
+        // by attestation, which has an executor but needs a provider
+        // configured for the run; plan-only cannot attach one, so an
+        // attestation selection means "not ready" here. Coverage does not depend on the input: an ineligible
         // input is "not ready" because of its own reason, not because
         // stages are missing, so both branches report 0 not integrated.
         let eligibility = check_o1_eligibility(&request.input, &dex, context.policy());
@@ -790,7 +791,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         if !ready {
             match &eligibility {
                 Err(error) => println!("Not ready: {error}"),
-                Ok(()) => println!("Not ready: attestation is selected but has no implementation"),
+                Ok(()) => println!("Not ready: attestation is selected but no attestation provider is configured for this run"),
             }
         }
         println!("No APK, signing data or build reports were created.");

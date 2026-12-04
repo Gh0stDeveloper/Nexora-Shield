@@ -10,6 +10,7 @@ mod android_jni;
 mod android_resources;
 mod android_runtime;
 mod apk_compat;
+mod attestation_executor;
 mod dex_preflight;
 mod dex_selection;
 mod dex_stage;
@@ -39,6 +40,10 @@ pub use android_runtime::{
     AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence, DiversitySeedSource,
     ForeignNativeLibrary, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
     SmaliTools,
+};
+pub use attestation_executor::{
+    verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
+    AttestationCheckVerdict, AttestationVerifier, NO_ATTESTATION_PROVIDER,
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};

@@ -454,6 +454,21 @@ pub struct ProductionEvidenceInput<'a> {
     pub additions: &'a [ProfileDegradation],
 }
 
+/// The attestation record for the rich evidence document (round 9,
+/// R10): the verified stage's own detail — provider, server, verdict,
+/// reason, time and final APK hash — when attestation ran and
+/// verified; `"disabled"` when it was not selected. The evidence
+/// lists only what ran: an unselected control is not a claim, and a
+/// selected-but-unverified attestation can never reach this document
+/// (the orchestrator fails the run closed first).
+fn attestation_record(stages: &[ProductionStageEvidence]) -> String {
+    stages
+        .iter()
+        .find(|stage| stage.stage == "attestation" && stage.integration == "production-integrated")
+        .and_then(|stage| stage.evidence.clone())
+        .unwrap_or_else(|| "disabled".to_owned())
+}
+
 /// Required stages without verified final-artifact evidence.
 fn missing_required_evidence(stages: &[ProductionStageEvidence]) -> Vec<String> {
     stages
@@ -530,7 +545,7 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
  "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
  "aligned":input.aligned,"signed":input.signed,"signer_sha256":input.signer_sha256,
  "graph_checks_verified":input.graph_checks_verified,"rasp_mode":input.rasp_mode,"host_rasp_policy_verified":input.host_rasp_policy_verified,
- "android_execution":"not-run","attestation":"disabled","executed_controls":input.executed_controls,"stages":input.stages,
+ "android_execution":"not-run","attestation":attestation_record(&input.stages),"executed_controls":input.executed_controls,"stages":input.stages,
  "dex":input.dex,"runtime":input.runtime,"native_source_sha256":input.native_source_sha256,"native_libraries":input.native_libraries,
  "tool_versions":input.tool_versions,"diversity":input.diversity,
  "source_commit":option_env!("NEXORA_SOURCE_COMMIT").unwrap_or("not-recorded")});
@@ -747,6 +762,43 @@ mod tests {
         assert_eq!(value["diversity"]["seed_source"], "skipped");
         assert_eq!(value["attestation"], "disabled");
         assert_eq!(value["android_execution"], "not-run");
+        Ok(())
+    }
+
+    #[test]
+    fn attestation_record_carries_the_verified_stage_detail() -> crate::Result<()> {
+        // Round 9 (R10): when the attestation stage ran and verified,
+        // the rich document carries its detail (provider, server,
+        // verdict, reason, time, final APK hash) instead of
+        // "disabled" — and the stage joins `applied_stages`, so the
+        // evidence lists attestation only when it was applied.
+        let mut input = complete_input();
+        input.stages.push(ProductionStageEvidence::new(
+            ProductionStage::Attestation,
+            StageRequirement::Required,
+            StageIntegration::ProductionIntegrated,
+            Some(
+                "provider=sample-hmac server=https://attestation.example.invalid/v1/verify verdict=verified reason_code=sample_token_verified verified_at_unix_ms=1700000000000 application_id=com.test.app build_id=test-build output_sha256=bb"
+                    .to_owned(),
+            ),
+        ));
+        let bytes = build_production_evidence(&input)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::CoreError::InvalidRequest("evidence JSON invalid".into()))?;
+        assert!(
+            value["attestation"]
+                .as_str()
+                .is_some_and(|record| record.contains("provider=sample-hmac")
+                    && record.contains("verdict=verified")),
+            "attestation record must carry the verification: {}",
+            value["attestation"]
+        );
+        assert!(
+            value["applied_stages"]
+                .as_array()
+                .is_some_and(|stages| stages.iter().any(|stage| stage == "attestation")),
+            "applied stages must list attestation when it ran"
+        );
         Ok(())
     }
 
