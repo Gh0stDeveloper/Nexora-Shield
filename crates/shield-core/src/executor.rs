@@ -337,7 +337,8 @@ fn build_rich_evidence(
     })
 }
 
-/// The O1 lane's eligibility rule for an input APK (round 4).
+/// The O1 lane's eligibility rule for an input APK (round 4, opened
+/// for custom Applications and multi-DEX in round 6).
 ///
 /// The executor refuses an input the O1 lane cannot protect, with the
 /// specific reason, before any transform work starts:
@@ -347,10 +348,21 @@ fn build_rich_evidence(
 ///   runtime for another ABI — the allowed set is `AndroidAbi::ALL`,
 ///   resolved through `AndroidAbi::from_name`);
 /// * cross-DEX reflection risk (reflection detected in a multidex APK —
-///   the runtime cannot vouch for reflective call sites);
-/// * a custom `Application` class (the guard cannot vouch for foreign
-///   startup code; only the default Application may start the app —
-///   the Shield stub replaces it at staging time);
+///   the runtime cannot vouch for reflective call sites). Multi-DEX
+///   **without** reflection passes: the transform and the packer both
+///   run per DEX unit (see `verify_packed_dex_assets`). The reflection
+///   rejection stays until the reflection round, with this exact reason;
+/// * a custom `Application` class (round 6): no longer a rejection.
+///   Protection proceeds ONLY through the delegating stub
+///   (`PackedApplication`, analyst A), which instantiates the declared
+///   Application and forwards its lifecycle. The gate requires the
+///   preflight to have proven the delegation target delegatable: the
+///   declared name must resolve to a class defined in the input DEX
+///   units whose superclass chain reaches `android.app.Application`
+///   without leaving the DEX set. A name the preflight cannot vouch
+///   for fails closed with the specific reason — the stub cannot be
+///   asked to instantiate a class that is not there, or not an
+///   Application;
 /// * `minSdk` below 26 while data-protection is enabled (the packed DEX
 ///   loader needs `InMemoryDexClassLoader`, API 26+).
 ///
@@ -396,9 +408,29 @@ pub fn check_o1_eligibility(
     if let Some(application) = runtime_manifest_application(&manifest).map_err(|error| {
         CoreError::InvalidRequest(format!("cannot read the input manifest contract: {error}"))
     })? {
-        return Err(CoreError::InvalidRequest(format!(
-            "input APK uses a custom Application '{application}'; the O1 lane requires the default Application (custom Application startup requires an early-entry binder)"
-        )));
+        // Round 6: a custom Application is accepted — but ONLY as a
+        // delegation target for the stub. The preflight must record
+        // this exact declared name and prove it delegatable; anything
+        // else fails closed here, before any transform work starts.
+        // (The stub itself — instantiation plus lifecycle forwarding —
+        // is analyst A's; `set_application_name` still refuses a
+        // foreign Application until that lands, so a run without the
+        // stub still fails closed at staging, never silently.)
+        if preflight.custom_application.as_deref() != Some(application.as_str()) {
+            return Err(CoreError::InvalidRequest(format!(
+                "input APK uses a custom Application '{application}' but the preflight does not record it; the delegating stub cannot be verified for this input"
+            )));
+        }
+        if preflight.custom_application_descriptor.is_none() {
+            return Err(CoreError::InvalidRequest(format!(
+                "input APK uses a custom Application '{application}' whose name does not resolve to a class; the delegating stub cannot instantiate it"
+            )));
+        }
+        if !preflight.custom_application_delegatable {
+            return Err(CoreError::InvalidRequest(format!(
+                "input APK uses a custom Application '{application}' that is not defined as an Application subclass in the input DEX units; the delegating stub cannot instantiate it"
+            )));
+        }
     }
     if policy.enabled(ProductionControl::DataProtection) && min_sdk < 26 {
         return Err(CoreError::InvalidRequest(format!(
@@ -673,16 +705,20 @@ impl ProductionExecutor for UnregisteredProductionExecutor {
     }
 }
 
-/// The conservative DEX rewrite the orchestrator asks for: no renaming
-/// (the ordinary lane has no provisioned rename seed; an implementation
-/// may enable renaming only from provisioned diversity material), metadata
-/// stripping on, conservative cross-DEX reflection handling on.
+/// The conservative DEX rewrite the orchestrator asks for as its
+/// base: no renaming (the ordinary lane has no provisioned rename
+/// seed; an implementation may enable renaming only from provisioned
+/// diversity material), metadata stripping on, conservative
+/// cross-DEX reflection handling on, no flow/string layers (the
+/// executor provisions rename + flow from its diversity material at
+/// run time — see `OrdinaryProductionExecutor::transform_dex`).
 #[must_use]
 pub fn default_transform_config() -> MultiDexRewriteConfig {
     MultiDexRewriteConfig {
         rename: None,
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
+        flow: None,
     }
 }
 
@@ -750,11 +786,12 @@ pub fn execute_production_apk(
     let transformed = executor.transform_dex(context, &default_transform_config(), work)?;
     verify_transformed_dex(context, work, &transformed)?;
     let transform_detail = format!(
-        "dex_units={} changed={} renamed={} output_sha256={}",
+        "dex_units={} changed={} renamed={} output_sha256={} units=[{}]",
         transformed.result.dex_units,
         transformed.result.changed_dex_units,
         transformed.result.name_records,
-        transformed.result.output_sha256
+        transformed.result.output_sha256,
+        staged_units_detail(&transformed.result)
     );
     details.insert(ProductionStage::DexTransform, transform_detail);
 
@@ -776,10 +813,15 @@ pub fn execute_production_apk(
 
     // Rebuild / align / sign.
     let rebuild = executor.rebuild_align_sign(plan, &native, work)?;
-    verify_rebuild(context, work, &transformed, &native_libraries, &rebuild)?;
+    let packed_load_order =
+        verify_rebuild(context, work, &transformed, &native_libraries, &rebuild)?;
     let rebuild_detail = format!(
-        "output_sha256={} dex_count={} aligned={} signed={}",
-        rebuild.sha256, rebuild.dex_count, rebuild.aligned, rebuild.signed
+        "output_sha256={} dex_count={} aligned={} signed={} packed_load_order=[{}]",
+        rebuild.sha256,
+        rebuild.dex_count,
+        rebuild.aligned,
+        rebuild.signed,
+        packed_load_order.join(",")
     );
     details.insert(ProductionStage::Rebuild, rebuild_detail);
 
@@ -945,7 +987,10 @@ fn artifact_for_stage(stage: ProductionStage, rebuild: &RebuildOutcome) -> Optio
     }
 }
 
-/// Human-readable summary of the verified preflight.
+/// Human-readable summary of the verified preflight. The custom
+/// Application is recorded explicitly — `default` or the delegating
+/// stub's target descriptor — so the evidence states which startup
+/// the run was approved for, never just that a gate passed.
 fn preflight_detail(preflight: &DexPreflight) -> String {
     let selected_methods: usize = preflight
         .units
@@ -957,11 +1002,36 @@ fn preflight_detail(preflight: &DexPreflight) -> String {
         .iter()
         .map(|unit| unit.selected_classes)
         .sum();
+    let custom_application = preflight
+        .custom_application_descriptor
+        .as_deref()
+        .unwrap_or("default");
     format!(
-        "dex_units={} selected_classes={selected_classes} selected_methods={selected_methods} reflection_risk={}",
+        "dex_units={} selected_classes={selected_classes} selected_methods={selected_methods} reflection_risk={} custom_application={custom_application}",
         preflight.units.len(),
         preflight.cross_dex_reflection_risk
     )
+}
+
+/// Per-DEX transform evidence, one `name:changed,renamed,metadata`
+/// record per unit in canonical DEX order, for the stage evidence
+/// detail. The structured records live in `StagedDexResult.units`;
+/// this is their one-line rendering.
+fn staged_units_detail(result: &StagedDexResult) -> String {
+    result
+        .units
+        .iter()
+        .map(|unit| {
+            format!(
+                "{}:changed={} renamed={} metadata_removed={}",
+                unit.dex_name,
+                usize::from(unit.changed),
+                unit.renamed_symbols,
+                unit.source_files_removed + unit.debug_info_detached
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// The preflight must belong to this exact frozen plan: same input
@@ -1128,13 +1198,22 @@ fn verify_native_build(work: &Path, native: &NativeBuild) -> Result<BTreeMap<Str
 /// at the transformed APK, the native hashes agree with the build, the
 /// DEX inventory is preserved (plus the runtime helper), no stale
 /// signature entries remain, and the align/sign flags match the graph.
+///
+/// Returns the packed `.dat` load order on the packed lane (canonical
+/// asset names, `classes.dat` first), and an empty list on the unpacked
+/// lane. The packed invariant is generalised to N input DEXes (round 6):
+/// the signed APK carries exactly one visible DEX — the stub — plus one
+/// `.dat` asset per input DEX, in canonical load order, each unpacking
+/// to a valid DEX. A missing `.dat`, an extra `.dat`, a visible
+/// `classes*.dex` beyond the stub, or a `.dat` out of load order fails
+/// closed here (see `verify_packed_dex_assets`).
 fn verify_rebuild(
     context: &ProductionBuildContext,
     work: &Path,
     transformed: &TransformedDex,
     native_libraries: &BTreeMap<String, String>,
     rebuild: &RebuildOutcome,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     if !rebuild.signed_apk.starts_with(work) || !rebuild.signed_apk.is_file() {
         return Err(CoreError::InvalidRequest(
             "rebuild signed APK is outside the executor workspace".into(),
@@ -1173,9 +1252,14 @@ fn verify_rebuild(
             "rebuild evidence DEX count does not match the signed APK".into(),
         ));
     }
+    let mut packed_load_order = Vec::new();
     if rebuild.packed_dex_units > 0 {
-        // Packed lane: every input DEX unit survives as a `.dat` asset
-        // and the signed APK carries exactly the stub DEX.
+        // Packed lane, generalised to N input DEXes: every input DEX
+        // unit survives as a `.dat` asset and the signed APK carries
+        // exactly the stub DEX. The counts alone are not the invariant
+        // — the signed APK itself must carry the full `.dat` set, in
+        // canonical load order, each unpacking to a valid DEX, with no
+        // visible `classes*.dex` beyond the stub.
         if rebuild.packed_dex_units != context.dex_count() {
             return Err(CoreError::InvalidRequest(
                 "rebuild packed fewer DEX units than the frozen plan".into(),
@@ -1186,6 +1270,8 @@ fn verify_rebuild(
                 "packed rebuild must carry exactly the stub DEX".into(),
             ));
         }
+        packed_load_order =
+            crate::integrated::verify_packed_dex_assets(&rebuild.signed_apk, context.dex_count())?;
     } else if rebuild.dex_count < context.dex_count() {
         return Err(CoreError::InvalidRequest("rebuild lost a DEX unit".into()));
     }
@@ -1208,7 +1294,7 @@ fn verify_rebuild(
             "rebuild signing does not match the frozen plan".into(),
         ));
     }
-    Ok(())
+    Ok(packed_load_order)
 }
 
 /// Verify the final verification against the final signed bytes: the
@@ -1399,14 +1485,24 @@ fn promote_runtime_stages(
         )?;
     }
 
+    // The Rebuild detail was already recorded by the orchestrator
+    // after `verify_rebuild` (including the packed `.dat` load order
+    // on the packed lane); reuse it verbatim so the promoted evidence
+    // carries the same per-DEX packed records the verification saw.
+    let rebuild_detail = details
+        .get(&ProductionStage::Rebuild)
+        .cloned()
+        .unwrap_or_else(|| {
+            format!(
+                "output_sha256={} dex_count={} aligned={} signed={}",
+                rebuild.sha256, rebuild.dex_count, rebuild.aligned, rebuild.signed
+            )
+        });
     promote_verified(
         context,
         ProductionStage::Rebuild,
         Some(&rebuild.sha256),
-        &format!(
-            "output_sha256={} dex_count={} aligned={} signed={}",
-            rebuild.sha256, rebuild.dex_count, rebuild.aligned, rebuild.signed
-        ),
+        &rebuild_detail,
         details,
     )?;
     if requirement_of(context, ProductionStage::Align) == StageRequirement::Required {
@@ -1460,4 +1556,641 @@ fn promote_verified(
     )?;
     details.insert(stage, detail.to_owned());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use crate::android_binary_xml::set_application_name;
+    use crate::dex_stage::OpaqueBlobCounts;
+    use crate::packer::{pack_dex, PACKED_DEX_ASSET_DIR};
+    use crate::{
+        DexSelectorPolicy, ProductionOverrides, ProtectionProfile, ProtectionRequest, StagedDexUnit,
+    };
+    use nexora_shield_crypto::BuildIdentity;
+    use nexora_shield_dex::{DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE};
+    use nexora_shield_package::{crc32_ieee, rewrite_stored_entries};
+    use std::collections::BTreeMap as Map;
+    use std::fs::{self, File};
+    use std::io::{Seek, Write};
+
+    fn test_directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nexora-shield-core-gate-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test directory");
+        path
+    }
+
+    fn fixture_apk() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk")
+    }
+
+    fn fixture_bytes(entry_name: &str) -> Vec<u8> {
+        let fixture = fixture_apk();
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == entry_name)
+            .expect("fixture entry");
+        read_decoded_entry(&fixture, entry, 64 * 1024 * 1024).expect("decode fixture entry")
+    }
+
+    fn gate_policy() -> EffectiveProductionPolicy {
+        EffectiveProductionPolicy::resolve(
+            ProtectionProfile::Hardened,
+            &ProductionOverrides::default(),
+        )
+        .expect("resolve Hardened policy")
+    }
+
+    fn gate_preflight(
+        custom_application: Option<&str>,
+        descriptor: Option<&str>,
+        delegatable: bool,
+        reflection_risk: bool,
+    ) -> DexPreflight {
+        DexPreflight {
+            units: Vec::new(),
+            total_decoded_bytes: 0,
+            inspected_input_sha256: String::new(),
+            cross_dex_reflection_risk: reflection_risk,
+            custom_application: custom_application.map(str::to_owned),
+            custom_application_descriptor: descriptor.map(str::to_owned),
+            custom_application_delegatable: delegatable,
+        }
+    }
+
+    /// The fixture APK with its manifest rewritten to name a custom
+    /// Application. The class is `Secrets` (defined in the fixture DEX
+    /// but an `Object` subclass): the gate tests below vouch for it by
+    /// hand in the preflight, so the gate's own accept/reject logic is
+    /// what is exercised — whether the preflight's voucher is true is
+    /// covered by the `dex_preflight` tests on real DEX data.
+    fn manifest_variant(directory: &Path, application: &str) -> PathBuf {
+        let manifest = set_application_name(&fixture_bytes("AndroidManifest.xml"), application)
+            .expect("name a custom Application in the manifest");
+        let output = directory.join("variant.apk");
+        rewrite_stored_entries(
+            &fixture_apk(),
+            &output,
+            &Map::from([("AndroidManifest.xml".to_owned(), manifest)]),
+        )
+        .expect("rewrite fixture APK");
+        output
+    }
+
+    #[test]
+    fn gate_accepts_a_custom_application_the_preflight_vouches_for() {
+        let directory = test_directory("gate-accept-app");
+        let input = manifest_variant(&directory, "dev.nexora.shield.fixture.Secrets");
+        let preflight = gate_preflight(
+            Some("dev.nexora.shield.fixture.Secrets"),
+            Some("Ldev/nexora/shield/fixture/Secrets;"),
+            true,
+            false,
+        );
+        check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect("gate must accept a delegatable custom Application");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_rejects_a_custom_application_the_preflight_cannot_vouch_for() {
+        let directory = test_directory("gate-reject-app");
+        let input = manifest_variant(&directory, "dev.nexora.shield.fixture.Secrets");
+        let preflight = gate_preflight(
+            Some("dev.nexora.shield.fixture.Secrets"),
+            Some("Ldev/nexora/shield/fixture/Secrets;"),
+            false,
+            false,
+        );
+        let error = check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect_err("a non-delegatable custom Application must fail closed");
+        assert!(
+            error.to_string().contains(
+                "not defined as an Application subclass in the input DEX units; the delegating stub cannot instantiate it"
+            ),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_rejects_a_custom_application_with_an_unresolvable_name() {
+        let directory = test_directory("gate-unresolvable-app");
+        let input = manifest_variant(&directory, "dev.nexora.shield.fixture.Secrets");
+        let preflight = gate_preflight(
+            Some("dev.nexora.shield.fixture.Secrets"),
+            None,
+            false,
+            false,
+        );
+        let error = check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect_err("an unresolvable custom Application name must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("does not resolve to a class; the delegating stub cannot instantiate it"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_rejects_a_custom_application_missing_from_the_preflight() {
+        let directory = test_directory("gate-missing-app");
+        let input = manifest_variant(&directory, "dev.nexora.shield.fixture.Secrets");
+        let preflight = gate_preflight(None, None, false, false);
+        let error = check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect_err("a custom Application the preflight does not record must fail closed");
+        assert!(
+            error.to_string().contains(
+                "the preflight does not record it; the delegating stub cannot be verified"
+            ),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_still_rejects_cross_dex_reflection_with_the_exact_reason() {
+        let directory = test_directory("gate-reflection");
+        let input = fixture_apk();
+        let preflight = gate_preflight(None, None, false, true);
+        let error = check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect_err("cross-DEX reflection must still fail closed");
+        assert!(
+            error.to_string().contains(
+                "input APK has cross-DEX reflection risk (reflection detected in a multidex APK); the O1 lane cannot protect reflective call sites"
+            ),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_still_accepts_the_default_application() {
+        let directory = test_directory("gate-default-app");
+        let input = fixture_apk();
+        let preflight = gate_preflight(None, None, false, false);
+        check_o1_eligibility(&input, &preflight, gate_policy())
+            .expect("default Application must still pass the gate");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // --- Round 6: `verify_rebuild` on the packed lane, N = 3 --------
+
+    /// Minimal one-class synthetic DEX (same builder shape as the
+    /// `dex_preflight` tests): one void method, chosen superclass.
+    fn build_test_dex(class_descriptor: &str, method_name: &str) -> Vec<u8> {
+        build_test_dex_with_superclass(class_descriptor, method_name, "Ljava/lang/Object;")
+    }
+
+    fn build_test_dex_with_superclass(
+        class_descriptor: &str,
+        method_name: &str,
+        superclass: &str,
+    ) -> Vec<u8> {
+        let strings = [class_descriptor, superclass, "V", method_name, "A.java"];
+        let string_ids_off = DEX_HEADER_SIZE;
+        let type_ids_off = string_ids_off + u32::try_from(strings.len()).expect("len") * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 8;
+        let data_off = class_defs_off + 32;
+        let mut bytes = vec![0_u8; data_off as usize];
+        let mut string_offsets = Vec::with_capacity(strings.len());
+        for value in strings {
+            string_offsets.push(u32::try_from(bytes.len()).expect("len"));
+            write_uleb128(
+                &mut bytes,
+                u32::try_from(value.encode_utf16().count()).expect("len"),
+            );
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        let code_off = u32::try_from(bytes.len()).expect("len");
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u16(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, 1);
+        push_u16(&mut bytes, 0x000e);
+        let class_data_off = u32::try_from(bytes.len()).expect("len");
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 0x0009);
+        write_uleb128(&mut bytes, code_off);
+        let file_size = u32::try_from(bytes.len()).expect("len");
+        bytes[0..8].copy_from_slice(b"dex\n035\0");
+        put_u32(&mut bytes, 32, file_size);
+        put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+        put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+        put_u32(&mut bytes, 44, 0);
+        put_u32(&mut bytes, 48, 0);
+        put_u32(&mut bytes, 52, 0);
+        put_u32(&mut bytes, 56, u32::try_from(strings.len()).expect("len"));
+        put_u32(&mut bytes, 60, string_ids_off);
+        put_u32(&mut bytes, 64, 3);
+        put_u32(&mut bytes, 68, type_ids_off);
+        put_u32(&mut bytes, 72, 1);
+        put_u32(&mut bytes, 76, proto_ids_off);
+        put_u32(&mut bytes, 80, 0);
+        put_u32(&mut bytes, 84, 0);
+        put_u32(&mut bytes, 88, 1);
+        put_u32(&mut bytes, 92, method_ids_off);
+        put_u32(&mut bytes, 96, 1);
+        put_u32(&mut bytes, 100, class_defs_off);
+        put_u32(&mut bytes, 104, file_size - data_off);
+        put_u32(&mut bytes, 108, data_off);
+        for (index, offset) in string_offsets.iter().enumerate() {
+            put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+        }
+        put_u32(&mut bytes, type_ids_off as usize, 0);
+        put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+        put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+        put_u32(&mut bytes, proto_ids_off as usize, 2);
+        put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+        put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+        put_u16(&mut bytes, method_ids_off as usize, 0);
+        put_u16(&mut bytes, method_ids_off as usize + 2, 0);
+        put_u32(&mut bytes, method_ids_off as usize + 4, 3);
+        put_u32(&mut bytes, class_defs_off as usize, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+        put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+        put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 16, 4);
+        put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+        put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+        nexora_shield_dex::refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+        bytes
+    }
+
+    fn write_uleb128(output: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            output.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_u16(output: &mut Vec<u8>, value: u16) {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(output: &mut Vec<u8>, value: u32) {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u16(output: &mut [u8], offset: usize, value: u16) {
+        output[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(output: &mut [u8], offset: usize, value: u32) {
+        output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u16(file: &mut File, value: u16) {
+        file.write_all(&value.to_le_bytes()).expect("write u16");
+    }
+
+    fn write_u32(file: &mut File, value: u32) {
+        file.write_all(&value.to_le_bytes()).expect("write u32");
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut file = File::create(path).expect("create ZIP fixture");
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = file.stream_position().expect("local offset");
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).expect("fixture size");
+            let name_len = u16::try_from(name.len()).expect("fixture name");
+            write_u32(&mut file, 0x0403_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, crc);
+            write_u32(&mut file, size);
+            write_u32(&mut file, size);
+            write_u16(&mut file, name_len);
+            write_u16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("write name");
+            file.write_all(data).expect("write payload");
+            central.push((
+                (*name).to_owned(),
+                size,
+                crc,
+                u32::try_from(offset).expect("fixture offset"),
+            ));
+        }
+        let central_offset = file.stream_position().expect("central offset");
+        for (name, size, crc, offset) in &central {
+            write_u32(&mut file, 0x0201_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, *crc);
+            write_u32(&mut file, *size);
+            write_u32(&mut file, *size);
+            write_u16(&mut file, u16::try_from(name.len()).expect("fixture name"));
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u32(&mut file, 0);
+            write_u32(&mut file, *offset);
+            file.write_all(name.as_bytes()).expect("write name");
+        }
+        let central_end = file.stream_position().expect("central end");
+        write_u32(&mut file, 0x0605_4b50);
+        write_u16(&mut file, 0);
+        write_u16(&mut file, 0);
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_end - central_offset).expect("central size"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_offset).expect("central offset"),
+        );
+        write_u16(&mut file, 0);
+    }
+
+    /// Three synthetic DEX units with distinct classes, plus the
+    /// fixture's binary manifest (package
+    /// `dev.nexora.shield.fixture`, minSdk 26, default Application).
+    fn three_dexes() -> Vec<(String, Vec<u8>)> {
+        vec![
+            (
+                "classes.dex".to_owned(),
+                build_test_dex("Lcom/test/A;", "run"),
+            ),
+            (
+                "classes2.dex".to_owned(),
+                build_test_dex("Lcom/test/B;", "work"),
+            ),
+            (
+                "classes3.dex".to_owned(),
+                build_test_dex("Lcom/test/C;", "jump"),
+            ),
+        ]
+    }
+
+    fn three_dex_input(directory: &Path) -> PathBuf {
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let dexes = three_dexes();
+        let mut entries: Vec<(&str, &[u8])> = vec![("AndroidManifest.xml", &manifest)];
+        for (name, bytes) in &dexes {
+            entries.push((name.as_str(), bytes.as_slice()));
+        }
+        let input = directory.join("input.apk");
+        write_stored_zip(&input, &entries);
+        input
+    }
+
+    fn three_dex_context(
+        directory: &Path,
+    ) -> (ProductionBuildContext, PathBuf, Vec<(String, Vec<u8>)>) {
+        let input = three_dex_input(directory);
+        let output = directory.join("output.apk");
+        let request = ProtectionRequest {
+            input: input.clone(),
+            output,
+            profile: ProtectionProfile::Hardened,
+            align: true,
+            allow_unsigned: true,
+            overwrite: false,
+            signing: None,
+            zipalign: None,
+            apksigner: None,
+            public_report: None,
+            private_report: None,
+        };
+        let context = ProductionBuildContext::prepare_with_selection(
+            &request,
+            &ProductionOverrides::default(),
+            &DexSelectorPolicy::default(),
+        )
+        .expect("prepare a 3-DEX plan");
+        assert_eq!(context.dex_count(), 3);
+        (context, input, three_dexes())
+    }
+
+    /// A fake packed rebuild for `verify_rebuild`: the signed APK
+    /// carries the stub DEX plus the `.dat` assets listed in
+    /// `dat_order` (indices into the three DEX units), in that stored
+    /// order; `extra_dex` adds a visible `classes2.dex` entry.
+    fn packed_rebuild(
+        context: &ProductionBuildContext,
+        work: &Path,
+        dexes: &[(String, Vec<u8>)],
+        dat_order: &[usize],
+        extra_dex: bool,
+    ) -> (TransformedDex, BTreeMap<String, String>, RebuildOutcome) {
+        let staged = work.join("staged.apk");
+        fs::copy(context.input(), &staged).expect("stage the input APK");
+        let staged_sha256 = sha256_file(&staged).expect("hash the staged APK");
+        let transformed = TransformedDex {
+            staged_apk: staged,
+            result: StagedDexResult {
+                dex_units: 3,
+                changed_dex_units: 3,
+                skipped_cross_dex_rename_units: 0,
+                source_files_removed: 0,
+                debug_info_detached: 0,
+                name_records: 0,
+                verified_code_items: 3,
+                flattened_methods: 0,
+                strings_obfuscated: 0,
+                rename_disabled_reason: None,
+                flow_disabled_reason: None,
+                opaque_blobs_copied: OpaqueBlobCounts::default(),
+                verifications_passed: Vec::new(),
+                output_sha256: staged_sha256.clone(),
+                units: dexes
+                    .iter()
+                    .map(|(name, _)| StagedDexUnit {
+                        dex_name: name.clone(),
+                        changed: true,
+                        renamed_symbols: 0,
+                        rename_skipped_for_cross_dex_reflection: false,
+                        source_files_removed: 0,
+                        debug_info_detached: 0,
+                        verified_code_items: 1,
+                        flattened_methods: 0,
+                        strings_obfuscated: 0,
+                        methods_skipped_for_flow: 0,
+                    })
+                    .collect(),
+            },
+        };
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), dexes[0].1.clone()),
+        ];
+        if extra_dex {
+            entries.push(("classes2.dex".to_owned(), dexes[1].1.clone()));
+        }
+        for index in dat_order {
+            let asset = if *index == 0 {
+                format!("{PACKED_DEX_ASSET_DIR}/classes.dat")
+            } else {
+                format!("{PACKED_DEX_ASSET_DIR}/classes{}.dat", index + 1)
+            };
+            entries.push((asset, pack_dex(&dexes[*index].1).expect("pack DEX unit")));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let signed = work.join("signed.apk");
+        write_stored_zip(&signed, &refs);
+        let signed_sha256 = sha256_file(&signed).expect("hash the signed APK");
+        let image = RuntimeImage::new(
+            BuildIdentity::new("dev.nexora.shield.fixture", "shield-test")
+                .expect("test build identity"),
+        )
+        .expect("test runtime image");
+        let runtime = RuntimeStageEvidence {
+            input_sha256: staged_sha256,
+            output_sha256: "ff".repeat(32),
+            runtime_fingerprint: "fake-fingerprint".to_owned(),
+            protected_strings: 0,
+            protected_constants: 0,
+            protected_resources: 0,
+            asset_calls: 0,
+            virtualized_methods: 0,
+            dex_units: 3,
+            packed_dex_units: 3,
+            native_sha256: BTreeMap::new(),
+            foreign_libraries: Vec::new(),
+            diversity: None,
+        };
+        let rebuild = RebuildOutcome {
+            signed_apk: signed,
+            sha256: signed_sha256,
+            aligned: requirement_of(context, ProductionStage::Align) == StageRequirement::Required,
+            signed: requirement_of(context, ProductionStage::Sign) == StageRequirement::Required,
+            dex_count: 1,
+            packed_dex_units: 3,
+            runtime,
+            image,
+            certificate: [0u8; 32],
+            version: 1,
+            rasp_mode: PolicyMode::ReportOnly,
+            tool_versions: BTreeMap::new(),
+            diversity_seed: DiversitySeedEvidence::skipped(),
+        };
+        (transformed, BTreeMap::new(), rebuild)
+    }
+
+    #[test]
+    fn verify_rebuild_packed_lane_passes_for_three_dexes() {
+        let directory = test_directory("rebuild-n3-ok");
+        let work = directory.join("work");
+        fs::create_dir_all(&work).expect("create work directory");
+        let (context, _input, dexes) = three_dex_context(&directory);
+        let (transformed, native_libraries, rebuild) =
+            packed_rebuild(&context, &work, &dexes, &[0, 1, 2], false);
+        let load_order = verify_rebuild(&context, &work, &transformed, &native_libraries, &rebuild)
+            .expect("N=3 packed rebuild must verify");
+        assert_eq!(
+            load_order,
+            vec![
+                "assets/nexora-shield/packed/classes.dat".to_owned(),
+                "assets/nexora-shield/packed/classes2.dat".to_owned(),
+                "assets/nexora-shield/packed/classes3.dat".to_owned(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn verify_rebuild_packed_lane_fails_closed_on_a_missing_dat() {
+        let directory = test_directory("rebuild-n3-missing");
+        let work = directory.join("work");
+        fs::create_dir_all(&work).expect("create work directory");
+        let (context, _input, dexes) = three_dex_context(&directory);
+        let (transformed, native_libraries, rebuild) =
+            packed_rebuild(&context, &work, &dexes, &[0, 1], false);
+        let error = verify_rebuild(&context, &work, &transformed, &native_libraries, &rebuild)
+            .expect_err("a missing classes3.dat must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("packed DEX asset assets/nexora-shield/packed/classes3.dat is missing"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn verify_rebuild_packed_lane_fails_closed_on_a_visible_second_dex() {
+        let directory = test_directory("rebuild-n3-visible");
+        let work = directory.join("work");
+        fs::create_dir_all(&work).expect("create work directory");
+        let (context, _input, dexes) = three_dex_context(&directory);
+        let (transformed, native_libraries, rebuild) =
+            packed_rebuild(&context, &work, &dexes, &[0, 1, 2], true);
+        let error = verify_rebuild(&context, &work, &transformed, &native_libraries, &rebuild)
+            .expect_err("a visible classes2.dex must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("rebuild evidence DEX count does not match the signed APK"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn verify_rebuild_packed_lane_accepts_out_of_order_dat() {
+        // Round 6: stored .dat order is harmless — the loader opens
+        // each asset by explicit name in canonical order, so a ZIP
+        // whose entries are stored out of load order still verifies.
+        let directory = test_directory("rebuild-n3-order");
+        let work = directory.join("work");
+        fs::create_dir_all(&work).expect("create work directory");
+        let (context, _input, dexes) = three_dex_context(&directory);
+        let (transformed, native_libraries, rebuild) =
+            packed_rebuild(&context, &work, &dexes, &[1, 0, 2], false);
+        let _ = verify_rebuild(&context, &work, &transformed, &native_libraries, &rebuild)
+            .expect("stored .dat order must not matter: the loader opens each asset by name");
+        let _ = fs::remove_dir_all(&directory);
+    }
 }

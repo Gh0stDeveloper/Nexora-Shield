@@ -107,6 +107,8 @@ fn canonical_multidex_round_trip_rewrites_every_unit() {
             rename: Some(RenameConfig::default()),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
+
+            flow: None,
         })
         .expect("multidex rewrite");
 
@@ -282,6 +284,8 @@ fn o13_linked_class_only_remapping_updates_cross_dex_type_references() {
             }),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
+
+            flow: None,
         })
         .expect("class-only binding updates both DEX units");
     assert_eq!(outputs.len(), 2);
@@ -324,6 +328,8 @@ fn o13_linked_class_remapping_is_deterministic() {
         }),
         strip_metadata: false,
         conservative_cross_dex_reflection: true,
+
+        flow: None,
     };
     let once = original.rewrite(&config).expect("first rewrite");
     let twice = original.rewrite(&config).expect("second rewrite");
@@ -353,6 +359,8 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
             }),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
+
+            flow: None,
         })
         .expect("cross-DEX method and field IDs link by identity and signature");
     assert_eq!(outputs.len(), 2);
@@ -389,6 +397,8 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
             }),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
+
+            flow: None,
         })
         .expect("repeat");
     assert_eq!(outputs, repeated);
@@ -792,6 +802,8 @@ fn o13_resolved_selection_preserves_excluded_dex_bytes_and_metadata() {
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
+
+        flow: None,
     };
     let outputs = set
         .rewrite_selected(&config, &selected)
@@ -837,6 +849,8 @@ fn o13_resolved_owner_selection_updates_imports_without_renaming_consumer_defini
                 }),
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
+
+                flow: None,
             },
             &selected,
         )
@@ -1147,6 +1161,8 @@ fn linked_class_variable_length_rename_goes_through_emitter() {
         }),
         strip_metadata: false,
         conservative_cross_dex_reflection: true,
+
+        flow: None,
     };
     let outputs = set.rewrite(&config).expect("linked rewrite");
     let once = outputs.clone();
@@ -2290,4 +2306,74 @@ fn put_u16(output: &mut [u8], offset: usize, value: u16) {
 
 fn put_u32(output: &mut [u8], offset: usize, value: u32) {
     output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Round 6 (analyst B): three DEXes rewrite end-to-end and the
+/// canonical load order is `classes.dex`, `classes2.dex`,
+/// `classes3.dex` even when the inputs arrive out of order — the
+/// order the packed loader must install them in.
+#[test]
+fn multidex_load_order_and_three_unit_rewrite() {
+    let first = build_test_dex("Lcom/test/A;", "run");
+    let second = build_test_dex("Lcom/test/B;", "go");
+    let third = build_test_dex("Lcom/test/C;", "jump");
+
+    let set = MultiDexSet::parse(vec![
+        DexInput {
+            name: "classes3.dex".into(),
+            bytes: third,
+        },
+        DexInput {
+            name: "classes.dex".into(),
+            bytes: first,
+        },
+        DexInput {
+            name: "classes2.dex".into(),
+            bytes: second,
+        },
+    ])
+    .expect("multidex parse");
+
+    assert_eq!(
+        set.load_order(),
+        vec![
+            "classes.dex".to_owned(),
+            "classes2.dex".to_owned(),
+            "classes3.dex".to_owned(),
+        ]
+    );
+
+    let outputs = set
+        .rewrite(&MultiDexRewriteConfig {
+            rename: Some(RenameConfig::default()),
+            strip_metadata: true,
+            conservative_cross_dex_reflection: true,
+
+            flow: None,
+        })
+        .expect("multidex rewrite");
+
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|output| output.name.clone())
+            .collect::<Vec<_>>(),
+        set.load_order(),
+        "rewrite outputs follow the canonical load order"
+    );
+    for output in &outputs {
+        let parsed = DexParser::parse(&output.bytes).expect("parse rewritten DEX");
+        let _ = DexValidator::validate(&parsed).expect("validate rewritten DEX");
+        assert!(
+            output.rename_report.is_some(),
+            "{} must carry a rename report",
+            output.name
+        );
+        assert!(
+            output.metadata_report.is_some(),
+            "{} must carry a metadata report",
+            output.name
+        );
+    }
 }

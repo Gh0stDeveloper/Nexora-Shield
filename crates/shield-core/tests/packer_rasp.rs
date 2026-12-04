@@ -92,7 +92,13 @@ fn stub_application_is_valid_and_disk_free() {
     assert!(stub.contains("Ldev/nexora/shield/PackedApplication;"));
     assert!(stub.contains("attachBaseContext"));
     assert!(stub.contains("PackedDexLoader;->loadPackedDex"));
-    assert!(stub.contains("Lcom/example/MyApp;"));
+    // `Class.forName` takes the binary name, never the descriptor:
+    // the descriptor form would never resolve at runtime.
+    assert!(stub.contains("com.example.MyApp"));
+    assert!(
+        !stub.contains("Lcom/example/MyApp;"),
+        "the stub must not pass a descriptor to Class.forName"
+    );
     // No disk-write API anywhere in the stub.
     for forbidden in [
         "FileOutputStream",
@@ -107,7 +113,7 @@ fn stub_application_is_valid_and_disk_free() {
         );
     }
 
-    let loader = packed_dex_loader_smali();
+    let loader = packed_dex_loader_smali(1);
     assert!(loader.contains("InMemoryDexClassLoader"));
     assert!(loader.contains("ByteBuffer;->wrap"));
     assert!(loader.contains("loadPackedDex"));
@@ -293,7 +299,12 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
     assert!(delivery
         .stub_application_smali
         .contains("Ldev/nexora/shield/PackedApplication;"));
-    assert!(delivery.stub_application_smali.contains("Lcom/test/A;"));
+    // `Class.forName` takes the binary name, never the descriptor.
+    assert!(delivery.stub_application_smali.contains("com.test.A"));
+    assert!(
+        !delivery.stub_application_smali.contains("Lcom/test/A;"),
+        "the stub must not pass a descriptor to Class.forName"
+    );
     assert!(delivery.loader_smali.contains("InMemoryDexClassLoader"));
 }
 
@@ -406,7 +417,7 @@ fn packed_output_contains_no_key_material_markers() {
     let sources = format!(
         "{}{}",
         stub_application_smali(None),
-        packed_dex_loader_smali()
+        packed_dex_loader_smali(1)
     );
     for needle in [
         "key_share",

@@ -84,6 +84,8 @@ const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 const KEY_MARKERS: [&[u8]; 4] = [b"key_share", b"share_a", b"share_b", b"root_key"];
 /// Generous per-entry decode budget for the key-material sweep.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// `NativeShield` runtime method references the rewritten stubs may gain.
+const RUNTIME_REFS: [&str; 5] = ["run", "string", "constant", "intValue", "booleanValue"];
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -226,26 +228,30 @@ fn assert_packed_dat(packed: &[u8], input_set: &MultiDexSet) {
         .collect();
     extra.sort_unstable();
     extra.dedup();
-    // Every gained method reference must be a NativeShield runtime
-    // reference, and the string getter stub must be among them (the
-    // four Secrets getters are all selected). The int-VM reference
-    // `run` is expected too, but it is asserted as membership rather
-    // than exact equality so the test does not break if the selector
-    // set for pure-int methods changes shape in a later round.
-    // Round 5: the restored literal constant getters (Config /
-    // Version) stub through `constant_stub`, which calls the
-    // runtime helper `constant` and unboxes via `intValue` /
-    // `booleanValue` — same NativeShield runtime category as
-    // `run` / `string`, so they join the allowlist (a long/double
-    // constant getter would add `longValue` / `doubleValue` the
-    // same way).
-    assert!(
-        extra.iter().all(|name| name == "run"
-            || name == "string"
-            || name == "constant"
-            || name == "intValue"
-            || name == "booleanValue"),
-        "unpacked DEX gained unexpected method references: {extra:?}"
+    // Rename-aware (round 6): renaming substitutes some input method
+    // names with fresh ones, so an input name may legitimately be
+    // absent. What must hold is the balance: every missing input name
+    // is matched by exactly one extra unpacked name (its rename);
+    // the remaining extras are exactly the NativeShield runtime
+    // references. A lost method or a spurious addition breaks the
+    // balance.
+    // Distinct names only: the rename plan maps one NAME to one
+    // replacement, so two methods sharing a name (e.g. `getName` in
+    // two classes) contribute one extra, not two.
+    let mut missing: Vec<&String> = input_names
+        .iter()
+        .filter(|name| !unpacked_names.contains(name))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    let runtime_gained: Vec<&String> = extra
+        .iter()
+        .filter(|name| RUNTIME_REFS.contains(&name.as_str()))
+        .collect();
+    assert_eq!(
+        extra.len(),
+        missing.len() + runtime_gained.len(),
+        "unpacked DEX method_ids differ from the input by more than renames + runtime references: missing={missing:?} extra={extra:?}"
     );
     assert!(
         extra.contains(&"string".to_owned()),
@@ -267,12 +273,6 @@ fn assert_packed_dat(packed: &[u8], input_set: &MultiDexSet) {
         extra.contains(&"booleanValue".to_owned()),
         "unpacked DEX lost the NativeShield booleanValue reference: {extra:?}"
     );
-    for name in &input_names {
-        assert!(
-            unpacked_names.contains(name),
-            "unpacked DEX lost input method {name}"
-        );
-    }
     // The transform removes all four plaintext literals from the
     // string table: all four are 16..=24 chars, inside the round-3
     // string encoder's 4..=32 range, so each getter is stubbed and

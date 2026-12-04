@@ -394,6 +394,56 @@ fn read_smali_tree(root: &Path) -> Result<Vec<(PathBuf, String)>> {
 /// non-empty, non-comment lines; method blocks sorted canonically;
 /// labels renamed by first appearance within each method; numeric
 /// literals rendered as baksmali renders them.
+/// Sort the `.field` declarations of a Smali prefix (the lines before
+/// the first `.method`), keeping each field's annotation block with
+/// it and every other line in place. See `normalize_smali_source`
+/// for why field order is not compared.
+fn sort_field_declarations(prefix: Vec<String>) -> Vec<String> {
+    // A group is one `.field` line plus its annotation block (if the
+    // next line starts an `.annotation`, through its `.end annotation`).
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut first_field_at: Option<usize> = None;
+    let mut index = 0_usize;
+    while index < prefix.len() {
+        let line = &prefix[index];
+        if line.starts_with(".field ") {
+            if first_field_at.is_none() {
+                first_field_at = Some(rest.len());
+            }
+            let mut group = vec![line.clone()];
+            index += 1;
+            if index < prefix.len() && prefix[index].starts_with(".annotation") {
+                while index < prefix.len() {
+                    let annotation_line = prefix[index].clone();
+                    let ends = annotation_line == ".end annotation";
+                    group.push(annotation_line);
+                    index += 1;
+                    if ends {
+                        break;
+                    }
+                }
+            }
+            groups.push(group);
+        } else {
+            rest.push(line.clone());
+            index += 1;
+        }
+    }
+    if groups.len() < 2 {
+        return prefix;
+    }
+    groups.sort_by(|a, b| a[0].cmp(&b[0]));
+    let at = first_field_at.unwrap_or(rest.len());
+    let mut merged: Vec<String> = Vec::with_capacity(prefix.len());
+    merged.extend(rest[..at].iter().cloned());
+    for group in groups {
+        merged.extend(group);
+    }
+    merged.extend(rest[at..].iter().cloned());
+    merged
+}
+
 fn normalize_smali_source(source: &str) -> String {
     let mut prefix: Vec<String> = Vec::new();
     let mut methods: Vec<String> = Vec::new();
@@ -420,6 +470,18 @@ fn normalize_smali_source(source: &str) -> String {
         methods.push(block);
     }
     methods.sort_by_key(|method| method_order_key(method.lines().next().unwrap_or("")));
+    // Field declarations are compared as a set, not in order: the DEX
+    // writer preserves field_ids order from the original DEX (sorted by
+    // the ORIGINAL names), while smali re-sorts field_ids by the
+    // CURRENT names on assembly — so after renaming, a round-trip can
+    // legitimately reorder two fields of one class (e.g. `age`/`name`
+    // renamed to `gn7`/`cb0g`). Field order is not semantic (fields
+    // are referenced by index), so only the multiset of field
+    // declarations is compared. A field keeps its annotation block
+    // with it (the lines from `.annotation` to `.end annotation`
+    // directly after the `.field` line); every other prefix line
+    // keeps its order.
+    let prefix = sort_field_declarations(prefix);
     let mut out = prefix.join("\n");
     for method in methods {
         if !out.is_empty() {
@@ -632,6 +694,24 @@ mod tests {
             normalize_smali_source(named),
             normalize_smali_source(offset)
         );
+    }
+
+    #[test]
+    fn normalized_inventory_ignores_field_declaration_order() {
+        // Round 6: after renaming, a round-trip can reorder two
+        // fields of one class (the DEX writer keeps field_ids order
+        // by the original names, smali re-sorts by the new ones).
+        // An annotated field keeps its block with it when sorted.
+        let a = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:I\n.annotation runtime Ljava/lang/Deprecated;\n.end annotation\n.field private name:Ljava/lang/String;\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let b = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private name:Ljava/lang/String;\n.field private age:I\n.annotation runtime Ljava/lang/Deprecated;\n.end annotation\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_eq!(normalize_smali_source(a), normalize_smali_source(b));
+    }
+
+    #[test]
+    fn normalized_inventory_still_catches_a_changed_field() {
+        let a = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:I\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let b = ".class public Ltest/User;\n.super Ljava/lang/Object;\n.field private age:J\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_ne!(normalize_smali_source(a), normalize_smali_source(b));
     }
 
     #[test]

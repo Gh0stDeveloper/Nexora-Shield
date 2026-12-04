@@ -1,5 +1,11 @@
 use super::native::{run, verify_library};
-use crate::{android_runtime::AndroidAbi, runtime_smali::refuse, ProtectionRequest, Result};
+use crate::{
+    android_runtime::AndroidAbi,
+    packer::{packed_asset_name, unpack_dex, PACKED_DEX_ASSET_DIR},
+    runtime_smali::refuse,
+    ProtectionRequest, Result,
+};
+use nexora_shield_dex::{canonical_dex_index, canonical_dex_name, DexParser};
 use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
 use nexora_shield_native::{RuntimeApkGuard, RuntimeEntryKind, RuntimeImage};
 use nexora_shield_package::{
@@ -164,6 +170,106 @@ pub fn final_guard_for_abis(
     verify_payloads(apk, image, expected_abis)?;
     Ok(guard.checks_verified)
 }
+/// Canonical packed-`.dat` load order for a protected APK built from
+/// `dex_count` input DEX units: `assets/nexora-shield/packed/classes.dat`
+/// first, then `classes2.dat`, `classes3.dat`, … — one asset per input
+/// DEX, in canonical DEX order. The loader installs the hidden DEXes in
+/// this order; the name of each asset derives from its original DEX
+/// entry (`classesN.dex` → `classesN.dat`).
+#[must_use]
+pub fn packed_load_order(dex_count: usize) -> Vec<String> {
+    (1..=dex_count)
+        .filter_map(|index| packed_asset_name(&canonical_dex_name(u32::try_from(index).ok()?)).ok())
+        .collect()
+}
+
+/// Verify the packed lane's delivery inside a finished APK, against the
+/// frozen plan's DEX count (round 6, generalised to N input DEXes).
+///
+/// The protected APK must carry exactly one visible DEX — the stub
+/// (`classes.dex`) — plus exactly one `.dat` asset per input DEX,
+/// each unpacking to a valid DEX. Fails closed when a `.dat` is
+/// missing, an unexpected `.dat` (or any other entry under the
+/// packed-asset directory) is present, or a `.dat` does not unpack
+/// to a DEX.
+///
+/// Stored order is deliberately NOT part of the invariant: since
+/// round 6 the loader opens each `.dat` by its explicit canonical
+/// name, in canonical order, so the order the entries happen to be
+/// stored in the APK (alphabetical — the ZIP writer sorts entries,
+/// so past 9 DEXes `classes10.dat` is stored before `classes2.dat`)
+/// cannot misload anything. An earlier revision of this check
+/// required canonical storage order and failed closed past 9 DEXes;
+/// that bound is gone with the explicit loader.
+///
+/// Returns the verified load order (canonical asset names).
+/// # Errors
+/// Rejects any missing, extra, out-of-order or corrupt packed unit,
+/// and any visible DEX beyond the stub.
+pub fn verify_packed_dex_assets(apk: &Path, expected_dex_count: usize) -> Result<Vec<String>> {
+    let expected = packed_load_order(expected_dex_count);
+    if expected.len() != expected_dex_count {
+        return Err(refuse(
+            "packed DEX load order cannot be built for the frozen plan",
+        ));
+    }
+    let directory = read_zip_directory(apk)?;
+    let mut visible_dex = Vec::new();
+    let mut packed_in_apk_order = Vec::new();
+    for entry in &directory.entries {
+        if canonical_dex_index(&entry.name).is_some() {
+            visible_dex.push(entry.name.clone());
+        }
+        if entry.name.starts_with(&format!("{PACKED_DEX_ASSET_DIR}/")) {
+            packed_in_apk_order.push(entry.name.clone());
+        }
+    }
+    if visible_dex != ["classes.dex"] {
+        return Err(refuse(&format!(
+            "packed APK must carry exactly the stub DEX; visible DEX entries: {}",
+            visible_dex.join(",")
+        )));
+    }
+    for asset in &expected {
+        if !packed_in_apk_order.contains(asset) {
+            return Err(refuse(&format!(
+                "packed DEX asset {asset} is missing from the protected APK"
+            )));
+        }
+    }
+    for asset in &packed_in_apk_order {
+        if !expected.contains(asset) {
+            return Err(refuse(&format!(
+                "unexpected packed DEX asset {asset} in the protected APK"
+            )));
+        }
+    }
+    // Stored order is not checked: the loader opens each `.dat` by
+    // explicit canonical name, so alphabetical storage order (which
+    // past 9 DEXes puts `classes10.dat` before `classes2.dat`) is
+    // harmless. What matters is the exact set, verified above, and
+    // that every asset unpacks to a valid DEX, verified below.
+    for asset in &expected {
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| &entry.name == asset)
+            .ok_or_else(|| refuse("packed DEX asset disappeared during verification"))?;
+        let packed = read_decoded_entry(apk, entry, 64 * 1024 * 1024)?;
+        let unpacked = unpack_dex(&packed).map_err(|error| {
+            refuse(&format!(
+                "packed DEX asset {asset} does not unpack: {error}"
+            ))
+        })?;
+        DexParser::parse(&unpacked).map_err(|error| {
+            refuse(&format!(
+                "packed DEX asset {asset} does not unpack to a valid DEX: {error}"
+            ))
+        })?;
+    }
+    Ok(expected)
+}
+
 fn verify_payloads(
     apk: &Path,
     image: &RuntimeImage,
@@ -451,5 +557,334 @@ mod tests {
             &[97, 192, 128, 237, 160, 189, 237, 180, 146]
         );
         assert_ne!(p[0].as_slice(), p[2].as_slice());
+    }
+
+    // --- Round 6: packed multi-DEX verification ---------------------
+
+    #[test]
+    fn packed_load_order_is_canonical() {
+        assert_eq!(
+            packed_load_order(1),
+            vec!["assets/nexora-shield/packed/classes.dat".to_owned()]
+        );
+        assert_eq!(
+            packed_load_order(3),
+            vec![
+                "assets/nexora-shield/packed/classes.dat".to_owned(),
+                "assets/nexora-shield/packed/classes2.dat".to_owned(),
+                "assets/nexora-shield/packed/classes3.dat".to_owned(),
+            ]
+        );
+        assert_eq!(packed_load_order(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn loader_installs_explicit_assets_in_canonical_order_without_listing() {
+        // Structural form of the load-order test available without
+        // execution: the generated loader opens each packed asset by
+        // its explicit canonical name, in canonical DEX order, and
+        // never lists the directory — so neither the `AssetManager`
+        // listing order nor the APK storage order (alphabetical past
+        // 9 DEXes) can misload anything. The 10-unit shape pins the
+        // boundary the list-based loader got wrong: `classes10.dat`
+        // must come after `classes9.dat`, never before `classes2.dat`.
+        let smali = crate::packer::packed_dex_loader_smali(10);
+        assert!(smali.contains("nexora-shield/packed/classes.dat"));
+        assert!(!smali.contains("AssetManager;->list"));
+        assert!(!smali.contains("sort"), "loader must not reorder assets");
+        let mut previous = 0_usize;
+        for asset in [
+            "classes.dat",
+            "classes2.dat",
+            "classes3.dat",
+            "classes4.dat",
+            "classes5.dat",
+            "classes6.dat",
+            "classes7.dat",
+            "classes8.dat",
+            "classes9.dat",
+            "classes10.dat",
+        ] {
+            let position = smali.find(&format!("nexora-shield/packed/{asset}"));
+            assert!(
+                matches!(position, Some(found) if found > previous),
+                "loader must open {asset} explicitly and after the previous unit (canonical order)"
+            );
+            if let Some(found) = position {
+                previous = found;
+            }
+        }
+        assert!(smali.contains("installDex"));
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::{packed_load_order, verify_packed_dex_assets};
+    use crate::packer::{pack_dex, PACKED_DEX_ASSET_DIR};
+    use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
+    use std::fs::{self, File};
+    use std::io::{Seek, Write};
+    use std::path::{Path, PathBuf};
+
+    fn test_directory(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nexora-shield-core-packed-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test directory");
+        path
+    }
+
+    fn fixture_bytes(entry_name: &str) -> Vec<u8> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == entry_name)
+            .expect("fixture entry");
+        read_decoded_entry(&fixture, entry, 64 * 1024 * 1024).expect("decode fixture entry")
+    }
+
+    fn write_u16(file: &mut File, value: u16) {
+        file.write_all(&value.to_le_bytes()).expect("write u16");
+    }
+
+    fn write_u32(file: &mut File, value: u32) {
+        file.write_all(&value.to_le_bytes()).expect("write u32");
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut file = File::create(path).expect("create ZIP fixture");
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = file.stream_position().expect("local offset");
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).expect("fixture size");
+            let name_len = u16::try_from(name.len()).expect("fixture name");
+            write_u32(&mut file, 0x0403_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, crc);
+            write_u32(&mut file, size);
+            write_u32(&mut file, size);
+            write_u16(&mut file, name_len);
+            write_u16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("write name");
+            file.write_all(data).expect("write payload");
+            central.push((
+                (*name).to_owned(),
+                size,
+                crc,
+                u32::try_from(offset).expect("fixture offset"),
+            ));
+        }
+        let central_offset = file.stream_position().expect("central offset");
+        for (name, size, crc, offset) in &central {
+            write_u32(&mut file, 0x0201_4b50);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0x0021);
+            write_u32(&mut file, *crc);
+            write_u32(&mut file, *size);
+            write_u32(&mut file, *size);
+            write_u16(&mut file, u16::try_from(name.len()).expect("fixture name"));
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u32(&mut file, 0);
+            write_u32(&mut file, *offset);
+            file.write_all(name.as_bytes()).expect("write name");
+        }
+        let central_end = file.stream_position().expect("central end");
+        write_u32(&mut file, 0x0605_4b50);
+        write_u16(&mut file, 0);
+        write_u16(&mut file, 0);
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u16(
+            &mut file,
+            u16::try_from(central.len()).expect("entry count"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_end - central_offset).expect("central size"),
+        );
+        write_u32(
+            &mut file,
+            u32::try_from(central_offset).expect("central offset"),
+        );
+        write_u16(&mut file, 0);
+    }
+
+    /// A protected-APK-shaped ZIP: the fixture manifest, the fixture DEX
+    /// as the visible stub DEX, and `.dat` assets in the given order.
+    /// The `.dat` payloads all pack the same fixture DEX bytes — the
+    /// check under test is presence, order and validity per asset, not
+    /// distinctness of contents.
+    fn protected_apk(directory: &Path, name: &str, dats: &[Vec<u8>]) -> PathBuf {
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+        ];
+        for (index, dat) in dats.iter().enumerate() {
+            let asset = if index == 0 {
+                format!("{PACKED_DEX_ASSET_DIR}/classes.dat")
+            } else {
+                format!("{PACKED_DEX_ASSET_DIR}/classes{}.dat", index + 1)
+            };
+            entries.push((asset, dat.clone()));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let path = directory.join(name);
+        write_stored_zip(&path, &refs);
+        path
+    }
+
+    fn three_dats() -> Vec<Vec<u8>> {
+        let dex = fixture_bytes("classes.dex");
+        (0..3)
+            .map(|_| pack_dex(&dex).expect("pack fixture DEX"))
+            .collect()
+    }
+
+    #[test]
+    fn packed_assets_three_dexes_pass_in_canonical_order() {
+        let directory = test_directory("three-ok");
+        let apk = protected_apk(&directory, "protected.apk", &three_dats());
+        assert_eq!(
+            verify_packed_dex_assets(&apk, 3).expect("N=3 packed APK must verify"),
+            packed_load_order(3)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_missing_dat() {
+        let directory = test_directory("missing-dat");
+        let mut dats = three_dats();
+        dats.remove(1);
+        // The two survivors are stored as classes.dat and
+        // classes2.dat, so the missing asset is classes3.dat.
+        let apk = protected_apk(&directory, "protected.apk", &dats);
+        let error =
+            verify_packed_dex_assets(&apk, 3).expect_err("a missing classes3.dat must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("packed DEX asset assets/nexora-shield/packed/classes3.dat is missing"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_visible_second_dex() {
+        let directory = test_directory("visible-dex");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("classes2.dex", &stub),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        let error = verify_packed_dex_assets(&path, 3)
+            .expect_err("a visible classes2.dex must fail closed");
+        assert!(
+            error.to_string().contains("exactly the stub DEX"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_an_unexpected_dat() {
+        let directory = test_directory("extra-dat");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+            ("assets/nexora-shield/packed/classes9.dat", &dats[0]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        let error = verify_packed_dex_assets(&path, 3)
+            .expect_err("an unexpected classes9.dat must fail closed");
+        assert!(
+            error.to_string().contains("unexpected packed DEX asset"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_accept_stored_out_of_load_order() {
+        // Stored order is not part of the packed contract since the
+        // loader opens each `.dat` by explicit canonical name: an APK
+        // whose entries are stored alphabetically (classes2 before
+        // classes — the ZIP writer's order past 9 DEXes) still
+        // verifies, because nothing at runtime depends on storage order.
+        let directory = test_directory("shuffled-dat");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let dats = three_dats();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("AndroidManifest.xml", &manifest),
+            ("classes.dex", &stub),
+            ("assets/nexora-shield/packed/classes2.dat", &dats[1]),
+            ("assets/nexora-shield/packed/classes.dat", &dats[0]),
+            ("assets/nexora-shield/packed/classes3.dat", &dats[2]),
+        ];
+        let path = directory.join("protected.apk");
+        write_stored_zip(&path, &entries);
+        assert_eq!(
+            verify_packed_dex_assets(&path, 3).expect("stored order must not matter"),
+            packed_load_order(3)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_a_corrupt_dat() {
+        let directory = test_directory("corrupt-dat");
+        let mut dats = three_dats();
+        let len = dats[1].len();
+        dats[1][len - 1] ^= 0xff;
+        let apk = protected_apk(&directory, "protected.apk", &dats);
+        let error = verify_packed_dex_assets(&apk, 3).expect_err("a corrupt .dat must fail closed");
+        assert!(
+            error.to_string().contains("does not unpack"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 }

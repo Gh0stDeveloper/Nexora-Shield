@@ -35,7 +35,8 @@ use std::{
 pub use native::{compile_for_executor, verify_library, NativeBuild, NativeToolchain};
 pub use verify::{
     final_alignment, final_guard_for_abis, finish_production_apk, finish_production_apk_with_tools,
-    signer_digest, signing_payloads, verify_signature_schemes,
+    packed_load_order, signer_digest, signing_payloads, verify_packed_dex_assets,
+    verify_signature_schemes,
 };
 pub use workspace::{private_write, publish, Workspace};
 

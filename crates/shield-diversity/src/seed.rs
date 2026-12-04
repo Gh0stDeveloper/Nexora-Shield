@@ -110,6 +110,9 @@ pub enum DiversityDomain {
     StringPartition,
     VmMap,
     NativeConstants,
+    /// The DEX flow + string layers (control-flow flattening and
+    /// literal encoding) share one seed, derived per build.
+    Flow,
 }
 
 impl DiversityDomain {
@@ -122,6 +125,7 @@ impl DiversityDomain {
             Self::StringPartition => b"string-partition",
             Self::VmMap => b"vm-map",
             Self::NativeConstants => b"native-constants",
+            Self::Flow => b"flow",
         }
     }
 }

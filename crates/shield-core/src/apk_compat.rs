@@ -163,6 +163,95 @@ pub(crate) fn verify_apk_compatibility(
     verify_non_dex_entries(path, directory, &changed)
 }
 
+/// Byte search with a first-byte pre-filter, so a scan over a native
+/// library stays cheap: the position loop only compares a full window
+/// where the needle's first byte actually occurs.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut offset = 0_usize;
+    while let Some(relative) = haystack[offset..].iter().position(|byte| *byte == first) {
+        let at = offset + relative;
+        if haystack.len() - at < needle.len() {
+            return false;
+        }
+        if &haystack[at..at + needle.len()] == needle {
+            return true;
+        }
+        offset = at + 1;
+    }
+    false
+}
+
+/// Audit one native library against DEX renaming. It blocks renaming
+/// when the library registers natives dynamically (`JNI_OnLoad`),
+/// exports a static JNI binding for any of `class_descriptors`, or
+/// contains any of those descriptors as bytes (a `FindClass` string
+/// literal, full `L...;` form or slash form). Returns the blocking
+/// reason, or `None` when the library is inert for renaming. Short
+/// descriptors (fewer than 4 bytes in the scanned form) are not
+/// byte-scanned: they would match everywhere, and their JNI binding
+/// is still caught by the export check above.
+pub(crate) fn audit_native_library_bytes(
+    bytes: &[u8],
+    name: &str,
+    class_descriptors: &[&str],
+) -> Option<String> {
+    let Ok(evidence) = crate::android_jni::inspect_native_elf(bytes, name) else {
+        return Some(format!(
+            "native library {name} cannot be parsed as an ELF; renaming refused"
+        ));
+    };
+    if evidence.has_jni_onload {
+        return Some(format!(
+            "native library {name} has JNI_OnLoad (dynamic registration); renaming refused"
+        ));
+    }
+    for binding in &evidence.static_jni {
+        for descriptor in class_descriptors {
+            if crate::android_jni::references_renamed_class(binding, descriptor) {
+                return Some(format!(
+                    "native library {name} binds DEX class {descriptor} via JNI; renaming refused"
+                ));
+            }
+        }
+    }
+    for descriptor in class_descriptors {
+        let slash = descriptor.trim_start_matches('L').trim_end_matches(';');
+        for candidate in [*descriptor, slash] {
+            if candidate.len() < 4 {
+                continue;
+            }
+            if contains_bytes(bytes, candidate.as_bytes()) {
+                return Some(format!(
+                    "native library {name} references DEX class {descriptor}; renaming refused"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Audit one native library entry from an APK against DEX renaming
+/// (read + [`audit_native_library_bytes`]). Returns the blocking
+/// reason, or `None` when the library is inert for renaming. An
+/// unreadable or oversized entry blocks renaming (fail closed).
+pub(crate) fn native_library_blocks_rename(
+    path: &Path,
+    entry: &ZipEntry,
+    class_descriptors: &[&str],
+) -> Option<String> {
+    let Ok(bytes) = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES) else {
+        return Some(format!(
+            "native library {} cannot be inspected; renaming refused",
+            entry.name
+        ));
+    };
+    audit_native_library_bytes(&bytes, &entry.name, class_descriptors)
+}
+
 fn guard_native_archive_entry(
     path: &Path,
     entry: &ZipEntry,
@@ -181,29 +270,19 @@ fn guard_native_archive_entry(
         ));
     }
     let elf = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
-    let evidence = crate::android_jni::inspect_native_elf(&elf, name)?;
-    for binding in &evidence.static_jni {
-        for change in changed
-            .iter()
-            .filter(|change| change.kind == NameKind::Class)
-        {
-            if crate::android_jni::references_renamed_class(binding, &change.old) {
-                return Err(CoreError::InvalidRequest(format!(
-                    "O.1.3 native JNI export '{binding}' binds a renamed DEX class"
-                )));
-            }
-        }
+    // The renamed class descriptors: a renamed class is unsafe when
+    // the library binds it (static JNI or `FindClass` bytes) or
+    // registers natives dynamically (JNI_OnLoad). A library that
+    // touches none of them is inert for renaming and passes.
+    let renamed_classes: Vec<&str> = changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .map(|change| change.old.as_str())
+        .collect();
+    if let Some(reason) = audit_native_library_bytes(&elf, name, &renamed_classes) {
+        return Err(CoreError::InvalidRequest(format!("O.1.3 {reason}")));
     }
-    if evidence.has_jni_onload {
-        return Err(CoreError::InvalidRequest(
-            "O.1.3 JNI_OnLoad may register native methods dynamically; no verified remapper".into(),
-        ));
-    }
-    // FindClass, RegisterNatives and dlsym in native code can be invisible
-    // in the static export list. An inspected ELF is still not safe to relink.
-    Err(CoreError::InvalidRequest(
-        "O.1.3 native ELF inspected but dynamic JNI contracts remain unverified".into(),
-    ))
+    Ok(())
 }
 
 fn inspect_resource_entry(
@@ -242,11 +321,29 @@ fn verify_non_dex_entries(
     changed: &[ChangedName],
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let aliases = checked_aliases(changed)?;
+    // A manifest value can only bind a class: `android:name` (and
+    // the other component attributes) always name a class. A member
+    // name (method/field) can never be a manifest binding, so
+    // checking members against manifest strings is a false positive
+    // — a renamed method called `Main` would "match" the class value
+    // `com.example.MainActivity` and refuse an otherwise safe rename.
+    // Other text contracts keep the full list: a layout's
+    // `android:onClick`, for example, really does bind a method.
+    let manifest_changed: Vec<ChangedName> = changed
+        .iter()
+        .filter(|change| change.kind == NameKind::Class)
+        .cloned()
+        .collect();
     let mut linked_entries = BTreeMap::new();
     let mut total = 0_usize;
     let mut found_manifest = false;
     for entry in &directory.entries {
         let name = entry.name.as_str();
+        let checked = if name == "AndroidManifest.xml" {
+            &manifest_changed
+        } else {
+            changed
+        };
         if name == "AndroidManifest.xml" {
             found_manifest = true;
         }
@@ -259,12 +356,16 @@ fn verify_non_dex_entries(
         if extension.is_some_and(|suffix| suffix.eq_ignore_ascii_case("so"))
             && name.starts_with("lib/")
         {
+            // Round 6 carve-out: the guard audits the library against
+            // the renamed classes (no JNI_OnLoad, no static JNI
+            // binding, no FindClass reference to a renamed class). A
+            // library that touches no renamed class is inert for
+            // renaming and passes; it is copied byte-for-byte below.
+            // Renaming is only enabled when `decide_rename` already
+            // proved every library unrelated, so this is the second
+            // line of defence, not a blind opt-in.
             guard_native_archive_entry(path, entry, &mut total, changed)?;
-            // Even if the audit ever becomes permissive, the production
-            // native relinker must explicitly opt in. Never stage blindly.
-            return Err(CoreError::InvalidRequest(
-                "O.1.3 native library is not authorized for DEX renaming".into(),
-            ));
+            continue;
         }
         if name.eq_ignore_ascii_case("resources.arsc") {
             if let Some(rewritten) =
@@ -309,7 +410,7 @@ fn verify_non_dex_entries(
             };
             let strings = crate::android_binary_xml::inspect_binary_xml(&rewritten)?;
             for value in strings {
-                guard_text_reference(&format!("\"{value}\""), changed, name)?;
+                guard_text_reference(&format!("\"{value}\""), checked, name)?;
             }
             if rewritten != bytes {
                 linked_entries.insert(name.to_owned(), rewritten);
@@ -326,7 +427,7 @@ fn verify_non_dex_entries(
                 "O.1.3 unrecognized Android XML format".into(),
             ));
         }
-        guard_text_reference(text, changed, name)?;
+        guard_text_reference(text, checked, name)?;
     }
     if !found_manifest {
         return Err(CoreError::InvalidRequest(
@@ -338,7 +439,89 @@ fn verify_non_dex_entries(
 
 #[cfg(test)]
 mod tests {
-    use super::{guard_text_reference, ChangedName, NameKind};
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+    use super::{guard_text_reference, verify_non_dex_entries, ChangedName, NameKind};
+    use nexora_shield_package::{crc32_ieee, read_zip_directory};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn write_u16(file: &mut fs::File, value: u16) {
+        use std::io::Write as _;
+        file.write_all(&value.to_le_bytes())
+            .expect("write test ZIP");
+    }
+
+    fn write_u32(file: &mut fs::File, value: u32) {
+        use std::io::Write as _;
+        file.write_all(&value.to_le_bytes())
+            .expect("write test ZIP");
+    }
+
+    /// Minimal stored (uncompressed) ZIP with the given entries, in
+    /// order — enough for `read_zip_directory` + `read_decoded_entry`.
+    fn write_stored_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let mut file = fs::File::create(path).expect("create test ZIP");
+        let mut central: Vec<u8> = Vec::new();
+        let mut offset = 0_u32;
+        for (name, data) in entries {
+            let crc = crc32_ieee(data);
+            let len = u32::try_from(data.len()).expect("entry len");
+            file.write_all(&0x0403_4b50_u32.to_le_bytes())
+                .expect("write test ZIP");
+            write_u16(&mut file, 20);
+            write_u16(&mut file, 0x0800);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u16(&mut file, 0);
+            write_u32(&mut file, crc);
+            write_u32(&mut file, len);
+            write_u32(&mut file, len);
+            write_u16(&mut file, u16::try_from(name.len()).expect("name len"));
+            write_u16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("write test ZIP");
+            file.write_all(data).expect("write test ZIP");
+            central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0x0800_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central
+                .extend_from_slice(&(u16::try_from(name.len()).expect("name len")).to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+            offset += 30 + u32::try_from(name.len()).expect("name len") + len;
+        }
+        let central_offset = offset;
+        let central_len = u32::try_from(central.len()).expect("central len");
+        file.write_all(&central).expect("write test ZIP");
+        file.write_all(&0x0605_4b50_u32.to_le_bytes())
+            .expect("write test ZIP");
+        write_u16(&mut file, 0);
+        write_u16(&mut file, 0);
+        write_u16(
+            &mut file,
+            u16::try_from(entries.len()).expect("entry count"),
+        );
+        write_u16(
+            &mut file,
+            u16::try_from(entries.len()).expect("entry count"),
+        );
+        write_u32(&mut file, central_len);
+        write_u32(&mut file, central_offset);
+        write_u16(&mut file, 0);
+    }
 
     fn class() -> Vec<ChangedName> {
         vec![ChangedName {
@@ -397,5 +580,43 @@ mod tests {
             "AndroidManifest.xml"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn o13_manifest_member_substring_is_not_a_binding() {
+        // A renamed method called `Main` is a substring of the
+        // manifest class value `com.example.MainActivity` — that must
+        // not refuse the rename (a manifest value can only bind a
+        // class). A real class binding in the same manifest still
+        // refuses.
+        let manifest = b"<manifest package=\"com.example\"><application android:name=\"com.example.MainActivity\"/></manifest>";
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-o13-manifest-{}", std::process::id()));
+        if directory.exists() {
+            let _ = fs::remove_dir_all(&directory);
+        }
+        fs::create_dir_all(&directory).expect("create test directory");
+        let apk = directory.join("test.apk");
+        write_stored_zip(&apk, &[("AndroidManifest.xml", manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let member = [ChangedName {
+            old: "Main".into(),
+            new: "x".into(),
+            kind: NameKind::Member,
+        }];
+        assert!(
+            verify_non_dex_entries(&apk, &zip, &member).is_ok(),
+            "a member name that is a substring of a manifest class value must not refuse the rename"
+        );
+        let class = [ChangedName {
+            old: "Lcom/example/MainActivity;".into(),
+            new: "Lcom/example/Z;".into(),
+            kind: NameKind::Class,
+        }];
+        assert!(
+            verify_non_dex_entries(&apk, &zip, &class).is_err(),
+            "a real class binding in the manifest must still refuse the rename"
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 }

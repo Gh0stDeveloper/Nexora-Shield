@@ -410,12 +410,19 @@ impl ProductionExecutor for FakeExecutor {
                 debug_info_detached: 0,
                 name_records: 0,
                 verified_code_items,
+                flattened_methods: 0,
+                strings_obfuscated: 0,
+                rename_disabled_reason: None,
+                flow_disabled_reason: None,
                 // The fake does not run the emitter or per-unit audits:
                 // no opaque blobs were copied and no verifications ran.
                 // The orchestration does not rely on either field.
                 opaque_blobs_copied: Default::default(),
                 verifications_passed: Vec::new(),
                 output_sha256: reported,
+                // Round 6 per-DEX evidence: the fake stages one unit
+                // without running the emitter, so it records none.
+                units: Vec::new(),
             },
         })
     }

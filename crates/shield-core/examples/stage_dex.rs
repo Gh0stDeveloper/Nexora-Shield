@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
+        flow: None,
     };
 
     let summary = if let Some((map_path, key_path, application_id, build_id)) = protected {

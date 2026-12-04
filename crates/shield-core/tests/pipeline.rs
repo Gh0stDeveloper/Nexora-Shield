@@ -65,6 +65,7 @@ fn o11_frozen_selection_drives_real_staging_and_preserves_excluded_dex() {
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
+        flow: None,
     };
     let result = context.stage_dex_rewrite(&staging, &config).unwrap();
     assert_eq!(result.changed_dex_units, 1);

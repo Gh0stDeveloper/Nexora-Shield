@@ -482,9 +482,15 @@ mod tests {
             debug_info_detached: 0,
             name_records: 1,
             verified_code_items: 1,
+            flattened_methods: 0,
+            strings_obfuscated: 0,
+            rename_disabled_reason: None,
+            flow_disabled_reason: None,
             opaque_blobs_copied: OpaqueBlobCounts::default(),
             verifications_passed: vec!["dex-verified".to_owned()],
             output_sha256: "bb".to_owned(),
+            // Round 6 per-DEX evidence: this fixture predates it.
+            units: Vec::new(),
         }));
         let runtime = Box::leak(Box::new(RuntimeStageEvidence {
             input_sha256: "aa".to_owned(),

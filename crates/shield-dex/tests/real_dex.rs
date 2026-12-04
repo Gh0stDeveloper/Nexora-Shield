@@ -176,6 +176,8 @@ fn real_dex_metadata_only_rewrite() {
                 rename: None,
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
+
+                flow: None,
             },
             &[selection],
         )

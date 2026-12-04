@@ -62,9 +62,14 @@ impl AndroidRuntimePlan {
     /// `Ldev/nexora/shield/PackedApplication;`) and rewrite the
     /// manifest's `android:name` to it, and (4) verify the rebuilt APK
     /// (the loader requires minSdk 26 for `InMemoryDexClassLoader`).
-    /// `original_application` is the app's own `Application` class in
-    /// Smali descriptor form (e.g. `Lcom/example/App;`), or `None`
-    /// when the app uses the default `Application`.
+    /// `original_application` is the app's own `Application` class —
+    /// a Smali descriptor (e.g. `Lcom/example/App;`) or a binary name
+    /// (e.g. `com.example.App`, as read from the manifest) — or `None`
+    /// when the app uses the default `Application`. A manifest-relative
+    /// name (`".App"`) must already be resolved to a fully-qualified
+    /// binary name by the caller (see
+    /// [`crate::packer::resolve_delegate_binary_name`]); the stub
+    /// cannot resolve it, because it does not know the package.
     ///
     /// # Errors
     ///
@@ -102,7 +107,7 @@ impl AndroidRuntimePlan {
         Ok(PackedDexDelivery {
             assets,
             stub_application_smali: stub_application_smali(original_application),
-            loader_smali: packed_dex_loader_smali(),
+            loader_smali: packed_dex_loader_smali(units.len()),
         })
     }
 }

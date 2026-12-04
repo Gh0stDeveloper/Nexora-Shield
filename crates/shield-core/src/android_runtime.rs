@@ -8,7 +8,9 @@ mod assets;
 mod constants;
 #[path = "runtime_diversity.rs"]
 mod diversity;
-pub use diversity::{DiversitySeedEvidence, DiversitySeedSource, RuntimeDiversityEvidence};
+pub use diversity::{
+    resolve_diversity_seed, DiversitySeedEvidence, DiversitySeedSource, RuntimeDiversityEvidence,
+};
 #[path = "android_guard.rs"]
 mod guard;
 use crate::{
@@ -328,20 +330,26 @@ impl ProductionBuildContext {
             return Err(refuse("resolved runtime DEX inventory mismatch"));
         }
         // Scratch image for classification only: never shipped, never
-        // persisted. Slots are the binding ordinals, as in the real run.
+        // persisted. Slots are the binding ordinals, as in the real run:
+        // ONE running ordinal across all DEX units, exactly like
+        // `prepare_runtime` (`bindings.len()`) — a per-unit ordinal
+        // would feed two different methods into the same slot of the
+        // shared image and refuse the second one as a duplicate.
         let identity = BuildIdentity::new("dev.nexora.shield.executor-assessment", "assessment")
             .map_err(|_| refuse("invalid runtime assessment identity"))?;
         let mut image =
             RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime assessment image"))?;
+        let mut ordinal = 0_usize;
         for (unit, selection) in set.units.iter().zip(selected) {
             if !selection.classes.is_empty() || !selection.fields.is_empty() {
                 return Err(refuse("runtime selection must contain methods only"));
             }
-            for (ordinal, index) in selection.methods.iter().enumerate() {
-                let ordinal =
+            for index in &selection.methods {
+                let slot =
                     u32::try_from(ordinal).map_err(|_| refuse("too many runtime methods"))?;
+                ordinal += 1;
                 let (owner, signature, _) = binding_identity(&unit.dex, *index)?;
-                protect_binding(&unit.dex, *index, ordinal, &mut image, None).map_err(
+                protect_binding(&unit.dex, *index, slot, &mut image, None).map_err(
                     |error| match error {
                         crate::CoreError::InvalidRequest(message) => refuse(&format!(
                             "runtime method {owner}#{signature} is not covered by the executor runtime: {message}"
@@ -985,10 +993,50 @@ fn assemble_verified(
     let expected = runtime_smali::normalized_inventory(source)?;
     tools.assemble(source, built)?;
     tools.disassemble(built, verification)?;
-    if runtime_smali::normalized_inventory(verification)? != expected {
-        return Err(refuse(
-            "smali round-trip altered declarations or instructions outside the plan",
-        ));
+    let actual = runtime_smali::normalized_inventory(verification)?;
+    if actual != expected {
+        // Diagnostic: name the files that differ (and the first
+        // differing line of the first one) so a round-trip failure
+        // can be triaged without re-running the whole protect.
+        let mut differing: Vec<String> = Vec::new();
+        for key in expected
+            .keys()
+            .chain(actual.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            if expected.get(key) != actual.get(key) {
+                differing.push(key.display().to_string());
+            }
+        }
+        let mut detail = String::new();
+        if let Some(first) = differing.first() {
+            let first_path = Path::new(first);
+            let expected_text = expected.get(first_path).map_or("<missing>", String::as_str);
+            let actual_text = actual.get(first_path).map_or("<missing>", String::as_str);
+            for (index, (expected_line, actual_line)) in
+                expected_text.lines().zip(actual_text.lines()).enumerate()
+            {
+                if expected_line != actual_line {
+                    detail = format!(
+                        " first difference in {first} line {}:\n  expected: {expected_line}\n  actual:   {actual_line}",
+                        index + 1
+                    );
+                    break;
+                }
+            }
+            if detail.is_empty() {
+                detail = format!(
+                    " first differing file: {first} (line counts differ: {} vs {})",
+                    expected_text.lines().count(),
+                    actual_text.lines().count()
+                );
+            }
+        }
+        return Err(refuse(&format!(
+            "smali round-trip altered declarations or instructions outside the plan; differing files: {}{}",
+            differing.join(", "),
+            detail
+        )));
     }
     runtime_smali::read_bounded(built, MAX_DEX_BYTES)
 }
@@ -1137,6 +1185,23 @@ fn protect_binding(
     image: &mut RuntimeImage,
     diversity: Option<&mut diversity::RuntimeDiversity>,
 ) -> Result<RuntimeEntryKind> {
+    // The classifier must agree with `binding_identity` (and with the
+    // eligibility selection in `resolve_eligible_runtime_selection`):
+    // the runtime binds static, executable, unsynchronized methods
+    // only. Classifying by body shape alone would select an instance
+    // `String()` getter here and let the selector refuse it later,
+    // failing the whole protect — an instance method is ineligible,
+    // never an error.
+    let encoded = dex
+        .encoded_method(index)
+        .ok_or_else(|| refuse("selected runtime method is not defined"))?;
+    if encoded.access_flags & 0x8 == 0
+        || encoded.access_flags & (0x20 | 0x100 | 0x400 | 0x20000) != 0
+    {
+        return Err(refuse(
+            "runtime method must be static, executable and unsynchronized",
+        ));
+    }
     if let Some(kind) = constants::protect_literal(dex, index, slot, image)? {
         return Ok(kind);
     }
@@ -1778,6 +1843,8 @@ pub(crate) fn eligible_runtime_selectors(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
     use super::*;
 
     #[test]
@@ -2025,5 +2092,182 @@ mod tests {
                 "corrupt library was not refused as a foreign library: {error}"
             );
         }
+    }
+
+    // --- Round 6: the runtime classifier agrees with the selector
+    // about static-ness (R6.3 #4) ---
+
+    fn write_uleb128(output: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            output.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_u16(output: &mut Vec<u8>, value: u16) {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_u32(output: &mut Vec<u8>, value: u32) {
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(output: &mut [u8], offset: usize, value: u32) {
+        output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Minimal DEX with two literal-only `String()` getters that differ
+    /// only in static-ness: `getStatic` (public static, direct method)
+    /// and `getInstance` (public instance, virtual method). Both bodies
+    /// are exactly `const-string v0, "hello"; return-object v0`.
+    ///
+    /// One function on purpose: the layout is a single linear sequence
+    /// of offsets, and splitting it would hide that order. Sizes are
+    /// under 1 KiB by construction, so the `usize` → `u32` conversions
+    /// below cannot truncate (they still fail loudly if they ever do).
+    #[allow(clippy::too_many_lines)]
+    fn build_static_and_instance_string_getters() -> Vec<u8> {
+        const HEADER: u32 = 112;
+        // Strings: 0 class, 1 superclass, 2 String, 3 shorty "L",
+        // 4 getStatic, 5 getInstance, 6 "hello", 7 source file.
+        let strings = [
+            "Lcom/test/Runtime;",
+            "Ljava/lang/Object;",
+            "Ljava/lang/String;",
+            "L",
+            "getStatic",
+            "getInstance",
+            "hello",
+            "A.java",
+        ];
+        let len_u32 = |len: usize| u32::try_from(len).expect("fixture size fits in u32");
+        let string_ids_off = HEADER;
+        let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 2 * 8;
+        let data_off = class_defs_off + 32;
+        let mut bytes = vec![0_u8; data_off as usize];
+        let mut string_offsets = Vec::with_capacity(strings.len());
+        for value in strings {
+            string_offsets.push(len_u32(bytes.len()));
+            write_uleb128(
+                &mut bytes,
+                u32::try_from(value.encode_utf16().count()).expect("len"),
+            );
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+        }
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        // One code item: `const-string v0, "hello"; return-object v0`.
+        // Static: 1 register, no `this`. Instance: 2 registers, `this`
+        // in v1 (`ins_size` 1).
+        let code_item = |registers: u16, ins: u16| -> Vec<u8> {
+            let mut code = Vec::new();
+            push_u16(&mut code, registers);
+            push_u16(&mut code, ins);
+            push_u16(&mut code, 0);
+            push_u16(&mut code, 0);
+            push_u32(&mut code, 0);
+            push_u32(&mut code, 3);
+            push_u16(&mut code, 0x001a);
+            push_u16(&mut code, 6);
+            push_u16(&mut code, 0x0011);
+            code
+        };
+        let code_static = code_item(1, 0);
+        let code_off_static = len_u32(bytes.len());
+        bytes.extend_from_slice(&code_static);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        let code_instance = code_item(2, 1);
+        let code_off_instance = len_u32(bytes.len());
+        bytes.extend_from_slice(&code_instance);
+        let class_data_off = len_u32(bytes.len());
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 0);
+        write_uleb128(&mut bytes, 0x0009);
+        write_uleb128(&mut bytes, code_off_static);
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 0x0001);
+        write_uleb128(&mut bytes, code_off_instance);
+        let file_size = len_u32(bytes.len());
+        bytes[0..8].copy_from_slice(b"dex\n035\0");
+        put_u32(&mut bytes, 32, file_size);
+        put_u32(&mut bytes, 36, HEADER);
+        put_u32(&mut bytes, 40, 0x1234_5678);
+        put_u32(&mut bytes, 56, len_u32(strings.len()));
+        put_u32(&mut bytes, 60, string_ids_off);
+        put_u32(&mut bytes, 64, 3);
+        put_u32(&mut bytes, 68, type_ids_off);
+        put_u32(&mut bytes, 72, 1);
+        put_u32(&mut bytes, 76, proto_ids_off);
+        put_u32(&mut bytes, 88, 2);
+        put_u32(&mut bytes, 92, method_ids_off);
+        put_u32(&mut bytes, 96, 1);
+        put_u32(&mut bytes, 100, class_defs_off);
+        put_u32(&mut bytes, 104, file_size - data_off);
+        put_u32(&mut bytes, 108, data_off);
+        for (index, offset) in string_offsets.iter().enumerate() {
+            put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+        }
+        put_u32(&mut bytes, type_ids_off as usize, 0);
+        put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+        put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+        put_u32(&mut bytes, proto_ids_off as usize, 3);
+        put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+        put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+        put_u32(&mut bytes, method_ids_off as usize, 0);
+        put_u32(&mut bytes, method_ids_off as usize + 4, 4);
+        put_u32(&mut bytes, method_ids_off as usize + 8, 0);
+        put_u32(&mut bytes, method_ids_off as usize + 12, 5);
+        put_u32(&mut bytes, class_defs_off as usize, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+        put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+        put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 16, 7);
+        put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+        put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+        put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+        nexora_shield_dex::refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+        bytes
+    }
+
+    #[test]
+    fn runtime_classifier_refuses_instance_string_getters() {
+        let bytes = build_static_and_instance_string_getters();
+        let dex = nexora_shield_dex::DexParser::parse(&bytes).expect("parse synthetic DEX");
+        assert_eq!(dex.method_name(0), Some("getStatic"));
+        assert_eq!(dex.method_name(1), Some("getInstance"));
+        let identity = BuildIdentity::new("dev.nexora.shield.test", "test").expect("identity");
+        let mut image = RuntimeImage::new(identity).expect("test image");
+        // The static getter classifies fine.
+        assert!(protect_binding(&dex, 0, 0, &mut image, None).is_ok());
+        // The instance getter — the same body shape — is ineligible:
+        // the classifier and `binding_identity` agree, so the
+        // selector simply never selects it instead of failing the
+        // whole protect later.
+        let error = protect_binding(&dex, 1, 1, &mut image, None)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("must be static, executable and unsynchronized"),
+            "instance getter must be refused as non-static, got: {error}"
+        );
+        assert!(binding_identity(&dex, 1).is_err());
     }
 }

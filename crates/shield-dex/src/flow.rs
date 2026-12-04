@@ -1371,20 +1371,47 @@ fn verify_preserved_words(
             .iter()
             .map(|instruction| (instruction.offset, instruction))
             .collect();
+        // Whether this instruction is an encoded `const-string` site:
+        // the flow pass expands it into a decoder sequence at this
+        // exact point, which splits the block's preserved words.
+        let is_encoded_site = |instruction: &Instruction| -> bool {
+            matches!(instruction.opcode, 0x1a | 0x1b)
+                && matches!(instruction.reference, Some((ReferenceKind::String, index)) if plan.encodings.contains_key(&index))
+        };
         for block in &cfg.blocks {
-            let mut words: Vec<u16> = Vec::new();
+            // The decoder expansion of a mid-block encoded literal
+            // splits the block's preserved words into segments that
+            // are contiguous only up to the expansion. Each segment
+            // must survive contiguously, in block order; demanding
+            // the whole block contiguous would refuse every method
+            // with a mid-block encoded literal. (Branch/return
+            // terminators end blocks, so they never split a segment;
+            // only the expansion does.)
+            let mut segments: Vec<Vec<u16>> = Vec::new();
+            let mut segment: Vec<u16> = Vec::new();
             for offset in &block.instruction_offsets {
                 let Some(instruction) = by_offset.get(offset) else {
                     continue;
                 };
+                if is_encoded_site(instruction) {
+                    if !segment.is_empty() {
+                        segments.push(std::mem::take(&mut segment));
+                    }
+                    continue;
+                }
                 if let Some(chunk) = preserved(instruction) {
-                    words.extend_from_slice(&chunk);
+                    segment.extend_from_slice(&chunk);
                 }
             }
-            if !words.is_empty() && !contains_subslice(&rebuilt_code.insns, &words) {
-                return Err(DexError::UnsafeRename(
-                    "flattened method lost original straight-line instructions".into(),
-                ));
+            if !segment.is_empty() {
+                segments.push(segment);
+            }
+            for segment in &segments {
+                if !contains_subslice(&rebuilt_code.insns, segment) {
+                    return Err(DexError::UnsafeRename(
+                        "flattened method lost original straight-line instructions".into(),
+                    ));
+                }
             }
         }
         return Ok(());
@@ -1440,6 +1467,9 @@ fn contains_framed_string(bytes: &[u8], value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::shuffled_order;
+    use super::{verify_preserved_words, MethodFlowReport};
+    use crate::model::{CodeItem, Instruction, ReferenceKind};
+    use crate::strings::{EncodedString, StringObfuscationPlan};
 
     #[test]
     fn block_shuffle_is_deterministic_and_complete() {
@@ -1450,5 +1480,166 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, (0..9).collect::<Vec<_>>());
         assert_ne!(once, (0..9).collect::<Vec<_>>());
+    }
+
+    /// A two-block method whose first block has an encoded
+    /// `const-string` in the MIDDLE — a plain instruction before it
+    /// and a plain instruction after it — plus a conditional branch
+    /// to a second block:
+    ///
+    /// ```text
+    /// const/4 v0, 1
+    /// const-string v1, "secret"   <- encoded, expands to a decoder
+    /// const/4 v2, 3
+    /// if-eqz v1, :else
+    /// const/4 v0, 2
+    /// :else return-void
+    /// ```
+    ///
+    /// The block's preserved words are the two `const/4`s (the
+    /// `const-string` is excluded as encoded, the branch as a
+    /// terminator). In the flattened output the decoder expansion
+    /// sits between them, so the block's words are no longer one
+    /// contiguous run — the check must accept each segment, not
+    /// demand the whole block contiguous.
+    fn mid_block_encoded_string_codes() -> (CodeItem, CodeItem, StringObfuscationPlan) {
+        let string_idx = 0_u32;
+        let original = CodeItem {
+            offset: 0,
+            registers_size: 3,
+            ins_size: 0,
+            outs_size: 0,
+            tries_size: 0,
+            debug_info_off: 0,
+            insns_size: 8,
+            insns: vec![
+                0x1012, 0x011a, 0x0000, 0x3212, 0x0138, 0x0003, 0x2012, 0x000e,
+            ],
+            instructions: vec![
+                Instruction {
+                    offset: 0,
+                    opcode: 0x12,
+                    width: 1,
+                    pseudo: None,
+                    branch_targets: vec![],
+                    reference: None,
+                    secondary_reference: None,
+                },
+                Instruction {
+                    offset: 1,
+                    opcode: 0x1a,
+                    width: 2,
+                    pseudo: None,
+                    branch_targets: vec![],
+                    reference: Some((ReferenceKind::String, string_idx)),
+                    secondary_reference: None,
+                },
+                Instruction {
+                    offset: 3,
+                    opcode: 0x12,
+                    width: 1,
+                    pseudo: None,
+                    branch_targets: vec![],
+                    reference: None,
+                    secondary_reference: None,
+                },
+                Instruction {
+                    offset: 4,
+                    opcode: 0x38,
+                    width: 2,
+                    pseudo: None,
+                    branch_targets: vec![7],
+                    reference: None,
+                    secondary_reference: None,
+                },
+                Instruction {
+                    offset: 6,
+                    opcode: 0x12,
+                    width: 1,
+                    pseudo: None,
+                    branch_targets: vec![],
+                    reference: None,
+                    secondary_reference: None,
+                },
+                Instruction {
+                    offset: 7,
+                    opcode: 0x0e,
+                    width: 1,
+                    pseudo: None,
+                    branch_targets: vec![],
+                    reference: None,
+                    secondary_reference: None,
+                },
+            ],
+            tries: vec![],
+            handlers: vec![],
+        };
+        // Flattened rebuild: block 0 emitted with the decoder
+        // expansion (opaque units here) between the two `const/4`s;
+        // the branch offset moves because blocks were shuffled.
+        let rebuilt = CodeItem {
+            offset: 0,
+            registers_size: 3,
+            ins_size: 0,
+            outs_size: 0,
+            tries_size: 0,
+            debug_info_off: 0,
+            insns_size: 11,
+            insns: vec![
+                0x1012, 0xdead, 0xbeef, 0xcafe, 0x3212, 0x0138, 0x0005, 0x2012, 0x000e, 0x0000,
+                0x0000,
+            ],
+            instructions: vec![],
+            tries: vec![],
+            handlers: vec![],
+        };
+        let mut plan = StringObfuscationPlan {
+            available: true,
+            ..StringObfuscationPlan::default()
+        };
+        plan.encodings.insert(
+            string_idx,
+            EncodedString {
+                key: 0x5a,
+                encoded: "secret".to_owned(),
+            },
+        );
+        (original, rebuilt, plan)
+    }
+
+    #[test]
+    fn flattened_verification_accepts_mid_block_encoded_string() {
+        let (original, rebuilt, plan) = mid_block_encoded_string_codes();
+        let report = MethodFlowReport {
+            method_idx: 0,
+            flattened: true,
+            strings_decoded: 1,
+            blocks_before: 3,
+            skipped_reason: None,
+        };
+        assert!(
+            verify_preserved_words(&original, &rebuilt, &report, &plan).is_ok(),
+            "a mid-block decoder expansion must not fail the flattened check"
+        );
+    }
+
+    #[test]
+    fn flattened_verification_still_catches_a_lost_segment() {
+        let (original, mut rebuilt, plan) = mid_block_encoded_string_codes();
+        // Drop the second `const/4` from the rebuilt code: the
+        // segment after the expansion is gone, so the check must
+        // still refuse.
+        rebuilt.insns.retain(|unit| *unit != 0x3212);
+        let report = MethodFlowReport {
+            method_idx: 0,
+            flattened: true,
+            strings_decoded: 1,
+            blocks_before: 3,
+            skipped_reason: None,
+        };
+        assert!(
+            verify_preserved_words(&original, &rebuilt, &report, &plan).is_err(),
+            "a lost straight-line segment must still fail the flattened check"
+        );
     }
 }

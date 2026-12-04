@@ -506,6 +506,7 @@ fn rename_is_reversible_through_the_retrace_map() {
                 rename: Some(RenameConfig::default()),
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
+                flow: None,
             },
             &[selection],
         )

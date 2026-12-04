@@ -35,6 +35,9 @@ pub(crate) fn rewrite_linked_classes(
                 rename: None,
                 strip_metadata: config.strip_metadata,
                 conservative_cross_dex_reflection: true,
+                // Flow layers are applied by the staging caller, not
+                // by the rewriter; this recursion is rename-only.
+                flow: None,
             },
             selected,
         )?;

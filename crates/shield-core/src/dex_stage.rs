@@ -8,8 +8,8 @@ use nexora_shield_dex::{
     assess_method, canonical_dex_index, const_string_sites, is_literal_only_string,
     non_code_string_refs, rebuild_with_code, rewrite_method, structurally_rewritable,
     verify_flow_rewrite, CompatibilityAnalyzer, DexInput, DexParser, DexRewriteOutput,
-    DexValidator, DexWriter, FlowConfig, MethodFlowReport, MultiDexRewriteConfig, MultiDexSet,
-    NewCode, RenameConfig, StringObfuscationPlan,
+    DexValidator, DexWriter, FlowConfig, FlowLayerConfig, MethodFlowReport, MultiDexRewriteConfig,
+    MultiDexSet, NewCode, RenameConfig, Selection, StringObfuscationPlan,
 };
 use nexora_shield_package::{
     crc32_ieee, is_legacy_signature_entry, read_decoded_entry, read_stored_entry,
@@ -38,6 +38,18 @@ pub struct StagedDexResult {
     pub debug_info_detached: usize,
     pub name_records: usize,
     pub verified_code_items: usize,
+    /// Methods flattened by the flow layers (0 when the staging
+    /// config carries no flow layers).
+    pub flattened_methods: usize,
+    /// String literals encoded by the flow layers (0 when the staging
+    /// config carries no flow layers).
+    pub strings_obfuscated: usize,
+    /// Why renaming did not run (`None` when it ran). Always
+    /// recorded — including "not requested" — so the evidence says
+    /// why a protected APK carries unrenamed symbols.
+    pub rename_disabled_reason: Option<String>,
+    /// Why the flow/string layers did not run (`None` when they ran).
+    pub flow_disabled_reason: Option<String>,
     /// Opaque blobs the emitter copied into the staged DEX units, per
     /// map-list type. Zero when a unit was produced without an emitter
     /// pass (byte-identical round-trip).
@@ -46,6 +58,73 @@ pub struct StagedDexResult {
     /// first-seen order, deduplicated.
     pub verifications_passed: Vec<String>,
     pub output_sha256: String,
+    /// Per-DEX transform evidence, in canonical DEX order (round 6):
+    /// what the transform did to each unit, so the evidence records
+    /// the transform per DEX instead of only in aggregate. Serialised
+    /// into the rich production evidence with the rest of this struct.
+    pub units: Vec<StagedDexUnit>,
+}
+
+/// What the DEX transform did to one DEX unit (round 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StagedDexUnit {
+    /// Canonical DEX entry name, e.g. `classes2.dex`.
+    pub dex_name: String,
+    /// True when the staged bytes differ from the input bytes.
+    pub changed: bool,
+    /// Rename records produced for this unit.
+    pub renamed_symbols: usize,
+    /// True when renaming was skipped for this unit because of
+    /// cross-DEX reflection (the rename did not run here).
+    pub rename_skipped_for_cross_dex_reflection: bool,
+    /// Source files removed from this unit by metadata reduction.
+    pub source_files_removed: usize,
+    /// Debug-info items detached from this unit by metadata reduction.
+    pub debug_info_detached: usize,
+    /// Code items the per-unit audit verified as preserved.
+    pub verified_code_items: usize,
+    /// Methods flattened by the flow layers in this unit.
+    pub flattened_methods: usize,
+    /// String literals encoded by the flow layers in this unit.
+    pub strings_obfuscated: usize,
+    /// Selected methods the flow layers skipped in this unit
+    /// (structural refusals, plus methods reserved for the executor
+    /// runtime).
+    pub methods_skipped_for_flow: usize,
+}
+
+/// Outcome of the flow + string layers (layers 1b + 2) for one DEX
+/// unit, as returned by [`apply_flow_and_string_layers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowLayerUnit {
+    /// Canonical DEX entry name.
+    pub dex_name: String,
+    /// Methods flattened in this unit.
+    pub flattened_methods: usize,
+    /// Selected methods skipped in this unit.
+    pub methods_skipped: usize,
+    /// String literals encoded in this unit.
+    pub strings_obfuscated: usize,
+    /// String literals left as plaintext in this unit.
+    pub strings_skipped: usize,
+}
+
+/// Outcome of the flow + string layers (layers 1b + 2) for the whole
+/// DEX set, as returned by [`apply_flow_and_string_layers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowLayersOutcome {
+    /// Methods flattened across all units.
+    pub flattened_methods: usize,
+    /// Selected methods skipped across all units.
+    pub methods_skipped: usize,
+    /// String literals encoded across all units.
+    pub strings_obfuscated: usize,
+    /// String literals left as plaintext across all units.
+    pub strings_skipped: usize,
+    /// Set when string encoding was unavailable for a unit.
+    pub strings_disabled_reason: Option<String>,
+    /// Per-DEX outcome, in canonical DEX order.
+    pub units: Vec<FlowLayerUnit>,
 }
 
 /// Opaque DEX blobs the full emitter copied into a rewritten DEX, per
@@ -151,6 +230,231 @@ pub struct DexTransformReport {
     /// pass ran and verified.
     pub verifications_passed: Vec<String>,
     pub output_sha256: String,
+    /// Per-DEX transform evidence, in canonical DEX order (round 6):
+    /// rename, flow flattening and string encoding applied to each
+    /// unit, so the diagnostic report records the transform per DEX
+    /// instead of only in aggregate.
+    pub units: Vec<DexTransformUnit>,
+}
+
+/// What the diagnostic DEX transform did to one DEX unit (round 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DexTransformUnit {
+    /// Canonical DEX entry name, e.g. `classes2.dex`.
+    pub dex_name: String,
+    /// Rename records produced for this unit.
+    pub renamed_symbols: usize,
+    /// Methods flattened by control-flow rewriting in this unit.
+    pub flattened_methods: usize,
+    /// Selected methods skipped by the flow rewrite in this unit.
+    pub methods_skipped_for_flow: usize,
+    /// String literals encoded in this unit.
+    pub strings_obfuscated: usize,
+    /// String literals the encoder skipped in this unit.
+    pub strings_skipped: usize,
+    /// Source files removed from this unit by metadata reduction.
+    pub source_files_removed: usize,
+    /// Debug-info items detached from this unit by metadata reduction.
+    pub debug_info_detached: usize,
+}
+
+/// Run the flow + string layers (layers 1b + 2) over the staged DEX
+/// units and update `replacements` in place.
+///
+/// Shared by the diagnostic `transform_dex` and the production
+/// staging path (`stage_dex_rewrite_internal`): the same code,
+/// verification and evidence, so a layer that runs in the diagnostic
+/// cannot silently differ in production. `units` are the rewritten
+/// (renamed + metadata-stripped) units, re-parsed from
+/// `replacements`; `selected` is the per-DEX selection resolved from
+/// the original set (method indices are stable across renaming).
+/// `flow.excluded_methods` reserves methods the executor runtime
+/// claims later by body shape: they are left out of the rewrite set
+/// (and the string plan is rebuilt against that set, so their
+/// literals are never encoded), and they are reported as skipped
+/// with the reservation reason instead of a structural one.
+/// `asset_renames` / `asset_excluded` are the diagnostic layer-3
+/// plan (empty in production: the production lane never renames
+/// assets).
+///
+/// # Errors
+///
+/// Rejects a lost unit, a refused string-table patch, flow rewrite
+/// or emitter rebuild, an unparsable or invalid output, and a failed
+/// flow verification. A failure leaves `replacements` partially
+/// updated; both callers discard the staging artifact on error.
+///
+/// One function on purpose: the loop is the layer sequence (plan →
+/// patch → rewrite → rebuild → verify) and splitting it would hide
+/// that order, as in `execute_production_apk`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_flow_and_string_layers(
+    units: &[(String, nexora_shield_dex::DexFile)],
+    selected: &[Selection],
+    replacements: &mut BTreeMap<String, Vec<u8>>,
+    flow: &FlowLayerConfig,
+    asset_renames: &[PlannedAssetRename],
+    asset_excluded: &BTreeMap<String, BTreeSet<u32>>,
+    opaque_blobs_copied: &mut OpaqueBlobCounts,
+) -> Result<FlowLayersOutcome> {
+    // Layers 1b + 2 per unit: string plan, fixed-width table patches,
+    // flow rewrite, emitter rebuild, verification. The table patches
+    // below stay on `DexWriter::patch_strings` deliberately: both
+    // producers guarantee same-length replacements (encoded literals
+    // keep their character count by construction, asset renames keep
+    // the entry-name length by construction), so the fixed-width
+    // writer still applies. Variable-length work — renames and code
+    // rewrites — goes through the emitter (`rebuild_with_code`).
+    let flow_config = FlowConfig {
+        flatten: flow.flatten_control_flow,
+        decode_strings: flow.obfuscate_strings,
+        seed: flow.seed,
+    };
+    let mut outcome = FlowLayersOutcome {
+        flattened_methods: 0,
+        methods_skipped: 0,
+        strings_obfuscated: 0,
+        strings_skipped: 0,
+        strings_disabled_reason: None,
+        units: Vec::with_capacity(units.len()),
+    };
+    for (index, (name, dex)) in units.iter().enumerate() {
+        let mut unit_flattened = 0_usize;
+        let mut unit_methods_skipped = 0_usize;
+        let selection = &selected[index];
+        let excluded = flow
+            .excluded_methods
+            .get(index)
+            .cloned()
+            .unwrap_or_default();
+        let structurally: BTreeSet<u32> = selection
+            .methods
+            .iter()
+            .copied()
+            .filter(|method| {
+                !excluded.contains(method) && structurally_rewritable(dex, *method, &flow_config)
+            })
+            .collect();
+        let asset_excluded_here = asset_excluded.get(name).cloned().unwrap_or_default();
+        let plan = if flow.obfuscate_strings {
+            StringObfuscationPlan::build(dex, &structurally, &asset_excluded_here, flow.seed)
+        } else {
+            StringObfuscationPlan::default()
+        };
+        let rewrite_set: BTreeSet<u32> = structurally
+            .iter()
+            .copied()
+            .filter(|method| assess_method(dex, *method, &flow_config, &plan).rewritable)
+            .collect();
+        // Rebuild the plan against the final rewrite set, so every
+        // encoded literal is loaded only by methods that will actually
+        // be rewritten.
+        let plan = if flow.obfuscate_strings {
+            StringObfuscationPlan::build(dex, &rewrite_set, &asset_excluded_here, flow.seed)
+        } else {
+            plan
+        };
+        outcome.strings_obfuscated += plan.encodings.len();
+        outcome.strings_skipped += plan.skipped.len();
+        let unit_strings_obfuscated = plan.encodings.len();
+        let unit_strings_skipped = plan.skipped.len();
+        if outcome.strings_disabled_reason.is_none() {
+            outcome
+                .strings_disabled_reason
+                .clone_from(&plan.disabled_reason);
+        }
+        // Fixed-width string table patches: encoded literals plus asset
+        // filenames (disjoint indices by construction).
+        let mut patches: BTreeMap<u32, String> = BTreeMap::new();
+        for (string_idx, encoded) in &plan.encodings {
+            patches.insert(*string_idx, encoded.encoded.clone());
+        }
+        for rename in asset_renames
+            .iter()
+            .filter(|rename| rename.unit_name == *name)
+        {
+            patches.insert(rename.string_idx, rename.new_value.clone());
+        }
+        let patched_bytes = if patches.is_empty() {
+            replacements.get(name).cloned().ok_or_else(|| {
+                CoreError::InvalidRequest(format!("DEX transform lost unit '{name}'"))
+            })?
+        } else {
+            DexWriter::patch_strings(dex, &patches).map_err(|error| {
+                CoreError::InvalidRequest(format!("DEX string table patch refused: {error}"))
+            })?
+        };
+        let reparsed = DexParser::parse(&patched_bytes).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform re-parse after patch: {error}"))
+        })?;
+        let mut new_code: BTreeMap<u32, NewCode> = BTreeMap::new();
+        let mut reports: Vec<MethodFlowReport> = Vec::new();
+        for method_idx in &rewrite_set {
+            let (code, report) = rewrite_method(&reparsed, *method_idx, &flow_config, &plan)
+                .map_err(|error| {
+                    CoreError::InvalidRequest(format!("DEX flow rewrite refused: {error}"))
+                })?;
+            if let Some(code) = code {
+                outcome.flattened_methods += usize::from(report.flattened);
+                unit_flattened += usize::from(report.flattened);
+                new_code.insert(*method_idx, code);
+            } else {
+                outcome.methods_skipped += 1;
+                unit_methods_skipped += 1;
+            }
+            reports.push(report);
+        }
+        for method_idx in selection.methods.difference(&rewrite_set) {
+            // Every selected method that was not rewritten counts as
+            // skipped, including structural refusals (tries, payloads,
+            // register budget) that never entered the rewrite set —
+            // and methods reserved for the executor runtime, which
+            // are skipped on purpose and say so.
+            let reserved = excluded.contains(method_idx);
+            let assessment = assess_method(dex, *method_idx, &flow_config, &plan);
+            outcome.methods_skipped += 1;
+            unit_methods_skipped += 1;
+            reports.push(MethodFlowReport {
+                method_idx: *method_idx,
+                flattened: false,
+                strings_decoded: 0,
+                blocks_before: assessment.blocks,
+                skipped_reason: if reserved {
+                    Some("reserved for the executor runtime".to_owned())
+                } else {
+                    assessment.reason
+                },
+            });
+        }
+        let (final_bytes, rebuild_report) = rebuild_with_code(&reparsed, &new_code)
+            .map_err(|error| CoreError::InvalidRequest(format!("DEX rebuild refused: {error}")))?;
+        opaque_blobs_copied.merge(OpaqueBlobCounts::from_dex(
+            rebuild_report.opaque_blobs_copied,
+        ));
+        let reparsed = DexParser::parse(&final_bytes).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform output unparsable: {error}"))
+        })?;
+        let _ = DexValidator::validate(&reparsed).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform output invalid: {error}"))
+        })?;
+        // NOTE (round 3): `verify_flow_rewrite` is relocation-tolerant
+        // since the emitter reorders sections canonically (flow.rs
+        // compares code items by method, not by `code_off`, and
+        // protos ignoring `parameters_off`). The call stays as-is:
+        // failing closed here is safer than skipping flow verification.
+        verify_flow_rewrite(dex, &reparsed, &reports, &plan).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform verification failed: {error}"))
+        })?;
+        replacements.insert(name.clone(), final_bytes);
+        outcome.units.push(FlowLayerUnit {
+            dex_name: name.clone(),
+            flattened_methods: unit_flattened,
+            methods_skipped: unit_methods_skipped,
+            strings_obfuscated: unit_strings_obfuscated,
+            strings_skipped: unit_strings_skipped,
+        });
+    }
+    Ok(outcome)
 }
 
 impl ProductionBuildContext {
@@ -218,7 +522,15 @@ impl ProductionBuildContext {
         let selected = crate::dex_preflight::resolve_effective_selection(&set, self.selectors())?;
 
         // Layer 1: renaming, unless a guard disables it with a reason.
-        let rename = decide_rename(&set, &directory, options.rename);
+        // The seed is the diagnostic `options.seed`; the production
+        // lane provisions it from diversity material instead (see
+        // `stage_dex_rewrite_internal`).
+        let rename = decide_rename(
+            &set,
+            &directory,
+            &source,
+            options.rename.then_some(options.seed),
+        );
         let rewrite_config = MultiDexRewriteConfig {
             rename: rename.enabled.then(|| RenameConfig {
                 selectors: Vec::new(),
@@ -227,6 +539,7 @@ impl ProductionBuildContext {
             }),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
+            flow: None,
         };
         let outputs = set
             .rewrite_selected(&rewrite_config, &selected)
@@ -268,131 +581,54 @@ impl ProductionBuildContext {
             (Vec::new(), BTreeMap::new())
         };
 
-        // Layers 1b + 2 per unit: string plan, fixed-width table patches,
-        // flow rewrite, emitter rebuild, verification. The table patches
-        // below stay on `DexWriter::patch_strings` deliberately: both
-        // producers guarantee same-length replacements (encoded literals
-        // keep their character count by construction, asset renames keep
-        // the entry-name length by construction), so the fixed-width
-        // writer still applies. Variable-length work — renames and code
-        // rewrites — goes through the emitter (`rebuild_with_code`).
-        let flow_config = FlowConfig {
-            flatten: options.flatten_control_flow,
-            decode_strings: options.obfuscate_strings,
+        // Layers 1b + 2, shared with the production staging path
+        // (see `apply_flow_and_string_layers`).
+        let flow_layer = FlowLayerConfig {
             seed: options.seed,
+            flatten_control_flow: options.flatten_control_flow,
+            obfuscate_strings: options.obfuscate_strings,
+            excluded_methods: Vec::new(),
         };
-        let mut flattened_methods = 0_usize;
-        let mut methods_skipped = 0_usize;
-        let mut strings_obfuscated = 0_usize;
-        let mut strings_skipped = 0_usize;
-        let mut strings_disabled_reason: Option<String> = None;
-        for (index, (name, dex)) in units.iter().enumerate() {
-            let selection = &selected[index];
-            let structurally: BTreeSet<u32> = selection
-                .methods
+        let flow_outcome = apply_flow_and_string_layers(
+            &units,
+            &selected,
+            &mut replacements,
+            &flow_layer,
+            &asset_renames,
+            &asset_excluded,
+            &mut opaque_blobs_copied,
+        )?;
+        let flattened_methods = flow_outcome.flattened_methods;
+        let methods_skipped = flow_outcome.methods_skipped;
+        let strings_obfuscated = flow_outcome.strings_obfuscated;
+        let strings_skipped = flow_outcome.strings_skipped;
+        let strings_disabled_reason = flow_outcome.strings_disabled_reason;
+        // Per-DEX evidence for the report (round 6): the same counters
+        // as the totals above, kept per unit.
+        let mut transform_units: Vec<DexTransformUnit> = Vec::with_capacity(set.units.len());
+        for unit in &flow_outcome.units {
+            // Rename + metadata for this unit come from the staged
+            // rewrite that ran before this loop (same canonical order).
+            let staged_unit = staged
+                .units
                 .iter()
-                .copied()
-                .filter(|method| structurally_rewritable(dex, *method, &flow_config))
-                .collect();
-            let excluded = asset_excluded.get(name).cloned().unwrap_or_default();
-            let plan = if options.obfuscate_strings {
-                StringObfuscationPlan::build(dex, &structurally, &excluded, options.seed)
-            } else {
-                StringObfuscationPlan::default()
-            };
-            let rewrite_set: BTreeSet<u32> = structurally
-                .iter()
-                .copied()
-                .filter(|method| assess_method(dex, *method, &flow_config, &plan).rewritable)
-                .collect();
-            // Rebuild the plan against the final rewrite set, so every
-            // encoded literal is loaded only by methods that will actually
-            // be rewritten.
-            let plan = if options.obfuscate_strings {
-                StringObfuscationPlan::build(dex, &rewrite_set, &excluded, options.seed)
-            } else {
-                plan
-            };
-            strings_obfuscated += plan.encodings.len();
-            strings_skipped += plan.skipped.len();
-            if strings_disabled_reason.is_none() {
-                strings_disabled_reason.clone_from(&plan.disabled_reason);
-            }
-            // Fixed-width string table patches: encoded literals plus asset
-            // filenames (disjoint indices by construction).
-            let mut patches: BTreeMap<u32, String> = BTreeMap::new();
-            for (string_idx, encoded) in &plan.encodings {
-                patches.insert(*string_idx, encoded.encoded.clone());
-            }
-            for rename in asset_renames
-                .iter()
-                .filter(|rename| rename.unit_name == *name)
-            {
-                patches.insert(rename.string_idx, rename.new_value.clone());
-            }
-            let patched_bytes = if patches.is_empty() {
-                replacements.get(name).cloned().ok_or_else(|| {
-                    CoreError::InvalidRequest(format!("DEX transform lost unit '{name}'"))
-                })?
-            } else {
-                DexWriter::patch_strings(dex, &patches).map_err(|error| {
-                    CoreError::InvalidRequest(format!("DEX string table patch refused: {error}"))
-                })?
-            };
-            let reparsed = DexParser::parse(&patched_bytes).map_err(|error| {
-                CoreError::InvalidRequest(format!("DEX transform re-parse after patch: {error}"))
-            })?;
-            let mut new_code: BTreeMap<u32, NewCode> = BTreeMap::new();
-            let mut reports: Vec<MethodFlowReport> = Vec::new();
-            for method_idx in &rewrite_set {
-                let (code, report) = rewrite_method(&reparsed, *method_idx, &flow_config, &plan)
-                    .map_err(|error| {
-                        CoreError::InvalidRequest(format!("DEX flow rewrite refused: {error}"))
-                    })?;
-                if let Some(code) = code {
-                    flattened_methods += usize::from(report.flattened);
-                    new_code.insert(*method_idx, code);
-                } else {
-                    methods_skipped += 1;
-                }
-                reports.push(report);
-            }
-            for method_idx in selection.methods.difference(&rewrite_set) {
-                // Every selected method that was not rewritten counts as
-                // skipped, including structural refusals (tries, payloads,
-                // register budget) that never entered the rewrite set.
-                let assessment = assess_method(dex, *method_idx, &flow_config, &plan);
-                methods_skipped += 1;
-                reports.push(MethodFlowReport {
-                    method_idx: *method_idx,
-                    flattened: false,
-                    strings_decoded: 0,
-                    blocks_before: assessment.blocks,
-                    skipped_reason: assessment.reason,
-                });
-            }
-            let (final_bytes, rebuild_report) =
-                rebuild_with_code(&reparsed, &new_code).map_err(|error| {
-                    CoreError::InvalidRequest(format!("DEX rebuild refused: {error}"))
+                .find(|staged_unit| staged_unit.dex_name == unit.dex_name)
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest(format!(
+                        "DEX transform lost unit '{}'",
+                        unit.dex_name
+                    ))
                 })?;
-            opaque_blobs_copied.merge(OpaqueBlobCounts::from_dex(
-                rebuild_report.opaque_blobs_copied,
-            ));
-            let reparsed = DexParser::parse(&final_bytes).map_err(|error| {
-                CoreError::InvalidRequest(format!("DEX transform output unparsable: {error}"))
-            })?;
-            let _ = DexValidator::validate(&reparsed).map_err(|error| {
-                CoreError::InvalidRequest(format!("DEX transform output invalid: {error}"))
-            })?;
-            // NOTE (round 3): `verify_flow_rewrite` is relocation-tolerant
-            // since the emitter reorders sections canonically (flow.rs
-            // compares code items by method, not by `code_off`, and
-            // protos ignoring `parameters_off`). The call stays as-is:
-            // failing closed here is safer than skipping flow verification.
-            verify_flow_rewrite(dex, &reparsed, &reports, &plan).map_err(|error| {
-                CoreError::InvalidRequest(format!("DEX transform verification failed: {error}"))
-            })?;
-            replacements.insert(name.clone(), final_bytes);
+            transform_units.push(DexTransformUnit {
+                dex_name: unit.dex_name.clone(),
+                renamed_symbols: staged_unit.renamed_symbols,
+                flattened_methods: unit.flattened_methods,
+                methods_skipped_for_flow: unit.methods_skipped,
+                strings_obfuscated: unit.strings_obfuscated,
+                strings_skipped: unit.strings_skipped,
+                source_files_removed: staged_unit.source_files_removed,
+                debug_info_detached: staged_unit.debug_info_detached,
+            });
         }
         // Every unit's flow verification passed (the loop above returns
         // on the first failure), so the check is recorded once.
@@ -477,6 +713,7 @@ impl ProductionBuildContext {
             opaque_blobs_copied,
             verifications_passed: dedup_labels(verifications_passed),
             output_sha256,
+            units: transform_units,
         })
     }
 
@@ -541,6 +778,10 @@ impl ProductionBuildContext {
         self.stage_dex_for_executor(destination, config)
     }
 
+    /// `stage_dex_rewrite_internal` is one function on purpose: the
+    /// staging sequence (parse → rename → flow/string → commit →
+    /// re-verify) reads top to bottom, as in `execute_production_apk`.
+    #[allow(clippy::too_many_lines)]
     fn stage_dex_rewrite_internal(
         &self,
         destination: &Path,
@@ -596,6 +837,71 @@ impl ProductionBuildContext {
             crate::apk_compat::verify_apk_compatibility(&source, &directory, &set, &outputs)?;
         let (mut result, mut replacements, retrace_records) =
             collect_staged_outputs(outputs, &originals, true);
+        // Layers 1b + 2 (round 6): the same flow + string layers the
+        // diagnostic runs, over the staged (renamed) units. `config.flow`
+        // carries the seeds provisioned by the executor from diversity
+        // material; `None` means no diversity seed was provisioned and
+        // the layers stay off, recorded in `flow_disabled_reason`.
+        // Methods the executor runtime claims later are reserved in
+        // `config.flow.excluded_methods`, so their literals are never
+        // encoded and they are reported as skipped, not rewritten.
+        if let Some(flow) = &config.flow {
+            let mut unit_names: Vec<&String> = replacements
+                .keys()
+                .filter(|name| canonical_dex_index(name).is_some())
+                .collect();
+            unit_names.sort_by_key(|name| canonical_dex_index(name).unwrap_or(u32::MAX));
+            let units: Vec<(String, nexora_shield_dex::DexFile)> = unit_names
+                .iter()
+                .map(|name| {
+                    let bytes = replacements.get(*name).ok_or_else(|| {
+                        CoreError::InvalidRequest(format!("DEX staging lost unit '{name}'"))
+                    })?;
+                    DexParser::parse(bytes)
+                        .map(|dex| ((*name).clone(), dex))
+                        .map_err(|error| {
+                            CoreError::InvalidRequest(format!(
+                                "DEX staging re-parse for flow layers: {error}"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let outcome = apply_flow_and_string_layers(
+                &units,
+                &selected,
+                &mut replacements,
+                flow,
+                &[],
+                &BTreeMap::new(),
+                &mut result.opaque_blobs_copied,
+            )?;
+            result.flattened_methods = outcome.flattened_methods;
+            result.strings_obfuscated = outcome.strings_obfuscated;
+            result.flow_disabled_reason = outcome.strings_disabled_reason;
+            for unit in outcome.units {
+                if let Some(staged_unit) = result
+                    .units
+                    .iter_mut()
+                    .find(|staged_unit| staged_unit.dex_name == unit.dex_name)
+                {
+                    staged_unit.flattened_methods = unit.flattened_methods;
+                    staged_unit.strings_obfuscated = unit.strings_obfuscated;
+                    staged_unit.methods_skipped_for_flow = unit.methods_skipped;
+                }
+            }
+        } else {
+            result.flow_disabled_reason = Some(
+                "flow and string layers need a provisioned diversity seed; none was supplied"
+                    .into(),
+            );
+        }
+        // The flow layers change bytes even when renaming is off, so
+        // re-count changed units against the originals after they run.
+        for staged_unit in &mut result.units {
+            staged_unit.changed =
+                replacements.get(&staged_unit.dex_name) != originals.get(&staged_unit.dex_name);
+        }
+        result.changed_dex_units = result.units.iter().filter(|unit| unit.changed).count();
         // Commit verified DEX and compiled Manifest XML changes through one
         // exclusive staging ZIP transaction, not multiple APK writes.
         replacements.extend(linked_xml);
@@ -729,9 +1035,14 @@ fn collect_staged_outputs(
         debug_info_detached: 0,
         name_records: 0,
         verified_code_items: 0,
+        flattened_methods: 0,
+        strings_obfuscated: 0,
+        rename_disabled_reason: None,
+        flow_disabled_reason: None,
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: Vec::new(),
         output_sha256: String::new(),
+        units: Vec::new(),
     };
     let mut replacements = BTreeMap::new();
     let mut retrace_records = Vec::new();
@@ -749,6 +1060,14 @@ fn collect_staged_outputs(
         if unit.rename_skipped_for_cross_dex_reflection {
             result.skipped_cross_dex_rename_units += 1;
         }
+        let renamed_symbols = unit
+            .rename_report
+            .as_ref()
+            .map_or(0, |report| report.records.len());
+        let (source_files_removed, debug_info_detached) =
+            unit.metadata_report.as_ref().map_or((0, 0), |report| {
+                (report.source_files_removed, report.debug_info_detached)
+            });
         if let Some(report) = unit.rename_report {
             result.name_records += report.records.len();
             if wants_retrace {
@@ -765,9 +1084,22 @@ fn collect_staged_outputs(
             result.source_files_removed += report.source_files_removed;
             result.debug_info_detached += report.debug_info_detached;
         }
-        if originals.get(&unit.name) != Some(&unit.bytes) {
+        let changed = originals.get(&unit.name) != Some(&unit.bytes);
+        if changed {
             result.changed_dex_units += 1;
         }
+        result.units.push(StagedDexUnit {
+            dex_name: unit.name.clone(),
+            changed,
+            renamed_symbols,
+            rename_skipped_for_cross_dex_reflection: unit.rename_skipped_for_cross_dex_reflection,
+            source_files_removed,
+            debug_info_detached,
+            verified_code_items: unit.audit.preserved_code_items,
+            flattened_methods: 0,
+            strings_obfuscated: 0,
+            methods_skipped_for_flow: 0,
+        });
         replacements.insert(unit.name, unit.bytes);
     }
     result.verifications_passed = dedup_labels(result.verifications_passed);
@@ -790,9 +1122,9 @@ const MAX_ASSET_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSET_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ASSET_NAME_LEN: usize = 256;
 
-struct RenameDecision {
-    enabled: bool,
-    reason: Option<String>,
+pub(crate) struct RenameDecision {
+    pub(crate) enabled: bool,
+    pub(crate) reason: Option<String>,
 }
 
 /// Decide whether DEX renaming may run. Any native `.so` in the APK, any
@@ -802,33 +1134,150 @@ struct RenameDecision {
 /// real app such as Nexora Player would risk breaking it at runtime. The
 /// decision is recorded in the report instead of failing the stage, so the
 /// other layers still run.
-fn decide_rename(set: &MultiDexSet, directory: &ZipDirectory, requested: bool) -> RenameDecision {
-    if !requested {
-        return RenameDecision {
-            enabled: false,
-            reason: Some("renaming not requested in DexTransformOptions".into()),
-        };
+/// A DEX references `System.loadLibrary` / `System.load` /
+/// `Runtime.loadLibrary` / `Runtime.load` — the DEX itself loads a
+/// native library, so renaming is unsafe even when the library looks
+/// inert on its own. Returns the offending reference, or `None`.
+fn dex_loads_native_libraries(set: &MultiDexSet) -> Option<String> {
+    for unit in &set.units {
+        let count = u32::try_from(unit.dex.methods.len()).unwrap_or(u32::MAX);
+        for index in 0..count {
+            let Some(method) = unit.dex.methods.get(index as usize) else {
+                continue;
+            };
+            let Some(owner) = unit.dex.type_descriptor(u32::from(method.class_idx)) else {
+                continue;
+            };
+            if owner != "Ljava/lang/System;" && owner != "Ljava/lang/Runtime;" {
+                continue;
+            }
+            let Some(name) = unit.dex.method_name(index) else {
+                continue;
+            };
+            if name == "loadLibrary" || name == "load" {
+                return Some(format!("{owner}->{name} referenced in {}", unit.name));
+            }
+        }
     }
-    let native_libs: Vec<&str> = directory
+    None
+}
+
+/// A DEX class extends `android.app.NativeActivity` (directly or
+/// through a chain of classes defined in the set). The framework
+/// loads the native library for such an activity at startup, so
+/// renaming is unsafe.
+fn dex_uses_native_activity(set: &MultiDexSet) -> bool {
+    let mut superclasses: BTreeMap<&str, &str> = BTreeMap::new();
+    for unit in &set.units {
+        for class in &unit.dex.classes {
+            let Some(class_name) = unit.dex.type_descriptor(class.class_idx) else {
+                continue;
+            };
+            if class.superclass_idx == nexora_shield_dex::NO_INDEX {
+                continue;
+            }
+            let Some(super_name) = unit.dex.type_descriptor(class.superclass_idx) else {
+                continue;
+            };
+            superclasses.insert(class_name, super_name);
+        }
+    }
+    for class in superclasses.keys() {
+        let mut current = *class;
+        let mut depth = 0_usize;
+        while let Some(super_name) = superclasses.get(current) {
+            if *super_name == "Landroid/app/NativeActivity;" {
+                return true;
+            }
+            if !superclasses.contains_key(super_name) {
+                break;
+            }
+            current = super_name;
+            depth += 1;
+            if depth > 1024 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// The manifest names `android.app.NativeActivity` as an activity
+/// directly (no DEX subclass). The framework loads the native
+/// library for it at startup, so renaming is unsafe. A missing or
+/// unparsable manifest is NOT evidence of `NativeActivity`: the
+/// manifest rewrite later in the pipeline parses it and fails
+/// closed there, so an unreadable manifest blocks protect on its
+/// own terms instead of misattributing the refusal to renaming.
+fn manifest_names_native_activity(directory: &ZipDirectory, source: &Path) -> bool {
+    let Some(entry) = directory
         .entries
         .iter()
-        .filter(|entry| {
-            entry.name.starts_with("lib/")
-                && Path::new(&entry.name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("so"))
-        })
-        .map(|entry| entry.name.as_str())
-        .collect();
-    if !native_libs.is_empty() {
+        .find(|entry| entry.name == "AndroidManifest.xml")
+    else {
+        return false;
+    };
+    let Ok(bytes) = read_decoded_entry(source, entry, 16 * 1024 * 1024) else {
+        return false;
+    };
+    let Ok(strings) = crate::android_binary_xml::inspect_binary_xml(&bytes) else {
+        return false;
+    };
+    strings
+        .iter()
+        .any(|value| value == "android.app.NativeActivity")
+}
+
+/// Audit every native library in the APK against renaming, with all
+/// defined class descriptors: a library blocks renaming when it
+/// registers natives dynamically, binds a DEX class, or contains a
+/// class descriptor as bytes. Returns the blocking reason, or `None`
+/// when every library is inert for renaming.
+fn native_library_blocks_rename_for_set(
+    source: &Path,
+    directory: &ZipDirectory,
+    set: &MultiDexSet,
+) -> Option<String> {
+    let mut descriptors: Vec<String> = Vec::new();
+    for unit in &set.units {
+        for class in &unit.dex.classes {
+            if let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) {
+                descriptors.push(descriptor.to_owned());
+            }
+        }
+    }
+    let descriptor_refs: Vec<&str> = descriptors.iter().map(String::as_str).collect();
+    for entry in &directory.entries {
+        if !(entry.name.starts_with("lib/")
+            && Path::new(&entry.name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("so")))
+        {
+            continue;
+        }
+        if let Some(reason) =
+            crate::apk_compat::native_library_blocks_rename(source, entry, &descriptor_refs)
+        {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+pub(crate) fn decide_rename(
+    set: &MultiDexSet,
+    directory: &ZipDirectory,
+    source: &Path,
+    seed: Option<u64>,
+) -> RenameDecision {
+    let Some(_seed) = seed else {
         return RenameDecision {
             enabled: false,
-            reason: Some(format!(
-                "DEX renaming disabled: APK contains native libraries ({}) whose dynamic JNI contracts (RegisterNatives, FindClass strings, dlsym) cannot be relinked by a DEX-only writer",
-                native_libs.join(", ")
-            )),
+            reason: Some(
+                "renaming requires a provisioned diversity seed; none was supplied".into(),
+            ),
         };
-    }
+    };
     for unit in &set.units {
         match CompatibilityAnalyzer::analyze(&unit.dex) {
             Ok(report) => {
@@ -861,6 +1310,34 @@ fn decide_rename(set: &MultiDexSet, directory: &ZipDirectory, requested: bool) -
                 };
             }
         }
+    }
+    // Round 6 carve-out: renaming is allowed with native libraries
+    // present when the libraries are proven unrelated to the DEX —
+    // no DEX loads a library, no NativeActivity, and no library
+    // binds or references any DEX class. Each guard below fails
+    // closed; the default stays "rename disabled".
+    if let Some(reference) = dex_loads_native_libraries(set) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(format!(
+                "DEX renaming disabled: DEX loads a native library ({reference})"
+            )),
+        };
+    }
+    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(
+                "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
+                    .into(),
+            ),
+        };
+    }
+    if let Some(reason) = native_library_blocks_rename_for_set(source, directory, set) {
+        return RenameDecision {
+            enabled: false,
+            reason: Some(format!("DEX renaming disabled: {reason}")),
+        };
     }
     RenameDecision {
         enabled: true,

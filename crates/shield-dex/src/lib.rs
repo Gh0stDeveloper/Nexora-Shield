@@ -59,7 +59,7 @@ pub use model::{
     TryItem, TypeId, ACC_NATIVE, ACC_STATIC, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE, NO_INDEX,
 };
 pub use multidex::{
-    canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit,
+    canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit, FlowLayerConfig,
     MultiDexRewriteConfig, MultiDexSet,
 };
 pub use parser::DexParser;

@@ -41,7 +41,7 @@ pub use android_runtime::{
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
-pub use dex_stage::{DexTransformReport, StagedDexResult};
+pub use dex_stage::{DexTransformReport, DexTransformUnit, StagedDexResult, StagedDexUnit};
 pub use error::{CoreError, Result};
 pub use executor::{
     check_o1_eligibility, check_production_evidence, default_transform_config,
@@ -51,9 +51,10 @@ pub use executor::{
 };
 pub use integrated::{
     compile_for_executor, final_alignment, final_guard_for_abis, finish_production_apk,
-    finish_production_apk_with_tools, private_write, protect_integrated_apk, publish,
-    signer_digest, signing_payloads, verify_library, verify_signature_schemes,
-    IntegratedBuildResult, NativeBuild as IntegratedNativeBuild, NativeToolchain, Workspace,
+    finish_production_apk_with_tools, packed_load_order, private_write, protect_integrated_apk,
+    publish, signer_digest, signing_payloads, verify_library, verify_packed_dex_assets,
+    verify_signature_schemes, IntegratedBuildResult, NativeBuild as IntegratedNativeBuild,
+    NativeToolchain, Workspace,
 };
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;

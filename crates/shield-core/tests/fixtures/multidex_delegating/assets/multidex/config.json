@@ -1,0 +1,1 @@
+{"app":"fixture-three-dex","endpoint":"api.example.local","features":["alpha","beta"],"retries":5,"timeout_ms":30000,"schema":3}

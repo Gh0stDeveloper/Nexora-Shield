@@ -206,22 +206,37 @@ fn assert_packed_dat(packed: &[u8], input_set: &MultiDexSet) {
         input_names.len() + 2,
         "unpacked DEX method_ids differ from the input fixture DEX by more than the two runtime references"
     );
-    for name in &input_names {
-        assert!(
-            unpacked_names.contains(name),
-            "unpacked DEX lost input method {name}"
-        );
-    }
+    // Round 6: renaming (provisioned per build from diversity
+    // material) substitutes some input names with fresh ones, so an
+    // input name may legitimately be absent — what must hold is the
+    // balance: every missing input name is matched by exactly one
+    // extra unpacked name (its rename), plus the two runtime
+    // references. A method that was LOST (not renamed) would break
+    // the balance (a missing name with no extra to match it), as
+    // would a spuriously added method.
     let mut extra: Vec<String> = unpacked_names
         .iter()
         .filter(|name| !input_names.contains(name))
         .cloned()
         .collect();
     extra.sort_unstable();
+    // Distinct names only: the rename plan maps one NAME to one
+    // replacement, so two methods sharing a name (e.g. `getName` in
+    // two classes) contribute one extra, not two.
+    let mut missing: Vec<&String> = input_names
+        .iter()
+        .filter(|name| !unpacked_names.contains(name))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    assert!(
+        extra.contains(&"run".to_owned()) && extra.contains(&"string".to_owned()),
+        "unpacked DEX lost a runtime reference: {extra:?}"
+    );
     assert_eq!(
-        extra,
-        ["run".to_owned(), "string".to_owned()],
-        "unpacked DEX gained unexpected method references: {extra:?}"
+        extra.len(),
+        missing.len() + 2,
+        "unpacked DEX method_ids differ from the input by more than renames + the two runtime references: missing={missing:?} extra={extra:?}"
     );
     // The transform removes all three plaintext literals from the
     // string table: the two short ones are encoded by the round-3
@@ -583,13 +598,12 @@ fn executor_e2e_nexora_player_rejected() {
         !message.contains("required stages not integrated"),
         "rejection must name the ineligibility, not the generic missing-executor reason: {message}"
     );
+    // Round 6 status: Nexora Player 3.0.7 is single-DEX, its own
+    // Application is delegatable, and its ABIs are covered — the
+    // remaining blocker is minSdk 24 (data-protection requires 26).
     assert!(
-        message.contains("armeabi-v7a")
-            || message.contains("reflection")
-            || message.contains(".so")
-            || message.contains("Application")
-            || message.contains("native"),
-        "rejection must name why Nexora Player is ineligible: {message}"
+        message.contains("minSdk"),
+        "rejection must name why Nexora Player is ineligible (minSdk 24 < 26): {message}"
     );
     assert!(
         !output.exists(),

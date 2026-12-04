@@ -9,6 +9,7 @@ use crate::transform::{
     RenameConfig, RenamePass, RenameReport,
 };
 use crate::validator::DexValidator;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexInput {
@@ -28,11 +29,39 @@ pub struct MultiDexSet {
     pub units: Vec<DexUnit>,
 }
 
+/// Control-flow flattening + string-encoding layer configuration
+/// (round 6). `None` on `MultiDexRewriteConfig::flow` keeps the
+/// staging path at rename + metadata strip only (the round 4–5
+/// behaviour); `Some` runs layers 1b + 2 on the staged units, after
+/// renaming and metadata stripping, inside the same verified staging
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowLayerConfig {
+    /// Deterministic seed for block order and string keys.
+    pub seed: u64,
+    /// Flatten control flow of selected methods.
+    pub flatten_control_flow: bool,
+    /// Encode `const-string` literals (honest obfuscation, not encryption).
+    pub obfuscate_strings: bool,
+    /// Per-DEX method indices the flow/string layers must leave
+    /// untouched, in canonical DEX order (parallel to the set's
+    /// units; a missing or short entry means no exclusions for that
+    /// unit). The executor reserves the runtime-eligible methods
+    /// here: the runtime claims them later by body shape, and
+    /// rewriting their bodies would make them unclaimable — an
+    /// excluded method keeps its literal, so the string plan (which
+    /// only encodes literals loaded solely by rewritten methods)
+    /// never touches it either.
+    pub excluded_methods: Vec<BTreeSet<u32>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiDexRewriteConfig {
     pub rename: Option<RenameConfig>,
     pub strip_metadata: bool,
     pub conservative_cross_dex_reflection: bool,
+    /// Flow-flattening + string-encoding layers (`None` = off).
+    pub flow: Option<FlowLayerConfig>,
 }
 
 impl Default for MultiDexRewriteConfig {
@@ -41,6 +70,7 @@ impl Default for MultiDexRewriteConfig {
             rename: None,
             strip_metadata: false,
             conservative_cross_dex_reflection: true,
+            flow: None,
         }
     }
 }
@@ -115,6 +145,17 @@ impl MultiDexSet {
         }
 
         Ok(Self { units })
+    }
+
+    /// Canonical load order for the units in this set: `classes.dex`
+    /// first, then `classes2.dex`, `classes3.dex`, ... Units are
+    /// sorted by index at parse time, so this order is the order the
+    /// packed loader must install them in (round 6). The first unit
+    /// becomes the stub DEX on the packed lane; every unit is packed
+    /// as a `.dat` asset named after its original DEX.
+    #[must_use]
+    pub fn load_order(&self) -> Vec<String> {
+        self.units.iter().map(|unit| unit.name.clone()).collect()
     }
 
     pub fn rewrite(&self, config: &MultiDexRewriteConfig) -> Result<Vec<DexRewriteOutput>> {

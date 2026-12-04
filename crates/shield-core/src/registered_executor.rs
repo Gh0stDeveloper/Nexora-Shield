@@ -57,15 +57,23 @@ use crate::{
     android_binary_xml::{
         runtime_manifest_application, runtime_manifest_contract, runtime_manifest_version,
     },
-    android_runtime::{eligible_runtime_selectors, resolve_eligible_runtime_selection},
+    android_runtime::{
+        eligible_runtime_selectors, resolve_diversity_seed, resolve_eligible_runtime_selection,
+    },
+    dex_stage::decide_rename,
     executor::{check_o1_eligibility, requirement_of},
+    runtime_smali::refuse,
     AndroidAbi, AndroidRuntimePlan, CoreError, DiversitySeedSource, FinalVerification,
     GuardKeySource, NativeBuild, NativeToolchain, ProductionBuildContext, ProductionControl,
     ProductionExecutor, ProductionStage, ProtectionRequest, RebuildOutcome, Result, SmaliTools,
     StageRequirement, TransformedDex,
 };
 use nexora_shield_crypto::BuildIdentity;
-use nexora_shield_dex::{canonical_dex_index, MultiDexRewriteConfig};
+use nexora_shield_dex::{
+    canonical_dex_index, DexInput, FlowLayerConfig, MultiDexRewriteConfig, MultiDexSet,
+    RenameConfig,
+};
+use nexora_shield_diversity::{BuildSeedContext, DiversityDomain, SeedDeriver};
 use nexora_shield_integrity::Sha256Digest;
 use nexora_shield_package::{
     read_decoded_entry, read_zip_directory, sha256_file, verify_apk_structure,
@@ -319,6 +327,115 @@ impl OrdinaryProductionExecutor {
         }
         Ok(units)
     }
+
+    /// Provision the DEX transform config from diversity material
+    /// (round 6): the rename + flow seeds are derived per build from
+    /// the executor's diversity seed source, never a fixed constant.
+    /// Rename is enabled only when `decide_rename` allows it for this
+    /// input (no reflection, no native methods, and native libraries
+    /// proven unrelated); otherwise it stays off and the returned
+    /// reason is recorded on the staged result by `transform_dex`.
+    /// The flow layers run whenever a seed resolves, with the
+    /// runtime-eligible methods reserved: they are claimed later by
+    /// body shape, and encoding their literals would make them
+    /// unclaimable. The reservation is computed on the input; staging
+    /// leaves those bodies untouched, so the later selection on the
+    /// transformed APK agrees. When Diversity is not required and no
+    /// seed resolves, the conservative base is kept (rename `None`,
+    /// flow `None`) and staging records the reasons.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a required-but-absent diversity seed, an unreadable
+    /// input manifest or DEX set, and a failed seed derivation.
+    fn provision_transform_config(
+        &self,
+        context: &ProductionBuildContext,
+        base: &MultiDexRewriteConfig,
+    ) -> Result<(MultiDexRewriteConfig, Option<String>)> {
+        let diversity_required = context.policy().enabled(ProductionControl::Diversity);
+        let Some(resolved) = resolve_diversity_seed(
+            self.material.diversity_seed_source.clone(),
+            diversity_required,
+        )?
+        else {
+            return Ok((base.clone(), None));
+        };
+        // Derive per-build seeds. The build id binds the derivation
+        // to this input (its hash), so the same private seed still
+        // yields different transform seeds per APK. (`transformed_-
+        // manifest` only reads a manifest; here it reads the input's.)
+        let (package, _min_sdk, _application) = Self::transformed_manifest(context.input())?;
+        let input_sha256 = sha256_file(context.input())?;
+        let build_id = format!("shield-dex:{}", &input_sha256[..16]);
+        let deriver = SeedDeriver::derive(
+            &resolved.seed,
+            &BuildSeedContext {
+                application_id: package,
+                build_id,
+                mode: resolved.mode,
+            },
+        )
+        .map_err(|_| refuse("invalid diversity seed for DEX transform"))?;
+        let rename_seed = deriver
+            .domain_u64(DiversityDomain::Rename)
+            .map_err(|_| refuse("rename seed derivation failed"))?;
+        let flow_seed = deriver
+            .domain_u64(DiversityDomain::Flow)
+            .map_err(|_| refuse("flow seed derivation failed"))?;
+        // The rename decision needs the DEX set + directory + source.
+        let directory = read_zip_directory(context.input())?;
+        let mut inputs = Vec::new();
+        for entry in &directory.entries {
+            if canonical_dex_index(&entry.name).is_none() {
+                continue;
+            }
+            let bytes = read_decoded_entry(context.input(), entry, crate::MAX_DEX_BYTES)?;
+            inputs.push(DexInput {
+                name: entry.name.clone(),
+                bytes,
+            });
+        }
+        let set = MultiDexSet::parse(inputs).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform validation: {error}"))
+        })?;
+        let decision = decide_rename(&set, &directory, context.input(), Some(rename_seed));
+        let (rename, rename_disabled_reason) = if decision.enabled {
+            (
+                Some(RenameConfig {
+                    seed: rename_seed,
+                    ..RenameConfig::default()
+                }),
+                None,
+            )
+        } else {
+            (None, decision.reason)
+        };
+        // Reserve the runtime-eligible methods. Nothing eligible is
+        // not an error here — it just reserves nothing (the runtime
+        // stage later fails closed on its own terms when it covers
+        // nothing).
+        let excluded_methods = resolve_eligible_runtime_selection(context.input())
+            .unwrap_or_default()
+            .iter()
+            .map(|selection| selection.methods.clone())
+            .collect::<Vec<_>>();
+        let flow = FlowLayerConfig {
+            seed: flow_seed,
+            flatten_control_flow: true,
+            obfuscate_strings: true,
+            excluded_methods,
+        };
+        Ok((
+            MultiDexRewriteConfig {
+                rename,
+                strip_metadata: base.strip_metadata,
+                conservative_cross_dex_reflection: base.conservative_cross_dex_reflection,
+                flow: Some(flow),
+            },
+            rename_disabled_reason,
+        ))
+    }
 }
 
 impl ProductionExecutor for OrdinaryProductionExecutor {
@@ -344,8 +461,16 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // failure. The ABI gate above stays the other analyst's; this
         // region never touches it.
         crate::foreign_native_libraries(context.input())?;
+        // Round 6 — provision rename + flow from diversity material
+        // before staging (see `provision_transform_config`).
+        let (provisioned, rename_disabled_reason) =
+            self.provision_transform_config(context, config)?;
         let staged = work.join("transformed.apk");
-        let (result, _retrace) = context.stage_dex_for_executor(&staged, config)?;
+        let (mut result, _retrace) = context.stage_dex_for_executor(&staged, &provisioned)?;
+        // The staging result carries the flow evidence; the rename
+        // decision lives here (staging never sees the guard), so the
+        // reason is recorded on the result the orchestrator reports.
+        result.rename_disabled_reason = rename_disabled_reason;
         Ok(TransformedDex {
             staged_apk: staged,
             result,
@@ -407,8 +532,14 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             // bytes from staging, never the delivery's own packed copy —
             // see `with_packed_dex_for_executor`).
             let units = Self::transformed_dex_units(transformed_apk)?;
-            let delivery =
-                AndroidRuntimePlan::pack_transformed_dex(&units, original_application.as_deref())?;
+            // The manifest value is a raw `android:name` (".App",
+            // "App", or a binary name); the stub's `Class.forName`
+            // needs the resolved binary name, and the stub cannot
+            // resolve it (it does not know the package).
+            let delegate = original_application
+                .as_deref()
+                .map(|name| crate::packer::resolve_delegate_binary_name(&package, name));
+            let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, delegate.as_deref())?;
             plan = plan.with_packed_dex_for_executor(delivery)?;
         }
         Ok(plan)
