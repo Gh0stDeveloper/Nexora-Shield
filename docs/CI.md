@@ -96,9 +96,9 @@ This gate runs in addition to the workspace Rust quality checks, RustSec audit, 
 
 The permanent Phase C gate exercises the real authenticated data-protection path. It runs the Phase C integration tests, creates a plaintext fixture with an out-of-band critical probe, protects it through the CLI, verifies the probe and logical identifier are absent from the public protected bytes, authenticates/decrypts the artifact, rejects a tampered artifact, verifies per-build diversification and enforces an explicit size-overhead budget.
 
-### Phase C Rust 1.81 MSRV
+### Phase C Rust 1.88 MSRV
 
-The declared workspace MSRV is enforced for the new data-protection surface. CI runs the crypto crate tests and checks the production CLI with Rust 1.81 using the committed lockfile. Dependency upgrades that silently require a newer Cargo/Rust edition therefore fail before merge.
+The declared workspace MSRV is enforced for the new data-protection surface. CI runs the crypto crate tests and checks the production CLI with Rust 1.88 using the committed lockfile. Dependency upgrades that silently require a newer Cargo/Rust edition therefore fail before merge.
 
 Phase C cryptographic dependencies are also covered by the existing RustSec audit.
 
@@ -113,4 +113,4 @@ The permanent Phase D gate generates validated DEX/resource/native fixtures and 
 - a replaced native library;
 - a repackaged application identity.
 
-A separate Rust 1.81 MSRV job verifies the integrity crate and production CLI. Phase D closure requires this gate plus Rust quality, RustSec and all Phase A/B/C regressions.
+A separate Rust 1.88 MSRV job verifies the integrity crate and production CLI. Phase D closure requires this gate plus Rust quality, RustSec and all Phase A/B/C regressions.

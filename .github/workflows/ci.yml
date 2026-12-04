@@ -406,7 +406,7 @@ jobs:
           cargo run --locked --quiet -p nexora-shield -- data-benchmark             build/phase-c/plain.bin build/phase-c/protected.nsc             --probe-env NEXORA_PHASE_C_PROBE             --label phase-c-critical-token             --max-overhead 2.0
 
   phase-c-msrv:
-    name: Phase C Rust 1.81 MSRV
+    name: Phase C Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -414,14 +414,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test crypto crate on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-crypto --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-crypto --all-targets
 
       - name: Check CLI on declared MSRV
-        run: cargo +1.81.0 check --locked -p nexora-shield
+        run: cargo +1.88.0 check --locked -p nexora-shield
 
   phase-d-integrity:
     name: Phase D Integrity / Anti-Tamper
@@ -641,7 +641,7 @@ jobs:
           fi
 
   phase-d-msrv:
-    name: Phase D Rust 1.81 MSRV
+    name: Phase D Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -649,14 +649,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test integrity crate on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-integrity --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-integrity --all-targets
 
       - name: Check CLI on declared MSRV
-        run: cargo +1.81.0 check --locked -p nexora-shield
+        run: cargo +1.88.0 check --locked -p nexora-shield
 
 
 
@@ -681,7 +681,7 @@ jobs:
         run: cargo clippy --locked -p nexora-shield-rasp --all-targets -- -D warnings
 
   phase-e-rasp-e1-e12-msrv:
-    name: Phase E RASP E.1-E.12 Rust 1.81 MSRV
+    name: Phase E RASP E.1-E.12 Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -689,11 +689,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test RASP evidence crate on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-rasp --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-rasp --all-targets
 
 
   phase-f-native-host:
@@ -724,7 +724,7 @@ jobs:
         run: cargo clippy --locked -p nexora-shield-native --all-targets -- -D warnings
 
   phase-f-native-msrv:
-    name: Phase F Native Shield Rust 1.81 MSRV
+    name: Phase F Native Shield Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -732,11 +732,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test native runtime on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-native --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-native --all-targets
 
   phase-f-android:
     name: Phase F Android arm64 + x86_64
@@ -848,7 +848,7 @@ jobs:
         run: cargo clippy --locked -p nexora-shield-vm --all-targets -- -D warnings
 
   phase-g-vm-msrv:
-    name: Phase G VM Shield Rust 1.81 MSRV
+    name: Phase G VM Shield Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -856,11 +856,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test VM Shield on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-vm --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-vm --all-targets
 
   phase-g-vm-differential-security:
     name: Phase G differential + security
@@ -902,7 +902,7 @@ jobs:
         run: cargo clippy --locked -p nexora-shield-diversity --all-targets -- -D warnings
 
   phase-h-diversity-msrv:
-    name: Phase H Diversification Rust 1.81 MSRV
+    name: Phase H Diversification Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -910,11 +910,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test diversification engine on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-diversity --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-diversity --all-targets
 
   phase-h-cross-build:
     name: Phase H 32-build bypass portability
@@ -953,7 +953,7 @@ jobs:
         run: cargo clippy --locked -p nexora-shield-attestation --all-targets -- -D warnings
 
   phase-i-attestation-msrv:
-    name: Phase I Attestation Rust 1.81 MSRV
+    name: Phase I Attestation Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -961,11 +961,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test attestation engine on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-attestation --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-attestation --all-targets
 
   phase-i-protocol-integration:
     name: Phase I protocol integration
