@@ -221,10 +221,19 @@ for a,b,expected in [(1,2,3),(-18,9,-9),(-2147483648,-1,2147483647)]:
 ''')
 activity.write_text(activity.read_text().replace('    const-string v0, "NEXORA_RUNTIME_OK"',''.join(checks)+'    const-string v0, "NEXORA_RUNTIME_OK"'))
 
+# NOTE (O.1.3, run 47374479765): the application label must NOT contain the
+# word "QA". The O.1.3 gate (crates/shield-core/src/apk_compat.rs,
+# guard_text_reference) scans every manifest pool string as a reference value
+# and matches a renamed class's simple name as a whole token, so the old label
+# "Nexora Runtime QA" collided with the fixture's own renamed class
+# Ldev/nexora/runtime/QA; and the linked resource rewrite can only relink
+# strings that resolve to a renamed class, never a human label. There is no
+# keep-rule input in the tree, so the fixture de-collides its label instead
+# (same precedent as R6.3 #14, where fixture data avoids renamed names).
 manifest = args.output / 'AndroidManifest.xml'
 manifest.write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.nexora.runtime">
 <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
-<application android:label="Nexora Runtime QA" android:hasCode="true" android:extractNativeLibs="true">
+<application android:label="Nexora Runtime" android:hasCode="true" android:extractNativeLibs="true">
 <activity android:name=".MainActivity" android:exported="true"><intent-filter>
 <action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>
 </intent-filter></activity></application></manifest>''')
