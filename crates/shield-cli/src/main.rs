@@ -21,7 +21,7 @@ use nexora_shield_core::{
     apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
     protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
     ProductionBuildContext, ProductionControl, ProductionOverrides, ProtectionProfile,
-    ProtectionRequest, StageIntegration, StageRequirement, CONFIG_SCHEMA_VERSION,
+    ProtectionRequest, CONFIG_SCHEMA_VERSION,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -755,39 +755,48 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             );
         }
         for stage in context.stages() {
-            // Round 4: the thirteen Required stages are covered by the
-            // registered production executor, so the plan shows them as
-            // production-integrated; the executor still promotes each
-            // stage on verified evidence during the run. WhenSelected
-            // and Disabled stages keep the frozen graph's label.
-            let integration = if stage.requirement == StageRequirement::Required {
-                StageIntegration::ProductionIntegrated
-            } else {
-                stage.integration
-            };
+            // The plan prints the frozen stage graph exactly as the
+            // production context built it: no stage has run in this
+            // read-only preflight, so nothing may be shown as
+            // production-integrated. A stage becomes
+            // ProductionIntegrated only on verified evidence at the
+            // execution boundary (promote_executor_stage /
+            // promote_inspect_configure); claiming integration here
+            // would state that a protection ran when it did not.
             println!(
                 "Stage {}: {:?}, {:?}",
                 stage.stage.as_str(),
                 stage.requirement,
-                integration
+                stage.integration
             );
         }
-        // Readiness for the REGISTERED executor (round 4): the thirteen
-        // `Required` stages are covered by the ordinary production
-        // executor, so "Production ready" is decided by the input's
-        // eligibility for the O1 lane (same gate the run applies) and
-        // by attestation, which has an executor but needs a provider
-        // configured for the run; plan-only cannot attach one, so an
-        // attestation selection means "not ready" here. Coverage does not depend on the input: an ineligible
-        // input is "not ready" because of its own reason, not because
-        // stages are missing, so both branches report 0 not integrated.
+        // Readiness is the input-eligibility gate for the O1 lane
+        // (the same gate the run applies) plus attestation, which has
+        // an executor but needs a provider configured for the run;
+        // plan-only cannot attach one, so an attestation selection
+        // means "not ready" here. It is NOT a claim that the stages
+        // above ran: the registered executor verifies each Required
+        // stage on evidence during a production run, and the frozen
+        // graph above reports how many are still unverified in this
+        // read-only plan.
         let eligibility = check_o1_eligibility(&request.input, &dex, context.policy());
         let attestation_selected = context.policy().enabled(ProductionControl::Attestation);
         let ready = eligibility.is_ok() && !attestation_selected;
         println!("Production ready: {ready}");
-        println!(
-            "Required stages not integrated: 0 (all Required stages are covered by the registered production executor)"
-        );
+        let missing = context.required_unintegrated();
+        if missing.is_empty() {
+            println!("Required stages not integrated: 0");
+        } else {
+            println!(
+                "Required stages not integrated: {} ({})",
+                missing.len(),
+                missing
+                    .iter()
+                    .map(|stage| stage.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         if !ready {
             match &eligibility {
                 Err(error) => println!("Not ready: {error}"),
