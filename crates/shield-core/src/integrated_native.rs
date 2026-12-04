@@ -300,6 +300,18 @@ fn compile_with(
     let source_sha256 = source_fingerprint(&source)?;
     let configuration_sha256 = verify_configuration(config, image)?;
     let versions = compiler_versions(inputs, work)?;
+    // Fail closed with the specific missing target before any `cargo
+    // build --target` runs: a toolchain without that target's std
+    // fails inside cargo, and the tool runner (`run`, below) withholds
+    // the tool output by design, so the run used to die with the
+    // opaque "native compilation failed; private tool diagnostics
+    // withheld". Phase O run 47420269174 died exactly that way: CI
+    // installed only the two 64-bit targets while the executor builds
+    // all four ABIs. The check inspects the same pinned toolchain
+    // the build will use (`RUSTUP_TOOLCHAIN=1.99.1`, as in
+    // `compiler_versions` and `build_abi`), so it cannot pass here
+    // and fail in the build, or vice versa.
+    check_android_targets_installed(inputs, work, abis)?;
     private_cache(inputs.native_cache)?;
     let cache = inputs
         .native_cache
@@ -493,6 +505,76 @@ fn compiler_versions(inputs: &NativeBuildInputs, work: &Path) -> Result<BTreeMap
     );
     Ok(v)
 }
+
+/// Fail closed with the specific missing Rust target(s) before any
+/// `cargo build --target` runs, naming the fix.
+///
+/// Reads the pinned toolchain's sysroot (`rustc --print sysroot`,
+/// same `RUSTUP_TOOLCHAIN=1.99.1` as `compiler_versions` and
+/// `build_abi`) and reports every requested ABI whose std is absent.
+/// The message carries no paths: only target names and the install
+/// command.
+///
+/// # Errors
+///
+/// Returns a fail-closed refusal naming the missing targets.
+fn check_android_targets_installed(
+    inputs: &NativeBuildInputs,
+    work: &Path,
+    abis: &[AndroidAbi],
+) -> Result<()> {
+    let mut command = Command::new(inputs.rustc);
+    command
+        .arg("--print")
+        .arg("sysroot")
+        .env("RUSTUP_TOOLCHAIN", "1.99.1");
+    let sysroot = run(&mut command, work, Duration::from_secs(30), "rustc")?;
+    let missing = missing_android_targets(Path::new(sysroot.trim()), abis);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let names = missing
+        .iter()
+        .map(|abi| abi.target())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let install = missing
+        .iter()
+        .map(|abi| abi.target())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Err(refuse(&format!(
+        "Rust target(s) {names} not installed for the pinned toolchain 1.99.1; install them with `rustup target add {install}` — the production executor builds all four Android ABIs (arm64-v8a, armeabi-v7a, x86_64, x86)"
+    )))
+}
+
+/// Pure sysroot inspection: which of `abis` lack a Rust std in
+/// `sysroot` (no subprocess, so unit tests can use fake sysroots).
+/// A target counts as installed when its rustlib `lib/` directory
+/// carries a `libcore-*.rlib` — the file cargo needs before it can
+/// compile anything for the target (a missing target dies in cargo
+/// with E0463 "can't find crate for `core`").
+fn missing_android_targets(sysroot: &Path, abis: &[AndroidAbi]) -> Vec<AndroidAbi> {
+    abis.iter()
+        .copied()
+        .filter(|abi| !target_std_installed(sysroot, *abi))
+        .collect()
+}
+
+fn target_std_installed(sysroot: &Path, abi: AndroidAbi) -> bool {
+    let lib = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(abi.target())
+        .join("lib");
+    let Ok(entries) = fs::read_dir(&lib) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("libcore-"))
+}
+
 /// Minimum shipped length for the per-entry occurrence check in
 /// `verify_library` (round 5). Below this length a byte pattern
 /// cannot identify content: a 2-5 byte constant occurs thousands of
@@ -770,6 +852,45 @@ mod tests {
         assert!(
             compile_for_executor(&image, &toolchain, &work.path, &[AndroidAbi::Arm64]).is_err()
         );
+        Ok(())
+    }
+
+    fn fake_sysroot_with(work: &Workspace, targets: &[&str]) -> Result<PathBuf> {
+        let sysroot = work.path.join("sysroot");
+        for target in targets {
+            let lib = sysroot.join("lib").join("rustlib").join(target).join("lib");
+            fs::create_dir_all(&lib)?;
+            fs::write(lib.join("libcore-0000000000000000.rlib"), [])?;
+        }
+        Ok(sysroot)
+    }
+
+    #[test]
+    fn missing_android_targets_reports_only_absent_targets() -> Result<()> {
+        // Phase O run 47420269174: CI installed only the two 64-bit
+        // targets while the executor builds all four ABIs.
+        let work = Workspace::create(&std::env::temp_dir())?;
+        let sysroot = fake_sysroot_with(&work, &["aarch64-linux-android", "x86_64-linux-android"])?;
+        assert_eq!(
+            missing_android_targets(&sysroot, &AndroidAbi::ALL),
+            vec![AndroidAbi::ArmV7, AndroidAbi::X86]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_android_targets_is_empty_when_all_installed() -> Result<()> {
+        let work = Workspace::create(&std::env::temp_dir())?;
+        let sysroot = fake_sysroot_with(
+            &work,
+            &[
+                "aarch64-linux-android",
+                "armv7-linux-androideabi",
+                "x86_64-linux-android",
+                "i686-linux-android",
+            ],
+        )?;
+        assert_eq!(missing_android_targets(&sysroot, &AndroidAbi::ALL).len(), 0);
         Ok(())
     }
 
