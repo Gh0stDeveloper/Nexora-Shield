@@ -14,16 +14,19 @@ mod dex_preflight;
 mod dex_selection;
 mod dex_stage;
 mod error;
+mod executor;
 mod input_snapshot;
 mod integrated;
-// The packer has no caller yet: the executor round wires it into the
-// data-protection stage. Until then its public API is dead code.
-#[allow(dead_code)]
+// The packer is wired into data-protection by the registered executor
+// (round 4): `AndroidRuntimePlan::pack_transformed_dex` packs the
+// transformed DEX units and `with_packed_dex_for_executor` attaches the
+// delivery to the plan; staging packs the call-site-rewritten bytes.
 pub mod packer;
 mod pipeline;
 mod plan;
 mod policy;
 mod production;
+mod registered_executor;
 mod report;
 mod runtime_smali;
 
@@ -31,13 +34,26 @@ use core::fmt;
 use core::str::FromStr;
 
 pub use android_runtime::{
-    AndroidRuntimePlan, RuntimeDiversityEvidence, RuntimeStageEvidence, SmaliTools,
+    resolve_executor_runtime_selection, AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence,
+    DiversitySeedSource, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
+    SmaliTools,
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
 pub use dex_stage::{DexTransformReport, StagedDexResult};
 pub use error::{CoreError, Result};
-pub use integrated::{protect_integrated_apk, IntegratedBuildResult};
+pub use executor::{
+    check_o1_eligibility, check_production_evidence, default_transform_config,
+    execute_production_apk, FinalVerification, NativeBuild, NativeBuildEvidence,
+    ProductionEvidence, ProductionExecutor, RebuildOutcome, StageEvidence, TransformedDex,
+    UnregisteredProductionExecutor,
+};
+pub use integrated::{
+    compile_for_executor, final_alignment, final_guard_for_abis, finish_production_apk,
+    finish_production_apk_with_tools, private_write, protect_integrated_apk, publish,
+    signer_digest, signing_payloads, verify_library, verify_signature_schemes,
+    IntegratedBuildResult, NativeBuild as IntegratedNativeBuild, NativeToolchain, Workspace,
+};
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;
 pub use policy::{EffectiveProductionPolicy, ProductionControl, ProductionOverrides};
@@ -46,7 +62,11 @@ pub use production::{
     protect_production_apk_with_selection, PlannedStage, ProductionBuildContext, ProductionStage,
     StageIntegration, StageRequirement,
 };
-pub use report::{apk_inspection_json, write_report_atomic, PrivateBuildReport, PublicBuildReport};
+pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
+pub use report::{
+    apk_inspection_json, build_production_evidence, write_report_atomic, PrivateBuildReport,
+    ProductionEvidenceInput, ProductionStageEvidence, PublicBuildReport,
+};
 
 /// Current configuration schema supported by the foundation.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;

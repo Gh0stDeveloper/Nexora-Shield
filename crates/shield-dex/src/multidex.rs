@@ -1,4 +1,5 @@
 use crate::compatibility::CompatibilityAnalyzer;
+use crate::emit::OpaqueBlobCounts;
 use crate::error::{DexError, Result};
 use crate::model::{DexFile, ReferenceKind};
 use crate::parser::DexParser;
@@ -159,12 +160,10 @@ impl MultiDexSet {
         }
         // Linked descriptors and signature-bound members share the same owner
         // selection across all units; unresolved contracts still fail closed.
-        // NOTE (round 3): the linked path below still applies its global
-        // patches with the fixed-width writer (`DexWriter::patch_strings`
-        // in linked_classes.rs), so a variable-length rename fails closed
-        // there even though the emitter now allows one. Routing the linked
-        // path through the emitter is follow-up work in linked_classes.rs,
-        // outside the round-3 integration scope.
+        // Since round 4 the linked path below routes its global patches
+        // through the full emitter (`linked_classes.rs`), so a
+        // variable-length rename works there exactly as in the
+        // single-unit path.
         if config.rename.is_some() && self.has_cross_dex_symbol_references()? {
             return crate::linked_classes::rewrite_linked_classes(self, config, selected);
         }
@@ -184,6 +183,10 @@ impl MultiDexSet {
             let mut rename_report = None;
             let mut metadata_report = None;
             let mut rename_skipped = false;
+            // Opaque blobs the last emitter pass copied into the output
+            // (rename emit, then metadata emit if it ran). Zero when no
+            // emitter pass ran for this unit.
+            let mut opaque_blobs_copied = OpaqueBlobCounts::default();
 
             if let Some(rename) = &config.rename {
                 if cross_dex_reflection {
@@ -200,6 +203,7 @@ impl MultiDexSet {
                     unique_rename.seed ^= u64::from(unit.index).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let result = RenamePass::apply_selected(&parsed, &unique_rename, selection)?;
                     current = result.bytes;
+                    opaque_blobs_copied = result.opaque_blobs_copied;
                     rename_report = Some(result.report);
                 }
             }
@@ -209,15 +213,23 @@ impl MultiDexSet {
                 let (bytes, report) =
                     MetadataReducer::strip_selected_debug_metadata(&parsed, selection)?;
                 current = bytes;
+                // The metadata emit ran last, so its inventory is the one
+                // the output carries. A metadata report with no drops
+                // means no emitter pass ran there, so the rename emit's
+                // counts stand.
+                if report.source_files_removed > 0 || report.debug_info_detached > 0 {
+                    opaque_blobs_copied = report.opaque_blobs_copied;
+                }
                 metadata_report = Some(report);
             }
 
-            let audit = DexRewriteVerifier::verify(
+            let mut audit = DexRewriteVerifier::verify(
                 &unit.dex,
                 &current,
                 rename_report.as_ref(),
                 metadata_report.as_ref(),
             )?;
+            audit.opaque_blobs_copied = opaque_blobs_copied;
             outputs.push(DexRewriteOutput {
                 name: unit.name.clone(),
                 bytes: current,

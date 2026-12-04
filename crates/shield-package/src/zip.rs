@@ -195,6 +195,29 @@ pub fn rewrite_with_additions(
     replacements: &BTreeMap<String, Vec<u8>>,
     additions: &BTreeMap<String, Vec<u8>>,
 ) -> Result<NormalizationSummary> {
+    rewrite_with_additions_and_deletions(input, output, replacements, additions, &BTreeSet::new())
+}
+
+/// Rebuild with explicit new STORE entries **and** explicit deletions.
+///
+/// A deleted entry must exist in the input, must not also be a replacement
+/// or an addition, and must not be a legacy signature entry (those are
+/// stripped already). This is the packer half of the rebuild contract:
+/// the original `classes*.dex` entries a packed `.dat` asset replaces
+/// leave the archive entirely — coexisting with the original DEX would
+/// protect nothing. The manifest and the stub DEX are replacements, not
+/// deletions: their entry names stay, only their bytes change.
+///
+/// # Errors
+/// Rejects the same inputs as `rewrite_with_additions`, plus deletions
+/// that name a missing entry, a replacement, an addition, or a signature.
+pub fn rewrite_with_additions_and_deletions(
+    input: &Path,
+    output: &Path,
+    replacements: &BTreeMap<String, Vec<u8>>,
+    additions: &BTreeMap<String, Vec<u8>>,
+    deletions: &BTreeSet<String>,
+) -> Result<NormalizationSummary> {
     validate_distinct_archive_paths(input, output)?;
 
     let RewriteInventory {
@@ -202,7 +225,7 @@ pub fn rewrite_with_additions(
         stripped,
         input_entries,
         payloads,
-    } = prepare_inventory(input, replacements, additions)?;
+    } = prepare_inventory(input, replacements, additions, deletions)?;
 
     let mut source = File::open(input)?;
     // Exclusive creation ensures an existing artifact or symlink is never
@@ -326,6 +349,7 @@ fn prepare_inventory(
     input: &Path,
     replacements: &BTreeMap<String, Vec<u8>>,
     additions: &BTreeMap<String, Vec<u8>>,
+    deletions: &BTreeSet<String>,
 ) -> Result<RewriteInventory> {
     let directory = read_zip_directory(input)?;
     let input_entries = directory.entries.len();
@@ -340,6 +364,24 @@ fn prepare_inventory(
             true
         }
     });
+    for name in deletions {
+        if is_legacy_signature_entry(name) {
+            return Err(PackageError::InvalidArgument(format!(
+                "deleted entry '{name}' is a legacy signature entry"
+            )));
+        }
+        if replacements.contains_key(name) || additions.contains_key(name) {
+            return Err(PackageError::InvalidArgument(format!(
+                "deleted entry '{name}' is also a replacement or an addition"
+            )));
+        }
+        if !entries.iter().any(|entry| entry.name == *name) {
+            return Err(PackageError::InvalidArgument(format!(
+                "deleted entry '{name}' is absent"
+            )));
+        }
+    }
+    entries.retain(|entry| !deletions.contains(&entry.name));
     entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
 
     validate_replacements(&entries, replacements)?;

@@ -210,6 +210,40 @@ pub fn dex_name_from_asset(asset_name: &str) -> Option<String> {
     }
 }
 
+/// One packed DEX unit ready for the rebuild stage: the transformed DEX
+/// bytes, packed, and the asset path they must be written to. The rebuild
+/// stage — and only the rebuild stage — owns the other half of the
+/// delivery: it must **delete the original `classes*.dex` entry** from
+/// the APK and write this asset in its place. A packed asset that
+/// coexists with its original DEX protects nothing (the original code
+/// is still right there) and doubles the APK size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDexAsset {
+    /// Original DEX entry name, e.g. `classes.dex`.
+    pub dex_name: String,
+    /// Asset path, e.g. `assets/nexora-shield/packed/classes.dat`.
+    pub asset_name: String,
+    /// Packed bytes (`header || transformed(plaintext)`).
+    pub packed_bytes: Vec<u8>,
+}
+
+/// Everything the rebuild stage needs to deliver packed DEX units: the
+/// packed assets plus the generated stub Application and loader Smali.
+/// The stub (`PackedApplication`) replaces the manifest's
+/// `android:name`; the loader (`PackedDexLoader`) reads the `.dat`
+/// assets, decodes them in memory, and installs them with
+/// `InMemoryDexClassLoader` (API 26+). Nothing here writes to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDexDelivery {
+    /// Packed assets, in canonical DEX order.
+    pub assets: Vec<PackedDexAsset>,
+    /// `PackedApplication` Smali, with delegation to the app's original
+    /// Application class when there is one.
+    pub stub_application_smali: String,
+    /// `PackedDexLoader` Smali.
+    pub loader_smali: String,
+}
+
 /// Generate the minimal stub `Application` (Smali) that Shield injects.
 ///
 /// The stub extends `android.app.Application`. In `attachBaseContext` it
@@ -402,7 +436,7 @@ pub fn packed_dex_loader_smali() -> String {
 .end method
 
 .method private static reverseChunks([B)V
-    .registers 6
+    .registers 7
     array-length v0, p0
     const/4 v1, 0x0
     :outer
@@ -474,7 +508,7 @@ pub fn packed_dex_loader_smali() -> String {
 .end method
 
 .method private static installDex([BLandroid/content/Context;)V
-    .registers 5
+    .registers 6
     invoke-virtual {p1}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     invoke-static {p0}, Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;
@@ -533,5 +567,108 @@ mod tests {
             Some("classes2.dex")
         );
         assert_eq!(dex_name_from_asset("assets/other.dat"), None);
+    }
+
+    /// Regression test (round 4): `.registers` is the TOTAL register
+    /// count (locals + parameters), not the local count. `installDex`
+    /// declared 5 with 2 parameters (3 locals) while using `v3`, and
+    /// `reverseChunks` declared 6 with 1 parameter (5 locals) while
+    /// using `v5` — in both cases the `v` register aliased the first
+    /// parameter register, so the assembled DEX ran with the wrong
+    /// register (the round-trip check caught it: baksmali printed `p0`
+    /// where the source wrote `v3`/`v5`). Every generated method must
+    /// declare enough registers for its highest `v` register plus its
+    /// parameters (and `p0` for `this` on instance methods).
+    #[test]
+    fn generated_stub_smali_registers_fit_their_declarations() {
+        assert_generated_smali_registers_fit(&stub_application_smali(None), "stub");
+        assert_generated_smali_registers_fit(
+            &stub_application_smali(Some("Lcom/example/App;")),
+            "stub-with-delegate",
+        );
+        assert_generated_smali_registers_fit(&packed_dex_loader_smali(), "loader");
+    }
+
+    fn assert_generated_smali_registers_fit(source: &str, what: &str) {
+        let mut current: Option<(usize, usize, usize)> = None;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if let Some(header) = trimmed.strip_prefix(".method ") {
+                let params = count_smali_parameters(header);
+                let instance = usize::from(!header.contains(" static "));
+                current = Some((0, params + instance, 0));
+                continue;
+            }
+            if trimmed == ".end method" {
+                if let Some((declared, params, max_v)) = current.take() {
+                    assert!(
+                        max_v <= declared.saturating_sub(params),
+                        "{what}: method uses v{} but declares {declared} registers with {params} parameters",
+                        max_v.saturating_sub(1)
+                    );
+                }
+                continue;
+            }
+            if let Some((declared, _params, max_v)) = &mut current {
+                if let Some(value) = trimmed.strip_prefix(".registers ") {
+                    *declared = value.trim().parse().expect("registers value");
+                }
+                for token in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    let Some(number) = token.strip_prefix('v') else {
+                        continue;
+                    };
+                    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    let index: usize = number.parse().expect("register number");
+                    *max_v = (*max_v).max(index + 1);
+                }
+            }
+        }
+        assert!(current.is_none(), "{what}: unterminated method");
+    }
+
+    /// Count the parameter registers of a `.method` header: one per
+    /// parameter type in the signature (arrays count once, `L...;`
+    /// counts once).
+    fn count_smali_parameters(header: &str) -> usize {
+        let Some(start) = header.find('(') else {
+            return 0;
+        };
+        let Some(end) = header.find(')') else {
+            return 0;
+        };
+        let signature = &header[start + 1..end];
+        let mut count = 0;
+        let mut chars = signature.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'L' => {
+                    for next in chars.by_ref() {
+                        if next == ';' {
+                            break;
+                        }
+                    }
+                    count += 1;
+                }
+                '[' => {
+                    while chars.peek() == Some(&'[') {
+                        chars.next();
+                    }
+                    if chars.peek() == Some(&'L') {
+                        for next in chars.by_ref() {
+                            if next == ';' {
+                                break;
+                            }
+                        }
+                    } else {
+                        chars.next();
+                    }
+                    count += 1;
+                }
+                _ => count += 1,
+            }
+        }
+        count
     }
 }

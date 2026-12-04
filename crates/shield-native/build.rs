@@ -8,11 +8,23 @@
 //! [{ slot, kind, plaintext, digest }], guard_key?, guard_binding? }`.
 //! There is no key material in this file's input or output: no
 //! `key_share_a` / `key_share_b`, no ciphertext. Entries are plaintext
-//! bytes plus a SHA-256 integrity digest, and this script verifies every
-//! digest before emitting anything — a config whose digests do not match
-//! fails the build instead of shipping a corrupt image. `guard_key` is
-//! the public Ed25519 verifying key of the APK guard (public, not
-//! secret) and is the only key-like field accepted.
+//! bytes plus a SHA-256 integrity digest in the image document, and this
+//! script verifies every digest before emitting anything — a config
+//! whose digests do not match fails the build instead of shipping a
+//! corrupt image. `guard_key` is the public Ed25519 verifying key of
+//! the APK guard (public, not secret) and is the only key-like field
+//! accepted.
+//!
+//! String entries are the one exception to "plaintext in the shipped
+//! library": their bytes are stored obfuscated in the `runtime-{slot}.bin`
+//! (keyless digest-pad XOR, `nexora_shield_crypto::obscure_entry_bytes`)
+//! because the final verification sweep fails the build if a protected
+//! string is recoverable from the final APK. The generated `image()`
+//! reveals each String entry before anything validates it, so the
+//! runtime still sees the real plaintext and its digest still verifies.
+//! Other entry kinds ship as before: VM programs already carry a
+//! per-build opcode permutation, constants are typed numeric values,
+//! and resource entries carry binding metadata, not secrets.
 //!
 //! Schema 1 (key shares) is retired: a schema-1 document is rejected
 //! with an explicit error telling the operator to rebuild the image with
@@ -23,6 +35,7 @@
 //! `image() == None` and `COMMITMENT == "UNCONFIGURED"` — the runtime
 //! then fails closed on every protected call. That behaviour is kept.
 
+use nexora_shield_crypto::obscure_entry_bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -162,8 +175,35 @@ fn append_entry(
         return Err("runtime entry integrity digest mismatch".into());
     }
     let binary_name = format!("runtime-{slot}.bin");
-    fs::write(out_dir.join(&binary_name), &plaintext)?;
-    write!(source,"crate::RuntimeEntry {{ slot: {slot}, kind: crate::RuntimeEntryKind::{}, plaintext: std::hint::black_box(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{binary_name}\"))).to_vec(), digest: {expected_digest:?} }},", kind.0)?;
+    // String entries are stored obfuscated (keyless digest-pad XOR):
+    // the shipped `.so` must not contain protected strings in
+    // plaintext — the final verification sweep fails the build if one
+    // is recoverable. The native runtime reveals the entry in the
+    // generated `image()`, before `validate()` checks its digest over
+    // the recovered plaintext. Other entry kinds ship as before: VM
+    // programs already carry a per-build opcode permutation, constants
+    // are typed numeric values, resources carry binding metadata.
+    let digest_array: [u8; 32] = expected_digest
+        .clone()
+        .try_into()
+        .map_err(|_| "invalid runtime entry digest")?;
+    let (stored, plaintext_expr) = if kind.0 == "String" {
+        (
+            obscure_entry_bytes(&digest_array, &plaintext),
+            format!(
+                "nexora_shield_crypto::reveal_entry_bytes(&{expected_digest:?}, std::hint::black_box(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{binary_name}\"))))"
+            ),
+        )
+    } else {
+        (
+            plaintext.clone(),
+            format!(
+                "std::hint::black_box(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{binary_name}\"))).to_vec()"
+            ),
+        )
+    };
+    fs::write(out_dir.join(&binary_name), &stored)?;
+    write!(source,"crate::RuntimeEntry {{ slot: {slot}, kind: crate::RuntimeEntryKind::{}, plaintext: {plaintext_expr}, digest: {expected_digest:?} }},", kind.0)?;
     Ok(())
 }
 

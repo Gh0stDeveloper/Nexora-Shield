@@ -2,10 +2,14 @@
 //! No stage is reported as executed without final-artifact evidence.
 
 use crate::{
-    CoreError, DexPreflight, DexSelectorPolicy, EffectiveProductionPolicy, PipelineResult,
-    ProductionControl, ProductionOverrides, ProtectionProfile, ProtectionRequest, Result,
+    executor::{
+        check_production_evidence, execute_production_apk, ProductionEvidence, StageEvidence,
+    },
+    CoreError, DexPreflight, DexSelectorPolicy, EffectiveProductionPolicy,
+    OrdinaryProductionExecutor, ProductionControl, ProductionOverrides, ProtectionProfile,
+    ProtectionRequest, Result,
 };
-use nexora_shield_package::verify_apk_structure;
+use nexora_shield_package::{sha256_file, verify_apk_structure};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +18,18 @@ pub enum StageRequirement {
     Required,
     WhenSelected,
     Disabled,
+}
+
+impl StageRequirement {
+    /// Stable lowercase name for evidence and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::WhenSelected => "when-selected",
+            Self::Disabled => "disabled",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +44,20 @@ pub enum StageIntegration {
     ProductionIntegrated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl StageIntegration {
+    /// Stable lowercase name for evidence and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnlyPlanning => "read-only-planning",
+            Self::DiagnosticOnly => "diagnostic-only",
+            Self::NotIntegrated => "not-integrated",
+            Self::ProductionIntegrated => "production-integrated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProductionStage {
     Inspect,
     Configure,
@@ -98,16 +127,24 @@ pub struct ProductionBuildContext {
 /// Public production entry point. It can NEVER silently fall back to Phase A
 /// ZIP normalization when mandatory protection controls are unavailable.
 ///
+/// The run executes the production executor
+/// (`crate::executor::execute_production_apk`): readiness is verified and
+/// `Inspect`/`Configure` promote, the executor runs every stage with its
+/// evidence verified against the final artifact, `ensure_ready` must pass,
+/// and only then are the signed APK published and the production evidence
+/// written. On any failure no APK and no report are published.
+///
 /// # Errors
 ///
-/// Returns a fail-closed error until the entire release production path is
-/// implemented and verified. No output or reports are published on failure.
-pub fn protect_production_apk(request: &ProtectionRequest) -> Result<PipelineResult> {
+/// Returns a fail-closed error when the plan, the preflight, or any stage
+/// fails. The ordinary lane has no registered production executor
+/// implementation yet, so it fails closed at the first executor stage.
+pub fn protect_production_apk(request: &ProtectionRequest) -> Result<ProductionEvidence> {
     protect_production_apk_with_overrides(request, &ProductionOverrides::default())
 }
 
 /// Production entry point with explicit policy overrides; always fail-closed
-/// until every required stage has final-artifact evidence.
+/// until a registered production executor verifies every required stage.
 ///
 /// # Errors
 ///
@@ -115,29 +152,64 @@ pub fn protect_production_apk(request: &ProtectionRequest) -> Result<PipelineRes
 pub fn protect_production_apk_with_overrides(
     request: &ProtectionRequest,
     overrides: &ProductionOverrides,
-) -> Result<PipelineResult> {
+) -> Result<ProductionEvidence> {
     protect_production_apk_with_selection(request, overrides, &DexSelectorPolicy::default())
 }
 
 /// Shared immutable selector-aware preflight used by production calls and CLI.
-/// This does not authorize output creation until downstream controls exist.
+///
+/// Runs the production executor end to end and returns the evidence bound
+/// to the final APK hash. The signed APK is published and the evidence
+/// reports written only after every required stage verified; on any failure
+/// nothing is published and any partially written report is removed.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid inputs/selection or missing production stages.
+/// Returns an error for invalid inputs/selection, missing production stages,
+/// or any executor stage whose evidence fails verification.
 pub fn protect_production_apk_with_selection(
     request: &ProtectionRequest,
     overrides: &ProductionOverrides,
     selectors: &DexSelectorPolicy,
-) -> Result<PipelineResult> {
-    let plan = ProductionBuildContext::prepare_with_selection(request, overrides, selectors)?;
-    let _ = plan.inspect_dex()?;
+) -> Result<ProductionEvidence> {
+    let mut plan = ProductionBuildContext::prepare_with_selection(request, overrides, selectors)?;
+    let preflight = plan.inspect_dex()?;
+    let readiness = plan.verify_readiness_inputs(&preflight)?;
+    plan.promote_inspect_configure(&readiness)?;
+    // The ordinary lane's registered production executor (round 4):
+    // constructed from this request plus the environment tool contract
+    // (NDK, native source, smali jars, JDK). It owns the thirteen
+    // `Required` stages; there is no fallback to Phase A packaging and
+    // no unregistered-executor refusal anymore. A run that cannot
+    // obtain its tools fails closed inside the executor, with the
+    // specific reason.
+    let executor = OrdinaryProductionExecutor::from_request_and_environment(request);
+    let mut evidence = execute_production_apk(&mut plan, &preflight, &executor)?;
+    // Final gate, evaluated for real: it must pass after the executor ran.
     plan.ensure_ready()?;
-    // Even if the stage-status graph is mistakenly marked complete in future,
-    // no output may be published until the actual executor is implemented.
-    Err(CoreError::InvalidRequest(
-        "production executor is not yet integrated: no protected APK was created".into(),
-    ))
+    check_production_evidence(&evidence)?;
+    // Grouped atomic publication: the signed APK and its evidence reports
+    // move together, so a published APK never lacks its evidence.
+    evidence.publish_outputs(
+        plan.output(),
+        request.overwrite,
+        request.public_report.as_deref(),
+        request.private_report.as_deref(),
+    )?;
+    let published = sha256_file(plan.output())?;
+    if published != evidence.output_sha256 {
+        let _ = fs::remove_file(plan.output());
+        if let Some(public) = &request.public_report {
+            let _ = fs::remove_file(public);
+        }
+        if let Some(private) = &request.private_report {
+            let _ = fs::remove_file(private);
+        }
+        return Err(CoreError::InvalidRequest(
+            "published APK hash does not match the production evidence".into(),
+        ));
+    }
+    Ok(evidence)
 }
 
 /// Resolve an intended file path, including symlinked ancestors, without
@@ -387,6 +459,30 @@ impl ProductionBuildContext {
         selectors: &DexSelectorPolicy,
     ) -> Result<Self> {
         let policy = EffectiveProductionPolicy::resolve(request.profile, overrides)?;
+        Self::prepare_with_resolved_policy(request, policy, selectors)
+    }
+
+    /// Freeze a plan against an already-resolved effective policy.
+    ///
+    /// This is the constructor the executor uses when it re-prepares a
+    /// staging context (for example the runtime context, whose input is the
+    /// transformed APK): the frozen policy is re-asserted, never re-resolved
+    /// from CLI arguments or a config file at execution time.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a policy that does not belong to the requested profile, and
+    /// the same unsafe inputs as `prepare_with_selection`.
+    pub fn prepare_with_resolved_policy(
+        request: &ProtectionRequest,
+        policy: EffectiveProductionPolicy,
+        selectors: &DexSelectorPolicy,
+    ) -> Result<Self> {
+        if policy.profile != request.profile {
+            return Err(CoreError::InvalidRequest(
+                "resolved production policy does not match the requested profile".into(),
+            ));
+        }
         if request.allow_unsigned && request.signing.is_some() {
             return Err(CoreError::InvalidRequest(
                 "unsigned consent cannot be combined with signing".into(),
@@ -542,6 +638,85 @@ impl ProductionBuildContext {
             }
         }
         Ok(())
+    }
+
+    /// Promote one executor stage to `ProductionIntegrated` with verified
+    /// evidence (see the promotion rules in `crate::executor`).
+    ///
+    /// The evidence must name this stage and claim `ProductionIntegrated`.
+    /// `Attestation` can never promote: there is no attestation executor
+    /// and no design for one. A `Disabled` stage, or a `WhenSelected`
+    /// stage whose control is not enabled in the frozen policy, can never
+    /// promote either. Promoting is idempotent: calling it again with
+    /// still-matching evidence succeeds and leaves the stage promoted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the evidence does not name this stage, claims
+    /// another integration, or the stage cannot promote in this graph.
+    pub fn promote_executor_stage(
+        &mut self,
+        stage: ProductionStage,
+        evidence: &StageEvidence,
+    ) -> Result<()> {
+        if stage == ProductionStage::Attestation {
+            return Err(CoreError::InvalidRequest(
+                "attestation has no production executor; it can never be marked ProductionIntegrated"
+                    .into(),
+            ));
+        }
+        if evidence.stage != stage.as_str() {
+            return Err(CoreError::InvalidRequest(
+                "stage evidence does not name the stage it would promote".into(),
+            ));
+        }
+        if evidence.integration != StageIntegration::ProductionIntegrated.as_str() {
+            return Err(CoreError::InvalidRequest(
+                "stage evidence does not claim verified production integration".into(),
+            ));
+        }
+        if !self.promotion_allowed(stage) {
+            return Err(CoreError::InvalidRequest(format!(
+                "stage '{}' cannot promote in this production plan",
+                stage.as_str()
+            )));
+        }
+        for planned in &mut self.stages {
+            if planned.stage == stage {
+                planned.integration = StageIntegration::ProductionIntegrated;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a stage may promote in this graph: `Required` stages always
+    /// may; `WhenSelected` stages only when their control is enabled in the
+    /// frozen policy; `Disabled` stages (Align/Sign when not requested)
+    /// never.
+    fn promotion_allowed(&self, stage: ProductionStage) -> bool {
+        let Some(planned) = self.stages.iter().find(|planned| planned.stage == stage) else {
+            return false;
+        };
+        match planned.requirement {
+            StageRequirement::Required => true,
+            StageRequirement::Disabled => false,
+            StageRequirement::WhenSelected => match stage {
+                ProductionStage::DataProtection => {
+                    self.policy.enabled(ProductionControl::DataProtection)
+                }
+                ProductionStage::NativeShield => {
+                    self.policy.enabled(ProductionControl::NativeShield)
+                }
+                ProductionStage::VmShield => self.policy.enabled(ProductionControl::VmShield),
+                ProductionStage::Diversity => self.policy.enabled(ProductionControl::Diversity),
+                ProductionStage::IntegrityGraph => {
+                    self.policy.enabled(ProductionControl::IntegrityGraph)
+                }
+                ProductionStage::RaspRuntime => self.policy.enabled(ProductionControl::RaspRuntime),
+                ProductionStage::Attestation => self.policy.enabled(ProductionControl::Attestation),
+                _ => false,
+            },
+        }
     }
 
     #[cfg(test)]

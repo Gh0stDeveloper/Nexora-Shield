@@ -8,22 +8,29 @@ mod assets;
 mod constants;
 #[path = "runtime_diversity.rs"]
 mod diversity;
-pub use diversity::RuntimeDiversityEvidence;
+pub use diversity::{DiversitySeedEvidence, DiversitySeedSource, RuntimeDiversityEvidence};
 #[path = "android_guard.rs"]
 mod guard;
 use crate::{
+    android_binary_xml::{runtime_manifest_contract, set_application_name},
+    dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
+    packer::{pack_dex, unpack_dex, PackedDexDelivery, STUB_APPLICATION_CLASS},
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
 };
+pub use guard::GuardKeySource;
 use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{
-    canonical_dex_index, canonical_dex_name, DexInput, MultiDexSet, ReferenceKind,
+    canonical_dex_index, canonical_dex_name, DexInput, MultiDexSet, ReferenceKind, Selection,
+    Selector, SelectorKind,
 };
+use nexora_shield_integrity::APK_GUARD_PATH;
 use nexora_shield_native::{RuntimeEntryKind, RuntimeImage};
 use nexora_shield_package::{
-    is_legacy_signature_entry, read_decoded_entry, read_zip_directory, rewrite_with_additions,
-    sha256_file, verify_apk_structure, verify_preserved_entry_payload,
+    is_legacy_signature_entry, read_decoded_entry, read_zip_directory,
+    rewrite_with_additions_and_deletions, sha256_file, verify_apk_structure,
+    verify_preserved_entry_payload,
 };
 use nexora_shield_vm::{DexLowerer, EligibilityPolicy};
 use std::{
@@ -33,6 +40,86 @@ use std::{
     io::Write,
     path::Path,
 };
+
+/// Discreet file name of the runtime library inside the APK.
+/// This must stay identical to `DISCREET_LIBRARY_FILE_NAME` in
+/// `integrated_native.rs` (the integrated lane's own copy): the helper
+/// smali loads `nexora_runtime`, and the final verifier matches this
+/// exact file name per ABI.
+pub(crate) const RUNTIME_LIBRARY_FILE_NAME: &str = "libnexora_runtime.so";
+
+/// Android ABIs the production executor can ship a native runtime for.
+///
+/// ABI POLICY (executor round): the executor builds one `.so` per ABI
+/// present in the input APK (`executor_abis`), fingerprint-verified
+/// against the frozen runtime image. Any `lib/<abi>/` entry outside
+/// this set is REJECTED with a specific reason — the executor never
+/// silently drops an ABI the app ships, and never ships a `.so` for an
+/// ABI the app does not use. An input with no `lib/` entries at all gets
+/// both ABIs (the app could run on either; this matches the integrated
+/// lane, which always builds both). A host x86-64 `.so` is never a
+/// substitute: the native build only runs the NDK cross compilers, and
+/// fails closed when they are unavailable (see `NativeToolchain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AndroidAbi {
+    Arm64,
+    X86_64,
+}
+
+impl AndroidAbi {
+    /// Both supported ABIs, in the deterministic build order.
+    pub const ALL: [Self; 2] = [Self::Arm64, Self::X86_64];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64-v8a",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    #[must_use]
+    pub const fn target(self) -> &'static str {
+        match self {
+            Self::Arm64 => "aarch64-linux-android",
+            Self::X86_64 => "x86_64-linux-android",
+        }
+    }
+
+    #[must_use]
+    pub const fn linker_env(self) -> &'static str {
+        match self {
+            Self::Arm64 => "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",
+            Self::X86_64 => "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER",
+        }
+    }
+
+    /// ELF `e_machine` the packaged library must carry (checked by
+    /// `verify_library`); a host-built `.so` for the wrong machine, or
+    /// a `libc.so.6`-linked host library, is refused here, not shipped.
+    #[must_use]
+    pub const fn elf_machine(self) -> u16 {
+        match self {
+            Self::Arm64 => 183,
+            Self::X86_64 => 62,
+        }
+    }
+
+    /// APK entry of the packaged runtime library for this ABI.
+    #[must_use]
+    pub fn library_entry(self) -> String {
+        format!("lib/{}/{}", self.name(), RUNTIME_LIBRARY_FILE_NAME)
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "arm64-v8a" => Some(Self::Arm64),
+            "x86_64" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+}
 
 struct MethodBinding {
     dex: usize,
@@ -53,6 +140,12 @@ pub struct AndroidRuntimePlan {
     assets: BTreeMap<String, Vec<u8>>,
     asset_calls: usize,
     diversity: Option<diversity::RuntimeDiversity>,
+    /// Packed-DEX delivery (round 4, data-protection): when set, staging
+    /// packs every transformed DEX unit into a `.dat` asset, deletes the
+    /// original DEX entries, and assembles the stub + loader Smali into
+    /// the single stub DEX (`classes.dex`). `None` is the unpacked lane
+    /// (original DEX units stay, helper DEX is added as `classesN+1.dex`).
+    packed: Option<PackedDexDelivery>,
 }
 impl fmt::Debug for AndroidRuntimePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,6 +167,11 @@ pub struct RuntimeStageEvidence {
     pub asset_calls: usize,
     pub virtualized_methods: usize,
     pub dex_units: usize,
+    /// DEX units preserved as packed `.dat` assets instead of DEX
+    /// entries (0 on the unpacked lane). `dex_units` counts the DEX
+    /// files actually in the staged APK; `packed_dex_units` counts the
+    /// input units that survive only as assets.
+    pub packed_dex_units: usize,
     pub native_sha256: BTreeMap<String, String>,
     pub diversity: Option<RuntimeDiversityEvidence>,
 }
@@ -113,6 +211,93 @@ impl ProductionBuildContext {
         let diversity =
             diversity::RuntimeDiversity::derive(seed, &identity, self.input_sha256(), mode)?;
         self.prepare_runtime(identity, Some(diversity), Some(selected))
+    }
+
+    /// Ordinary-executor entry point: generalises `prepare_runtime_resolved`
+    /// to the lane without an `.nshield-private` config.
+    ///
+    /// The diversity seed arrives as a `DiversitySeedSource` (see
+    /// `resolve_diversity_seed` for the decision): explicit, ephemeral, or
+    /// absent. `diversity_required` is the frozen policy's requirement for
+    /// the Diversity stage — Required + absent fails closed; `WhenSelected` +
+    /// absent skips Diversity and the skip is recorded in the plan's seed
+    /// evidence. The selection is the frozen resolved selection (one entry
+    /// per DEX unit), never re-derived from CLI args at execution time.
+    ///
+    /// Before any image is built, every selected method is classified
+    /// against a scratch image (`assess_runtime_selection`): methods the
+    /// runtime does not cover are refused with their owner, signature and
+    /// the specific reason — never silently degraded to a subset.
+    /// # Errors
+    /// Rejects a required-but-absent seed, OS-entropy failure, an
+    /// unresolved selection, and every unsupported method, field, or
+    /// resource selection.
+    pub fn prepare_runtime_for_executor(
+        &self,
+        identity: BuildIdentity,
+        seed_source: diversity::DiversitySeedSource,
+        diversity_required: bool,
+        selected: &[nexora_shield_dex::Selection],
+    ) -> Result<AndroidRuntimePlan> {
+        let resolved = diversity::resolve_diversity_seed(seed_source, diversity_required)?;
+        let diversity = match resolved {
+            Some(resolved) => Some(diversity::RuntimeDiversity::derive_with_source(
+                &resolved.seed,
+                &identity,
+                self.input_sha256(),
+                resolved.mode,
+                resolved.origin,
+            )?),
+            None => None,
+        };
+        self.assess_runtime_selection(selected)?;
+        self.prepare_runtime(identity, diversity, Some(selected))
+    }
+
+    /// Classify every selected runtime method without mutating the plan.
+    ///
+    /// Runs `protect_binding` against a scratch image (distinct slots, as
+    /// the real run uses) so a refusal names the exact method
+    /// (`owner#signature`) and the exact reason. This is the executor's
+    /// eligibility gate: the runtime covers literal-only `String()`
+    /// getters, literal constant getters, and pure-integer methods
+    /// (`allow_calls/fields/exceptions=false`); arbitrary methods, fields
+    /// and resource selections are refused here, before any image, native
+    /// build, or staging work starts.
+    fn assess_runtime_selection(&self, selected: &[nexora_shield_dex::Selection]) -> Result<()> {
+        self.verify_input_unchanged()?;
+        let snapshot = InputSnapshot::capture(self.input(), self.input_sha256())?;
+        let path = snapshot.path();
+        let directory = read_zip_directory(&path)?;
+        let set = read_runtime_dex(&path, &directory)?;
+        if selected.len() != set.units.len() {
+            return Err(refuse("resolved runtime DEX inventory mismatch"));
+        }
+        // Scratch image for classification only: never shipped, never
+        // persisted. Slots are the binding ordinals, as in the real run.
+        let identity = BuildIdentity::new("dev.nexora.shield.executor-assessment", "assessment")
+            .map_err(|_| refuse("invalid runtime assessment identity"))?;
+        let mut image =
+            RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime assessment image"))?;
+        for (unit, selection) in set.units.iter().zip(selected) {
+            if !selection.classes.is_empty() || !selection.fields.is_empty() {
+                return Err(refuse("runtime selection must contain methods only"));
+            }
+            for (ordinal, index) in selection.methods.iter().enumerate() {
+                let ordinal =
+                    u32::try_from(ordinal).map_err(|_| refuse("too many runtime methods"))?;
+                let (owner, signature, _) = binding_identity(&unit.dex, *index)?;
+                protect_binding(&unit.dex, *index, ordinal, &mut image, None).map_err(
+                    |error| match error {
+                        crate::CoreError::InvalidRequest(message) => refuse(&format!(
+                            "runtime method {owner}#{signature} is not covered by the executor runtime: {message}"
+                        )),
+                        other => other,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn prepare_runtime(
@@ -220,6 +405,7 @@ impl ProductionBuildContext {
             assets: BTreeMap::new(),
             asset_calls: 0,
             diversity,
+            packed: None,
         })
     }
 }
@@ -230,6 +416,169 @@ impl AndroidRuntimePlan {
         self.diversity
             .as_ref()
             .map(diversity::RuntimeDiversity::evidence)
+    }
+
+    /// Evidence-visible record of how this plan's diversity seed was
+    /// obtained (`explicit` / `ephemeral` / `skipped`). Never contains
+    /// seed bytes — only the source label, the reproducibility flag, and
+    /// the commitment fingerprint.
+    #[must_use]
+    pub fn diversity_seed_evidence(&self) -> DiversitySeedEvidence {
+        self.diversity.as_ref().map_or_else(
+            DiversitySeedEvidence::skipped,
+            diversity::RuntimeDiversity::seed_evidence,
+        )
+    }
+
+    /// ABIs the executor must ship a native runtime for, from the input
+    /// APK's own `lib/` inventory. Any ABI outside
+    /// `{arm64-v8a, x86_64}` is rejected with a specific reason; an input
+    /// with no `lib/` entries gets both ABIs (see `AndroidAbi`).
+    /// # Errors
+    /// Rejects an input ABI without a matching runtime.
+    pub fn executor_abis(&self) -> Result<BTreeSet<AndroidAbi>> {
+        let directory = read_zip_directory(&self.snapshot.path())?;
+        let abis = abis_in_names(directory.entries.iter().map(|entry| entry.name.as_str()))?;
+        if abis.is_empty() {
+            Ok(AndroidAbi::ALL.into_iter().collect())
+        } else {
+            Ok(abis)
+        }
+    }
+
+    /// Pre-check every hook injection site before staging starts.
+    ///
+    /// Hooks the executor injects for an arbitrary app (via
+    /// `stage_for_executor`):
+    /// * the `NativeShield` helper smali (always) + one helper DEX;
+    /// * the `NexoraProvider` smali + a `<provider>` in the manifest +
+    ///   the signed integrity-guard entry (only when a guard is bound);
+    /// * the `ResourceInputStream` smali (only when assets are protected);
+    /// * one native `.so` per ABI from `executor_abis`.
+    ///
+    /// Refused here, with a specific reason, before any work:
+    /// an input that already contains the guard entry, a runtime
+    /// library under a built ABI, or the helper DEX name. Manifest
+    /// collisions (existing provider class/authority, missing or
+    /// ambiguous `<application>`, `<instrumentation>`) are refused by
+    /// `inject_guard_provider` at stage time with its own messages.
+    /// # Errors
+    /// Rejects a colliding hook site.
+    pub fn validate_executor_hook_sites(&self, abis: &BTreeSet<AndroidAbi>) -> Result<()> {
+        let directory = read_zip_directory(&self.snapshot.path())?;
+        let names: BTreeSet<&str> = directory
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        // Packed lane: the stub DEX replaces `classes.dex` by design (the
+        // original survives only as a `.dat` asset), so its name existing
+        // in the input is the plan, not a collision — skip that one check.
+        // Unpacked lane: the helper DEX is `classesN+1.dex` and must not
+        // already exist.
+        let helper_dex = if self.packed.is_some() {
+            None
+        } else {
+            Some(canonical_dex_name(
+                u32::try_from(self.units.len() + 1).map_err(|_| refuse("too many DEX units"))?,
+            ))
+        };
+        validate_hook_site_names(&names, self.guard.is_some(), abis, helper_dex.as_deref())
+    }
+
+    /// Executor staging: `stage_in_transaction` with the ABI policy of
+    /// the input APK instead of the integrated lane's fixed both-ABI
+    /// set, plus the hook-site pre-check. All other guarantees are the
+    /// same: verified smali round-trip, exact-payload rebuild, staged
+    /// APK re-verification, and removal of the destination on failure.
+    /// # Errors
+    /// Rejects unknown input ABIs, colliding hook sites, incompatible
+    /// libraries, tool failures and any unplanned change.
+    pub fn stage_for_executor(
+        &self,
+        destination: &Path,
+        tools: &SmaliTools,
+        native_directory: &Path,
+    ) -> Result<RuntimeStageEvidence> {
+        let abis = self.executor_abis()?;
+        self.validate_executor_hook_sites(&abis)?;
+        self.stage_inner(destination, tools, native_directory, Some(&abis))
+    }
+
+    /// Executor asset protection: validates every resource path first —
+    /// a resource without a path is refused with a specific reason, never
+    /// silently skipped — then delegates to `with_protected_assets`.
+    /// # Errors
+    /// Rejects an empty, duplicate, reserved, or non-`assets/` path.
+    pub fn with_protected_assets_for_executor(mut self, paths: &[String]) -> Result<Self> {
+        validate_executor_asset_paths(paths)?;
+        self = self.with_protected_assets(paths)?;
+        Ok(self)
+    }
+
+    /// Attach a packed-DEX delivery to the plan (round 4, data-protection).
+    ///
+    /// The delivery comes from `AndroidRuntimePlan::pack_transformed_dex`
+    /// (see `runtime_assets.rs`): it proves the transformed units pack
+    /// cleanly and carries the stub + loader Smali and the asset names.
+    /// Staging packs the **call-site-rewritten** units, not the
+    /// delivery's packed bytes — the delivery is validated here, then
+    /// the rewritten bytes are packed inside `stage_inner`, so the
+    /// shipped `.dat` assets always carry the runtime bindings.
+    ///
+    /// The packed loader needs `InMemoryDexClassLoader` (API 26+), so a
+    /// manifest below 26 refuses packing with a specific reason instead
+    /// of shipping an APK that cannot start on its own minSdk. Packing
+    /// attaches before guard binding: the stub manifest rewrite happens
+    /// in staging, before the guard entry is computed over the final
+    /// payloads.
+    ///
+    /// # Errors
+    /// Rejects an empty delivery, a delivery whose units do not match
+    /// this plan's units, a manifest below API 26, and attaching after
+    /// the guard is bound.
+    pub fn with_packed_dex_for_executor(mut self, delivery: PackedDexDelivery) -> Result<Self> {
+        if self.guard.is_some() {
+            return Err(refuse(
+                "packed DEX delivery must attach before the integrity guard is bound",
+            ));
+        }
+        if self.packed.is_some() {
+            return Err(refuse("packed DEX delivery is already attached"));
+        }
+        if delivery.assets.is_empty() {
+            return Err(refuse(
+                "data-protection requires at least one transformed DEX unit to pack",
+            ));
+        }
+        let unit_names: BTreeSet<&str> = self.units.iter().map(|unit| unit.name.as_str()).collect();
+        let delivery_names: BTreeSet<&str> = delivery
+            .assets
+            .iter()
+            .map(|asset| asset.dex_name.as_str())
+            .collect();
+        if unit_names != delivery_names {
+            return Err(refuse(
+                "packed DEX delivery units do not match the runtime plan units",
+            ));
+        }
+        let manifest = {
+            let directory = read_zip_directory(&self.snapshot.path())?;
+            let entry = directory
+                .entries
+                .iter()
+                .find(|entry| entry.name == "AndroidManifest.xml")
+                .ok_or_else(|| refuse("missing Android manifest"))?;
+            read_decoded_entry(&self.snapshot.path(), entry, 16 * 1024 * 1024)?
+        };
+        let (_, min_sdk) = runtime_manifest_contract(&manifest)?;
+        if min_sdk < 26 {
+            return Err(refuse(&format!(
+                "packed DEX delivery requires minSdk 26 (InMemoryDexClassLoader); manifest declares minSdk {min_sdk}"
+            )));
+        }
+        self.packed = Some(delivery);
+        Ok(self)
     }
     /// Build-private runtime image (option B: plaintext entries with
     /// SHA-256 integrity, no key material); never publish it.
@@ -285,7 +634,11 @@ impl AndroidRuntimePlan {
     ) -> Result<RuntimeStageEvidence> {
         self.stage_in_transaction(destination, tools, native_directory)
     }
-    pub(crate) fn image(&self) -> &RuntimeImage {
+    /// The frozen runtime image (application/build ids, method bindings,
+    /// public guard verifying key). Carries no secrets: the only
+    /// key-like field is the *public* verifying key.
+    #[must_use]
+    pub fn image(&self) -> &RuntimeImage {
         &self.image
     }
     pub(crate) fn stage_in_transaction(
@@ -293,6 +646,23 @@ impl AndroidRuntimePlan {
         destination: &Path,
         tools: &SmaliTools,
         native_directory: &Path,
+    ) -> Result<RuntimeStageEvidence> {
+        // Integrated lane: fixed both-ABI set, no executor pre-checks.
+        // Byte-identical behaviour to the pre-executor code.
+        self.stage_inner(destination, tools, native_directory, None)
+    }
+
+    /// Shared staging core. `abis == None` is the integrated lane
+    /// (both ABIs, always); `Some(set)` is the executor (per-input ABIs).
+    /// Everything else — destination isolation, smali round-trip, guard,
+    /// exact-payload verification — is identical for both lanes.
+    #[allow(clippy::too_many_lines)]
+    fn stage_inner(
+        &self,
+        destination: &Path,
+        tools: &SmaliTools,
+        native_directory: &Path,
+        abis: Option<&BTreeSet<AndroidAbi>>,
     ) -> Result<RuntimeStageEvidence> {
         let normalized = crate::production::normalized_destination(destination)?;
         if fs::symlink_metadata(destination).is_ok()
@@ -310,7 +680,8 @@ impl AndroidRuntimePlan {
             .image
             .fingerprint()
             .map_err(|_| refuse("invalid runtime fingerprint"))?;
-        let (mut additions, native_hashes) = native_inputs(native_directory, &fingerprint)?;
+        let (mut additions, native_hashes) =
+            native_inputs_for(native_directory, &fingerprint, abis)?;
         for entry in &directory.entries {
             if entry.name.starts_with("lib/") {
                 let abi = entry.name.split('/').nth(1).unwrap_or("");
@@ -341,24 +712,95 @@ impl AndroidRuntimePlan {
                 runtime_smali::ordered_methods(include_str!("runtime_resource_stream.smali")),
             )?;
         }
+        // Packed lane (round 4, data-protection): every transformed DEX
+        // unit is packed from its CALL-SITE-REWRITTEN bytes — the
+        // delivery's packed bytes are only the packability proof for the
+        // transformed units, so re-packing here is what makes the shipped
+        // `.dat` assets carry the runtime bindings. The original DEX
+        // entries leave the archive (a packed asset coexisting with its
+        // original DEX protects nothing); the manifest's `android:name`
+        // is rewritten to the stub BEFORE the guard entry is computed,
+        // so the guard inventory covers the stub-named manifest.
+        let mut deletions = BTreeSet::new();
+        let mut packed_units = 0usize;
+        if let Some(delivery) = &self.packed {
+            let manifest_entry = directory
+                .entries
+                .iter()
+                .find(|entry| entry.name == "AndroidManifest.xml")
+                .ok_or_else(|| refuse("missing Android manifest"))?;
+            let manifest_bytes = read_decoded_entry(&source, manifest_entry, 16 * 1024 * 1024)?;
+            replacements.insert(
+                "AndroidManifest.xml".into(),
+                set_application_name(&manifest_bytes, STUB_APPLICATION_CLASS)?,
+            );
+            for asset in &delivery.assets {
+                let bytes = match replacements.remove(&asset.dex_name) {
+                    Some(bytes) => bytes,
+                    None => self
+                        .units
+                        .iter()
+                        .find(|unit| unit.name == asset.dex_name)
+                        .ok_or_else(|| refuse("packed DEX delivery unit is missing from the plan"))?
+                        .bytes
+                        .clone(),
+                };
+                let packed_bytes = pack_dex(&bytes).map_err(|error| refuse(&error.to_string()))?;
+                // Round-trip proof on the exact bytes that ship.
+                let unpacked =
+                    unpack_dex(&packed_bytes).map_err(|error| refuse(&error.to_string()))?;
+                if unpacked != bytes {
+                    return Err(refuse("packed DEX round-trip mismatch"));
+                }
+                additions.insert(asset.asset_name.clone(), packed_bytes);
+                if asset.dex_name != "classes.dex" {
+                    deletions.insert(asset.dex_name.clone());
+                }
+                packed_units += 1;
+            }
+            fs::write(
+                helper.join("dev/nexora/shield/PackedApplication.smali"),
+                delivery.stub_application_smali.as_bytes(),
+            )?;
+            fs::write(
+                helper.join("dev/nexora/shield/PackedDexLoader.smali"),
+                delivery.loader_smali.as_bytes(),
+            )?;
+        }
         let helper_bytes = assemble_verified(
             tools,
             &helper,
             &root.join("helper.dex"),
             &root.join("verify-helper"),
         )?;
-        additions.insert(
-            canonical_dex_name(
-                u32::try_from(self.units.len() + 1).map_err(|_| refuse("too many DEX units"))?,
-            ),
-            helper_bytes,
-        );
+        if self.packed.is_some() {
+            // The stub DEX replaces `classes.dex`: the stub Application,
+            // the loader and the native-shield helper assemble into one
+            // DEX, and the original `classes.dex` survives only as its
+            // `.dat` asset. The hook-site pre-check already accounts for
+            // this (see `validate_executor_hook_sites`).
+            replacements.insert("classes.dex".into(), helper_bytes);
+        } else {
+            additions.insert(
+                canonical_dex_name(
+                    u32::try_from(self.units.len() + 1)
+                        .map_err(|_| refuse("too many DEX units"))?,
+                ),
+                helper_bytes,
+            );
+        }
         replacements.extend(self.assets.clone());
-        self.add_guard(&mut replacements, &mut additions)?;
+        self.add_guard(&mut replacements, &mut additions, &deletions)?;
         self.context.verify_input_unchanged()?;
-        rewrite_with_additions(&source, destination, &replacements, &additions)?;
+        rewrite_with_additions_and_deletions(
+            &source,
+            destination,
+            &replacements,
+            &additions,
+            &deletions,
+        )?;
         let verified = (|| {
-            verify_runtime_output(&source, destination, &replacements, &additions)?;
+            verify_runtime_output(&source, destination, &replacements, &additions, &deletions)?;
             self.context.verify_input_unchanged()?;
             Ok(RuntimeStageEvidence {
                 input_sha256: self.context.input_sha256().to_owned(),
@@ -381,7 +823,12 @@ impl AndroidRuntimePlan {
                     .count(),
                 protected_resources: self.assets.len(),
                 asset_calls: self.asset_calls,
-                dex_units: self.units.len() + 1,
+                dex_units: if self.packed.is_some() {
+                    1
+                } else {
+                    self.units.len() + 1
+                },
+                packed_dex_units: packed_units,
                 native_sha256: native_hashes,
                 diversity: self
                     .diversity
@@ -470,10 +917,15 @@ fn assemble_verified(
     built: &Path,
     verification: &Path,
 ) -> Result<Vec<u8>> {
-    let expected = runtime_smali::source_inventory(source)?;
+    // The comparison is label- and method-order-normalized: generated
+    // Smali (the packer's stub/loader) uses named labels and file method
+    // order, and baksmali renders offset labels in DEX method order —
+    // neither spelling changes the code, so the check compares the
+    // normalized form on both sides (see `normalized_inventory`).
+    let expected = runtime_smali::normalized_inventory(source)?;
     tools.assemble(source, built)?;
     tools.disassemble(built, verification)?;
-    if runtime_smali::source_inventory(verification)? != expected {
+    if runtime_smali::normalized_inventory(verification)? != expected {
         return Err(refuse(
             "smali round-trip altered declarations or instructions outside the plan",
         ));
@@ -486,10 +938,18 @@ fn verify_runtime_output(
     output: &Path,
     replacements: &BTreeMap<String, Vec<u8>>,
     additions: &BTreeMap<String, Vec<u8>>,
+    deletions: &BTreeSet<String>,
 ) -> Result<()> {
     verify_apk_structure(output)?;
     let original = read_zip_directory(source)?;
     let built = read_zip_directory(output)?;
+    for name in deletions {
+        if built.entries.iter().any(|entry| entry.name == *name) {
+            return Err(refuse(&format!(
+                "deleted entry '{name}' is still present in the staged APK"
+            )));
+        }
+    }
     let mut dex = Vec::new();
     let mut observed = BTreeSet::new();
     for entry in &built.entries {
@@ -525,6 +985,7 @@ fn verify_runtime_output(
         .iter()
         .filter(|e| !is_legacy_signature_entry(&e.name))
         .count()
+        - deletions.len()
         + additions.len();
     if observed.len() != replacements.len() + additions.len()
         || built.entries.len() != expected_count
@@ -686,16 +1147,30 @@ fn protect_binding(
 }
 
 type RuntimePayloads = BTreeMap<String, Vec<u8>>;
-fn native_inputs(
+
+/// Load and fingerprint-check the native runtime libraries for `abis`
+/// (`None` = the integrated lane's fixed both-ABI set). Each library
+/// must carry the frozen runtime commitment marker exactly once, export
+/// exactly the required JNI entry points, and must not be a host-linked
+/// library (`libc.so.6`): a host x86-64 `.so` is refused here, never
+/// packaged as an Android runtime.
+fn native_inputs_for(
     native_directory: &Path,
     fingerprint: &str,
+    abis: Option<&BTreeSet<AndroidAbi>>,
 ) -> Result<(RuntimePayloads, BTreeMap<String, String>)> {
     let marker = format!("NEXORA_RUNTIME_V1:{fingerprint}");
     let mut additions = BTreeMap::new();
     let mut native_hashes = BTreeMap::new();
-    for abi in ["arm64-v8a", "x86_64"] {
-        let name = format!("lib/{abi}/libnexora_runtime.so");
-        let path = native_directory.join(abi).join("libnexora_runtime.so");
+    let wanted: BTreeSet<AndroidAbi> = match abis {
+        Some(set) => set.clone(),
+        None => AndroidAbi::ALL.into_iter().collect(),
+    };
+    for abi in wanted {
+        let name = abi.library_entry();
+        let path = native_directory
+            .join(abi.name())
+            .join(RUNTIME_LIBRARY_FILE_NAME);
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 * 1024 {
             return Err(refuse("invalid native runtime input"));
@@ -723,10 +1198,307 @@ fn native_inputs(
             ));
         }
         native_hashes.insert(
-            abi.to_owned(),
+            abi.name().to_owned(),
             nexora_shield_crypto::hex_lower(&nexora_shield_crypto::sha256(&bytes)),
         );
         additions.insert(name, bytes);
     }
     Ok((additions, native_hashes))
+}
+
+/// ABIs present in an APK entry inventory, from `lib/<abi>/` prefixes.
+/// A `lib/<abi>/` entry outside `{arm64-v8a, x86_64}` is refused with a
+/// specific reason; a bare `lib/` directory entry carries no ABI.
+fn abis_in_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<BTreeSet<AndroidAbi>> {
+    let mut abis = BTreeSet::new();
+    for name in names {
+        if let Some(rest) = name.strip_prefix("lib/") {
+            let abi = rest.split('/').next().unwrap_or("");
+            if abi.is_empty() {
+                continue;
+            }
+            let abi = AndroidAbi::from_name(abi).ok_or_else(|| {
+                refuse(&format!(
+                    "input APK contains ABI '{abi}' without a matching runtime; supported ABIs are arm64-v8a and x86_64"
+                ))
+            })?;
+            abis.insert(abi);
+        }
+    }
+    Ok(abis)
+}
+
+/// Pure hook-site collision check (see `validate_executor_hook_sites`).
+fn validate_hook_site_names(
+    names: &BTreeSet<&str>,
+    guard_bound: bool,
+    abis: &BTreeSet<AndroidAbi>,
+    helper_dex: Option<&str>,
+) -> Result<()> {
+    if guard_bound && names.contains(APK_GUARD_PATH) {
+        return Err(refuse(
+            "input APK already contains the integrity guard entry; the executor guard cannot be bound",
+        ));
+    }
+    for abi in abis {
+        let entry = abi.library_entry();
+        if names.contains(entry.as_str()) {
+            return Err(refuse(&format!(
+                "input APK already contains {entry}; the executor runtime library would collide"
+            )));
+        }
+    }
+    if let Some(helper_dex) = helper_dex {
+        if names.contains(helper_dex) {
+            return Err(refuse(&format!(
+                "input APK already contains {helper_dex}; the runtime helper DEX would collide"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Executor resource-path validation: every protected resource needs an
+/// explicit `assets/` path. An empty path is refused here with its own
+/// reason instead of falling through to the generic asset checks.
+fn validate_executor_asset_paths(paths: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        if path.trim().is_empty() {
+            return Err(refuse(
+                "resource selection has no path; every protected resource requires an explicit assets/ path",
+            ));
+        }
+        if !seen.insert(path) {
+            return Err(refuse(&format!("duplicate resource selection '{path}'")));
+        }
+        if !path.starts_with("assets/") {
+            return Err(refuse(&format!(
+                "resource '{path}' is not an assets/ path; resources without an assets/ path are not protected"
+            )));
+        }
+        if path.starts_with("assets/nexora-shield/") {
+            return Err(refuse(&format!(
+                "resource '{path}' uses the reserved nexora-shield/ asset namespace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the frozen runtime selection for an executor staging
+/// context: read the DEX units of `source` and resolve the frozen
+/// selector policy against them. This is the ordinary-lane equivalent
+/// of the integrated lane's `frozen_runtime_selection`; the executor
+/// calls it on the re-prepared context for the transformed APK, never
+/// on the original input, and passes the result to
+/// `prepare_runtime_for_executor`.
+/// # Errors
+/// Rejects an unreadable DEX set or a selection that does not resolve.
+pub fn resolve_executor_runtime_selection(
+    source: &Path,
+    policy: &crate::DexSelectorPolicy,
+) -> Result<Vec<nexora_shield_dex::Selection>> {
+    let directory = read_zip_directory(source)?;
+    let set = read_runtime_dex(source, &directory)?;
+    crate::dex_preflight::resolve_effective_selection(&set, policy)
+}
+
+/// Derive a methods-only runtime selection for the default (empty)
+/// selector policy: every method the executor runtime covers, and
+/// nothing else.
+///
+/// The frozen policy selects everything by default (`select_all`), and
+/// the runtime refuses classes, fields and arbitrary methods — so an
+/// empty policy cannot be passed through as-is. Instead the executor
+/// classifies every defined method with the exact predicate the
+/// eligibility gate uses (`protect_binding` against a scratch image)
+/// and keeps only the methods that pass: literal-only `String()`
+/// getters, literal constant getters, and pure-integer methods. A
+/// method that fails classification is skipped, never refused: the
+/// default policy protects what the runtime covers; an explicit
+/// `--method` selector that names an uncovered method still fails
+/// closed in `assess_runtime_selection`.
+///
+/// The returned selection is the exact set `prepare_runtime_for_executor`
+/// receives. The companion `eligible_runtime_selectors` builds the
+/// explicit policy the re-prepared runtime context needs (its
+/// `prepare_runtime` requires non-empty includes); the two are built
+/// from the same classification, so they can never disagree.
+///
+/// # Errors
+/// Rejects an unreadable DEX set and an input with no runtime-eligible
+/// method at all (protecting nothing is a no-op, and no-ops fail closed).
+pub(crate) fn resolve_eligible_runtime_selection(source: &Path) -> Result<Vec<Selection>> {
+    let directory = read_zip_directory(source)?;
+    let set = read_runtime_dex(source, &directory)?;
+    let identity = BuildIdentity::new("dev.nexora.shield.executor-assessment", "assessment")
+        .map_err(|_| refuse("invalid runtime assessment identity"))?;
+    let mut image =
+        RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime assessment image"))?;
+    let mut selected = Vec::with_capacity(set.units.len());
+    let mut eligible = 0usize;
+    let mut ordinal = 0u32;
+    for unit in &set.units {
+        let mut slot = Selection::default();
+        for index in 0..u32::try_from(unit.dex.methods.len())
+            .map_err(|_| refuse("too many runtime methods"))?
+        {
+            // Classification only: the scratch image is discarded. A
+            // method that fails here is ineligible, not an error.
+            if protect_binding(&unit.dex, index, ordinal, &mut image, None).is_ok() {
+                slot.methods.insert(index);
+                eligible += 1;
+            }
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or_else(|| refuse("too many runtime methods"))?;
+        }
+        selected.push(slot);
+    }
+    if eligible == 0 {
+        return Err(refuse(
+            "no runtime-eligible methods in the transformed DEX; the executor runtime covers literal-only String() getters, literal constant getters and pure-integer methods only",
+        ));
+    }
+    Ok(selected)
+}
+
+/// Build the explicit method-selector policy for an eligible runtime
+/// selection: one `--method`-style selector per selected method
+/// (owner descriptor + exact method name). The policy exists only so
+/// the re-prepared runtime context passes its explicit-selection
+/// requirement; the executor passes the exact `Selection` (from
+/// `resolve_eligible_runtime_selection`) to the runtime entry point,
+/// so overloads sharing a name can never widen the selection.
+///
+/// # Errors
+/// Rejects an empty selection and methods whose owner or name cannot
+/// be named as a selector.
+pub(crate) fn eligible_runtime_selectors(
+    source: &Path,
+    selected: &[Selection],
+) -> Result<DexSelectorPolicy> {
+    let directory = read_zip_directory(source)?;
+    let set = read_runtime_dex(source, &directory)?;
+    if selected.len() != set.units.len() {
+        return Err(refuse("resolved runtime DEX inventory mismatch"));
+    }
+    let mut policy = DexSelectorPolicy::default();
+    let mut count = 0usize;
+    for (unit, selection) in set.units.iter().zip(selected) {
+        if !selection.classes.is_empty() || !selection.fields.is_empty() {
+            return Err(refuse("runtime selection must contain methods only"));
+        }
+        for index in &selection.methods {
+            let (owner, signature, _) = binding_identity(&unit.dex, *index)?;
+            let name = signature
+                .split('(')
+                .next()
+                .ok_or_else(|| refuse("invalid runtime method signature"))?;
+            policy
+                .add_include(
+                    Selector::new(SelectorKind::Method, owner, Some(name.to_owned()))
+                        .map_err(|_| refuse("invalid runtime method selector"))?,
+                )
+                .map_err(|_| refuse("invalid runtime method selector"))?;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(refuse(
+            "no runtime-eligible methods in the transformed DEX; the executor runtime covers literal-only String() getters, literal constant getters and pure-integer methods only",
+        ));
+    }
+    Ok(policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_names_are_strict_and_complete() {
+        assert_eq!(AndroidAbi::from_name("arm64-v8a"), Some(AndroidAbi::Arm64));
+        assert_eq!(AndroidAbi::from_name("x86_64"), Some(AndroidAbi::X86_64));
+        for name in ["armeabi-v7a", "x86", "arm64", "", "ARM64-V8A"] {
+            assert_eq!(AndroidAbi::from_name(name), None);
+        }
+        assert_eq!(AndroidAbi::Arm64.elf_machine(), 183);
+        assert_eq!(AndroidAbi::X86_64.elf_machine(), 62);
+        assert_eq!(AndroidAbi::Arm64.target(), "aarch64-linux-android");
+        assert_eq!(AndroidAbi::X86_64.target(), "x86_64-linux-android");
+        assert_eq!(
+            AndroidAbi::Arm64.library_entry(),
+            "lib/arm64-v8a/libnexora_runtime.so"
+        );
+    }
+
+    #[test]
+    fn abi_inventory_rejects_unsupported_input_abis() -> Result<()> {
+        let names = [
+            "AndroidManifest.xml",
+            "classes.dex",
+            "lib/arm64-v8a/libfoo.so",
+        ];
+        assert_eq!(
+            abis_in_names(names.iter().copied())?,
+            BTreeSet::from([AndroidAbi::Arm64])
+        );
+        assert_eq!(
+            abis_in_names(["lib/arm64-v8a/liba.so", "lib/x86_64/libb.so", "lib/"].into_iter())?,
+            BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64])
+        );
+        let error = abis_in_names(["lib/armeabi-v7a/libfoo.so"].into_iter())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("input APK contains ABI 'armeabi-v7a' without a matching runtime"));
+        // No lib/ entries at all: the empty set (the caller expands it
+        // to both ABIs; see `executor_abis`).
+        assert!(abis_in_names(["classes.dex"].into_iter())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_site_check_refuses_collisions_with_specific_reasons() {
+        let abis = BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64]);
+        let clean: BTreeSet<&str> = ["AndroidManifest.xml", "classes.dex"].into_iter().collect();
+        assert!(validate_hook_site_names(&clean, true, &abis, Some("classes2.dex")).is_ok());
+        let guard: BTreeSet<&str> = [APK_GUARD_PATH, "classes.dex"].into_iter().collect();
+        let error = validate_hook_site_names(&guard, true, &abis, Some("classes2.dex"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("already contains the integrity guard entry"));
+        // Without a bound guard the pre-check does not claim the entry.
+        assert!(validate_hook_site_names(&guard, false, &abis, Some("classes2.dex")).is_ok());
+        let so: BTreeSet<&str> = ["lib/arm64-v8a/libnexora_runtime.so"].into_iter().collect();
+        let error = validate_hook_site_names(&so, false, &abis, Some("classes2.dex"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("already contains lib/arm64-v8a/libnexora_runtime.so"));
+        let dex: BTreeSet<&str> = ["classes2.dex"].into_iter().collect();
+        let error = validate_hook_site_names(&dex, false, &abis, Some("classes2.dex"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("already contains classes2.dex"));
+    }
+
+    #[test]
+    fn executor_asset_paths_reject_missing_paths() {
+        for paths in [
+            vec![String::new()],
+            vec!["   ".to_string()],
+            vec!["res/raw/data.bin".to_string()],
+            vec!["assets/nexora-shield/packed/classes.dat".to_string()],
+            vec!["assets/a.bin".to_string(), "assets/a.bin".to_string()],
+        ] {
+            assert!(validate_executor_asset_paths(&paths).is_err());
+        }
+        assert!(validate_executor_asset_paths(&["assets/data.bin".to_string()]).is_ok());
+        assert!(validate_executor_asset_paths(&[]).is_ok());
+    }
 }

@@ -9,17 +9,26 @@
 //! a key that ships in full is not key management; option B removes the
 //! key instead of re-splitting it.
 //!
-//! What an option-B image contains, in the clear:
+//! What an option-B image contains:
 //!
-//! * strings, constants and resources as plaintext bytes;
+//! * strings, stored obfuscated in the shipped library (keyless
+//!   digest-pad XOR — see `nexora_shield_crypto::entry_obfuscation`)
+//!   and revealed at load, before `validate()`; the `plaintext` field
+//!   below holds the recovered plaintext at runtime, never the stored
+//!   form;
+//! * constants and resources as plaintext bytes;
 //! * VM programs as the ISA bytecode stream in the clear (see
 //!   `nexora-shield-vm`: `OpcodeStream` + per-build opcode allocation).
 //!
 //! What protects them is *translation*, not encryption: the original DEX
 //! method bodies are gone, replaced by stubs that call into this
 //! interpreter, and the bytecode uses a per-build opcode permutation.
-//! Anyone who downloads the APK can read the plaintext — that is stated
-//! here so no secrecy claim is ever made about it. What the image does
+//! The string obfuscation defeats plaintext scans — it is not
+//! encryption (the pad is the public entry digest), so a determined
+//! analyst with the `.so` can reverse it; that limit is stated here so
+//! no secrecy claim is ever made about the stored form beyond the
+//! final verification sweep, which refuses to ship a build whose
+//! protected strings are recoverable in plaintext. What the image does
 //! guarantee, and what `validate` / `authenticate` check before anything
 //! runs, is *integrity*:
 //!
@@ -80,8 +89,11 @@ pub enum RuntimeEntryKind {
     Resource,
 }
 
-/// One stored value. `plaintext` is stored in the clear by design
-/// (option B); `digest` is the integrity binding computed by
+/// One stored value. `plaintext` holds the entry bytes as the runtime
+/// sees them: for String entries the generated `image()` reveals the
+/// stored (obfuscated) bytes into this field before `validate()` checks
+/// the digest over the recovered plaintext; other kinds are stored
+/// as-is. `digest` is the integrity binding computed by
 /// `entry_digest` over the owning image's identity, this kind, the slot
 /// and the plaintext bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

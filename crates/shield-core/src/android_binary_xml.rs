@@ -4,7 +4,10 @@
 use crate::{CoreError, Result};
 #[path = "android_manifest_guard.rs"]
 mod guard;
-pub(crate) use guard::{inject_guard_provider, runtime_manifest_version};
+pub(crate) use guard::{
+    inject_guard_provider, runtime_manifest_application, runtime_manifest_version,
+    set_application_name,
+};
 
 const XML_TREE: u16 = 0x0003;
 const STRING_POOL: u16 = 0x0001;

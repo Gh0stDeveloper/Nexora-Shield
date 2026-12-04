@@ -4,6 +4,8 @@ use nexora_shield_core::packer::{
     pack_dex, packed_asset_name, packed_dex_loader_smali, stub_application_smali, unpack_dex,
     PACKED_DEX_ASSET_DIR,
 };
+use nexora_shield_core::AndroidRuntimePlan;
+use nexora_shield_dex::{refresh_integrity, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE};
 use nexora_shield_integrity::{
     certificate_sha256, verify_certificate_hash, CertificateHashBinding, Sha256Digest,
 };
@@ -12,6 +14,7 @@ use nexora_shield_rasp::{
     may_continue_sensitive_work, parse_tracer_pid, CompiledPolicy, FridaObservation, PolicySpec,
     RaspResponse,
 };
+use std::collections::BTreeMap;
 
 fn enforce_policy() -> CompiledPolicy {
     CompiledPolicy::compile(PolicySpec::default()).expect("default policy compiles")
@@ -124,6 +127,194 @@ fn stub_application_is_valid_and_disk_free() {
     }
     // Default-application variant has no delegation target.
     assert!(!stub_application_smali(None).contains("forName"));
+}
+
+fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn push_u16(bytes: &mut Vec<u8>, value: u16) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_uleb128(bytes: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        bytes.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn len_u32(value: usize) -> u32 {
+    u32::try_from(value).expect("fixture fits in u32")
+}
+
+/// A real, minimal, valid DEX: one class `Lcom/test/A;` with one
+/// `run()V` method. `fake_dex()` above is only a magic + marker and
+/// does not parse, so the data-protection entry point (which parses
+/// and validates every unit before packing) needs this instead.
+fn real_dex_bytes() -> Vec<u8> {
+    let strings = ["Lcom/test/A;", "Ljava/lang/Object;", "V", "run", "A.java"];
+
+    let string_ids_off = DEX_HEADER_SIZE;
+    let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+    let proto_ids_off = type_ids_off + 3 * 4;
+    let method_ids_off = proto_ids_off + 12;
+    let class_defs_off = method_ids_off + 8;
+    let data_off = class_defs_off + 32;
+
+    let mut bytes = vec![0_u8; data_off as usize];
+    let mut string_offsets = Vec::with_capacity(strings.len());
+
+    for value in strings {
+        string_offsets.push(len_u32(bytes.len()));
+        write_uleb128(&mut bytes, len_u32(value.encode_utf16().count()));
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+    }
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    let code_off = len_u32(bytes.len());
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u32(&mut bytes, 0);
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0x000e);
+
+    let class_data_off = len_u32(bytes.len());
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 1);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0x0009);
+    write_uleb128(&mut bytes, code_off);
+
+    let file_size = len_u32(bytes.len());
+    bytes[0..8].copy_from_slice(b"dex\n035\0");
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+    put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+    put_u32(&mut bytes, 44, 0);
+    put_u32(&mut bytes, 48, 0);
+    put_u32(&mut bytes, 52, 0);
+    put_u32(&mut bytes, 56, len_u32(strings.len()));
+    put_u32(&mut bytes, 60, string_ids_off);
+    put_u32(&mut bytes, 64, 3);
+    put_u32(&mut bytes, 68, type_ids_off);
+    put_u32(&mut bytes, 72, 1);
+    put_u32(&mut bytes, 76, proto_ids_off);
+    put_u32(&mut bytes, 80, 0);
+    put_u32(&mut bytes, 84, 0);
+    put_u32(&mut bytes, 88, 1);
+    put_u32(&mut bytes, 92, method_ids_off);
+    put_u32(&mut bytes, 96, 1);
+    put_u32(&mut bytes, 100, class_defs_off);
+    put_u32(&mut bytes, 104, file_size - data_off);
+    put_u32(&mut bytes, 108, data_off);
+
+    for (index, offset) in string_offsets.iter().enumerate() {
+        put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+    }
+
+    put_u32(&mut bytes, type_ids_off as usize, 0);
+    put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+    put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+
+    put_u32(&mut bytes, proto_ids_off as usize, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+
+    put_u16(&mut bytes, method_ids_off as usize, 0);
+    put_u16(&mut bytes, method_ids_off as usize + 2, 0);
+    put_u32(&mut bytes, method_ids_off as usize + 4, 3);
+
+    put_u32(&mut bytes, class_defs_off as usize, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 16, 4);
+    put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+    put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    bytes
+}
+
+// --- Data protection: pack_transformed_dex (round 4 executor entry) ---
+
+#[test]
+fn pack_transformed_dex_packs_units_and_round_trips() {
+    let dex = real_dex_bytes();
+    let mut units = BTreeMap::new();
+    units.insert("classes.dex".to_owned(), dex.clone());
+    units.insert("classes2.dex".to_owned(), dex.clone());
+    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, Some("Lcom/test/A;"))
+        .expect("pack transformed units");
+    assert_eq!(delivery.assets.len(), 2);
+    assert_eq!(delivery.assets[0].dex_name, "classes.dex");
+    assert_eq!(
+        delivery.assets[0].asset_name,
+        format!("{PACKED_DEX_ASSET_DIR}/classes.dat")
+    );
+    assert_eq!(delivery.assets[1].dex_name, "classes2.dex");
+    assert_eq!(
+        delivery.assets[1].asset_name,
+        format!("{PACKED_DEX_ASSET_DIR}/classes2.dat")
+    );
+    for asset in &delivery.assets {
+        assert_eq!(
+            unpack_dex(&asset.packed_bytes).expect("unpack packed asset"),
+            dex,
+            "packed asset for {} must round-trip to the transformed bytes",
+            asset.dex_name
+        );
+    }
+    assert!(delivery
+        .stub_application_smali
+        .contains("Ldev/nexora/shield/PackedApplication;"));
+    assert!(delivery.stub_application_smali.contains("Lcom/test/A;"));
+    assert!(delivery.loader_smali.contains("InMemoryDexClassLoader"));
+}
+
+#[test]
+fn pack_transformed_dex_refuses_empty_invalid_and_non_dex() {
+    assert!(
+        AndroidRuntimePlan::pack_transformed_dex(&BTreeMap::new(), None).is_err(),
+        "empty input must fail closed"
+    );
+    let mut bad_name = BTreeMap::new();
+    bad_name.insert("foo.dex".to_owned(), real_dex_bytes());
+    assert!(
+        AndroidRuntimePlan::pack_transformed_dex(&bad_name, None).is_err(),
+        "non-canonical DEX name must fail closed"
+    );
+    let mut not_dex = BTreeMap::new();
+    not_dex.insert("classes.dex".to_owned(), fake_dex());
+    assert!(
+        AndroidRuntimePlan::pack_transformed_dex(&not_dex, None).is_err(),
+        "bytes that do not parse as a DEX must fail closed"
+    );
 }
 
 // --- RASP: simulated Frida / ptrace / port vectors ---

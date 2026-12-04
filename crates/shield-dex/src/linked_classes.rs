@@ -3,12 +3,13 @@
 //! Class descriptors and the signature-bound member planner share one frozen
 //! definition selection. The output remains diagnostic.
 use crate::compatibility::CompatibilityAnalyzer;
+use crate::emit::{emit_dex, OpaqueBlobCounts, RewritePlan};
 use crate::error::{DexError, Result};
 use crate::model::ReferenceKind;
 use crate::multidex::{DexInput, DexRewriteOutput, MultiDexRewriteConfig, MultiDexSet};
 use crate::parser::DexParser;
 use crate::selector::Selection;
-use crate::transform::{DexRewriteVerifier, DexWriter, MetadataReducer, RenamePass, RenameRecord};
+use crate::transform::{DexRewriteVerifier, MetadataReducer, RenamePass, RenameRecord};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn rewrite_linked_classes(
@@ -200,21 +201,60 @@ pub(crate) fn rewrite_linked_classes(
         report.skipped_contract_names.sort_unstable();
         report.skipped_contract_names.dedup();
         report.records.sort_by_key(|record| record.string_idx);
-        let mut current = DexWriter::patch_strings(&unit.dex, &patches)?;
+        // Round 4: the global patches go through the full emitter
+        // (`emit_dex`), not the fixed-width writer. A variable-length
+        // rename no longer fails closed here: the emitter re-encodes
+        // ULEBs and relocates sections, so a longer or shorter name is
+        // routine. A DEX the emitter cannot model (version 038/039,
+        // linked, unmodelled map entry) fails closed with the emitter's
+        // specific reason, never silently. With no patches there is
+        // nothing to emit, so the input bytes are carried through
+        // unchanged.
+        let mut opaque_blobs_copied = OpaqueBlobCounts::default();
+        let mut current = if patches.is_empty() {
+            unit.dex.bytes.clone()
+        } else {
+            let plan = RewritePlan {
+                renames: patches,
+                code: BTreeMap::new(),
+                drop_debug_info: BTreeSet::new(),
+                drop_source_files: BTreeSet::new(),
+            };
+            let (bytes, emit_report) = emit_dex(&unit.dex, &plan)?;
+            if emit_report.strings_rewritten != plan.renames.len()
+                || emit_report.methods_rewritten != 0
+                || emit_report.code_items != unit.dex.code_items.len()
+            {
+                return Err(DexError::UnsafeRename(
+                    "emitter report disagrees with the linked-class rename request".into(),
+                ));
+            }
+            opaque_blobs_copied = emit_report.opaque_blobs_copied;
+            bytes
+        };
         let mut metadata_report = None;
         if config.strip_metadata {
             let parsed = DexParser::parse(&current)?;
             let (bytes, metadata) =
                 MetadataReducer::strip_selected_debug_metadata(&parsed, &selected[unit_index])?;
             current = bytes;
+            // The metadata emit ran last, so its inventory is the one
+            // the output carries. A metadata report with no drops means
+            // no emitter pass ran there, so the rename emit's counts
+            // stand (the reducer only emits when its drop plan is
+            // non-empty, and a non-empty plan always drops something).
+            if metadata.source_files_removed > 0 || metadata.debug_info_detached > 0 {
+                opaque_blobs_copied = metadata.opaque_blobs_copied;
+            }
             metadata_report = Some(metadata);
         }
-        let audit = DexRewriteVerifier::verify(
+        let mut audit = DexRewriteVerifier::verify(
             &unit.dex,
             &current,
             Some(&report),
             metadata_report.as_ref(),
         )?;
+        audit.opaque_blobs_copied = opaque_blobs_copied;
         outputs.push(DexRewriteOutput {
             name: unit.name.clone(),
             bytes: current,

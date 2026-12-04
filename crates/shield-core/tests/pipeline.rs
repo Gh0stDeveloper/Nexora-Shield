@@ -399,8 +399,10 @@ fn o11_refuses_hardlink_aliases_even_when_force_is_enabled() {
 #[test]
 fn ordinary_protect_fails_closed_and_creates_nothing() {
     // `protect` (the ordinary lane) must never print success or leave
-    // artifacts without applying protection: the production executor is
-    // not yet integrated, so it must fail closed (PLAN.md §5, U1).
+    // artifacts without applying protection: the registered executor
+    // refuses this synthetic input at the eligibility gate (its
+    // manifest is text, not binary XML, so no manifest contract can be
+    // read) and fails closed (PLAN.md §5, U1).
     let directory = test_directory("ordinary-fail-closed");
     let input = directory.join("input.apk");
     let a = common::build_test_dex("Lcom/test/A;", "run");
@@ -434,8 +436,7 @@ fn ordinary_protect_fails_closed_and_creates_nothing() {
     let error = protect_production_apk(&request).expect_err("ordinary protect must fail closed");
     let message = error.to_string();
     assert!(
-        message.contains("production executor is not yet integrated")
-            || message.contains("required stages not integrated"),
+        message.contains("cannot read the input manifest contract"),
         "unexpected error: {message}"
     );
     assert!(!output.exists());

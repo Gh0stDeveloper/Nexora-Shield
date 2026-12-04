@@ -1,6 +1,6 @@
 use crate::checksum::refresh_integrity;
 use crate::compatibility::{CompatibilityAnalyzer, CompatibilityReport};
-use crate::emit::{emit_dex, RewritePlan};
+use crate::emit::{emit_dex, OpaqueBlobCounts, RewritePlan};
 use crate::error::{DexError, Result};
 use crate::model::{DexFile, NO_INDEX};
 use crate::parser::DexParser;
@@ -72,6 +72,10 @@ impl DexWriter {
 pub struct MetadataReductionReport {
     pub source_files_removed: usize,
     pub debug_info_detached: usize,
+    /// Opaque blobs the emitter copied into the reduced DEX. Zero when
+    /// the reduction was a no-op (nothing selected to drop), because no
+    /// emitter pass ran.
+    pub opaque_blobs_copied: OpaqueBlobCounts,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -84,56 +88,124 @@ impl MetadataReducer {
     }
 
     /// Strip only metadata owned by the frozen class/method selection.
+    ///
+    /// # Round-4 decision: drop through the emitter, not in place
+    ///
+    /// The round-3 reducer detached debug info in place: it zeroed the
+    /// code items' `debug_info_off` pointers while the blobs stayed
+    /// physically present in the file, so the `map_list` kept claiming
+    /// the original count and the verifier had to excuse that count as
+    /// a special case. That was accepted by design in round 3
+    /// (`TEST_LOG.md` R3.3.2) with emitter routing as follow-up work.
+    ///
+    /// This implementation does the follow-up: the drops go through
+    /// `emit_dex` (`RewritePlan::drop_debug_info` /
+    /// `drop_source_files`), so the blobs are *not inventoried at all*,
+    /// the regenerated `map_list` counts exactly the blobs that survive,
+    /// and the output shrinks by the dropped bytes. The emitter's own
+    /// self-check (`verify_map_counts`) recounts the map from the emitted
+    /// content, so a dropped-blob mistake fails closed inside the emitter
+    /// instead of being papered over by the verifier. The verifier's
+    /// physical-count acceptance is kept as a compatibility allowance for
+    /// DEXes detached in place by other tools — an in-place-detached DEX
+    /// remains a valid DEX whose map honestly counts its physical blobs —
+    /// but Shield no longer produces such outputs.
+    ///
+    /// A code item shared by several methods is dropped only when every
+    /// method sharing it is selected (the emitter enforces this); a
+    /// partially selected shared item keeps its blob, exactly as the old
+    /// in-place reducer did. A DEX version the emitter does not model
+    /// (038/039, linked) now fails closed here with the emitter's
+    /// specific reason instead of being reduced in place — the rest of
+    /// the transform pipeline already requires the emitter, so metadata
+    /// stripping is no longer the odd one out.
     pub fn strip_selected_debug_metadata(
         dex: &DexFile,
         selection: &Selection,
     ) -> Result<(Vec<u8>, MetadataReductionReport)> {
         selection.validate(dex)?;
-        let mut output = dex.bytes.clone();
-        let mut source_files_removed = 0_usize;
-        let mut debug_info_detached = 0_usize;
-
-        for (index, class) in dex.classes.iter().enumerate() {
-            if class.source_file_idx == NO_INDEX || !selection.classes.contains(&class.class_idx) {
-                continue;
+        // Owners per code item, so a shared item is dropped only when
+        // every method sharing it is selected.
+        let mut owners: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for data in dex.class_data.values() {
+            for method in data.methods() {
+                if method.code_off != 0 {
+                    owners
+                        .entry(method.code_off)
+                        .or_default()
+                        .insert(method.method_idx);
+                }
             }
-            let offset = dex.header.class_defs_off as usize + index * 32 + 16;
-            write_u32(&mut output, offset, NO_INDEX)?;
-            source_files_removed += 1;
         }
-
-        let selected_code = selection
-            .methods
-            .iter()
-            .filter_map(|index| dex.code_for_method(*index).map(|code| code.offset))
-            .collect::<BTreeSet<_>>();
-        let unselected_code = dex
-            .class_data
-            .values()
-            .flat_map(crate::model::ClassData::methods)
-            .filter(|method| !selection.methods.contains(&method.method_idx))
-            .map(|method| method.code_off)
-            .collect::<BTreeSet<_>>();
-        for code in dex.code_items.values() {
-            if !selected_code.contains(&code.offset) || unselected_code.contains(&code.offset) {
+        let mut drop_debug_info = BTreeSet::new();
+        let mut dropped_code_offs = BTreeSet::new();
+        for method_idx in &selection.methods {
+            let Some(code) = dex.code_for_method(*method_idx) else {
                 continue;
-            }
+            };
             if code.debug_info_off == 0 {
                 continue;
             }
-            write_u32(&mut output, code.offset as usize + 8, 0)?;
-            debug_info_detached += 1;
+            let Some(method_owners) = owners.get(&code.offset) else {
+                continue;
+            };
+            if method_owners
+                .iter()
+                .all(|owner| selection.methods.contains(owner))
+            {
+                drop_debug_info.insert(*method_idx);
+                dropped_code_offs.insert(code.offset);
+            }
         }
-
-        refresh_integrity(&mut output)?;
-        let reparsed = DexParser::parse(&output)?;
+        // Class-def positions (not `class_idx`): the emitter addresses
+        // class defs by their position in `dex.classes`.
+        let mut drop_source_files = BTreeSet::new();
+        for (index, class) in dex.classes.iter().enumerate() {
+            if class.source_file_idx != NO_INDEX && selection.classes.contains(&class.class_idx) {
+                let index_u32 = u32::try_from(index).map_err(|_| DexError::InvalidIndex {
+                    kind: "class",
+                    index: u32::MAX,
+                })?;
+                drop_source_files.insert(index_u32);
+            }
+        }
+        if drop_debug_info.is_empty() && drop_source_files.is_empty() {
+            // Nothing to drop: return the input unchanged, byte-stable,
+            // without a pointless re-emit.
+            return Ok((
+                dex.bytes.clone(),
+                MetadataReductionReport {
+                    source_files_removed: 0,
+                    debug_info_detached: 0,
+                    opaque_blobs_copied: OpaqueBlobCounts::default(),
+                },
+            ));
+        }
+        let plan = RewritePlan {
+            renames: BTreeMap::new(),
+            code: BTreeMap::new(),
+            drop_debug_info,
+            drop_source_files,
+        };
+        let (bytes, emit_report) = emit_dex(dex, &plan)?;
+        // Defence in depth: the emitter's report must agree with the
+        // request, or the output is refused rather than trusted.
+        if emit_report.debug_info_dropped != dropped_code_offs.len()
+            || emit_report.source_files_dropped != plan.drop_source_files.len()
+        {
+            return Err(DexError::UnsafeRename(
+                "emitter metadata report disagrees with the reduction request".into(),
+            ));
+        }
+        let reparsed = DexParser::parse(&bytes)?;
         let _ = DexValidator::validate(&reparsed)?;
 
         Ok((
-            output,
+            bytes,
             MetadataReductionReport {
-                source_files_removed,
-                debug_info_detached,
+                source_files_removed: emit_report.source_files_dropped,
+                debug_info_detached: emit_report.debug_info_dropped,
+                opaque_blobs_copied: emit_report.opaque_blobs_copied,
             },
         ))
     }
@@ -150,6 +222,18 @@ pub struct DexRewriteAudit {
     pub source_files_removed: usize,
     pub debug_info_detached: usize,
     pub preserved_code_items: usize,
+    /// Opaque blobs the producer's emitter pass copied into the output.
+    /// Filled in by the producer (from its `EmitReport`), not by this
+    /// verifier: the verifier sees only the parsed model, which does not
+    /// carry annotation items or encoded arrays. Zero when the output was
+    /// produced without an emitter pass.
+    pub opaque_blobs_copied: OpaqueBlobCounts,
+    /// The verification checks this run actually passed, in order. A
+    /// check that is not in this list did not run (for example
+    /// `metadata-report` is absent when no metadata report was given);
+    /// a check that failed aborts the whole verification with an error,
+    /// so a returned audit never carries a failed check.
+    pub verifications_passed: Vec<&'static str>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -182,18 +266,25 @@ impl DexRewriteVerifier {
         rename: Option<&RenameReport>,
         metadata: Option<&MetadataReductionReport>,
     ) -> Result<DexRewriteAudit> {
+        let mut verifications_passed: Vec<&'static str> = Vec::new();
         let parsed = DexParser::parse(rewritten)?;
+        verifications_passed.push("parse");
         let _ = DexValidator::validate(&parsed)?;
+        verifications_passed.push("validate");
         // The emitter must maintain the map list; a stale count (for
         // example a code-item count that was never bumped, or one bumped
         // on the wrong entry) is a corrupt output, not a cosmetic detail.
-        // One exception is the debug-info count: the metadata reducer
-        // detaches debug info in place (zeroes the code items' pointers)
-        // while the blobs stay physically present in the file, so the
-        // map may legitimately claim the ORIGINAL physical count rather
-        // than the referenced count. The emitter drops the blobs and
-        // regenerates the map, so its outputs match the referenced count.
-        // Both values are grounded (neither is "any count goes").
+        // One exception is the debug-info count: a DEX whose debug info
+        // was detached in place (pointers zeroed, blobs left physically
+        // present — the round-3 reducer's behaviour, or any external tool
+        // doing the same) keeps the ORIGINAL physical count in its map,
+        // while the referenced count is lower. The emitter drops the
+        // blobs and regenerates the map, so Shield-produced outputs match
+        // the referenced count; the physical count is still accepted here
+        // as a compatibility allowance for in-place-detached DEXes,
+        // because such a DEX remains valid and its map honestly counts
+        // its physical blobs. Both values are grounded (neither is "any
+        // count goes").
         let physical_debug_info = {
             let mut offsets = BTreeSet::new();
             for code in original.code_items.values() {
@@ -204,11 +295,13 @@ impl DexRewriteVerifier {
             u32::try_from(offsets.len()).ok()
         };
         verify_map_list(&parsed, physical_debug_info)?;
+        verifications_passed.push("map-list");
         if original.strings.len() != parsed.strings.len() {
             return Err(DexError::UnsafeRename(
                 "rewritten DEX changed the string table size".into(),
             ));
         }
+        verifications_passed.push("string-table");
         if original.types != parsed.types
             || !protos_equal(&original.protos, &parsed.protos)
             || original.fields != parsed.fields
@@ -219,9 +312,12 @@ impl DexRewriteVerifier {
                 "rewritten DEX changed structural ownership or table layout".into(),
             ));
         }
+        verifications_passed.push("structural-tables");
         let changed_symbol_strings = verify_strings(original, &parsed, rename)?;
+        verifications_passed.push("strings");
         let (source_files_removed, debug_info_detached) =
             verify_classes_and_code(original, &parsed, metadata)?;
+        verifications_passed.push("classes-and-code");
         if let Some(report) = metadata {
             if report.source_files_removed != source_files_removed
                 || report.debug_info_detached != debug_info_detached
@@ -230,12 +326,15 @@ impl DexRewriteVerifier {
                     "metadata removal report differs from rewritten bytes".into(),
                 ));
             }
+            verifications_passed.push("metadata-report");
         }
         Ok(DexRewriteAudit {
             changed_symbol_strings,
             source_files_removed,
             debug_info_detached,
             preserved_code_items: original.code_items.len(),
+            opaque_blobs_copied: OpaqueBlobCounts::default(),
+            verifications_passed,
         })
     }
 }
@@ -810,6 +909,9 @@ pub struct RenameResult {
     pub bytes: Vec<u8>,
     pub report: RenameReport,
     pub compatibility: CompatibilityReport,
+    /// Opaque blobs the emitter copied while applying the renames.
+    /// Zero when no rename was applied (no emitter pass ran).
+    pub opaque_blobs_copied: OpaqueBlobCounts,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -953,20 +1055,26 @@ impl RenamePass {
 
         // Renames go through the full emitter, so a new name may have any
         // length: the old fixed-width writer (`DexWriter::patch_strings`,
-        // kept for fixed-width string-encoding patches in dex_stage and for
-        // the linked-class path) required the same MUTF-8 and UTF-16
-        // length and could never express a longer or shorter name. The
-        // generator emits same-length tokens first and grows the token
-        // (up to +8 chars) only when the same-length space is exhausted,
-        // which is what makes renaming real DEXes with many 1-char names
-        // possible. With no renames the input bytes are returned
-        // untouched, which keeps the no-op rename byte-stable.
-        let bytes = if patches.is_empty() {
-            dex.bytes.clone()
+        // kept only for the fixed-width string-encoding patches in
+        // dex_stage, where both producers guarantee same-length
+        // replacements) required the same MUTF-8 and UTF-16 length and
+        // could never express a longer or shorter name. The linked-class
+        // path (`linked_classes.rs`) routes its global patches through
+        // this same emitter since round 4, so a variable-length rename no
+        // longer fails closed there either. The generator emits
+        // same-length tokens first and grows the token (up to +8 chars)
+        // only when the same-length space is exhausted, which is what
+        // makes renaming real DEXes with many 1-char names possible. With
+        // no renames the input bytes are returned untouched, which keeps
+        // the no-op rename byte-stable.
+        let (bytes, opaque_blobs_copied) = if patches.is_empty() {
+            (dex.bytes.clone(), OpaqueBlobCounts::default())
         } else {
             let plan = RewritePlan {
                 renames: patches,
                 code: BTreeMap::new(),
+                drop_debug_info: BTreeSet::new(),
+                drop_source_files: BTreeSet::new(),
             };
             let (bytes, emit_report) = emit_dex(dex, &plan)?;
             // `EmitReport::code_items` is the TOTAL code-item count of the
@@ -984,12 +1092,13 @@ impl RenamePass {
             }
             let reparsed = DexParser::parse(&bytes)?;
             let _ = DexValidator::validate(&reparsed)?;
-            bytes
+            (bytes, emit_report.opaque_blobs_copied)
         };
         Ok(RenameResult {
             bytes,
             report,
             compatibility,
+            opaque_blobs_copied,
         })
     }
 }
@@ -1137,21 +1246,4 @@ fn token_like(original: &str, seed: u64, string_idx: u32, salt: u64, target_len:
     }
 
     output
-}
-
-fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<()> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| DexError::InvalidOffset {
-            context: "u32 write overflow".into(),
-            offset: offset as u32,
-        })?;
-    let destination = bytes
-        .get_mut(offset..end)
-        .ok_or_else(|| DexError::InvalidOffset {
-            context: "u32 write".into(),
-            offset: offset as u32,
-        })?;
-    destination.copy_from_slice(&value.to_le_bytes());
-    Ok(())
 }

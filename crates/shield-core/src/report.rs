@@ -1,5 +1,9 @@
+use crate::android_runtime::{DiversitySeedEvidence, RuntimeStageEvidence};
+use crate::dex_stage::StagedDexResult;
 use crate::pipeline::{PipelineResult, PipelineStage};
+use crate::production::{ProductionStage, StageIntegration, StageRequirement};
 use nexora_shield_package::ApkInspection;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -214,6 +218,160 @@ pub fn write_report_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// One production stage with its requirement, its integration, and the
+/// evidence that verified it against the final artifact.
+///
+/// This is the per-stage field the Phase A report shape cannot express:
+/// a flat stage-name list cannot say "this stage ran and verified"
+/// versus "this stage was only planned". `evidence` names what verified
+/// the stage (a hash, a count, or a check name); a Required stage with
+/// no evidence is not verified, and the production builder refuses to
+/// emit a report for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProductionStageEvidence {
+    pub stage: String,
+    pub requirement: String,
+    pub integration: String,
+    pub evidence: Option<String>,
+}
+
+impl ProductionStageEvidence {
+    #[must_use]
+    pub fn new(
+        stage: ProductionStage,
+        requirement: StageRequirement,
+        integration: StageIntegration,
+        evidence: Option<String>,
+    ) -> Self {
+        Self {
+            stage: stage.as_str().to_owned(),
+            requirement: requirement_label(requirement).to_owned(),
+            integration: integration_label(integration).to_owned(),
+            evidence,
+        }
+    }
+
+    /// Build from plain strings — the mapping the executor's own stage
+    /// evidence uses (`stage` / `requirement` / `integration` /
+    /// `detail` as the evidence text).
+    #[must_use]
+    pub fn from_strings(
+        stage: String,
+        requirement: String,
+        integration: String,
+        evidence: Option<String>,
+    ) -> Self {
+        Self {
+            stage,
+            requirement,
+            integration,
+            evidence,
+        }
+    }
+}
+
+/// Canonical label for a stage requirement. The executor-core lane
+/// also defines `StageRequirement::as_str`; this local mapping keeps
+/// the report builder independent of which tree revision carries it.
+const fn requirement_label(requirement: StageRequirement) -> &'static str {
+    match requirement {
+        StageRequirement::Required => "required",
+        StageRequirement::WhenSelected => "when-selected",
+        StageRequirement::Disabled => "disabled",
+    }
+}
+
+/// Canonical label for a stage integration (see `requirement_label`).
+const fn integration_label(integration: StageIntegration) -> &'static str {
+    match integration {
+        StageIntegration::ReadOnlyPlanning => "read-only-planning",
+        StageIntegration::DiagnosticOnly => "diagnostic-only",
+        StageIntegration::NotIntegrated => "not-integrated",
+        StageIntegration::ProductionIntegrated => "production-integrated",
+    }
+}
+
+/// Inputs to the production evidence builder. Every value here is
+/// measured against the final signed APK, never against a staging
+/// artifact.
+#[derive(Debug)]
+pub struct ProductionEvidenceInput<'a> {
+    pub build_id: &'a str,
+    pub application_id: &'a str,
+    pub profile: &'a str,
+    pub input: &'a ApkInspection,
+    pub output: &'a ApkInspection,
+    pub stages: Vec<ProductionStageEvidence>,
+    pub executed_controls: BTreeMap<String, bool>,
+    pub dex: &'a StagedDexResult,
+    pub runtime: &'a RuntimeStageEvidence,
+    pub native_source_sha256: &'a str,
+    pub native_libraries: &'a BTreeMap<String, String>,
+    pub tool_versions: &'a BTreeMap<String, String>,
+    pub diversity: DiversitySeedEvidence,
+    pub signer_sha256: &'a str,
+    pub graph_checks_verified: usize,
+    pub rasp_mode: &'a str,
+    pub host_rasp_policy_verified: bool,
+    pub aligned: bool,
+    pub signed: bool,
+}
+
+/// Required stages without verified final-artifact evidence.
+fn missing_required_evidence(stages: &[ProductionStageEvidence]) -> Vec<String> {
+    stages
+        .iter()
+        .filter(|stage| {
+            stage.requirement == "required"
+                && (stage.integration != "production-integrated" || stage.evidence.is_none())
+        })
+        .map(|stage| stage.stage.clone())
+        .collect()
+}
+
+/// Build the production evidence document (scope `"production"`).
+///
+/// The document is bound to the final APK hash: `output_sha256` is the
+/// published APK's hash, and every Required stage carries evidence
+/// verified against that artifact. `production_protected` is `true`
+/// ONLY when every Required stage verified — the builder refuses to
+/// emit a production-scope document otherwise, naming the missing
+/// stages, instead of emitting a report that claims protection it did
+/// not verify. `release_decision` is always `"no-go"`: the release gate
+/// is a release-process decision outside this round, and no code here
+/// may write `"go"`.
+///
+/// The document is emitted ONLY on success, atomically with the APK:
+/// the caller writes it after the APK is published and verified (or
+/// publishes both together through the grouped publication), and a
+/// failed run writes no evidence at all. A consumer must treat a
+/// missing `production_protected` as `false`.
+///
+/// # Errors
+/// Rejects an incomplete stage list (a Required stage without verified
+/// evidence) and any encoding failure.
+pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Result<Vec<u8>> {
+    let missing = missing_required_evidence(&input.stages);
+    if !missing.is_empty() {
+        return Err(crate::CoreError::InvalidRequest(format!(
+            "production evidence requires every Required stage verified; missing: {}",
+            missing.join(", ")
+        )));
+    }
+    let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
+ "protection_scope":"production","production_protected":true,"release_decision":"no-go",
+ "input_sha256":input.input.sha256,"input_size":input.input.file_size,"output_sha256":input.output.sha256,"output_size":input.output.file_size,
+ "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
+ "aligned":input.aligned,"signed":input.signed,"signer_sha256":input.signer_sha256,
+ "graph_checks_verified":input.graph_checks_verified,"rasp_mode":input.rasp_mode,"host_rasp_policy_verified":input.host_rasp_policy_verified,
+ "android_execution":"not-run","attestation":"disabled","executed_controls":input.executed_controls,"stages":input.stages,
+ "dex":input.dex,"runtime":input.runtime,"native_source_sha256":input.native_source_sha256,"native_libraries":input.native_libraries,
+ "tool_versions":input.tool_versions,"diversity":input.diversity,
+ "source_commit":option_env!("NEXORA_SOURCE_COMMIT").unwrap_or("not-recorded")});
+    serde_json::to_vec_pretty(&value)
+        .map_err(|_| crate::CoreError::InvalidRequest("production evidence encoding failed".into()))
+}
+
 fn stage_names(stages: &[PipelineStage]) -> Vec<String> {
     stages
         .iter()
@@ -251,9 +409,177 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::json_escape;
+    use super::{
+        build_production_evidence, missing_required_evidence, ProductionEvidenceInput,
+        ProductionStageEvidence,
+    };
+    use crate::android_runtime::{DiversitySeedEvidence, RuntimeStageEvidence};
+    use crate::dex_stage::{OpaqueBlobCounts, StagedDexResult};
+    use crate::production::{ProductionStage, StageIntegration, StageRequirement};
+    use nexora_shield_package::{
+        ApkInspection, DexFileInspection, ManifestFormat, ManifestInspection,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn json_escape_covers_control_characters() {
         assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+    }
+
+    fn stage(stage: ProductionStage, verified: bool) -> ProductionStageEvidence {
+        ProductionStageEvidence::new(
+            stage,
+            StageRequirement::Required,
+            if verified {
+                StageIntegration::ProductionIntegrated
+            } else {
+                StageIntegration::NotIntegrated
+            },
+            if verified {
+                Some("verified".to_owned())
+            } else {
+                None
+            },
+        )
+    }
+
+    fn test_inspection(sha256: &str) -> ApkInspection {
+        ApkInspection {
+            file_size: 42,
+            sha256: sha256.to_owned(),
+            entry_count: 3,
+            manifest: ManifestInspection {
+                format: ManifestFormat::BinaryXml,
+                compression_method: 0,
+                compressed_size: 1,
+                uncompressed_size: 1,
+                crc32: 0,
+                content_sha256: None,
+            },
+            dex_files: vec![DexFileInspection {
+                name: "classes.dex".to_owned(),
+                index: 0,
+                compressed_size: 1,
+                uncompressed_size: 1,
+                crc32: 0,
+            }],
+            dex_sequence_contiguous: true,
+            legacy_signature_entries: Vec::new(),
+        }
+    }
+
+    fn complete_input() -> ProductionEvidenceInput<'static> {
+        // `input`/`output`/`dex`/`runtime` are owned by the helper so
+        // the returned input borrows locals: leak them into statics
+        // for the test only (the test binary never frees them anyway).
+        let input = Box::leak(Box::new(test_inspection("aa")));
+        let output = Box::leak(Box::new(test_inspection("bb")));
+        let dex = Box::leak(Box::new(StagedDexResult {
+            dex_units: 1,
+            changed_dex_units: 1,
+            skipped_cross_dex_rename_units: 0,
+            source_files_removed: 0,
+            debug_info_detached: 0,
+            name_records: 1,
+            verified_code_items: 1,
+            opaque_blobs_copied: OpaqueBlobCounts::default(),
+            verifications_passed: vec!["dex-verified".to_owned()],
+            output_sha256: "bb".to_owned(),
+        }));
+        let runtime = Box::leak(Box::new(RuntimeStageEvidence {
+            input_sha256: "aa".to_owned(),
+            output_sha256: "bb".to_owned(),
+            runtime_fingerprint: "fp".to_owned(),
+            protected_strings: 0,
+            protected_constants: 0,
+            protected_resources: 0,
+            asset_calls: 0,
+            virtualized_methods: 0,
+            dex_units: 1,
+            packed_dex_units: 0,
+            native_sha256: BTreeMap::new(),
+            diversity: None,
+        }));
+        let native_libraries = Box::leak(Box::new(BTreeMap::new()));
+        let tool_versions = Box::leak(Box::new(BTreeMap::new()));
+        ProductionEvidenceInput {
+            build_id: "test-build",
+            application_id: "com.test.app",
+            profile: "standard",
+            input,
+            output,
+            stages: vec![
+                stage(ProductionStage::DexTransform, true),
+                stage(ProductionStage::DataProtection, true),
+                stage(ProductionStage::VmShield, true),
+                stage(ProductionStage::NativeShield, true),
+                stage(ProductionStage::IntegrityGraph, true),
+                stage(ProductionStage::RaspRuntime, true),
+                stage(ProductionStage::Rebuild, true),
+                stage(ProductionStage::Align, true),
+                stage(ProductionStage::Sign, true),
+                stage(ProductionStage::FinalVerify, true),
+                stage(ProductionStage::Evidence, true),
+            ],
+            executed_controls: BTreeMap::new(),
+            dex,
+            runtime,
+            native_source_sha256: "cc",
+            native_libraries,
+            tool_versions,
+            diversity: DiversitySeedEvidence::skipped(),
+            signer_sha256: "dd",
+            graph_checks_verified: 2,
+            rasp_mode: "monitor",
+            host_rasp_policy_verified: true,
+            aligned: true,
+            signed: true,
+        }
+    }
+
+    #[test]
+    fn missing_required_evidence_names_unverified_stages() {
+        let stages = vec![
+            stage(ProductionStage::DexTransform, true),
+            stage(ProductionStage::NativeShield, false),
+        ];
+        let missing = missing_required_evidence(&stages);
+        assert_eq!(missing, vec!["native-shield".to_owned()]);
+        let optional = ProductionStageEvidence::new(
+            ProductionStage::Diversity,
+            StageRequirement::WhenSelected,
+            StageIntegration::NotIntegrated,
+            None,
+        );
+        assert_eq!(missing_required_evidence(&[optional]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn production_evidence_document_is_protected_and_no_go() -> crate::Result<()> {
+        let input = complete_input();
+        let bytes = build_production_evidence(&input)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::CoreError::InvalidRequest("evidence JSON invalid".into()))?;
+        assert_eq!(value["protection_scope"], "production");
+        assert_eq!(value["production_protected"], true);
+        assert_eq!(value["release_decision"], "no-go");
+        assert_eq!(value["input_sha256"], "aa");
+        assert_eq!(value["output_sha256"], "bb");
+        assert_eq!(value["diversity"]["seed_source"], "skipped");
+        assert_eq!(value["attestation"], "disabled");
+        assert_eq!(value["android_execution"], "not-run");
+        Ok(())
+    }
+
+    #[test]
+    fn production_evidence_refuses_incomplete_required_stages() {
+        let mut input = complete_input();
+        input.stages = vec![
+            stage(ProductionStage::DexTransform, true),
+            stage(ProductionStage::NativeShield, false),
+        ];
+        assert!(
+            matches!(build_production_evidence(&input), Err(error) if error.to_string().contains("native-shield"))
+        );
     }
 }

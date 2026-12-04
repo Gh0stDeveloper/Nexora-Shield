@@ -38,7 +38,74 @@ pub struct StagedDexResult {
     pub debug_info_detached: usize,
     pub name_records: usize,
     pub verified_code_items: usize,
+    /// Opaque blobs the emitter copied into the staged DEX units, per
+    /// map-list type. Zero when a unit was produced without an emitter
+    /// pass (byte-identical round-trip).
+    pub opaque_blobs_copied: OpaqueBlobCounts,
+    /// Verification checks the per-unit audits actually passed, in
+    /// first-seen order, deduplicated.
+    pub verifications_passed: Vec<String>,
     pub output_sha256: String,
+}
+
+/// Opaque DEX blobs the full emitter copied into a rewritten DEX, per
+/// map-list type. These are the items the emitter copies byte for byte
+/// without understanding them (annotation items, encoded arrays, debug
+/// info); the counts prove the emitter preserved them instead of
+/// silently dropping them. A blob dropped on purpose by metadata
+/// reduction is not counted here. This is the serializable mirror of
+/// `nexora_shield_dex::OpaqueBlobCounts` (that crate has no serde
+/// dependency); convert with [`OpaqueBlobCounts::from_dex`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OpaqueBlobCounts {
+    /// `debug_info_item` blobs (0x2003) copied.
+    pub debug_info: usize,
+    /// `annotation_item` blobs (0x2004) copied.
+    pub annotation_items: usize,
+    /// `annotation_set_item` blobs (0x1003) copied.
+    pub annotation_sets: usize,
+    /// `annotation_set_ref_list` blobs (0x1002) copied.
+    pub annotation_set_ref_lists: usize,
+    /// `annotations_directory_item` blobs (0x2006) copied.
+    pub annotation_directories: usize,
+    /// `encoded_array_item` blobs (0x2005) copied.
+    pub encoded_arrays: usize,
+}
+
+impl OpaqueBlobCounts {
+    /// Total opaque blobs copied, across all types.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.debug_info
+            + self.annotation_items
+            + self.annotation_sets
+            + self.annotation_set_ref_lists
+            + self.annotation_directories
+            + self.encoded_arrays
+    }
+
+    /// Convert the emitter's counts into the reportable form.
+    #[must_use]
+    pub fn from_dex(counts: nexora_shield_dex::OpaqueBlobCounts) -> Self {
+        Self {
+            debug_info: counts.debug_info,
+            annotation_items: counts.annotation_items,
+            annotation_sets: counts.annotation_sets,
+            annotation_set_ref_lists: counts.annotation_set_ref_lists,
+            annotation_directories: counts.annotation_directories,
+            encoded_arrays: counts.encoded_arrays,
+        }
+    }
+
+    /// Add another unit's counts into this total.
+    pub fn merge(&mut self, other: Self) {
+        self.debug_info += other.debug_info;
+        self.annotation_items += other.annotation_items;
+        self.annotation_sets += other.annotation_sets;
+        self.annotation_set_ref_lists += other.annotation_set_ref_lists;
+        self.annotation_directories += other.annotation_directories;
+        self.encoded_arrays += other.encoded_arrays;
+    }
 }
 
 /// One renamed embedded asset file.
@@ -55,7 +122,9 @@ pub struct AssetRename {
 /// output. `rename_disabled_reason` is `Some` whenever renaming was turned
 /// off by a guard (native libraries, reflection, native methods) — the
 /// common case for real apps such as Nexora Player, which ships native
-/// libraries.
+/// libraries. `rewriter` is always `"full-emitter"`: every rewrite in
+/// this stage goes through the full DEX emitter (`emit_dex`), never the
+/// deleted append-only writer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DexTransformReport {
     pub dex_units: usize,
@@ -68,6 +137,19 @@ pub struct DexTransformReport {
     pub strings_disabled_reason: Option<String>,
     pub string_protection: String,
     pub assets_renamed: Vec<AssetRename>,
+    /// Which rewriter produced the output. Always `"full-emitter"`.
+    pub rewriter: String,
+    /// Opaque blobs the emitter copied into the transformed DEX units.
+    pub opaque_blobs_copied: OpaqueBlobCounts,
+    /// Verification checks that actually passed during this stage, in
+    /// first-seen order, deduplicated: the per-unit audit checks
+    /// (`parse`, `validate`, `map-list`, `string-table`,
+    /// `structural-tables`, `strings`, `classes-and-code`,
+    /// `metadata-report`), plus `flow-rewrite` once the flow
+    /// verification passed for every unit, `staged-apk` once the
+    /// staged APK re-verified, and `asset-rename` when the asset-rename
+    /// pass ran and verified.
+    pub verifications_passed: Vec<String>,
     pub output_sha256: String,
 }
 
@@ -159,6 +241,8 @@ impl ProductionBuildContext {
         let (staged, mut replacements, _) = collect_staged_outputs(outputs, &originals, false);
         let renamed_symbols = staged.name_records;
         let metadata_removed = staged.source_files_removed + staged.debug_info_detached;
+        let mut opaque_blobs_copied = staged.opaque_blobs_copied;
+        let mut verifications_passed = staged.verifications_passed.clone();
         replacements.extend(linked_xml);
 
         // Parse the rewritten units once for the remaining layers.
@@ -287,9 +371,13 @@ impl ProductionBuildContext {
                     skipped_reason: assessment.reason,
                 });
             }
-            let (final_bytes, _) = rebuild_with_code(&reparsed, &new_code).map_err(|error| {
-                CoreError::InvalidRequest(format!("DEX rebuild refused: {error}"))
-            })?;
+            let (final_bytes, rebuild_report) =
+                rebuild_with_code(&reparsed, &new_code).map_err(|error| {
+                    CoreError::InvalidRequest(format!("DEX rebuild refused: {error}"))
+                })?;
+            opaque_blobs_copied.merge(OpaqueBlobCounts::from_dex(
+                rebuild_report.opaque_blobs_copied,
+            ));
             let reparsed = DexParser::parse(&final_bytes).map_err(|error| {
                 CoreError::InvalidRequest(format!("DEX transform output unparsable: {error}"))
             })?;
@@ -306,6 +394,9 @@ impl ProductionBuildContext {
             })?;
             replacements.insert(name.clone(), final_bytes);
         }
+        // Every unit's flow verification passed (the loop above returns
+        // on the first failure), so the check is recorded once.
+        verifications_passed.push("flow-rewrite".to_owned());
 
         if renamed_symbols == 0
             && flattened_methods == 0
@@ -330,6 +421,7 @@ impl ProductionBuildContext {
                     return Err(error);
                 }
             };
+        verifications_passed.push("staged-apk".to_owned());
         self.verify_input_unchanged()?;
         let mut output_sha256 = staged_hash;
         if !asset_renames.is_empty() {
@@ -348,6 +440,7 @@ impl ProductionBuildContext {
                 .and_then(|()| verify_asset_renamed_apk(destination, &temp, &rename_map))
             {
                 Ok(hash) => {
+                    verifications_passed.push("asset-rename".to_owned());
                     if let Err(error) = fs::rename(&temp, destination) {
                         let _ = fs::remove_file(&temp);
                         let _ = fs::remove_file(destination);
@@ -380,6 +473,9 @@ impl ProductionBuildContext {
                     new_name: rename.new_entry.clone(),
                 })
                 .collect(),
+            rewriter: "full-emitter".to_owned(),
+            opaque_blobs_copied,
+            verifications_passed: dedup_labels(verifications_passed),
             output_sha256,
         })
     }
@@ -406,12 +502,43 @@ impl ProductionBuildContext {
         .map(|(result, _)| result)
     }
 
-    pub(crate) fn stage_dex_for_engine(
+    /// Public `DexTransform` staging entry point for the production
+    /// executor (`ProductionExecutor::transform_dex`, see
+    /// `PROTECT_DESIGN.md` §3.4). Same guarantees as the integrated
+    /// lane's `stage_dex_for_engine`: the rewrite runs through the full
+    /// DEX emitter, a no-op rewrite is refused ("requested DEX rewrite
+    /// changed no bytes"), the staged APK is re-verified
+    /// (`verify_staged_apk`: DEX count, exact-payload ZIP rebuild,
+    /// re-parse of every staged DEX unit), and the destination must be
+    /// new and separate from the input and the planned output.
+    ///
+    /// The staged APK is **unsigned** and is not a protected APK: the
+    /// executor still has to run data-protection, rebuild, align, sign
+    /// and final-verify over it. The executor must refuse the result
+    /// when `skipped_cross_dex_rename_units != 0` — a rename skipped
+    /// for cross-DEX reflection means the rename did not execute
+    /// completely, exactly as the integrated lane refuses it — and when
+    /// renaming was requested but the returned retrace records are
+    /// empty.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe destinations, changed input, invalid DEX data,
+    /// refused transforms, failed verification and no-op rewrites.
+    pub fn stage_dex_for_executor(
         &self,
         destination: &Path,
         config: &MultiDexRewriteConfig,
     ) -> Result<(StagedDexResult, Vec<RetraceRecord>)> {
         self.stage_dex_rewrite_internal(destination, config, None)
+    }
+
+    pub(crate) fn stage_dex_for_engine(
+        &self,
+        destination: &Path,
+        config: &MultiDexRewriteConfig,
+    ) -> Result<(StagedDexResult, Vec<RetraceRecord>)> {
+        self.stage_dex_for_executor(destination, config)
     }
 
     fn stage_dex_rewrite_internal(
@@ -602,12 +729,23 @@ fn collect_staged_outputs(
         debug_info_detached: 0,
         name_records: 0,
         verified_code_items: 0,
+        opaque_blobs_copied: OpaqueBlobCounts::default(),
+        verifications_passed: Vec::new(),
         output_sha256: String::new(),
     };
     let mut replacements = BTreeMap::new();
     let mut retrace_records = Vec::new();
     for unit in outputs {
         result.verified_code_items += unit.audit.preserved_code_items;
+        result
+            .opaque_blobs_copied
+            .merge(OpaqueBlobCounts::from_dex(unit.audit.opaque_blobs_copied));
+        result.verifications_passed.extend(
+            unit.audit
+                .verifications_passed
+                .iter()
+                .map(|label| (*label).to_owned()),
+        );
         if unit.rename_skipped_for_cross_dex_reflection {
             result.skipped_cross_dex_rename_units += 1;
         }
@@ -632,7 +770,20 @@ fn collect_staged_outputs(
         }
         replacements.insert(unit.name, unit.bytes);
     }
+    result.verifications_passed = dedup_labels(result.verifications_passed);
     (result, replacements, retrace_records)
+}
+
+/// Deduplicate verification labels, preserving first-seen order.
+fn dedup_labels(labels: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(labels.len());
+    for label in labels {
+        if seen.insert(label.clone()) {
+            out.push(label);
+        }
+    }
+    out
 }
 
 const MAX_ASSET_ENTRY_BYTES: usize = 16 * 1024 * 1024;

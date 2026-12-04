@@ -63,6 +63,12 @@
 //!   and `debug_info_off = 0`; that matches what the flow pass guarantees
 //!   (it refuses methods with try/catch handlers) and what `rebuild.rs`
 //!   already did.
+//! * `RewritePlan::drop_debug_info` / `drop_source_files` drop metadata
+//!   through the emitter instead of detaching it in place: the debug-info
+//!   blobs are not inventoried at all, so the regenerated `map_list`
+//!   counts exactly the blobs that survive, and the output shrinks by
+//!   the dropped bytes. A code item shared by several methods is dropped
+//!   only when every owner asked for the drop.
 //!
 //! # Fail-closed behaviour
 //!
@@ -103,7 +109,7 @@
 use crate::checksum::refresh_integrity;
 use crate::error::{DexError, Result};
 use crate::flow::NewCode;
-use crate::model::{ClassData, CodeItem, DexFile, DEX_HEADER_SIZE};
+use crate::model::{ClassData, CodeItem, DexFile, DEX_HEADER_SIZE, NO_INDEX};
 use crate::parser::DexParser;
 use crate::validator::DexValidator;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,9 +149,17 @@ const SUPPORTED_VERSIONS: [&str; 3] = ["035", "036", "037"];
 /// instead of looping.
 const MAX_LAYOUT_ROUNDS: usize = 64;
 
-/// What to rewrite in a DEX: string renames and whole-method code
-/// replacements. String indices and method indices never change, so every
-/// other reference in the file keeps working.
+/// What to rewrite in a DEX: string renames, whole-method code
+/// replacements, and metadata drops. String indices and method indices
+/// never change, so every other reference in the file keeps working.
+///
+/// The metadata drops (`drop_debug_info`, `drop_source_files`) are the
+/// round-4 replacement for the old in-place metadata reducer, which
+/// zeroed pointers while leaving the debug-info blobs physically present
+/// (the map then had to excuse the original count — see
+/// `DexRewriteVerifier`). Dropping through the emitter removes the blobs
+/// themselves, so the regenerated `map_list` counts exactly the blobs
+/// that survive and no dual-count exception is needed for new outputs.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RewritePlan {
     /// `string_idx` -> new string value, of any length. The string is
@@ -155,6 +169,55 @@ pub struct RewritePlan {
     /// input; the new body keeps the original `ins_size`/`outs_size` and
     /// drops tries and debug info (a `NewCode` carries neither).
     pub code: BTreeMap<u32, NewCode>,
+    /// `method_idx`s whose debug info is dropped: the code item is
+    /// emitted with `debug_info_off = 0` and its blob is not copied.
+    /// A code item shared by several methods is dropped only when
+    /// *every* method sharing it is in this set — otherwise the blob is
+    /// kept, because an unselected method still references it. Entries
+    /// that name a method without code, or whose code has no debug info,
+    /// are no-ops and are not counted as dropped.
+    pub drop_debug_info: BTreeSet<u32>,
+    /// Class-def positions (index into `dex.classes`, not `class_idx`)
+    /// whose `source_file_idx` is emitted as `NO_INDEX`. Entries that
+    /// name a class whose source file is already absent are no-ops and
+    /// are not counted as dropped.
+    pub drop_source_files: BTreeSet<u32>,
+}
+
+/// Opaque blobs the emitter carried from the input DEX into the output,
+/// counted per map-list type. These are the items the emitter copies
+/// byte for byte without understanding them (annotation items, encoded
+/// arrays, debug info); the counts prove the emitter preserved them
+/// instead of silently dropping them. A blob dropped on purpose
+/// (`drop_debug_info`) is not counted here — it is reported separately
+/// as `EmitReport::debug_info_dropped`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpaqueBlobCounts {
+    /// `debug_info_item` blobs (0x2003) copied.
+    pub debug_info: usize,
+    /// `annotation_item` blobs (0x2004) copied.
+    pub annotation_items: usize,
+    /// `annotation_set_item` blobs (0x1003) copied.
+    pub annotation_sets: usize,
+    /// `annotation_set_ref_list` blobs (0x1002) copied.
+    pub annotation_set_ref_lists: usize,
+    /// `annotations_directory_item` blobs (0x2006) copied.
+    pub annotation_directories: usize,
+    /// `encoded_array_item` blobs (0x2005) copied.
+    pub encoded_arrays: usize,
+}
+
+impl OpaqueBlobCounts {
+    /// Total opaque blobs copied, across all types.
+    #[must_use]
+    pub fn total(self) -> usize {
+        self.debug_info
+            + self.annotation_items
+            + self.annotation_sets
+            + self.annotation_set_ref_lists
+            + self.annotation_directories
+            + self.encoded_arrays
+    }
 }
 
 /// Outcome of [`emit_dex`].
@@ -170,6 +233,12 @@ pub struct EmitReport {
     pub code_items: usize,
     /// Number of entries in the emitted `map_list`.
     pub map_entries: usize,
+    /// Opaque blobs copied from the input into the output, per type.
+    pub opaque_blobs_copied: OpaqueBlobCounts,
+    /// Code items whose `debug_info_off` the plan dropped to 0.
+    pub debug_info_dropped: usize,
+    /// Classes whose `source_file_idx` the plan dropped to `NO_INDEX`.
+    pub source_files_dropped: usize,
 }
 
 /// Re-emit a DEX with the renames and code replacements in `plan`.
@@ -180,7 +249,7 @@ pub struct EmitReport {
 /// on any failure this returns an error and no bytes.
 pub fn emit_dex(dex: &DexFile, plan: &RewritePlan) -> Result<(Vec<u8>, EmitReport)> {
     validate_inputs(dex, plan)?;
-    let inventory = collect_inventory(dex, &plan.renames, &plan.code)?;
+    let inventory = collect_inventory(dex, &plan.renames, &plan.code, &plan.drop_debug_info)?;
     // Assumed ULEB widths for the new `code_off` of every method with
     // code, seeded from the original offsets. The layout depends on these
     // widths (through the `class_data` sizes) and the widths depend on the
@@ -216,7 +285,7 @@ pub fn emit_dex(dex: &DexFile, plan: &RewritePlan) -> Result<(Vec<u8>, EmitRepor
             ));
         }
     }
-    let bytes = emit_bytes(dex, &inventory, &layout)?;
+    let bytes = emit_bytes(dex, &inventory, &layout, plan)?;
     self_check(dex, plan, &layout, &bytes)?;
     let report = EmitReport {
         output_size: bytes.len(),
@@ -224,6 +293,24 @@ pub fn emit_dex(dex: &DexFile, plan: &RewritePlan) -> Result<(Vec<u8>, EmitRepor
         methods_rewritten: plan.code.len(),
         code_items: inventory.code.len(),
         map_entries: layout.map_entries.len(),
+        opaque_blobs_copied: OpaqueBlobCounts {
+            debug_info: inventory.debug_infos.len(),
+            annotation_items: inventory.ann_items.len(),
+            annotation_sets: inventory.set_items.len(),
+            annotation_set_ref_lists: inventory.ref_lists.len(),
+            annotation_directories: inventory.dirs.len(),
+            encoded_arrays: inventory.encoded_arrays.len(),
+        },
+        debug_info_dropped: inventory.debug_info_dropped,
+        source_files_dropped: plan
+            .drop_source_files
+            .iter()
+            .filter(|index| {
+                dex.classes
+                    .get(**index as usize)
+                    .is_some_and(|class| class.source_file_idx != NO_INDEX)
+            })
+            .count(),
     };
     Ok((bytes, report))
 }
@@ -279,6 +366,27 @@ fn validate_inputs(dex: &DexFile, plan: &RewritePlan) -> Result<()> {
                     });
                 }
             }
+        }
+    }
+    // A drop request that names nothing is a caller bug, not a no-op:
+    // fail closed with the index instead of silently dropping nothing.
+    // A request that names a method without code, or a class whose
+    // source file is already absent, is a tolerated no-op: the report
+    // counts only what was actually dropped, so the caller can tell.
+    for method_idx in &plan.drop_debug_info {
+        if usize::try_from(*method_idx).unwrap_or(usize::MAX) >= dex.methods.len() {
+            return Err(DexError::InvalidIndex {
+                kind: "method",
+                index: *method_idx,
+            });
+        }
+    }
+    for class_index in &plan.drop_source_files {
+        if usize::try_from(*class_index).unwrap_or(usize::MAX) >= dex.classes.len() {
+            return Err(DexError::InvalidIndex {
+                kind: "class",
+                index: *class_index,
+            });
         }
     }
     check_original_map(dex)?;
@@ -542,6 +650,8 @@ struct Inventory {
     code: Vec<CodeInv>,
     /// Debug info blobs, in first-reference order from the code items.
     debug_infos: Vec<SpanInv>,
+    /// Code items whose `debug_info_off` the plan dropped to 0.
+    debug_info_dropped: usize,
     /// `method_idx` -> original `code_off`, for every method with code.
     methods_with_code: BTreeMap<u32, u32>,
 }
@@ -549,10 +659,16 @@ struct Inventory {
 /// Build the data-section inventory from the known roots. All sizes are
 /// computed here so the layout pass can assign offsets without touching
 /// the input bytes again.
+///
+/// `drop_debug_info` names methods whose debug info is dropped: a code
+/// item shared by several methods is dropped only when *every* method
+/// sharing it is in the set, so an unselected method never loses its
+/// debug info to another method's drop request.
 fn collect_inventory(
     dex: &DexFile,
     renames: &BTreeMap<u32, String>,
     rewritten: &BTreeMap<u32, NewCode>,
+    drop_debug_info: &BTreeSet<u32>,
 ) -> Result<Inventory> {
     let mut strings = Vec::with_capacity(dex.strings.len());
     for (index, string) in dex.strings.iter().enumerate() {
@@ -683,6 +799,22 @@ fn collect_inventory(
     let mut methods_with_code: BTreeMap<u32, u32> = BTreeMap::new();
     let mut debug_infos: Vec<SpanInv> = Vec::new();
     let mut debug_seen: BTreeSet<u32> = BTreeSet::new();
+    let mut debug_info_dropped: usize = 0;
+    // Every method sharing one code item, by that item's offset. A
+    // shared item is dropped only when all of its owners are in the
+    // drop set; the map is built up front so the decision is the same
+    // whichever owner the loop reaches first.
+    let mut methods_by_code_off: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for data in dex.class_data.values() {
+        for method in data.methods() {
+            if method.code_off != 0 {
+                methods_by_code_off
+                    .entry(method.code_off)
+                    .or_default()
+                    .insert(method.method_idx);
+            }
+        }
+    }
     let add_debug =
         |debug_infos: &mut Vec<SpanInv>, seen: &mut BTreeSet<u32>, debug_off: u32| -> Result<()> {
             if debug_off != 0 && seen.insert(debug_off) {
@@ -732,13 +864,32 @@ fn collect_inventory(
                             offset: method.code_off,
                         })?;
                 let (start, end) = code_item_span(&dex.bytes, original)?;
+                // Drop the debug info only when every method sharing
+                // this code item asked for the drop. A partially
+                // selected shared item keeps its blob: the unselected
+                // owner still references it, and the report counts
+                // only the items actually dropped.
+                let drop = original.debug_info_off != 0
+                    && methods_by_code_off
+                        .get(&method.code_off)
+                        .is_some_and(|owners| {
+                            owners.iter().all(|owner| drop_debug_info.contains(owner))
+                        });
+                let debug_off = if drop {
+                    debug_info_dropped += 1;
+                    0
+                } else {
+                    original.debug_info_off
+                };
                 code.push(CodeInv::Copied {
                     old_off: method.code_off,
                     start,
                     end,
-                    debug_off: original.debug_info_off,
+                    debug_off,
                 });
-                add_debug(&mut debug_infos, &mut debug_seen, original.debug_info_off)?;
+                if !drop {
+                    add_debug(&mut debug_infos, &mut debug_seen, original.debug_info_off)?;
+                }
             }
         }
     }
@@ -753,6 +904,7 @@ fn collect_inventory(
         encoded_arrays,
         code,
         debug_infos,
+        debug_info_dropped,
         methods_with_code,
     })
 }
@@ -1660,7 +1812,12 @@ fn encode_new_code_item(new: &NewCode, ins_size: u16, outs_size: u16) -> Result<
 
 /// Write the whole DEX in layout order, then patch the header and
 /// refresh SHA-1 / Adler-32.
-fn emit_bytes(dex: &DexFile, inventory: &Inventory, layout: &Layout) -> Result<Vec<u8>> {
+fn emit_bytes(
+    dex: &DexFile,
+    inventory: &Inventory,
+    layout: &Layout,
+    plan: &RewritePlan,
+) -> Result<Vec<u8>> {
     let mut out = Writer::new(layout.file_size as usize);
     out.buf.resize(DEX_HEADER_SIZE as usize, 0);
 
@@ -1710,7 +1867,18 @@ fn emit_bytes(dex: &DexFile, inventory: &Inventory, layout: &Layout) -> Result<V
             out.u32(class.access_flags);
             out.u32(class.superclass_idx);
             out.u32(layout.class_interfaces_off[index]);
-            out.u32(class.source_file_idx);
+            // A planned source-file drop writes NO_INDEX; anything else
+            // keeps the class's own index, so the source file survives
+            // the re-emit exactly.
+            let source_file_idx = if plan
+                .drop_source_files
+                .contains(&u32::try_from(index).unwrap_or(u32::MAX))
+            {
+                NO_INDEX
+            } else {
+                class.source_file_idx
+            };
+            out.u32(source_file_idx);
             out.u32(layout.class_annotations_off[index]);
             out.u32(layout.class_data_off[index]);
             out.u32(layout.class_static_values_off[index]);
@@ -2050,11 +2218,26 @@ fn verify_round_trip(
             "emitted DEX changed the class count".into(),
         ));
     }
-    for (before, after) in original.classes.iter().zip(reparsed.classes.iter()) {
+    for (index, (before, after)) in original
+        .classes
+        .iter()
+        .zip(reparsed.classes.iter())
+        .enumerate()
+    {
         if before.class_idx != after.class_idx
             || before.access_flags != after.access_flags
             || before.superclass_idx != after.superclass_idx
-            || before.source_file_idx != after.source_file_idx
+        {
+            return Err(DexError::UnsafeRename(
+                "emitted DEX changed a class definition".into(),
+            ));
+        }
+        // A planned source-file drop is the only allowed
+        // `source_file_idx` change, and only to NO_INDEX.
+        let index_u32 = u32::try_from(index)
+            .map_err(|_| DexError::UnsafeRename("emitted class index overflows u32".into()))?;
+        if before.source_file_idx != after.source_file_idx
+            && !(plan.drop_source_files.contains(&index_u32) && after.source_file_idx == NO_INDEX)
         {
             return Err(DexError::UnsafeRename(
                 "emitted DEX changed a class definition".into(),
@@ -2156,7 +2339,8 @@ fn verify_round_trip(
             || before.tries_size != after.tries_size
             || before.tries != after.tries
             || before.handlers != after.handlers
-            || (before.debug_info_off == 0) != (after.debug_info_off == 0)
+            || ((before.debug_info_off == 0) != (after.debug_info_off == 0)
+                && !(plan.drop_debug_info.contains(method_idx) && after.debug_info_off == 0))
         {
             return Err(DexError::UnsafeRename(format!(
                 "unselected method {method_idx} changed its code item"
@@ -2216,7 +2400,8 @@ fn verify_emitted_map(bytes: &[u8], layout: &Layout) -> Result<()> {
 fn verify_map_counts(bytes: &[u8], reparsed: &DexFile) -> Result<()> {
     let empty_renames: BTreeMap<u32, String> = BTreeMap::new();
     let empty_code: BTreeMap<u32, NewCode> = BTreeMap::new();
-    let recount = collect_inventory(reparsed, &empty_renames, &empty_code)?;
+    let empty_drops: BTreeSet<u32> = BTreeSet::new();
+    let recount = collect_inventory(reparsed, &empty_renames, &empty_code, &empty_drops)?;
     let map_off = reparsed.header.map_off as usize;
     let size = read_u32_at(bytes, map_off, "map_list size")? as usize;
     let mut found: BTreeMap<u16, (u32, u32)> = BTreeMap::new();

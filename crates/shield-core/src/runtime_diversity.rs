@@ -1,4 +1,7 @@
-use crate::{runtime_smali::refuse, Result};
+use crate::{
+    runtime_smali::{os_random, refuse},
+    Result,
+};
 use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity, ConstantValue};
 use nexora_shield_diversity::{
     BuildSeedContext, CfgVariantPlan, DiversityDomain, DiversityMode, IntegrityTopologyPlan,
@@ -18,11 +21,155 @@ pub struct RuntimeDiversityEvidence {
     pub cfg_methods: usize,
 }
 
+/// Where an ordinary-executor diversity seed came from.
+///
+/// DECISION (executor round, round 4): the ordinary lane has no private-input
+/// contract — it reads no `.nshield-private` config and no CLI/env seed exists
+/// yet — so the executor obtains its seed in exactly one of these ways:
+///
+/// * `Explicit` — the caller supplies a seed and a mode. This is the only
+///   source that keeps byte-identical private reproduction (with
+///   `DiversityMode::ReproduciblePrivate`). The CLI/env plumbing that would
+///   let a user hand the executor a seed is executor-core follow-up work,
+///   not this round; the API accepts the seed so that plumbing has somewhere
+///   to land.
+/// * `Ephemeral` — the executor generates a fresh 32-byte seed from OS
+///   entropy for this build only, and records only its fingerprint
+///   (the diversity commitment) in evidence. Byte-identical reproduction
+///   is LOST for that build, and the evidence says so
+///   (`byte_reproducible: false`). Diversity itself is preserved: every
+///   build still gets different slots, CFG variants, VM maps and native
+///   constants. This is the ordinary lane's default when no explicit seed
+///   reaches it: a missing input contract must not silently turn into
+///   un-diversified builds, and it must not block protection either.
+/// * `Absent` — no seed was supplied and none was generated. When Diversity
+///   is `Required` this fails closed (`resolve_diversity_seed`); when it is
+///   `WhenSelected` the stage is skipped and the skip is recorded in
+///   evidence (`DiversitySeedEvidence::skipped`). Skipping is never silent.
+///
+/// The seed bytes themselves never enter evidence, reports, or the APK:
+/// only the SHA-256 commitment derived from them is observable.
+#[derive(Debug, Clone)]
+pub enum DiversitySeedSource {
+    /// Caller-supplied seed and mode.
+    Explicit(PrivateBuildSeed, DiversityMode),
+    /// Fresh OS-entropy seed per build; reproduction is lost (see above).
+    Ephemeral,
+    /// No seed supplied and none generated.
+    Absent,
+}
+
+/// Which origin a resolved seed has; the evidence label for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiversitySeedOrigin {
+    Explicit,
+    Ephemeral,
+}
+
+impl DiversitySeedOrigin {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+}
+
+/// A diversity seed after source resolution, ready to derive from.
+///
+/// Reproducibility is NOT stored here: `RuntimeDiversity` derives it
+/// from (`origin`, `mode`) and is the single authority on whether a
+/// build reproduces byte-identically.
+#[derive(Debug)]
+pub struct ResolvedDiversitySeed {
+    pub seed: PrivateBuildSeed,
+    pub mode: DiversityMode,
+    pub origin: DiversitySeedOrigin,
+}
+
+/// Evidence-visible record of how the diversity seed was obtained.
+///
+/// This is separate from `RuntimeDiversityEvidence` (whose JSON shape is
+/// frozen by the integrated lane): the ordinary executor reports the seed
+/// decision here, and the integrated lane never emits this struct.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DiversitySeedEvidence {
+    /// `"explicit"`, `"ephemeral"`, or `"skipped"`.
+    pub seed_source: &'static str,
+    pub byte_reproducible: bool,
+    /// SHA-256 commitment of the derived seed; `None` when skipped.
+    pub context_commitment: Option<String>,
+}
+
+impl DiversitySeedEvidence {
+    /// Record a skipped Diversity stage (`WhenSelected`, no seed supplied).
+    #[must_use]
+    pub fn skipped() -> Self {
+        Self {
+            seed_source: "skipped",
+            byte_reproducible: false,
+            context_commitment: None,
+        }
+    }
+}
+
+/// Resolve a diversity seed source against the stage requirement.
+///
+/// * `Explicit` always resolves; reproducibility follows its mode.
+/// * `Ephemeral` generates a fresh seed from OS entropy (and an
+///   independent random nonce for the `UniqueBuild` mode) and never
+///   reproduces byte-identically.
+/// * `Absent` with `required == true` fails closed: Diversity is Required
+///   and there is no seed to derive from. With `required == false` it
+///   resolves to `None` and the caller skips the stage (recording the
+///   skip in evidence).
+///
+/// # Errors
+/// Rejects a required-but-absent seed, and any OS-entropy failure while
+/// generating an ephemeral seed.
+pub fn resolve_diversity_seed(
+    source: DiversitySeedSource,
+    required: bool,
+) -> Result<Option<ResolvedDiversitySeed>> {
+    match source {
+        DiversitySeedSource::Explicit(seed, mode) => Ok(Some(ResolvedDiversitySeed {
+            seed,
+            mode,
+            origin: DiversitySeedOrigin::Explicit,
+        })),
+        DiversitySeedSource::Ephemeral => {
+            let seed_bytes = os_random::<32>()?;
+            let nonce_bytes = os_random::<32>()?;
+            let seed = PrivateBuildSeed::new(seed_bytes.to_vec())
+                .map_err(|_| refuse("ephemeral diversity seed generation failed"))?;
+            Ok(Some(ResolvedDiversitySeed {
+                seed,
+                mode: DiversityMode::UniqueBuild {
+                    nonce: hex_lower(&sha256(&nonce_bytes)),
+                },
+                origin: DiversitySeedOrigin::Ephemeral,
+            }))
+        }
+        DiversitySeedSource::Absent => {
+            if required {
+                Err(refuse(
+                    "diversity is required but no build seed was provided; supply an explicit seed or let the executor generate an ephemeral per-build seed",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 pub(super) struct RuntimeDiversity {
     seed: SeedDeriver,
     private_seed: PrivateBuildSeed,
     commitment: String,
     mode: &'static str,
+    origin: DiversitySeedOrigin,
+    byte_reproducible: bool,
     methods: Vec<u32>,
     resources: Vec<u32>,
     vm_methods: usize,
@@ -35,6 +182,26 @@ impl RuntimeDiversity {
         input: &str,
         mode: DiversityMode,
     ) -> Result<Self> {
+        Self::derive_with_source(
+            private,
+            identity,
+            input,
+            mode,
+            DiversitySeedOrigin::Explicit,
+        )
+    }
+
+    /// Derive with the seed origin recorded (explicit vs ephemeral).
+    /// The integrated lane calls `derive`, which records `Explicit`.
+    pub(super) fn derive_with_source(
+        private: &PrivateBuildSeed,
+        identity: &BuildIdentity,
+        input: &str,
+        mode: DiversityMode,
+        origin: DiversitySeedOrigin,
+    ) -> Result<Self> {
+        let byte_reproducible = origin == DiversitySeedOrigin::Explicit
+            && matches!(mode, DiversityMode::ReproduciblePrivate { .. });
         let label = match &mode {
             DiversityMode::UniqueBuild { .. } => "unique_build",
             DiversityMode::ReproduciblePrivate { .. } => "reproducible_private",
@@ -60,11 +227,24 @@ impl RuntimeDiversity {
             private_seed: private.clone(),
             commitment,
             mode: label,
+            origin,
+            byte_reproducible,
             methods,
             resources,
             vm_methods: 0,
             cfg_methods: 0,
         })
+    }
+
+    /// Evidence-visible record of how this plan's seed was obtained.
+    /// The seed bytes themselves are never exposed; only the commitment.
+    #[must_use]
+    pub fn seed_evidence(&self) -> DiversitySeedEvidence {
+        DiversitySeedEvidence {
+            seed_source: self.origin.as_str(),
+            byte_reproducible: self.byte_reproducible,
+            context_commitment: Some(self.commitment.clone()),
+        }
     }
 
     pub(super) fn matches_private_material(&self, material: &[u8]) -> bool {
@@ -333,6 +513,110 @@ mod tests {
             assert!(plan.slot(0, true)? >= 256);
         }
         assert!(cfg_variants.len() > 1);
+        Ok(())
+    }
+    #[test]
+    fn ephemeral_seed_resolves_fresh_and_is_not_reproducible() -> Result<()> {
+        let first = resolve_diversity_seed(DiversitySeedSource::Ephemeral, true)?
+            .ok_or_else(|| refuse("ephemeral seed must resolve"))?;
+        let second = resolve_diversity_seed(DiversitySeedSource::Ephemeral, true)?
+            .ok_or_else(|| refuse("ephemeral seed must resolve"))?;
+        assert_eq!(first.origin, DiversitySeedOrigin::Ephemeral);
+        // Two ephemeral resolutions must derive different commitments:
+        // a fresh seed per build is the whole point, and it is also why
+        // byte-identical reproduction is lost.
+        let identity =
+            BuildIdentity::new("dev.nexora.runtime", "unit").map_err(|_| refuse("identity"))?;
+        let a = RuntimeDiversity::derive_with_source(
+            &first.seed,
+            &identity,
+            "input-sha",
+            first.mode,
+            first.origin,
+        )?;
+        let b = RuntimeDiversity::derive_with_source(
+            &second.seed,
+            &identity,
+            "input-sha",
+            second.mode,
+            second.origin,
+        )?;
+        assert_ne!(a.evidence(), b.evidence());
+        assert_eq!(a.seed_evidence().seed_source, "ephemeral");
+        assert!(!a.seed_evidence().byte_reproducible);
+        assert!(a.seed_evidence().context_commitment.is_some());
+        Ok(())
+    }
+    #[test]
+    fn absent_seed_fails_closed_when_required() {
+        let error = resolve_diversity_seed(DiversitySeedSource::Absent, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("diversity is required but no build seed was provided"));
+    }
+    #[test]
+    fn absent_seed_skips_when_optional() -> Result<()> {
+        assert!(resolve_diversity_seed(DiversitySeedSource::Absent, false)?.is_none());
+        let skipped = DiversitySeedEvidence::skipped();
+        assert_eq!(skipped.seed_source, "skipped");
+        assert!(!skipped.byte_reproducible);
+        assert_eq!(skipped.context_commitment, None);
+        Ok(())
+    }
+    #[test]
+    fn explicit_seed_origin_and_reproducibility_follow_the_mode() -> Result<()> {
+        let private = PrivateBuildSeed::new(vec![41; 32]).map_err(|_| refuse("seed"))?;
+        let identity =
+            BuildIdentity::new("dev.nexora.runtime", "unit").map_err(|_| refuse("identity"))?;
+        let reproducible = resolve_diversity_seed(
+            DiversitySeedSource::Explicit(
+                private.clone(),
+                DiversityMode::ReproduciblePrivate {
+                    reproduction_id: "private reproduction id not shipped".into(),
+                },
+            ),
+            true,
+        )?
+        .ok_or_else(|| refuse("explicit seed must resolve"))?;
+        let first = RuntimeDiversity::derive_with_source(
+            &reproducible.seed,
+            &identity,
+            "input-sha",
+            reproducible.mode.clone(),
+            reproducible.origin,
+        )?;
+        let second = RuntimeDiversity::derive_with_source(
+            &reproducible.seed,
+            &identity,
+            "input-sha",
+            reproducible.mode,
+            reproducible.origin,
+        )?;
+        assert_eq!(first.evidence(), second.evidence());
+        assert_eq!(first.seed_evidence(), second.seed_evidence());
+        assert_eq!(first.seed_evidence().seed_source, "explicit");
+        assert!(first.seed_evidence().byte_reproducible);
+        let unique = resolve_diversity_seed(
+            DiversitySeedSource::Explicit(
+                private,
+                DiversityMode::UniqueBuild {
+                    nonce: "private-nonce".into(),
+                },
+            ),
+            true,
+        )?
+        .ok_or_else(|| refuse("explicit seed must resolve"))?;
+        // Explicit `UniqueBuild` derives non-reproducible evidence: the
+        // nonce is caller-kept, so reproducibility is not claimed.
+        let unique_diversity = RuntimeDiversity::derive_with_source(
+            &unique.seed,
+            &identity,
+            "input-sha",
+            unique.mode,
+            unique.origin,
+        )?;
+        assert!(!unique_diversity.seed_evidence().byte_reproducible);
         Ok(())
     }
 }

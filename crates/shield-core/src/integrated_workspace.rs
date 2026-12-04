@@ -6,12 +6,23 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// A 0700 transaction workspace: created under `parent`, deleted on drop
+/// unless a publication rollback needs its backups retained.
+///
+/// The ordinary executor owns one of these for the whole build: every
+/// stage writes inside it, and only the grouped atomic `publish` moves
+/// the signed APK and its evidence out of it. Nothing is published from
+/// anywhere else, so a failed build leaves no partial output behind.
 #[derive(Debug)]
-pub(super) struct Workspace {
+pub struct Workspace {
     pub path: PathBuf,
     preserve: bool,
 }
 impl Workspace {
+    /// Create a fresh 0700 workspace under `parent`.
+    /// # Errors
+    /// Rejects an uncreatable parent directory and any failure to
+    /// create or lock the workspace down.
     pub fn create(parent: &Path) -> Result<Self> {
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -55,7 +66,13 @@ impl Drop for Workspace {
         }
     }
 }
-pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Write `bytes` to a new 0600 file. Used for evidence and other
+/// build outputs that must not be world-readable while the transaction
+/// is in flight; the grouped `publish` moves them to their final
+/// destinations with the same 0600 mode.
+/// # Errors
+/// Rejects an existing file at `path` and any write or sync failure.
+pub fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -69,7 +86,16 @@ pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 type Prepared<'a> = (Workspace, &'a Path, bool, bool, bool);
-pub(super) fn publish(files: &[(&Path, &Path)], overwrite: bool) -> Result<()> {
+/// Publish a group of files atomically: every file is staged, then
+/// hard-linked into place, with rollback restoring any previous file
+/// if a later link fails. The executor publishes the signed APK and
+/// its evidence together through this one call, so the two can never
+/// disagree — there is no published APK without its evidence, and no
+/// evidence for an APK that was not published.
+/// # Errors
+/// Rejects a staging or linking failure; on failure every file already
+/// linked is rolled back to its previous state.
+pub fn publish(files: &[(&Path, &Path)], overwrite: bool) -> Result<()> {
     commit(prepare(files, overwrite)?)
 }
 fn prepare<'a>(files: &[(&Path, &'a Path)], overwrite: bool) -> Result<Vec<Prepared<'a>>> {

@@ -32,7 +32,7 @@
 //! (`DexRewriteVerifier`) checks map-list counts against the emitted DEX
 //! instead of trusting any writer to maintain them.
 
-use crate::emit::{emit_dex, EmitReport, RewritePlan};
+use crate::emit::{emit_dex, EmitReport, OpaqueBlobCounts, RewritePlan};
 use crate::error::{DexError, Result};
 use crate::flow::NewCode;
 use crate::model::DexFile;
@@ -50,6 +50,10 @@ pub struct RebuildReport {
     /// a full emitter may shrink it, and saturating at zero would hide
     /// that, so the field is `isize`.
     pub bytes_grown: isize,
+    /// Opaque blobs the emitter copied from the input into the output.
+    /// Zero when no emitter pass ran (empty `new_code` returns the input
+    /// bytes unchanged).
+    pub opaque_blobs_copied: OpaqueBlobCounts,
 }
 
 /// Rewrite methods through the DEX emitter.
@@ -81,12 +85,15 @@ pub fn rebuild_with_code(
                 methods_rewritten: 0,
                 code_items_appended: 0,
                 bytes_grown: 0,
+                opaque_blobs_copied: OpaqueBlobCounts::default(),
             },
         ));
     }
     let plan = RewritePlan {
         renames: BTreeMap::new(),
         code: new_code.clone(),
+        drop_debug_info: BTreeSet::new(),
+        drop_source_files: BTreeSet::new(),
     };
     let (bytes, report) = emit_dex(dex, &plan)?;
     check_emit_report(dex, new_code, &bytes, &report)?;
@@ -99,6 +106,7 @@ pub fn rebuild_with_code(
             methods_rewritten: report.methods_rewritten,
             code_items_appended: distinct_code_items(dex, new_code)?,
             bytes_grown,
+            opaque_blobs_copied: report.opaque_blobs_copied,
         },
     ))
 }

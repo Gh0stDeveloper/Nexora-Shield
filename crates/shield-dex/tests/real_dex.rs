@@ -16,8 +16,11 @@
 //! * `real_dex_parse_and_inventory` — the real DEX parses, validates and
 //!   carries the known inventory.
 //! * `real_dex_metadata_only_rewrite` — rename off, metadata strip only
-//!   (fixed-layout writer, no emitter, no code rewrite). The control that
-//!   proves the harness works and isolates failures to the code path.
+//!   (round 4: the reducer drops debug-info blobs and source files
+//!   through the emitter, so the output is smaller than the input and
+//!   carries no `0x2003` map entry; round 3 detached in place with the
+//!   fixed-layout writer instead). The control that proves the harness
+//!   works and isolates failures to the code path.
 //! * `real_dex_emitter_identity` — `emit_dex` with an empty plan: the
 //!   re-emitter's inventory, layout and self-check on the real DEX.
 //! * `real_dex_emitter_single_rename` — `emit_dex` with one variable-

@@ -27,7 +27,17 @@ use std::{
     process::Command,
     time::Duration,
 };
-use workspace::{private_write, Workspace};
+// Executor-shared helpers: the ordinary production executor reuses the
+// integrated lane's verified primitives instead of reimplementing them.
+// These re-exports change nothing about `protect_integrated_apk` or its
+// evidence; the lane keeps calling the same private functions it always
+// has. The executor reaches them as `crate::integrated::{...}`.
+pub use native::{compile_for_executor, verify_library, NativeBuild, NativeToolchain};
+pub use verify::{
+    final_alignment, final_guard_for_abis, finish_production_apk, finish_production_apk_with_tools,
+    signer_digest, signing_payloads, verify_signature_schemes,
+};
+pub use workspace::{private_write, publish, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegratedBuildResult {

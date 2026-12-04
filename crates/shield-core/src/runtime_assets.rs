@@ -1,12 +1,15 @@
 use super::AndroidRuntimePlan;
 use crate::{
-    packer::{pack_dex, packed_asset_name, PackerError},
+    packer::{
+        pack_dex, packed_asset_name, packed_dex_loader_smali, stub_application_smali,
+        PackedDexAsset, PackedDexDelivery, PackerError,
+    },
     runtime_smali::refuse,
     CoreError, Result,
 };
-use nexora_shield_dex::DexParser;
+use nexora_shield_dex::{DexParser, DexValidator};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Pack one DEX unit for Option B delivery: the packed bytes go to
 /// `assets/nexora-shield/packed/<stem>.dat` and are loaded only in memory by
@@ -18,8 +21,7 @@ use std::collections::BTreeSet;
 ///
 /// # Errors
 /// Rejects non-canonical DEX names and units over the 64 MiB packer limit.
-#[allow(dead_code)] // Option B entry point for the production executor (next stage); no caller yet.
-pub(crate) fn pack_dex_asset(dex_name: &str, dex_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+pub fn pack_dex_asset(dex_name: &str, dex_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
     let asset = packed_asset_name(dex_name).map_err(|error| match error {
         PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
             CoreError::InvalidRequest(error.to_string())
@@ -31,6 +33,78 @@ pub(crate) fn pack_dex_asset(dex_name: &str, dex_bytes: &[u8]) -> Result<(String
         }
     })?;
     Ok((asset, packed))
+}
+
+impl AndroidRuntimePlan {
+    /// Data-protection entry point for the production executor (round 4):
+    /// pack every transformed DEX unit into a `.dat` asset and generate
+    /// the stub Application + loader Smali that load it in memory.
+    ///
+    /// This is the only caller of [`pack_dex_asset`] — the executor calls
+    /// this method, not the primitive, so the packed set is always built
+    /// as one validated unit: every input must be a canonical
+    /// `classes*.dex` name holding a DEX that still parses and validates
+    /// (a transformed DEX that no longer parses is refused, never
+    /// packed), and at least one unit is required (packing zero units
+    /// and claiming data-protection is a no-op, and no-ops fail closed).
+    ///
+    /// Option B: there is no key anywhere. The `.dat` layer is
+    /// encoding/obfuscation, not encryption (see `crate::packer` docs).
+    ///
+    /// # Rebuild contract (the executor owns this)
+    ///
+    /// The returned delivery is not an APK: the rebuild stage must
+    /// (1) **delete each original `classes*.dex` entry** from the APK
+    /// (the packed asset replaces it — coexisting with the original
+    /// protects nothing), (2) add every returned asset at its
+    /// `asset_name`, (3) assemble `stub_application_smali` +
+    /// `loader_smali` into the APK (the stub class is
+    /// `Ldev/nexora/shield/PackedApplication;`) and rewrite the
+    /// manifest's `android:name` to it, and (4) verify the rebuilt APK
+    /// (the loader requires minSdk 26 for `InMemoryDexClassLoader`).
+    /// `original_application` is the app's own `Application` class in
+    /// Smali descriptor form (e.g. `Lcom/example/App;`), or `None`
+    /// when the app uses the default `Application`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an empty unit set, non-canonical DEX names, units that do
+    /// not parse or validate as DEX, and units over the 64 MiB packer
+    /// limit.
+    pub fn pack_transformed_dex(
+        units: &BTreeMap<String, Vec<u8>>,
+        original_application: Option<&str>,
+    ) -> Result<PackedDexDelivery> {
+        if units.is_empty() {
+            return Err(refuse(
+                "data-protection requires at least one transformed DEX unit to pack",
+            ));
+        }
+        let mut assets = Vec::with_capacity(units.len());
+        for (dex_name, dex_bytes) in units {
+            let dex = DexParser::parse(dex_bytes).map_err(|error| {
+                CoreError::InvalidRequest(format!(
+                    "transformed DEX unit '{dex_name}' does not parse: {error}"
+                ))
+            })?;
+            let _ = DexValidator::validate(&dex).map_err(|error| {
+                CoreError::InvalidRequest(format!(
+                    "transformed DEX unit '{dex_name}' does not validate: {error}"
+                ))
+            })?;
+            let (asset_name, packed_bytes) = pack_dex_asset(dex_name, dex_bytes)?;
+            assets.push(PackedDexAsset {
+                dex_name: dex_name.clone(),
+                asset_name,
+                packed_bytes,
+            });
+        }
+        Ok(PackedDexDelivery {
+            assets,
+            stub_application_smali: stub_application_smali(original_application),
+            loader_smali: packed_dex_loader_smali(),
+        })
+    }
 }
 
 pub(super) const STREAM: &str = "Ldev/nexora/shield/ResourceInputStream;";

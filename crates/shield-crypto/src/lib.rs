@@ -19,6 +19,7 @@
 mod benchmark;
 mod constant;
 mod container;
+mod entry_obfuscation;
 mod error;
 mod key;
 mod metadata;
@@ -36,6 +37,7 @@ pub use container::{
     inspect as inspect_container, open, seal, ContainerInfo, ContainerKind, CONTAINER_HEADER_LEN,
     CONTAINER_MAGIC, CONTAINER_VERSION, DEFAULT_MAX_PLAINTEXT_BYTES,
 };
+pub use entry_obfuscation::{obscure_entry_bytes, reveal_entry_bytes};
 pub use error::{DataProtectionError, Result};
 pub use key::{
     hex_lower, sha256, BuildIdentity, KeyDomain, KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN,

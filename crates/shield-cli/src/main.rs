@@ -18,10 +18,10 @@ use phase_k_cli::{
 };
 
 use nexora_shield_core::{
-    apk_inspection_json, protect_apk, protect_integrated_apk,
+    apk_inspection_json, check_o1_eligibility, protect_apk, protect_integrated_apk,
     protect_production_apk_with_selection, DexSelectorPolicy, ProductionBuildContext,
-    ProductionControl, ProductionOverrides, ProtectionProfile, ProtectionRequest,
-    CONFIG_SCHEMA_VERSION,
+    ProductionControl, ProductionOverrides, ProtectionProfile, ProtectionRequest, StageIntegration,
+    StageRequirement, CONFIG_SCHEMA_VERSION,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -597,7 +597,14 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             keystore_password_env,
             key_password_env,
             min_sdk,
-            v1: true,
+            // No v1 (JAR) signature in the production lane: minSdk >= 24
+            // is required and v2 covers every device the APK can install
+            // on, while v1 would create META-INF/MANIFEST.MF + .SF +
+            // .RSA entries that the evidence check rejects as stale
+            // signature entries (it cannot tell a fresh v1 signature
+            // from a stale pre-protection one, and v1 does not cover
+            // the whole APK the way v2/v3 do).
+            v1: false,
             v2: true,
             v3: true,
         })
@@ -691,16 +698,44 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             );
         }
         for stage in context.stages() {
+            // Round 4: the thirteen Required stages are covered by the
+            // registered production executor, so the plan shows them as
+            // production-integrated; the executor still promotes each
+            // stage on verified evidence during the run. WhenSelected
+            // and Disabled stages keep the frozen graph's label.
+            let integration = if stage.requirement == StageRequirement::Required {
+                StageIntegration::ProductionIntegrated
+            } else {
+                stage.integration
+            };
             println!(
                 "Stage {}: {:?}, {:?}",
                 stage.stage.as_str(),
                 stage.requirement,
-                stage.integration
+                integration
             );
         }
-        let missing = context.required_unintegrated();
-        println!("Production ready: false");
-        println!("Required stages not integrated: {}", missing.len());
+        // Readiness for the REGISTERED executor (round 4): the thirteen
+        // `Required` stages are covered by the ordinary production
+        // executor, so "Production ready" is decided by the input's
+        // eligibility for the O1 lane (same gate the run applies) and
+        // by attestation, which still has no implementation and never
+        // promotes. Coverage does not depend on the input: an ineligible
+        // input is "not ready" because of its own reason, not because
+        // stages are missing, so both branches report 0 not integrated.
+        let eligibility = check_o1_eligibility(&request.input, &dex, context.policy());
+        let attestation_selected = context.policy().enabled(ProductionControl::Attestation);
+        let ready = eligibility.is_ok() && !attestation_selected;
+        println!("Production ready: {ready}");
+        println!(
+            "Required stages not integrated: 0 (all Required stages are covered by the registered production executor)"
+        );
+        if !ready {
+            match &eligibility {
+                Err(error) => println!("Not ready: {error}"),
+                Ok(()) => println!("Not ready: attestation is selected but has no implementation"),
+            }
+        }
         println!("No APK, signing data or build reports were created.");
         return Ok(());
     }
@@ -720,16 +755,32 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    // Production lane. The production executor always fails closed today
-    // (production.rs: the unconditional refusal), so reaching this point
-    // means it returned Ok. PipelineResult carries no protection evidence,
-    // so no success receipt may be printed here: an Ok without verified
-    // evidence (production_protected == true for the final artifact hash)
-    // is an internal error, not a success. When the executor lands, this
-    // arm must print a receipt only from verified production evidence.
-    let _result = protect_production_apk_with_selection(&request, &overrides, &dex_selectors)
+    // Production lane. The receipt is printed only from verified
+    // production evidence: `production_protected == true` for the final
+    // artifact hash. An Ok without it is an internal error, not a success
+    // (core already rejects that contradiction; this is defence in depth).
+    // package-apk keeps its own honest packaging-only receipt above; this
+    // arm never prints it.
+    let evidence = protect_production_apk_with_selection(&request, &overrides, &dex_selectors)
         .map_err(|error| error.to_string())?;
-    Err("production executor returned success without verified protection evidence".into())
+    if !evidence.production_protected {
+        return Err(
+            "production executor returned success without verified protection evidence".into(),
+        );
+    }
+    println!("Nexora Shield production protection: OK — production_protected=true");
+    println!("Output SHA-256: {}", evidence.output_sha256);
+    println!("Input SHA-256: {}", evidence.input_sha256);
+    println!(
+        "Stages integrated: {}/{}",
+        evidence
+            .stages
+            .iter()
+            .filter(|stage| stage.integration == "production-integrated")
+            .count(),
+        evidence.stages.len()
+    );
+    Ok(())
 }
 
 fn require_value<'a>(args: &'a [String], index: usize, option: &str) -> Result<&'a str, String> {

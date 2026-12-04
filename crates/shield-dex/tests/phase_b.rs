@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_dex::{
-    emit_dex, rebuild_with_code, refresh_integrity, ControlFlowGraph, DexInput, DexParser,
+    emit_dex, rebuild_with_code, refresh_integrity, ControlFlowGraph, DexFile, DexInput, DexParser,
     DexRewriteVerifier, DexValidator, DexWriter, IrMethod, MetadataReducer, MultiDexRewriteConfig,
     MultiDexSet, NewCode, ReferenceGraph, ReferenceKind, RenameConfig, RenamePass, RenameRecord,
     RenameReport, RewritePlan, Selector, SelectorKind, SelectorResolver, TypeAnalyzer,
@@ -482,10 +482,7 @@ fn o13_member_linker_updates_inherited_method_and_field_aliases() {
     assert_ne!(owner_after.field_name(0), Some("flag"));
     assert_eq!(owner_after.method_name(0), child_after.method_name(1));
     assert_eq!(owner_after.field_name(0), child_after.field_name(0));
-    assert_eq!(
-        set.units[1].dex.code_items, child_after.code_items,
-        "executable instruction references retain their original indices"
-    );
+    assert_code_items_equal_by_method(&set.units[1].dex, &child_after);
 }
 
 #[test]
@@ -520,7 +517,7 @@ fn o13_virtual_closed_hierarchy_renames_owner_and_inherited_call() {
     let child_after = DexParser::parse(&output[1].bytes).expect("child");
     assert_ne!(owner_after.method_name(0), Some("run"));
     assert_eq!(owner_after.method_name(0), child_after.method_name(1));
-    assert_eq!(set.units[1].dex.code_items, child_after.code_items);
+    assert_code_items_equal_by_method(&set.units[1].dex, &child_after);
 }
 
 #[test]
@@ -592,7 +589,7 @@ fn o13_interface_method_and_inherited_implementation_share_one_name() {
     assert_ne!(owner.method_name(0), Some("run"));
     assert_eq!(owner.method_name(0), interface.method_name(0));
     assert_eq!(owner.method_name(0), implementation.method_name(1));
-    assert_eq!(set.units[1].dex.code_items, implementation.code_items);
+    assert_code_items_equal_by_method(&set.units[1].dex, &implementation);
 }
 
 #[test]
@@ -923,6 +920,7 @@ fn rename_with_longer_name_reparses_and_verifies() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -959,6 +957,7 @@ fn rename_with_shorter_name_reparses_and_verifies() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -995,6 +994,7 @@ fn different_length_rename_then_code_rewrite_reparses_and_validates() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -1035,6 +1035,7 @@ fn verifier_rejects_unreported_change_in_variable_length_output() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -1060,6 +1061,7 @@ fn emitter_output_map_counts_match_emitted_content() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -1093,6 +1095,7 @@ fn verifier_rejects_map_code_count_that_disagrees_with_content() {
         &RewritePlan {
             renames,
             code: BTreeMap::new(),
+            ..RewritePlan::default()
         },
     )
     .expect("emitter rename works");
@@ -1114,9 +1117,213 @@ fn verifier_rejects_map_code_count_that_disagrees_with_content() {
     assert!(error.to_string().contains("map_list"), "{error}");
 }
 
+/// Round 4: the linked-class path routes its global patches through
+/// the full emitter, so a variable-length rename works there. The
+/// fixture forces the rename to grow: the owner class is `L$;`, whose
+/// simple name is a single `$` that the token generator preserves, so
+/// every same-length candidate equals the original and the generator
+/// grows the token by one character. The fixed-width writer refused
+/// this (`replacement must preserve MUTF-8 and UTF-16 length`); the
+/// emitter renames both units and keeps them in agreement.
+#[test]
+fn linked_class_variable_length_rename_goes_through_emitter() {
+    let set = MultiDexSet::parse(vec![
+        DexInput {
+            name: "classes.dex".into(),
+            bytes: build_test_dex("L$;", "run"),
+        },
+        DexInput {
+            name: "classes2.dex".into(),
+            bytes: build_test_dex_with_superclass("Lcom/test/Child;", "go", "L$;"),
+        },
+    ])
+    .expect("linked multidex input");
+    let config = MultiDexRewriteConfig {
+        rename: Some(RenameConfig {
+            rename_classes: true,
+            rename_methods: false,
+            rename_fields: false,
+            ..RenameConfig::default()
+        }),
+        strip_metadata: false,
+        conservative_cross_dex_reflection: true,
+    };
+    let outputs = set.rewrite(&config).expect("linked rewrite");
+    let once = outputs.clone();
+    let twice = set.rewrite(&config).expect("linked rewrite again");
+    assert_eq!(
+        once, twice,
+        "linked variable-length rename is deterministic"
+    );
+    assert_eq!(outputs.len(), 2);
+    let owner = DexParser::parse(&outputs[0].bytes).expect("owner DEX");
+    let child = DexParser::parse(&outputs[1].bytes).expect("child DEX");
+    let renamed_owner = owner.type_descriptor(0).expect("owner descriptor");
+    assert_ne!(renamed_owner, "L$;");
+    assert!(
+        renamed_owner.len() > "L$;".len(),
+        "rename must grow the token, got {renamed_owner}"
+    );
+    assert_eq!(child.type_descriptor(1), Some(renamed_owner));
+    assert_ne!(
+        child.type_descriptor(0),
+        Some("Lcom/test/Child;"),
+        "child class itself is renamed too"
+    );
+    assert_eq!(child.method_name(0), Some("go"));
+    assert!(outputs[0].audit.changed_symbol_strings >= 1);
+    assert!(outputs[1].audit.changed_symbol_strings >= 2);
+    assert!(!outputs[1].rename_skipped_for_cross_dex_reflection);
+}
+
+/// Round 4: the metadata reducer drops debug-info blobs through the
+/// emitter instead of detaching them in place. The blob is gone, not
+/// just unreferenced: the identity emit keeps it (and counts it), the
+/// reduced output has no `0x2003` map entry at all and is smaller than
+/// the identity emit.
+#[test]
+fn metadata_reducer_drops_debug_blobs_through_emitter() {
+    let bytes = build_test_dex_with_debug_info();
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let (kept, kept_report) = emit_dex(&dex, &RewritePlan::default()).expect("identity emit");
+    assert_eq!(kept_report.opaque_blobs_copied.debug_info, 1);
+    assert_eq!(map_entry(&kept, 0x2003), Some(1));
+    let (reduced, reduction) =
+        MetadataReducer::strip_debug_metadata(&dex).expect("metadata reduction");
+    assert_eq!(reduction.source_files_removed, 1);
+    assert_eq!(reduction.debug_info_detached, 1);
+    assert_eq!(reduction.opaque_blobs_copied.debug_info, 0);
+    assert!(
+        reduced.len() < kept.len(),
+        "dropped blobs must shrink the DEX (reduced {} vs kept {})",
+        reduced.len(),
+        kept.len()
+    );
+    assert_eq!(map_entry(&reduced, 0x2003), None);
+    let reparsed = DexParser::parse(&reduced).expect("reduced DEX parses");
+    let _ = DexValidator::validate(&reparsed).expect("reduced DEX validates");
+    assert_eq!(reparsed.classes[0].source_file_idx, NO_INDEX);
+    assert_eq!(
+        reparsed
+            .code_for_method(0)
+            .expect("method code")
+            .debug_info_off,
+        0
+    );
+    let audit = DexRewriteVerifier::verify(&dex, &reduced, None, Some(&reduction))
+        .expect("reduced DEX verifies");
+    assert!(audit.verifications_passed.contains(&"map-list"));
+    assert!(audit.verifications_passed.contains(&"metadata-report"));
+}
+
+/// Round 4: a code item shared by two methods keeps its debug info
+/// when only one owner is selected — the emitter drops a shared item
+/// only when every owner asked for the drop, exactly as the old
+/// in-place reducer did. Selecting both owners drops it.
+#[test]
+fn metadata_reducer_keeps_shared_debug_info_when_partially_selected() {
+    let bytes = build_test_dex_shared_code_with_debug();
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let selector = Selector::new(SelectorKind::Method, "Lcom/test/*;", Some("run".to_owned()))
+        .expect("selector");
+    let selection =
+        SelectorResolver::resolve(&dex, std::slice::from_ref(&selector)).expect("selection");
+    assert!(selection.methods.contains(&0));
+    assert!(!selection.methods.contains(&1));
+    let (kept, reduction) =
+        MetadataReducer::strip_selected_debug_metadata(&dex, &selection).expect("reduce");
+    assert_eq!(reduction.debug_info_detached, 0);
+    assert_eq!(reduction.source_files_removed, 0);
+    assert_eq!(kept, bytes, "no-op reduction returns the input unchanged");
+    let all = SelectorResolver::resolve(&dex, &[]).expect("select all");
+    let (reduced, reduction) =
+        MetadataReducer::strip_selected_debug_metadata(&dex, &all).expect("reduce all");
+    assert_eq!(reduction.debug_info_detached, 1);
+    assert_eq!(reduction.source_files_removed, 1);
+    let reparsed = DexParser::parse(&reduced).expect("reduced parses");
+    assert_eq!(
+        reparsed
+            .code_for_method(0)
+            .expect("method 0 code")
+            .debug_info_off,
+        0
+    );
+    assert_eq!(
+        reparsed
+            .code_for_method(1)
+            .expect("method 1 code")
+            .debug_info_off,
+        0
+    );
+}
+
+/// Round 4: a drop plan that names a method or class that does not
+/// exist fails closed with a specific reason, never silently.
+#[test]
+fn emitter_drop_plan_rejects_unknown_indices() {
+    let bytes = build_test_dex("Lcom/test/A;", "run");
+    let dex = DexParser::parse(&bytes).expect("parse DEX");
+    let mut drop_debug_info = BTreeSet::new();
+    drop_debug_info.insert(999_u32);
+    let error = emit_dex(
+        &dex,
+        &RewritePlan {
+            drop_debug_info,
+            ..RewritePlan::default()
+        },
+    )
+    .expect_err("unknown method in drop plan must fail closed");
+    assert!(error.to_string().contains("999"), "{error}");
+    let mut drop_source_files = BTreeSet::new();
+    drop_source_files.insert(999_u32);
+    let error = emit_dex(
+        &dex,
+        &RewritePlan {
+            drop_source_files,
+            ..RewritePlan::default()
+        },
+    )
+    .expect_err("unknown class in drop plan must fail closed");
+    assert!(error.to_string().contains("999"), "{error}");
+}
+
 /// The fixture DEX plus a correct map list: every section the fixture
 /// has, including a `0x1002` `ANNOTATION_SET_REF_LIST` entry (size 1) next to
 /// the `0x2001` `CODE_ITEM` entry (size 1).
+/// Code items compared by method, ignoring file offsets: the emitter
+/// relocates sections, so a code item's file offset and its
+/// `debug_info_off` pointer move while the code itself must not. The
+/// instruction references (field/method indices) are what these tests
+/// pin down.
+fn assert_code_items_equal_by_method(before: &DexFile, after: &DexFile) {
+    assert_eq!(
+        before.code_items.len(),
+        after.code_items.len(),
+        "code item count must not change"
+    );
+    for data in before.class_data.values() {
+        for method in data.methods() {
+            let Some(before_code) = before.code_for_method(method.method_idx) else {
+                continue;
+            };
+            let after_code = after
+                .code_for_method(method.method_idx)
+                .expect("method keeps its code item");
+            assert_eq!(before_code.registers_size, after_code.registers_size);
+            assert_eq!(before_code.ins_size, after_code.ins_size);
+            assert_eq!(before_code.outs_size, after_code.outs_size);
+            assert_eq!(before_code.tries_size, after_code.tries_size);
+            assert_eq!(before_code.insns, after_code.insns);
+            assert_eq!(
+                before_code.instructions, after_code.instructions,
+                "executable instruction references retain their original indices"
+            );
+            assert_eq!(before_code.tries, after_code.tries);
+            assert_eq!(before_code.handlers, after_code.handlers);
+        }
+    }
+}
+
 fn build_test_dex_with_map() -> Vec<u8> {
     let mut bytes = build_test_dex("Lcom/test/A;", "run");
     let dex = DexParser::parse(&bytes).expect("parse fixture DEX");
@@ -1830,6 +2037,219 @@ fn build_test_dex_with_superclass(
     put_u32(&mut bytes, class_defs_off as usize + 8, 1);
     put_u32(&mut bytes, class_defs_off as usize + 12, 0);
     put_u32(&mut bytes, class_defs_off as usize + 16, 4);
+    put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+    put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    bytes
+}
+
+fn build_test_dex_with_debug_info() -> Vec<u8> {
+    // One class, one method, one 3-byte debug-info blob (line_start=1,
+    // parameters_size=0, DBG_END_SEQUENCE) referenced by the code item.
+    let strings = ["Lcom/test/A;", "Ljava/lang/Object;", "V", "run", "A.java"];
+
+    let string_ids_off = DEX_HEADER_SIZE;
+    let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+    let proto_ids_off = type_ids_off + 3 * 4;
+    let method_ids_off = proto_ids_off + 12;
+    let class_defs_off = method_ids_off + 8;
+    let data_off = class_defs_off + 32;
+
+    let mut bytes = vec![0_u8; data_off as usize];
+    let mut string_offsets = Vec::with_capacity(strings.len());
+
+    for value in strings {
+        string_offsets.push(len_u32(bytes.len()));
+        write_uleb128(&mut bytes, len_u32(value.encode_utf16().count()));
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+    }
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    let code_off = len_u32(bytes.len());
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u32(&mut bytes, 0); // debug_info_off, patched below
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0x000e);
+
+    let class_data_off = len_u32(bytes.len());
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 1);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0x0009);
+    write_uleb128(&mut bytes, code_off);
+
+    let debug_off = len_u32(bytes.len());
+    bytes.extend_from_slice(&[0x01, 0x00, 0x00]);
+    put_u32(&mut bytes, code_off as usize + 8, debug_off);
+
+    let file_size = len_u32(bytes.len());
+    bytes[0..8].copy_from_slice(b"dex\n035\0");
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+    put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+    put_u32(&mut bytes, 44, 0);
+    put_u32(&mut bytes, 48, 0);
+    put_u32(&mut bytes, 52, 0);
+    put_u32(&mut bytes, 56, len_u32(strings.len()));
+    put_u32(&mut bytes, 60, string_ids_off);
+    put_u32(&mut bytes, 64, 3);
+    put_u32(&mut bytes, 68, type_ids_off);
+    put_u32(&mut bytes, 72, 1);
+    put_u32(&mut bytes, 76, proto_ids_off);
+    put_u32(&mut bytes, 80, 0);
+    put_u32(&mut bytes, 84, 0);
+    put_u32(&mut bytes, 88, 1);
+    put_u32(&mut bytes, 92, method_ids_off);
+    put_u32(&mut bytes, 96, 1);
+    put_u32(&mut bytes, 100, class_defs_off);
+    put_u32(&mut bytes, 104, file_size - data_off);
+    put_u32(&mut bytes, 108, data_off);
+
+    for (index, offset) in string_offsets.iter().enumerate() {
+        put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+    }
+
+    put_u32(&mut bytes, type_ids_off as usize, 0);
+    put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+    put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+
+    put_u32(&mut bytes, proto_ids_off as usize, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+
+    put_u16(&mut bytes, method_ids_off as usize, 0);
+    put_u16(&mut bytes, method_ids_off as usize + 2, 0);
+    put_u32(&mut bytes, method_ids_off as usize + 4, 3);
+
+    put_u32(&mut bytes, class_defs_off as usize, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 16, 4);
+    put_u32(&mut bytes, class_defs_off as usize + 20, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
+    put_u32(&mut bytes, class_defs_off as usize + 28, 0);
+
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    bytes
+}
+
+fn build_test_dex_shared_code_with_debug() -> Vec<u8> {
+    // One class, two methods sharing ONE code item that carries debug
+    // info: the fixture for the shared-code drop rule.
+    let strings = [
+        "Lcom/test/A;",
+        "Ljava/lang/Object;",
+        "V",
+        "run",
+        "go",
+        "A.java",
+    ];
+
+    let string_ids_off = DEX_HEADER_SIZE;
+    let type_ids_off = string_ids_off + len_u32(strings.len()) * 4;
+    let proto_ids_off = type_ids_off + 3 * 4;
+    let method_ids_off = proto_ids_off + 12;
+    let class_defs_off = method_ids_off + 2 * 8;
+    let data_off = class_defs_off + 32;
+
+    let mut bytes = vec![0_u8; data_off as usize];
+    let mut string_offsets = Vec::with_capacity(strings.len());
+
+    for value in strings {
+        string_offsets.push(len_u32(bytes.len()));
+        write_uleb128(&mut bytes, len_u32(value.encode_utf16().count()));
+        bytes.extend_from_slice(value.as_bytes());
+        bytes.push(0);
+    }
+
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+
+    let code_off = len_u32(bytes.len());
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    push_u32(&mut bytes, 0); // debug_info_off, patched below
+    push_u32(&mut bytes, 1);
+    push_u16(&mut bytes, 0x000e);
+
+    let class_data_off = len_u32(bytes.len());
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 2);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0);
+    write_uleb128(&mut bytes, 0x0009);
+    write_uleb128(&mut bytes, code_off);
+    write_uleb128(&mut bytes, 1);
+    write_uleb128(&mut bytes, 0x0009);
+    write_uleb128(&mut bytes, code_off);
+
+    let debug_off = len_u32(bytes.len());
+    bytes.extend_from_slice(&[0x01, 0x00, 0x00]);
+    put_u32(&mut bytes, code_off as usize + 8, debug_off);
+
+    let file_size = len_u32(bytes.len());
+    bytes[0..8].copy_from_slice(b"dex\n035\0");
+    put_u32(&mut bytes, 32, file_size);
+    put_u32(&mut bytes, 36, DEX_HEADER_SIZE);
+    put_u32(&mut bytes, 40, DEX_ENDIAN_CONSTANT);
+    put_u32(&mut bytes, 44, 0);
+    put_u32(&mut bytes, 48, 0);
+    put_u32(&mut bytes, 52, 0);
+    put_u32(&mut bytes, 56, len_u32(strings.len()));
+    put_u32(&mut bytes, 60, string_ids_off);
+    put_u32(&mut bytes, 64, 3);
+    put_u32(&mut bytes, 68, type_ids_off);
+    put_u32(&mut bytes, 72, 1);
+    put_u32(&mut bytes, 76, proto_ids_off);
+    put_u32(&mut bytes, 80, 0);
+    put_u32(&mut bytes, 84, 0);
+    put_u32(&mut bytes, 88, 2);
+    put_u32(&mut bytes, 92, method_ids_off);
+    put_u32(&mut bytes, 96, 1);
+    put_u32(&mut bytes, 100, class_defs_off);
+    put_u32(&mut bytes, 104, file_size - data_off);
+    put_u32(&mut bytes, 108, data_off);
+
+    for (index, offset) in string_offsets.iter().enumerate() {
+        put_u32(&mut bytes, string_ids_off as usize + index * 4, *offset);
+    }
+
+    put_u32(&mut bytes, type_ids_off as usize, 0);
+    put_u32(&mut bytes, type_ids_off as usize + 4, 1);
+    put_u32(&mut bytes, type_ids_off as usize + 8, 2);
+
+    put_u32(&mut bytes, proto_ids_off as usize, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 4, 2);
+    put_u32(&mut bytes, proto_ids_off as usize + 8, 0);
+
+    for (index, name_idx) in [3_u32, 4_u32].iter().enumerate() {
+        let at = method_ids_off as usize + index * 8;
+        put_u16(&mut bytes, at, 0);
+        put_u16(&mut bytes, at + 2, 0);
+        put_u32(&mut bytes, at + 4, *name_idx);
+    }
+
+    put_u32(&mut bytes, class_defs_off as usize, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 4, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 8, 1);
+    put_u32(&mut bytes, class_defs_off as usize + 12, 0);
+    put_u32(&mut bytes, class_defs_off as usize + 16, 5);
     put_u32(&mut bytes, class_defs_off as usize + 20, 0);
     put_u32(&mut bytes, class_defs_off as usize + 24, class_data_off);
     put_u32(&mut bytes, class_defs_off as usize + 28, 0);
