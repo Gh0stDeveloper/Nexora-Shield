@@ -7,15 +7,26 @@ use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{Selector, SelectorKind};
 use std::{fs, path::PathBuf};
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() < 6 {
-        return Err("usage: stage_android_runtime <prepare|stage> <input.apk> <config-or-output> <application-id> <build-id> <class#method>... [--tools <smali-dir> --java <java-path> --native <jniLibs-dir>]".into());
+    if args.len() < 7 {
+        return Err("usage: stage_android_runtime <prepare|stage> <input.apk> <config-or-output> <root-key> <application-id> <build-id> <class#method>... [--tools <smali-dir> --java <java-path> --native <jniLibs-dir>]".into());
     }
     let input = PathBuf::from(&args[1]);
     let target = PathBuf::from(&args[2]);
+    // args[3] is the fixture root key. The core plan never sees it
+    // (Option B: there is no client root key), and it is never used as
+    // key material here. It is read — only when a diversity file or a
+    // guard key is present — for exactly one purpose: role separation
+    // (docs/PHASE-O1-DIVERSITY-RUNTIME.md: the private seed must differ
+    // from client encryption and graph-signing material; exact role reuse
+    // is rejected). This example is the only caller holding all three
+    // materials, so it enforces seed-vs-root and guard-vs-root; the
+    // guard-vs-seed check already lives in `bind_apk_guard`.
+    let root_key_path = PathBuf::from(&args[3]);
     let mut selection = DexSelectorPolicy::default();
-    let mut index = 5;
+    let mut index = 6;
     while index < args.len() && !args[index].starts_with("--") {
         let (class, method) = args[index]
             .split_once('#')
@@ -44,13 +55,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ProductionOverrides::default(),
         &selection,
     )?;
-    let identity = BuildIdentity::new(&args[3], &args[4])?;
+    let identity = BuildIdentity::new(&args[4], &args[5])?;
+    // Read the root key only when role separation can be violated:
+    // a diversity seed or a guard key is about to be bound. The bytes
+    // are only compared, never used, and zeroized on drop.
+    let root_key = if args[index..]
+        .iter()
+        .any(|arg| arg == "--diversity-file" || arg == "--guard-key")
+    {
+        Some(read_root_key(&root_key_path)?)
+    } else {
+        None
+    };
     let plan = if args.get(index).map(String::as_str) == Some("--diversity-file") {
         let path = PathBuf::from(
             args.get(index + 1)
                 .ok_or("private diversity file required")?,
         );
         let (seed, mode) = read_diversity(&path)?;
+        if let Some(root_key) = &root_key {
+            if seed.matches_material(&root_key[..]) {
+                return Err(
+                    "private diversity seed must differ from client root key material".into(),
+                );
+            }
+        }
         index += 2;
         context.prepare_android_runtime_with_diversity(identity, &seed, mode)
     } else {
@@ -65,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !assets.is_empty() {
         plan = plan.with_protected_assets(&assets)?;
     }
-    let (plan, index) = bind_guard(plan, &args, index)?;
+    let (plan, index) = bind_guard(plan, &args, index, root_key.as_deref())?;
     if let Some(info) = plan.diversity_evidence() {
         println!("Diversity mode: {}", info.mode);
         println!("Diversity commitment: {}", info.context_commitment);
@@ -105,6 +134,7 @@ fn bind_guard(
     mut plan: nexora_shield_core::AndroidRuntimePlan,
     args: &[String],
     mut index: usize,
+    root_key: Option<&[u8; 32]>,
 ) -> Result<(nexora_shield_core::AndroidRuntimePlan, usize), Box<dyn std::error::Error>> {
     if args.get(index).map(String::as_str) == Some("--guard-key") {
         if args.get(index + 2).map(String::as_str) != Some("--signer-sha")
@@ -127,6 +157,13 @@ fn bind_guard(
         }
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         std::io::Read::read_exact(&mut fs::File::open(key_path)?, key.as_mut())?;
+        if let Some(root_key) = root_key {
+            if key[..] == root_key[..] {
+                return Err(
+                    "APK graph signing key must be independent of client root key material".into(),
+                );
+            }
+        }
         let certificate = fs::read_to_string(&args[index + 3])?
             .parse::<nexora_shield_integrity::Sha256Digest>()?;
         let mode = match args[index + 5].as_str() {
@@ -138,6 +175,28 @@ fn bind_guard(
         index += 6;
     }
     Ok((plan, index))
+}
+
+fn read_root_key(
+    path: &std::path::Path,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, Box<dyn std::error::Error>> {
+    // Read for comparison only: the bytes are never used as key material
+    // and are zeroized on drop. Same private-file discipline as the
+    // diversity file and the guard key.
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() != 32 {
+        return Err("client root key must be a regular 32-byte file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("client root key must be private".into());
+        }
+    }
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    std::io::Read::read_exact(&mut fs::File::open(path)?, key.as_mut())?;
+    Ok(key)
 }
 
 fn read_diversity(
