@@ -36,10 +36,14 @@
 //!   on paper — it protects the baseline with the production
 //!   executor (Standard profile) and boots the protected APK — but
 //!   it has NEVER RUN in CI (marked NOT YET RUN in the YAML) and
-//!   needs a KVM-capable runner GitHub-hosted `ubuntu-latest` does
-//!   not provide. A production `protect` output has never been
-//!   booted anywhere. These tests pin both jobs as written; they do
-//!   not claim either boot has happened.
+//!   needs an emulator this VM cannot run (no `/dev/kvm`, no `adb`,
+//!   no Android SDK). Since 2026-12-04 the job no longer gates on
+//!   KVM: it detects acceleration and falls back to software
+//!   emulation (TCG, `NEXORA_EMULATOR_ACCEL=off`) when `/dev/kvm`
+//!   is absent, so it can run on GitHub-hosted `ubuntu-latest`.
+//!   A production `protect` output has never been booted anywhere.
+//!   These tests pin both jobs as written; they do not claim either
+//!   boot has happened.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -125,15 +129,20 @@ fn boot_job_yaml_names_the_emulator_job_and_its_timeout() {
     );
 }
 
-/// The new round-9 job `o1-protected-boot` exists: it protects the
+/// The new job `o1-protected-boot` exists: it protects the
 /// runtime-fixture baseline with the production executor (Standard
 /// profile, no attestation) and boots THAT APK in the emulator —
-/// the step `o1-android-runtime` never took. It requires a
-/// KVM-capable runner (`/dev/kvm`, which GitHub-hosted
-/// `ubuntu-latest` does not expose) and is marked NOT YET RUN: it
-/// has never run in CI, and this VM cannot run it either (see the
-/// documented-skip test below). The assertions pin the job as
-/// written, not as run.
+/// the step `o1-android-runtime` never took. Since 2026-12-04 it
+/// DETECTS emulator acceleration instead of gating on KVM: the
+/// step "Detect emulator acceleration (KVM or software fallback)"
+/// sets `NEXORA_EMULATOR_ACCEL=on` when `/dev/kvm` is present and
+/// `=off` (software emulation, TCG) when it is not, and the job
+/// carries a 60-minute timeout for the slow TCG boot. There is NO
+/// hard KVM gate anymore — GitHub-hosted `ubuntu-latest` has no
+/// `/dev/kvm`, and that is exactly the case the fallback covers.
+/// The job is still marked NOT YET RUN: it has never run in CI,
+/// and this VM cannot run it either (see the documented-skip test
+/// below). The assertions pin the job as written, not as run.
 #[test]
 fn boot_job_yaml_names_the_protected_boot_job() {
     let yaml = workflow_text();
@@ -142,12 +151,28 @@ fn boot_job_yaml_names_the_protected_boot_job() {
         "phase-o.yml must define the o1-protected-boot job"
     );
     assert!(
-        yaml.contains("Require a KVM-capable runner"),
-        "the protected-boot job must require a KVM-capable runner"
+        yaml.contains("Detect emulator acceleration (KVM or software fallback)"),
+        "the protected-boot job must detect emulator acceleration (KVM or software fallback) instead of gating on KVM"
     );
     assert!(
         yaml.contains("/dev/kvm"),
-        "the protected-boot job must check for /dev/kvm"
+        "the protected-boot job must check for /dev/kvm to choose the acceleration mode"
+    );
+    assert!(
+        yaml.contains("NEXORA_EMULATOR_ACCEL=on"),
+        "the protected-boot job must enable hardware acceleration when /dev/kvm is present"
+    );
+    assert!(
+        yaml.contains("NEXORA_EMULATOR_ACCEL=off"),
+        "the protected-boot job must fall back to software emulation (TCG) when /dev/kvm is absent"
+    );
+    assert!(
+        !yaml.contains("Require a KVM-capable runner"),
+        "the protected-boot job must NOT reintroduce a hard KVM gate"
+    );
+    assert!(
+        yaml.contains("timeout-minutes: 60"),
+        "the protected-boot job must carry the 60-minute timeout for the slow TCG boot"
     );
     assert!(
         yaml.contains("Protect the baseline with the production executor"),
