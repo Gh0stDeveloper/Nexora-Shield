@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -127,13 +128,14 @@ jobs:
   # job (Standard has no provider configured; selecting it would fail
   # the run closed — see `NO_ATTESTATION_PROVIDER`).
   #
-  # Runner requirements (the job cannot run anywhere else):
-  # * KVM: `/dev/kvm` must exist — the emulator runs with `-accel
-  #   on`. GitHub-hosted `ubuntu-latest` runners do NOT expose
-  #   `/dev/kvm`; this job needs a KVM-capable runner (self-hosted,
-  #   or a cloud runner with nested virtualization). The
-  #   "Require a KVM-capable runner" step fails with this requirement
-  #   instead of letting the emulator fail obscurely.
+  # Runner requirements:
+  # * KVM (preferred): `/dev/kvm` must exist — the emulator runs with
+  #   `-accel on` and boots in 1-3 min. GitHub-hosted `ubuntu-latest`
+  #   runners do NOT expose `/dev/kvm`; on such runners the job falls
+  #   back to software emulation (`-accel off`, TCG) via
+  #   `NEXORA_EMULATOR_ACCEL=off` — boot then takes 8-20 min and the
+  #   job timeout is 60 min. A KVM-capable runner (self-hosted, or a
+  #   cloud runner with nested virtualization) is still preferred.
   # * RAM: 8 GB minimum (16 GB recommended) — the emulator takes
   #   2 GB, plus the native build, Gradle and the JDK.
   # * JDK 21 (Temurin): the production executor requires JDK 21+,
@@ -144,10 +146,13 @@ jobs:
   # emulator, no Android SDK. The `protect` step below was validated
   # locally only through the gated executor e2e (same executor, same
   # Standard profile shape); the emulator half is CI-only by design.
+  # 2026-12-04: software-emulation fallback added so the job can run
+  # on GitHub-hosted runners (no self-hosted runner exists); KVM
+  # behaviour is unchanged when /dev/kvm is present.
   o1-protected-boot:
     name: O.1 protected APK boot in emulator
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -164,21 +169,23 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "emulator" "system-images;android-35;aosp_atd;x86_64"
+          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "platform-tools" "emulator" "system-images;android-35;aosp_atd;x86_64"
           echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
-      - name: Require a KVM-capable runner
+      - name: Detect emulator acceleration (KVM or software fallback)
         shell: bash
         run: |
           set -euo pipefail
-          if [ ! -e /dev/kvm ]; then
-            echo 'o1-protected-boot needs a KVM-capable runner: /dev/kvm is missing.' >&2
-            echo 'GitHub-hosted ubuntu-latest runners do not expose /dev/kvm.' >&2
-            echo 'Run this job on a self-hosted runner (or a cloud runner with nested virtualization) with at least 8 GB of RAM.' >&2
-            exit 1
+          if [ -e /dev/kvm ]; then
+            echo 'KVM available: using hardware acceleration (-accel on).'
+            echo 'NEXORA_EMULATOR_ACCEL=on' >> "$GITHUB_ENV"
+            ls -l /dev/kvm
+          else
+            echo 'No /dev/kvm on this runner: falling back to software emulation (-accel off, TCG).' >&2
+            echo 'Boot will take 8-20 minutes; the job timeout is 60 minutes.' >&2
+            echo 'NEXORA_EMULATOR_ACCEL=off' >> "$GITHUB_ENV"
           fi
-          echo "KVM available: $(ls -l /dev/kvm)"
           free -h
       - name: Build installable runtime fixture baseline
         run: |
@@ -232,7 +239,7 @@ jobs:
           "$ADB" install build/o1-protected/protected.apk
           "$ADB" logcat -c
           "$ADB" shell am start -n dev.nexora.runtime/.MainActivity
-          for _ in $(seq 1 120); do
+          for _ in $(seq 1 600); do
             "$ADB" logcat -d > build/o1-protected/logcat.txt || true
             if grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt; then
               echo 'Protected APK booted: NEXORA_RUNTIME_OK'

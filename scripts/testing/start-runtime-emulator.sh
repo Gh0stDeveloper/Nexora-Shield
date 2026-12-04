@@ -9,14 +9,26 @@ runtime_manager="$runtime_sdk/cmdline-tools/latest/bin/sdkmanager"
 runtime_emulator="$runtime_sdk/emulator/emulator"
 runtime_adb="$runtime_sdk/platform-tools/adb"
 runtime_image="system-images;android-35;aosp_atd;x86_64"
-test -e /dev/kvm
-sudo chmod 666 /dev/kvm
+# Acceleration: "on" (KVM, default — behaviour unchanged) or "off"
+# (software emulation / TCG, no /dev/kvm required). The CI job
+# o1-protected-boot sets NEXORA_EMULATOR_ACCEL=off on runners without
+# KVM (e.g. GitHub-hosted ubuntu-latest); boot then takes 8-20 min
+# instead of 1-3 min, so the wait below is longer in that mode.
+runtime_accel="${NEXORA_EMULATOR_ACCEL:-on}"
+if [[ "$runtime_accel" == "on" ]]; then
+  test -e /dev/kvm
+  sudo chmod 666 /dev/kvm
+  "$runtime_emulator" -accel-check
+  runtime_boot_attempts=120
+else
+  echo 'No KVM: emulator will run with software acceleration (-accel off, TCG).' >&2
+  runtime_boot_attempts=750
+fi
 timeout 600 "$runtime_manager" "emulator" "$runtime_image"
-"$runtime_emulator" -accel-check
 echo no | "$runtime_sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name "$runtime_avd" --package "$runtime_image" --device pixel_6
-nohup "$runtime_emulator" -avd "$runtime_avd" -no-window -noaudio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -accel on -cores 2 -memory 2048 -camera-back none -camera-front none > "$runtime_log" 2>&1 &
+nohup "$runtime_emulator" -avd "$runtime_avd" -no-window -noaudio -no-boot-anim -no-snapshot -no-metrics -gpu swiftshader_indirect -accel "$runtime_accel" -cores 2 -memory 2048 -camera-back none -camera-front none > "$runtime_log" 2>&1 &
 runtime_pid=$!
-for runtime_attempt in {1..120}; do
+for runtime_attempt in $(seq 1 "$runtime_boot_attempts"); do
   if ! kill -0 "$runtime_pid" 2>/dev/null; then
     tail -n 80 "$runtime_log" >&2
     exit 1
