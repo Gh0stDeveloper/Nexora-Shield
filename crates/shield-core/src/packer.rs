@@ -1061,6 +1061,14 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     // and asset manager; the rewrapped-load attempt runs before the
     // first-boot flow, then the per-unit opens, the rewrap, and the
     // installs follow, then the tail (return + the helper methods).
+    // NOTE (round-trip): the rewrapped path returns directly instead
+    // of `goto :done`. One label must never be the target of two
+    // branch kinds: baksmali emits one label per (offset, branch
+    // kind) — `:cond_XX` for a conditional and `:goto_XX` for a
+    // `goto` — so a label reached by both comes back as two labels
+    // and the Smali round-trip check fails. `:done` is reached only
+    // by the `if-nez` fast path; the rewrapped path falls through to
+    // its own `return-void`.
     let mut out = String::from(
         r".class public final Ldev/nexora/shield/PackedDexLoader;
 .super Ljava/lang/Object;
@@ -1080,8 +1088,8 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     move-result-object v8
     invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
     move-result v10
-    if-eqz v10, :first_boot
-    goto :done
+    if-nez v10, :first_boot
+    return-void
     :first_boot
 ",
     );
