@@ -216,10 +216,55 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/o1-protected
-          cargo run --locked -p nexora-shield -- \
+          # F.19 (Phase O run 47467665805): the guard MUST be bound to
+          # the real signer before it is sealed. `protect --unsigned`
+          # binds the guard to the zero certificate digest — the unsigned
+          # lane has no signer to bind (evidence says
+          # `signer_sha256=none`) — and the runtime guard then rejects
+          # any APK signed afterwards: its manifest pins the zero digest
+          # while Android reports the real ephemeral certificate
+          # (f0bc66cd… in that run), so `RuntimeApkGuard::verify` fails
+          # its `certificate.current != manifest.certificate
+          # .allowed_current` check and the provider dies with
+          # NEXORA_GUARD_REJECTED before MainActivity runs. Signing AFTER
+          # protect is therefore not a valid flow for a guarded APK — it
+          # is a re-sign from the guard's point of view (see the
+          # `certificate_sha256` docs in
+          # crates/shield-integrity/src/guard.rs: the expected hash is
+          # recorded at build time from the signing certificate the
+          # release was actually signed with). Sign INSIDE protect
+          # instead, with the same ephemeral key the baseline fixture was
+          # prepared with (step 7, build/o1-runtime/ephemeral-test.p12):
+          # the executor reads that key's certificate with keytool BEFORE
+          # binding the guard, and `finish_production_apk_with_tools`
+          # then enforces that the final APK's actual signer digest
+          # equals the bound digest (and `final_verify` runs the exact
+          # runtime guard check on the signed bytes on the host). No
+          # guard logic changes: the guard still verifies the same
+          # ExactCurrent certificate binding, only now against the signer
+          # that will actually install the APK. `--unsigned` cannot be
+          # combined with `--keystore` (crates/shield-cli/src/main.rs),
+          # and the signed lane always aligns, so both flags go away
+          # here. No `--min-sdk`: the CLI default (24) is also the
+          # production policy floor, and it is the only floor at which
+          # the finish step passes — `apksigner verify
+          # --min-sdk-version 28` never reports the v2 scheme as
+          # verified (v3 supersedes it at that floor; the v2 block is
+          # present, but the `Verified using v2 scheme` line reads
+          # false), while `finish_production_apk_with_tools` requires
+          # that line to read true for the requested v2+v3 schemes. The
+          # old post-hoc sign used 28 only because nothing ever checked
+          # the schemes. At floor 24 apksigner emits v2+v3 and verifies
+          # both (verified locally against build-tools 35.0.1). The
+          # keystore password lives in build/o1-runtime/signing-password
+          # .nshield-private (0600, written by step 7, never printed).
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime/signing-password.nshield-private)" \
+            cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime/baseline-unsigned.apk \
             --output build/o1-protected/protected.apk \
-            --profile standard --unsigned --no-align \
+            --profile standard \
+            --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected/evidence-public.json \
             --private-report build/o1-protected/evidence-private.json \
             > build/o1-protected/protect.log 2>&1
@@ -233,6 +278,17 @@ jobs:
           assert public["profile"] == "standard", "job protects with the Standard profile"
           assert public["output_sha256"] != public["input_sha256"], "protect must change the APK"
           assert public["release_decision"] == "no-go", "release decision stays no-go"
+          # F.19: the published APK is signed, and the guard is bound to
+          # the ephemeral test signer — not to the zero digest the
+          # unsigned lane records. The signer pin is the SHA-256 of the
+          # certificate in the keystore protect just signed with, so this
+          # pins the exact binding the runtime guard will check on the
+          # device before the emulator ever boots.
+          assert private["signed"] is True, "signed lane must publish a signed APK"
+          pin = Path("build/o1-runtime/signer.sha256").read_text().strip()
+          assert private["signer_sha256"] == pin, "guard must be bound to the ephemeral test signer"
+          graph = next(stage for stage in public["stages"] if stage["stage"] == "integrity-graph")
+          assert f"signer_sha256={pin}" in graph["detail"], "public evidence must show the bound signer"
           # Standard selects no attestation: the rich evidence records
           # it as disabled, and the public summary lists only the
           # stages that actually ran.
@@ -248,33 +304,22 @@ jobs:
         run: |
           set -euo pipefail
           ADB="$SDK_ROOT/platform-tools/adb"
-          # The protector emits an unsigned APK by design (--unsigned in
-          # the protect step); Android refuses to install an unsigned APK
-          # (INSTALL_PARSE_FAILED_NO_CERTIFICATES, Phase O run
-          # 47433420384). Sign it here with the same ephemeral key the
-          # baseline fixture was prepared with (step 7,
-          # build/o1-runtime/ephemeral-test.p12): the guard's pinned
-          # signer hash (build/o1-runtime/signer.sha256) is the SHA-256
-          # of that key's certificate, so a different key would break
-          # the signature binding. Align first (protect used --no-align),
-          # then sign, verify, and confirm the signer matches the pin.
-          # The unsigned artifact is left untouched so the step-8
-          # evidence chain (output_sha256) still refers to it.
-          "$BUILD_TOOLS/zipalign" -P 16 -f 4 \
-            build/o1-protected/protected.apk build/o1-protected/protected-aligned.apk
-          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime/signing-password.nshield-private)" \
-            "$BUILD_TOOLS/apksigner" sign --min-sdk-version 28 \
-            --ks build/o1-runtime/ephemeral-test.p12 --ks-key-alias test \
-            --ks-pass env:NEXORA_RUNTIME_TEST_PASSWORD \
-            --key-pass env:NEXORA_RUNTIME_TEST_PASSWORD \
-            --out build/o1-protected/protected-signed.apk \
-            build/o1-protected/protected-aligned.apk
-          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 28 --print-certs \
-            build/o1-protected/protected-signed.apk > build/o1-protected/sign-verify.txt
+          # `protect` already aligned and signed the APK in the previous
+          # step (F.19: signing must happen inside protect, before the
+          # guard is sealed — a post-hoc sign would bind nothing and the
+          # guard would reject the APK on the device). Verify here,
+          # independently, that the artifact about to be installed is the
+          # signed one protect published, and that its signer is the
+          # pinned ephemeral test certificate
+          # (build/o1-runtime/signer.sha256). The verify floor is 24,
+          # the same floor protect signed at: at 28 apksigner never
+          # reports v2 as verified (see the step-8 comment).
+          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --print-certs \
+            build/o1-protected/protected.apk > build/o1-protected/sign-verify.txt
           grep -q "$(cat build/o1-runtime/signer.sha256)" build/o1-protected/sign-verify.txt
-          "$BUILD_TOOLS/zipalign" -c -P 16 4 build/o1-protected/protected-signed.apk
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 build/o1-protected/protected.apk
           "$ADB" uninstall dev.nexora.runtime || true
-          "$ADB" install build/o1-protected/protected-signed.apk
+          "$ADB" install build/o1-protected/protected.apk
           "$ADB" logcat -c
           # The protector renames the launcher Activity and relinks the
           # manifest to the renamed name (dex-transform + the O.1.3
@@ -286,7 +331,7 @@ jobs:
           # does not exist"), and the name is re-randomized on every run,
           # so it cannot be hard-coded. Resolve the launchable activity
           # from the signed APK that was just installed instead.
-          LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging build/o1-protected/protected-signed.apk | awk -F"'" '/^launchable-activity: name=/{print $2; exit}')"
+          LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging build/o1-protected/protected.apk | awk -F"'" '/^launchable-activity: name=/{print $2; exit}')"
           [ -n "$LAUNCHABLE" ] || { echo 'protected APK declares no launchable activity' >&2; exit 1; }
           [ "$LAUNCHABLE" != 'dev.nexora.runtime.MainActivity' ] || { echo 'protected APK still names the original MainActivity; rename did not run' >&2; exit 1; }
           echo "Protected launchable activity: $LAUNCHABLE"
@@ -298,6 +343,40 @@ jobs:
               echo 'Protected APK booted: NEXORA_RUNTIME_OK'
               break
             fi
+            # Fail fast on a guard rejection: the provider
+            # (dev.nexora.shield.NexoraProvider) logs NEXORA_GUARD_REJECTED
+            # and rethrows before MainActivity ever runs, so the
+            # fixture's NEXORA_RUNTIME_* markers never appear and waiting
+            # out the whole 5-minute poll only hides the cause (Phase O
+            # run 47467665805: the app died at 02:32:16, one second after
+            # launch, and the job reported it only at 02:37:36 as "never
+            # reached its main screen" — the old post-loop rejection
+            # checks never ran because the `|| { ...; exit 1; }` block
+            # after the loop exited first). The provider markers are
+            # crates/shield-core/src/runtime_provider.smali:
+            # NEXORA_GUARD_REJECTED / NEXORA_GUARD_UNEXPECTED_FAILURE.
+            # The NEXORA_RUNTIME_* markers are logged by the activity
+            # itself when it runs and install fails there, so they are
+            # checked here too — inside the loop, where they can still
+            # fail fast.
+            if grep -q 'NEXORA_GUARD_REJECTED' build/o1-protected/logcat.txt; then
+              echo 'Protected APK was rejected by its own guard; last logcat:' >&2
+              tail -n 80 build/o1-protected/logcat.txt >&2
+              exit 1
+            fi
+            if grep -q 'NEXORA_GUARD_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
+              echo 'Protected APK failed unexpectedly in its guard provider; last logcat:' >&2
+              tail -n 80 build/o1-protected/logcat.txt >&2
+              exit 1
+            fi
+            if grep -q 'NEXORA_RUNTIME_REJECTED' build/o1-protected/logcat.txt; then
+              echo 'Protected APK was rejected by its own guard' >&2
+              exit 1
+            fi
+            if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
+              echo 'Protected APK failed unexpectedly at startup' >&2
+              exit 1
+            fi
             sleep 0.5
           done
           grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt || {
@@ -305,14 +384,6 @@ jobs:
             tail -n 80 build/o1-protected/logcat.txt >&2
             exit 1
           }
-          if grep -q 'NEXORA_RUNTIME_REJECTED' build/o1-protected/logcat.txt; then
-            echo 'Protected APK was rejected by its own guard' >&2
-            exit 1
-          fi
-          if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
-            echo 'Protected APK failed unexpectedly at startup' >&2
-            exit 1
-          fi
           if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' build/o1-protected/logcat.txt; then
             echo 'Protected APK crashed with a loader/linker error' >&2
             exit 1
