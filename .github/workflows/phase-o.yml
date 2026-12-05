@@ -240,8 +240,33 @@ jobs:
         run: |
           set -euo pipefail
           ADB="$SDK_ROOT/platform-tools/adb"
+          # The protector emits an unsigned APK by design (--unsigned in
+          # the protect step); Android refuses to install an unsigned APK
+          # (INSTALL_PARSE_FAILED_NO_CERTIFICATES, Phase O run
+          # 47433420384). Sign it here with the same ephemeral key the
+          # baseline fixture was prepared with (step 7,
+          # build/o1-runtime/ephemeral-test.p12): the guard's pinned
+          # signer hash (build/o1-runtime/signer.sha256) is the SHA-256
+          # of that key's certificate, so a different key would break
+          # the signature binding. Align first (protect used --no-align),
+          # then sign, verify, and confirm the signer matches the pin.
+          # The unsigned artifact is left untouched so the step-8
+          # evidence chain (output_sha256) still refers to it.
+          "$BUILD_TOOLS/zipalign" -P 16 -f 4 \
+            build/o1-protected/protected.apk build/o1-protected/protected-aligned.apk
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime/signing-password.nshield-private)" \
+            "$BUILD_TOOLS/apksigner" sign --min-sdk-version 28 \
+            --ks build/o1-runtime/ephemeral-test.p12 --ks-key-alias test \
+            --ks-pass env:NEXORA_RUNTIME_TEST_PASSWORD \
+            --key-pass env:NEXORA_RUNTIME_TEST_PASSWORD \
+            --out build/o1-protected/protected-signed.apk \
+            build/o1-protected/protected-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 28 --print-certs \
+            build/o1-protected/protected-signed.apk > build/o1-protected/sign-verify.txt
+          grep -q "$(cat build/o1-runtime/signer.sha256)" build/o1-protected/sign-verify.txt
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 build/o1-protected/protected-signed.apk
           "$ADB" uninstall dev.nexora.runtime || true
-          "$ADB" install build/o1-protected/protected.apk
+          "$ADB" install build/o1-protected/protected-signed.apk
           "$ADB" logcat -c
           "$ADB" shell am start -n dev.nexora.runtime/.MainActivity
           for _ in $(seq 1 600); do
@@ -278,6 +303,7 @@ jobs:
             build/o1-protected/evidence-public.json
             build/o1-protected/evidence-private.json
             build/o1-protected/protect.log
+            build/o1-protected/sign-verify.txt
             build/o1-protected/logcat.txt
             build/o1-runtime/emulator.log
           if-no-files-found: error
