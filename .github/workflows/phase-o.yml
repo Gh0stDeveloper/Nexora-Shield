@@ -42,7 +42,15 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35"
+          # Round 5 (F.18): the JNI job boots an emulator in step 13
+          # (start-runtime-emulator.sh) and drives it with adb in step 14
+          # (runtime-device-test.py --adb) and step 16 (adb emu kill),
+          # so it needs the same three runtime packages the
+          # o1-protected-boot job already installs: platform-tools (adb),
+          # emulator, and the android-35 aosp_atd x86_64 system image.
+          # Without them step 13 died at -accel-check with exit 127
+          # (Phase O run 47467665805: emulator binary not found).
+          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "platform-tools" "emulator" "system-images;android-35;aosp_atd;x86_64"
           echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
