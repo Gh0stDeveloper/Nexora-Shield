@@ -113,20 +113,19 @@ digest = base64.b64encode(hashlib.sha256(probe.encode()).digest()).decode()
     # Round 11 Paso 0: the device test only saw the marker
     # (UNEXPECTED_FAILURE) and never the exception behind it, so a
     # provider/loader crash was undiagnosable from the job log.
-    # Log the exception class and message first, under the same
-    # tag the test already watches, so the next failure names its
-    # cause. Test-only fixture code.
-    invoke-virtual {{v0}}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
-    move-result-object v1
-    invoke-virtual {{v1}}, Ljava/lang/Class;->getName()Ljava/lang/String;
+    # Log the exception first, under the same tag the test already
+    # watches, so the next failure names its cause. Throwable
+    # .toString() already renders "ClassName: message" — one call,
+    # no reflective references: `inspect_access` (runtime_assets.rs)
+    # refuses any DEX that references Object.getClass or Class.*,
+    # so getClass()/getName() here broke the JNI staging step
+    # ("foreign or reflective asset manager access requires a
+    # verified binder", Phase O run 47580951189). Test-only
+    # fixture code.
+    invoke-virtual {{v0}}, Ljava/lang/Object;->toString()Ljava/lang/String;
     move-result-object v1
     const-string v2, "NexoraRuntime"
     invoke-static {{v2, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    invoke-virtual {{v0}}, Ljava/lang/Throwable;->getMessage()Ljava/lang/String;
-    move-result-object v1
-    if-eqz v1, :no_message
-    invoke-static {{v2, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    :no_message
     instance-of v1, v0, Ljava/lang/SecurityException;
     if-nez v1, :rejected
     instance-of v1, v0, Ljava/lang/ExceptionInInitializerError;
