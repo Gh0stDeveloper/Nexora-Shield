@@ -13,7 +13,7 @@ def tamper(out,tools,fixture,env):
             for e in source.infolist():
                 if e.filename.startswith('META-INF/'):continue
                 data=source.read(e)
-                if label=='native-tampered' and e.filename=='lib/x86_64/libnexora_shield_native.so':data+=b'cross-transaction-tamper'
+                if label=='native-tampered' and e.filename=='lib/x86_64/libnexora_runtime.so':data+=b'cross-transaction-tamper'
                 if label=='provider-removed' and e.filename=='AndroidManifest.xml':
                     with zipfile.ZipFile(fixture/'baseline-unsigned.apk') as baseline:data=baseline.read(e.filename)
                 target.writestr(e,data)
