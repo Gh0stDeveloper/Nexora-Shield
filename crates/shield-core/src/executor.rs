@@ -964,7 +964,7 @@ impl StageSelection {
     /// is decided — `decide_rename` disables renaming with the
     /// exact reason, recorded on the staged result — and the
     /// orchestrator re-checks it after the transform with
-    /// [`validate_rename_against_foreign_libraries`]: renaming must
+    /// `validate_rename_against_foreign_libraries`: renaming must
     /// never have run while a foreign library blocked it. The
     /// recorded degradation (rename off, reason in evidence) is
     /// the pre-profile behaviour for a combination real apps hit

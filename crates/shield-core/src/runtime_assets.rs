@@ -40,7 +40,7 @@ impl AndroidRuntimePlan {
     /// pack every transformed DEX unit into a `.dat` asset and generate
     /// the stub Application + loader Smali that load it in memory.
     ///
-    /// This is the only caller of [`pack_dex_asset`] — the executor calls
+    /// This is the only caller of `pack_dex_asset` — the executor calls
     /// this method, not the primitive, so the packed set is always built
     /// as one validated unit: every input must be a canonical
     /// `classes*.dex` name holding a DEX that still parses and validates
