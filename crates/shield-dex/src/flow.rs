@@ -49,7 +49,7 @@
 
 use crate::cfg::ControlFlowGraph;
 use crate::error::{DexError, Result};
-use crate::model::{CodeItem, DexFile, Instruction, ProtoId, ReferenceKind};
+use crate::model::{CodeItem, DexFile, Instruction, ProtoId, ReferenceKind, ACC_STATIC};
 use crate::strings::StringObfuscationPlan;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -241,7 +241,10 @@ fn structural_reason(code: &CodeItem, config: &FlowConfig) -> Option<String> {
         return Some("a branch targets a move-result instruction".into());
     }
     let extras = usize::from(config.flatten) + if config.decode_strings { 5 } else { 0 };
-    if usize::from(code.registers_size) + extras >= MAX_REGISTERS {
+    // The rewrite grows the frame by the temporaries AND by the
+    // parameter registers, which move to the top of the frame (see
+    // `param_entry_moves`); both must fit below 256 registers.
+    if usize::from(code.registers_size) + extras + usize::from(code.ins_size) >= MAX_REGISTERS {
         return Some("register file has no room for the rewrite temporaries".into());
     }
     None
@@ -267,9 +270,12 @@ fn estimated_new_size(
     config: &FlowConfig,
 ) -> u32 {
     // Conservative upper bound: prologue + payload + per-block stubs +
-    // worst-case decode expansion for every planned site.
+    // worst-case decode expansion for every planned site, plus the
+    // entry moves that restore the parameters (at most one move of two
+    // units per parameter slot).
     let mut size = code.insns_size + 6 + 4 + 2 * cfg.blocks.len() as u32;
     size += 5 * cfg.blocks.len() as u32;
+    size += 2 * u32::from(code.ins_size);
     if config.decode_strings {
         for instruction in &code.instructions {
             if !matches!(instruction.opcode, 0x1a | 0x1b) {
@@ -285,6 +291,124 @@ fn estimated_new_size(
         }
     }
     size
+}
+
+/// Entry moves that restore a method's parameters after the rewrite
+/// grows its register frame.
+///
+/// DEX parameters are always the last `ins_size` registers of the
+/// frame, so growing `registers_size` by `extras` temporaries moves
+/// them up by `extras` slots — while the emitted body still addresses
+/// them at their original indices. Without a copy the body reads
+/// registers that were never written (null for references, zero for
+/// primitives): a method like `QA.assertDigest(String, String)` then
+/// throws on its first parameter use, and a method like
+/// `QA.assertSum(III)` silently validates zeros.
+///
+/// The fix makes room for the parameters on top of the temporaries
+/// (`registers_size = R + extras + ins_size`, so the new parameter
+/// slots start at `R + extras`) and returns one two-unit move per
+/// parameter, copying it from its new slot back to its original slot:
+/// `move/from16` (0x02) for narrow primitives, `move-wide/from16`
+/// (0x05) for long/double, `move-object/from16` (0x08) for references
+/// — including the implicit `this` of an instance method, which is a
+/// parameter too. The moves run before anything else in the emitted
+/// stream, in both the flattened and the linear path, so the body and
+/// the dispatcher see the parameters exactly where the original code
+/// left them. A method with no parameters needs no moves.
+///
+/// The rewrite is fail-closed: a proto whose parameter widths do not
+/// add up to `ins_size` is a malformed DEX, and the caller must leave
+/// the method untouched.
+fn param_entry_moves(
+    dex: &DexFile,
+    method_idx: u32,
+    code: &CodeItem,
+    extras: u16,
+) -> Result<Vec<u16>> {
+    let ins_size = code.ins_size;
+    if ins_size == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(method) = dex.methods.get(method_idx as usize) else {
+        return Err(DexError::InvalidIndex {
+            kind: "method",
+            index: method_idx,
+        });
+    };
+    let Some(proto) = dex.protos.get(method.proto_idx as usize) else {
+        return Err(DexError::InvalidIndex {
+            kind: "proto",
+            index: u32::from(method.proto_idx),
+        });
+    };
+    // (move opcode, slot width) per parameter, in slot order.
+    let mut parameters: Vec<(u8, u16)> = Vec::new();
+    let is_static = dex
+        .encoded_method(method_idx)
+        .is_some_and(|encoded| encoded.access_flags & ACC_STATIC != 0);
+    if !is_static {
+        parameters.push((0x08, 1)); // implicit `this`
+    }
+    for parameter in &proto.parameters {
+        let Some(descriptor) = dex.type_descriptor(u32::from(*parameter)) else {
+            return Err(DexError::InvalidIndex {
+                kind: "type",
+                index: u32::from(*parameter),
+            });
+        };
+        let (opcode, width) = match descriptor.chars().next() {
+            Some('J' | 'D') => (0x05_u8, 2_u16),
+            Some('L' | '[') => (0x08_u8, 1_u16),
+            Some(_) => (0x02_u8, 1_u16),
+            None => {
+                return Err(DexError::InvalidInstruction {
+                    offset: 0,
+                    reason: "parameter type has an empty descriptor".into(),
+                });
+            }
+        };
+        parameters.push((opcode, width));
+    }
+    let total_width: u16 = parameters.iter().map(|(_, width)| *width).sum();
+    if total_width != ins_size {
+        return Err(DexError::InvalidInstruction {
+            offset: 0,
+            reason: "parameter widths do not add up to the frame's ins_size".into(),
+        });
+    }
+    // Original parameter slots start at R - I; after the frame grows
+    // they start at R + extras, above the temporaries at [R, R + extras).
+    let original_base =
+        code.registers_size
+            .checked_sub(ins_size)
+            .ok_or(DexError::InvalidInstruction {
+                offset: 0,
+                reason: "ins_size exceeds the register file".into(),
+            })?;
+    let new_base = code
+        .registers_size
+        .checked_add(extras)
+        .ok_or(DexError::InvalidInstruction {
+            offset: 0,
+            reason: "rewrite temporaries overflow the register count".into(),
+        })?;
+    let mut moves: Vec<u16> = Vec::with_capacity(2 * parameters.len());
+    let mut original_slot = original_base;
+    let mut new_slot = new_base;
+    for (opcode, width) in parameters {
+        // Format 22x: first unit is the opcode with the 8-bit
+        // destination register in the high byte, second unit is the
+        // 16-bit source register. Both slots are below 256 here: the
+        // budget check in `structural_reason` guarantees the grown
+        // frame fits, and the original slots are below the original
+        // frame.
+        moves.push(u16::from(opcode) | (original_slot << 8));
+        moves.push(new_slot);
+        original_slot += width;
+        new_slot += width;
+    }
+    Ok(moves)
 }
 
 /// Rewrite one method. Always returns the per-method report; the new code
@@ -318,22 +442,26 @@ pub fn rewrite_method(
     } else {
         None
     };
-    let mut emitter = Emitter::new(code, method_idx, config, plan, prerequisites);
+    let extras = usize::from(config.flatten) + if config.decode_strings { 5 } else { 0 };
+    let extras_u16 = u16::try_from(extras).map_err(|_| DexError::InvalidInstruction {
+        offset: 0,
+        reason: "rewrite temporaries overflow the register count".into(),
+    })?;
+    let entry_moves = param_entry_moves(dex, method_idx, code, extras_u16)?;
+    let mut emitter = Emitter::new(code, method_idx, config, plan, prerequisites, entry_moves);
     let (insns, strings_decoded, flattened) = emitter.emit()?;
     if u32::try_from(insns.len()).unwrap_or(u32::MAX) > MAX_FLATTENED_INSNS {
         report.skipped_reason =
             Some("rewritten method would exceed the branch-offset limit".to_owned());
         return Ok((None, report));
     }
-    let extras = usize::from(config.flatten) + if config.decode_strings { 5 } else { 0 };
+    // The frame grows by the temporaries AND by the parameter slots,
+    // which move to the top of the frame; the entry moves restore them
+    // to their original indices (see `param_entry_moves`).
     let registers_size = code
         .registers_size
-        .checked_add(
-            u16::try_from(extras).map_err(|_| DexError::InvalidInstruction {
-                offset: 0,
-                reason: "rewrite temporaries overflow the register count".into(),
-            })?,
-        )
+        .checked_add(extras_u16)
+        .and_then(|size| size.checked_add(code.ins_size))
         .ok_or(DexError::InvalidInstruction {
             offset: 0,
             reason: "rewrite temporaries overflow the register count".into(),
@@ -355,6 +483,9 @@ struct Emitter<'a> {
     config: &'a FlowConfig,
     plan: &'a StringObfuscationPlan,
     prerequisites: Option<DecodePrerequisites>,
+    // Entry moves that restore the parameters to their original slots
+    // (see `param_entry_moves`); emitted first in both paths.
+    prefix: Vec<u16>,
     // Temporary registers, allocated above the original register file.
     state: u16,
     this_reg: u16,
@@ -372,6 +503,7 @@ impl<'a> Emitter<'a> {
         config: &'a FlowConfig,
         plan: &'a StringObfuscationPlan,
         prerequisites: Option<DecodePrerequisites>,
+        prefix: Vec<u16>,
     ) -> Self {
         let base = code.registers_size;
         let mut next = base;
@@ -397,6 +529,7 @@ impl<'a> Emitter<'a> {
             config,
             plan,
             prerequisites,
+            prefix,
             state,
             this_reg,
             array_reg,
@@ -418,14 +551,21 @@ impl<'a> Emitter<'a> {
     /// Straight-line rewrite: same instruction order, const-string sites
     /// expanded, short gotos widened, branch offsets recomputed.
     fn emit_linear(&mut self) -> Result<(Vec<u16>, usize, bool)> {
-        // New offset of every original instruction start.
+        // New offset of every original instruction start. The entry
+        // moves run first, so the body starts at their length.
+        let origin =
+            u32::try_from(self.prefix.len()).map_err(|_| DexError::InvalidInstruction {
+                offset: 0,
+                reason: "entry moves overflow the code size".into(),
+            })?;
         let mut new_offset_of: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut cursor = 0_u32;
+        let mut cursor = origin;
         for instruction in &self.code.instructions {
             new_offset_of.insert(instruction.offset, cursor);
             cursor += self.emitted_width(instruction);
         }
         let mut out: Vec<u16> = Vec::with_capacity(cursor as usize);
+        out.extend_from_slice(&self.prefix);
         let mut strings_decoded = 0_usize;
         for instruction in &self.code.instructions {
             let at = *new_offset_of
@@ -463,11 +603,17 @@ impl<'a> Emitter<'a> {
         // reached only with a corrupt dispatcher state, which the emitted
         // stubs can never produce; looping back to the dispatcher is the
         // type-agnostic dead end (a typed return would need a valid value
-        // for every possible return type).
+        // for every possible return type). The entry moves run before
+        // the prologue, so every offset below is shifted by their length.
+        let origin =
+            u32::try_from(self.prefix.len()).map_err(|_| DexError::InvalidInstruction {
+                offset: 0,
+                reason: "entry moves overflow the code size".into(),
+            })?;
         let prologue_len: u32 = 2 + 3 + 3;
         let mut block_new_start: BTreeMap<usize, u32> = BTreeMap::new();
         let mut block_layout: BTreeMap<usize, BlockLayout> = BTreeMap::new();
-        let mut cursor = prologue_len;
+        let mut cursor = origin + prologue_len;
         for block_id in &order {
             let block = &blocks[*block_id];
             let layout = self.layout_block(block, cursor)?;
@@ -479,10 +625,11 @@ impl<'a> Emitter<'a> {
         if !payload_offset.is_multiple_of(2) {
             payload_offset += 1;
         }
-        let switch_offset = 2_u32;
+        let switch_offset = origin + 2_u32;
         // Pass 2: emit.
         let mut out: Vec<u16> =
             Vec::with_capacity((payload_offset + 4 + 2 * blocks.len() as u32) as usize);
+        out.extend_from_slice(&self.prefix);
         out.extend_from_slice(&const16(
             self.state,
             u16::try_from(entry_id).map_err(|_| DexError::InvalidInstruction {
@@ -501,14 +648,17 @@ impl<'a> Emitter<'a> {
             })?,
         ));
         // Dead end: goto back to the dispatcher. See the prologue comment.
-        let dead_end_at = 2 + 3;
+        let dead_end_at = origin + 2 + 3;
         out.extend_from_slice(&goto32(
             i32::try_from(switch_offset).map_err(|_| DexError::InvalidInstruction {
                 offset: 0,
                 reason: "dispatcher offset overflow".into(),
-            })? - dead_end_at,
+            })? - i32::try_from(dead_end_at).map_err(|_| DexError::InvalidInstruction {
+                offset: 0,
+                reason: "dispatcher offset overflow".into(),
+            })?,
         ));
-        debug_assert_eq!(out.len() as u32, prologue_len);
+        debug_assert_eq!(out.len() as u32, origin + prologue_len);
         let mut strings_decoded = 0_usize;
         for block_id in &order {
             let block = &blocks[*block_id];
@@ -1284,9 +1434,24 @@ pub fn verify_flow_rewrite(
                     "flattened method did not gain dispatcher blocks".into(),
                 ));
             }
-            if rebuilt_code.insns.len() < 5
-                || rebuilt_code.insns[0] & 0x00ff != 0x13
-                || rebuilt_code.insns[2] & 0x00ff != 0x2b
+            // The entry moves that restore the parameters run before the
+            // dispatcher prologue. Derive how much the frame grew from
+            // the two code items (new registers = temporaries + moved
+            // parameter slots) and require the rebuilt code to start
+            // with exactly the moves the original method implies.
+            let grown = rebuilt_code
+                .registers_size
+                .checked_sub(original_code.registers_size)
+                .and_then(|grown| grown.checked_sub(original_code.ins_size))
+                .ok_or(DexError::UnsafeRename(
+                    "flattened method has an inconsistent register file".into(),
+                ))?;
+            let entry_moves = param_entry_moves(original, *method_idx, original_code, grown)?;
+            let prologue_at = entry_moves.len();
+            if rebuilt_code.insns.len() < prologue_at + 5
+                || rebuilt_code.insns[..prologue_at] != entry_moves[..]
+                || rebuilt_code.insns[prologue_at] & 0x00ff != 0x13
+                || rebuilt_code.insns[prologue_at + 2] & 0x00ff != 0x2b
             {
                 return Err(DexError::UnsafeRename(
                     "flattened method is missing its dispatcher prologue".into(),
