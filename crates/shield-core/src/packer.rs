@@ -414,6 +414,11 @@ pub struct PackingSchedule {
     pub binding: crate::signing_cert::ResolvedSigningCert,
     /// Format version emitted (`2`).
     pub format: u8,
+    /// Runtime-image entries sealed under this schedule (round 10
+    /// phase C): the count `with_content_packing_for_executor`
+    /// sealed when the schedule was attached to the plan. Zero on
+    /// the v1 lane and in test packings built by hand.
+    pub sealed_image_entries: usize,
     /// Where the per-build derivation constants came from:
     /// `"diversity-native-constants"` (the diversified native-constant
     /// words bound into the runtime image, the recipe the `.so`
@@ -428,6 +433,7 @@ impl PartialEq for PackingSchedule {
         self.binding.certificate_sha256 == other.binding.certificate_sha256
             && self.binding.source_label == other.binding.source_label
             && self.format == other.format
+            && self.sealed_image_entries == other.sealed_image_entries
             && self.constants_source == other.constants_source
     }
 }
@@ -437,13 +443,14 @@ impl Eq for PackingSchedule {}
 impl PackingSchedule {
     /// Evidence line for the `DataProtection` stage detail: encryption
     /// requested (data-protection on) frente a aplicado (v2, source,
-    /// constants recipe, binding evidence).
+    /// constants recipe, binding evidence, sealed image entries).
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} {}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {}",
             self.format,
             self.constants_source,
+            self.sealed_image_entries,
             self.binding.evidence_line()
         )
     }

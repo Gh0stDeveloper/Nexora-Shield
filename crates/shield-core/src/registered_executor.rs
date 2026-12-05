@@ -499,6 +499,7 @@ impl OrdinaryProductionExecutor {
             schedule,
             binding,
             format: crate::packer::PACKER_VERSION_V2,
+            sealed_image_entries: 0,
             constants_source,
         })
     }

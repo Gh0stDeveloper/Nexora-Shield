@@ -63,7 +63,7 @@
 //! the process. Phase D owns the decision of *when* to call it;
 //! this module owns the *mechanism*.
 
-use crate::runtime_image::{RuntimeError, RuntimeImage};
+use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
     derive_content_root, open_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
 };
@@ -101,6 +101,14 @@ pub const MAX_LINEAGE_CERTIFICATES: usize = 8;
 /// a tampered seal, a corrupt header and a poisoned derivation all
 /// look the same from outside.
 pub const OPEN_FAILURE: &str = "packed DEX failed to open";
+
+/// The failure reported when a sealed runtime image cannot be
+/// opened at all: poisoned derivation, an unreadable image, or a
+/// lineage none of whose certificates opens it. Per-entry failures
+/// keep their own exact reason (authentication / digest / nonce
+/// mismatch); this one covers the cases where no entry could even
+/// be attempted — it names the artifact, not the cause inside it.
+pub const IMAGE_REVEAL_FAILURE: &str = "sealed runtime image failed to open";
 
 /// Domain label of the identity-fallback constants. Must match the
 /// host side (`AndroidRuntimePlan::derivation_build_constants`)
@@ -316,6 +324,83 @@ fn try_open_once(
         return Err(generic());
     }
     Ok(plain)
+}
+
+/// Open the sealed entries of a schema-3 runtime image (round 10
+/// phase C): the reveal counterpart of `RuntimeImage::seal_entries`.
+/// The image key derives from the same content root as the packed
+/// DEX keys — same certificate lineage, same per-build constants,
+/// same build identity — with `KeyDomain::RuntimeImage` and the
+/// entry slot as logical id, so the key that opens `classes.dat`
+/// never opens an image entry and vice versa.
+///
+/// The lineage is tried in the stub's order; the first certificate
+/// whose derived schedule opens every sealed entry wins, so a
+/// rotated certificate reveals the image exactly as it opens a
+/// `.dat`. An image with no sealed entries (schema 2, or schema 3
+/// with nothing sealable) is returned unchanged — reveal is a
+/// no-op success, never an error. The content root and every
+/// per-entry key live only in `Zeroizing` buffers dropped on
+/// return; the *revealed image* is the only thing that persists,
+/// as the plaintext image does today — no key is cached.
+///
+/// Unlike the v2 DEX open, a reveal failure keeps its exact
+/// reason: this is an artifact-integrity failure (a tampered seal
+/// or a lineage that does not match the build), not an attack
+/// signal — the silent-corruption response belongs to phase D,
+/// not to this point. The per-entry reason
+/// (`"sealed runtime image entry authentication failed"`, digest
+/// or nonce mismatch) is the reason the last lineage attempt
+/// reported; the generic `IMAGE_REVEAL_FAILURE` covers only the
+/// cases where no entry could be attempted at all.
+/// # Errors
+/// Fails closed (exact reason) when the derivation is poisoned,
+/// the lineage is empty or too long, the image constants cannot
+/// be read, or no certificate in the lineage opens the seals.
+pub fn reveal_runtime_image(
+    image: &RuntimeImage,
+    certificate_sha256s: &[[u8; 32]],
+) -> Result<RuntimeImage, RuntimeError> {
+    if content_derivation_poisoned() {
+        return Err(RuntimeError(IMAGE_REVEAL_FAILURE));
+    }
+    if !image.entries.iter().any(RuntimeEntry::is_sealed) {
+        return Ok(image.clone());
+    }
+    if certificate_sha256s.is_empty() || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES {
+        return Err(RuntimeError(IMAGE_REVEAL_FAILURE));
+    }
+    let constants = build_constants(image).map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+    let identity = BuildIdentity::new(&image.application_id, &image.build_id)
+        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+    let mut last_error = RuntimeError(IMAGE_REVEAL_FAILURE);
+    for certificate_sha256 in certificate_sha256s {
+        match try_reveal_once(&constants, &identity, certificate_sha256, image) {
+            Ok(revealed) => return Ok(revealed),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// One lineage attempt for the image reveal: derive the root from
+/// this certificate, build the schedule, and open every sealed
+/// entry. Any failure is a plain miss — the caller tries the next
+/// certificate in the lineage. The image is cloned first, so a
+/// failed attempt never leaves a half-revealed image behind.
+fn try_reveal_once(
+    constants: &[u8],
+    identity: &BuildIdentity,
+    certificate_sha256: &[u8; 32],
+    image: &RuntimeImage,
+) -> Result<RuntimeImage, RuntimeError> {
+    let root = derive_content_root(certificate_sha256, constants, identity)
+        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+    let schedule = KeySchedule::new(root.as_ref(), identity.clone())
+        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+    let mut revealed = image.clone();
+    revealed.reveal_sealed_entries(&schedule)?;
+    Ok(revealed)
 }
 
 #[cfg(test)]

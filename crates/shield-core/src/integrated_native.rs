@@ -618,7 +618,8 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
             // String entries ship obfuscated (keyless digest-pad XOR),
             // so the check expects the obfuscated form — the plaintext
             // must NOT be in the library, which the final verification
-            // sweep enforces over the whole APK.
+            // sweep enforces over the whole APK. Round 10 phase C:
+            // sealed entries ship their ciphertext instead.
             //
             // Round 5: entries whose shipped bytes are shorter than
             // MIN_IDENTIFYING_ENTRY_LEN are not counted here. A
@@ -631,7 +632,14 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
             // hashes the whole image including every entry and must
             // occur exactly once.
             .any(|entry| {
-                let shipped = if entry.kind == RuntimeEntryKind::String {
+                // Round 10 phase C: a sealed entry ships its
+                // ciphertext, not its plaintext — the shipped bytes
+                // to match are the seal. A schema-2 String entry
+                // ships obfuscated as before; anything else ships
+                // its plaintext.
+                let shipped = if let Some(ciphertext) = &entry.ciphertext {
+                    ciphertext.clone()
+                } else if entry.kind == RuntimeEntryKind::String {
                     obscure_entry_bytes(&entry.digest, &entry.plaintext)
                 } else {
                     entry.plaintext.clone()
@@ -764,7 +772,7 @@ pub(super) fn run(c: &mut Command, work: &Path, timeout: Duration, label: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexora_shield_crypto::{BuildIdentity, ConstantValue};
+    use nexora_shield_crypto::{derive_content_root, BuildIdentity, ConstantValue, KeySchedule};
 
     fn workspace_source() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -774,6 +782,17 @@ mod tests {
         let identity =
             BuildIdentity::new("dev.nexora.runtime", "unit").map_err(|_| refuse("identity"))?;
         RuntimeImage::new(identity).map_err(|_| refuse("image"))
+    }
+
+    /// Test content schedule for an image: the same root recipe the
+    /// executor resolves (fixed certificate + fixed constants), so
+    /// a test can seal the image the way a run would.
+    fn test_schedule_for(image: &RuntimeImage) -> Result<KeySchedule> {
+        let identity = BuildIdentity::new(&image.application_id, &image.build_id)
+            .map_err(|_| refuse("identity"))?;
+        let root = derive_content_root(&[0x42_u8; 32], b"test constants", &identity)
+            .map_err(|_| refuse("content root"))?;
+        KeySchedule::new(root.as_ref(), identity).map_err(|_| refuse("content schedule"))
     }
 
     fn ndk_dir_with(revision: &str) -> Result<(Workspace, PathBuf)> {
@@ -934,6 +953,49 @@ mod tests {
             .position(|window| window == shipped.as_slice())
             .ok_or_else(|| refuse("shipped bytes missing from test blob"))?;
         plaintext_blob.splice(at..at + shipped.len(), entry.plaintext.iter().copied());
+        assert!(verify_library(&plaintext_blob, "arm64-v8a", &image).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_expects_sealed_bytes_for_sealed_entries() -> Result<()> {
+        // Round 10 phase C: a sealed entry ships its ciphertext,
+        // not its plaintext and not the obfuscated form — the
+        // library check expects the seal, and a blob carrying the
+        // plaintext string fails even though the string is present.
+        // The fingerprint marker binds the sealed form, so the
+        // marker in the blob is the sealed image's fingerprint.
+        let mut image = test_image()?;
+        image
+            .protect_string(0, "api.fixture.nexora.dev")
+            .map_err(|_| refuse("protect string"))?;
+        let schedule = test_schedule_for(&image)?;
+        image
+            .seal_entries(&schedule)
+            .map_err(|_| refuse("seal image"))?;
+        let entry = image.entries.first().ok_or_else(|| refuse("no entry"))?;
+        let sealed = entry.ciphertext.clone().ok_or_else(|| refuse("no seal"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let mut blob = vec![0xAAu8; 32];
+        blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        blob.extend_from_slice(&[0xBBu8; 16]);
+        blob.extend_from_slice(&sealed);
+        blob.extend_from_slice(&[0xCCu8; 16]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_ok());
+        let mut plaintext_blob = blob.clone();
+        let at = plaintext_blob
+            .windows(sealed.len())
+            .position(|window| window == sealed.as_slice())
+            .ok_or_else(|| refuse("sealed bytes missing from test blob"))?;
+        plaintext_blob.splice(
+            at..at + sealed.len(),
+            b"api.fixture.nexora.dev".iter().copied(),
+        );
         assert!(verify_library(&plaintext_blob, "arm64-v8a", &image).is_err());
         Ok(())
     }

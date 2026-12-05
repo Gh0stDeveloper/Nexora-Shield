@@ -56,10 +56,28 @@
 //!   `ciphertext` entries. `build.rs` rejects it outright, and this
 //!   struct uses `deny_unknown_fields`, so a schema-1 JSON document
 //!   cannot deserialize into a schema-2 image by accident.
-//! * schema 2 — current. No key shares, no ciphertext: entries are
-//!   `{ slot, kind, plaintext, digest }`.
+//! * schema 2 — plaintext entries: `{ slot, kind, plaintext, digest }`.
+//!   String entries ship obfuscated (keyless digest-pad XOR) and are
+//!   revealed by the generated `image()`; everything else ships in the
+//!   clear. Still readable: images built before round 10 phase C, and
+//!   images of runs whose profile did not ask for encryption.
+//! * schema 3 — sealed entries (round 10 phase C): String and IntVm
+//!   entries carry `ciphertext` (XChaCha20-Poly1305 `ciphertext ||
+//!   tag`) + `nonce` instead of plaintext; `plaintext` is empty in
+//!   the stored form and is filled by `reveal_sealed_entries` after
+//!   the seal opens under the per-entry image content key
+//!   (`KeyDomain::RuntimeImage`, slot as logical id). The `digest`
+//!   still covers the plaintext and is verified after decrypting.
+//!   Constants stay in the clear and resources stay digest-bound,
+//!   exactly as in schema 2. A schema-3 image whose String/IntVm
+//!   entries are not sealed, or whose Constant/Resource entries are
+//!   sealed, fails `validate()` closed: the schema names the
+//!   contract, it does not merely suggest it.
 
-use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity, ConstantValue, SensitiveBytes};
+use nexora_shield_crypto::{
+    hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain, KeySchedule,
+    SensitiveBytes,
+};
 use nexora_shield_vm::{
     ConstantPool, ExecutionConfig, Interpreter, NullHost, OpcodeAllocation, OpcodeStream,
     VmConstant, VmExceptionHandler, VmInstruction, VmMethod, VmRegister, VmValue,
@@ -76,6 +94,17 @@ const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Schema version of the option-B runtime image. Schema 1 (key shares)
 /// is retired and rejected.
 pub const RUNTIME_IMAGE_SCHEMA: u32 = 2;
+
+/// Schema version of the sealed runtime image (round 10 phase C):
+/// String and IntVm entries carry ciphertext + nonce instead of
+/// plaintext. See the module docs.
+pub const RUNTIME_IMAGE_SCHEMA_SEALED: u32 = 3;
+
+/// Domain separator for the sealed-entry AEAD associated data.
+/// Seal and reveal both live in this module, so there is no
+/// second copy to keep in sync — unlike `ENTRY_DIGEST_DOMAIN`,
+/// which `build.rs` mirrors.
+const SEALED_ENTRY_AAD_DOMAIN: &[u8] = b"nexora-shield/runtime-entry/v3";
 
 /// Domain separator for per-entry integrity digests. It must match the
 /// copy in `build.rs` byte for byte.
@@ -96,6 +125,15 @@ pub enum RuntimeEntryKind {
 /// as-is. `digest` is the integrity binding computed by
 /// `entry_digest` over the owning image's identity, this kind, the slot
 /// and the plaintext bytes.
+///
+/// Schema 3 (round 10 phase C): a sealed String/IntVm entry carries
+/// `ciphertext` (`ciphertext || tag`) + `nonce` and an empty
+/// `plaintext` in the stored form. `reveal_sealed_entries` opens the
+/// seal under the per-entry image content key, verifies the digest
+/// over the recovered plaintext, fills `plaintext` and clears the
+/// sealed form — after that the entry is indistinguishable from a
+/// schema-2 entry except for the image schema. Constants and
+/// resources never carry a seal.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeEntry {
@@ -103,6 +141,24 @@ pub struct RuntimeEntry {
     pub kind: RuntimeEntryKind,
     pub plaintext: Vec<u8>,
     pub digest: [u8; 32],
+    /// Sealed bytes for a schema-3 String/IntVm entry. Absent
+    /// (and skipped on serialization) for every other entry, so a
+    /// schema-2 image serializes byte-identically to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext: Option<Vec<u8>>,
+    /// Nonce the entry was sealed with (24 B). Absent without a seal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<[u8; 24]>,
+}
+
+impl RuntimeEntry {
+    /// Whether this entry carries a seal (schema 3) instead of
+    /// plaintext. A sealed entry's bytes are unreadable until
+    /// `RuntimeImage::reveal_sealed_entries` opens them.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.ciphertext.is_some()
+    }
 }
 
 /// The runtime image. There is no root key, no key share and no
@@ -144,6 +200,7 @@ impl fmt::Debug for RuntimeEntry {
             .field("slot", &self.slot)
             .field("kind", &self.kind)
             .field("bytes", &self.plaintext.len())
+            .field("sealed", &self.is_sealed())
             .finish_non_exhaustive()
     }
 }
@@ -185,12 +242,6 @@ fn entry_digest(
     slot: u32,
     plaintext: &[u8],
 ) -> [u8; 32] {
-    let kind_byte = match kind {
-        RuntimeEntryKind::String => 1_u8,
-        RuntimeEntryKind::IntVm => 2_u8,
-        RuntimeEntryKind::Constant => 3_u8,
-        RuntimeEntryKind::Resource => 4_u8,
-    };
     let mut hasher = Sha256::new();
     hasher.update(ENTRY_DIGEST_DOMAIN);
     hasher.update(
@@ -205,7 +256,7 @@ fn entry_digest(
             .to_le_bytes(),
     );
     hasher.update(build_id.as_bytes());
-    hasher.update([kind_byte]);
+    hasher.update([kind_byte(kind)]);
     hasher.update(slot.to_le_bytes());
     hasher.update(
         u64::try_from(plaintext.len())
@@ -214,6 +265,57 @@ fn entry_digest(
     );
     hasher.update(plaintext);
     hasher.finalize().into()
+}
+
+/// Kind byte shared by `entry_digest` and the sealed-entry AAD.
+const fn kind_byte(kind: RuntimeEntryKind) -> u8 {
+    match kind {
+        RuntimeEntryKind::String => 1_u8,
+        RuntimeEntryKind::IntVm => 2_u8,
+        RuntimeEntryKind::Constant => 3_u8,
+        RuntimeEntryKind::Resource => 4_u8,
+    }
+}
+
+/// Logical id of one sealed entry for the image content key
+/// (`KeyDomain::RuntimeImage`): the entry slot. The slot is unique
+/// per image, so the key of slot A never opens slot B; the domain
+/// separates image keys from DEX-unit keys with the same id. The
+/// spelling must match on the sealing side (host) and the revealing
+/// side (`.so`); both live in this module, so it cannot drift.
+fn sealed_entry_logical_id(slot: u32) -> String {
+    format!("runtime-entry:{slot}")
+}
+
+/// Associated data for one sealed entry. Both sides (seal and
+/// reveal) live in this module, so there is no second copy to
+/// keep in sync: domain || len(app) u64 LE || app || len(build)
+/// u64 LE || build || kind byte || slot u32 LE || digest.
+/// Binding the digest binds the plaintext identity, so a seal cut
+/// for one entry cannot be transplanted onto another entry, slot or
+/// build — the tag stops verifying.
+fn sealed_entry_aad(
+    application_id: &str,
+    build_id: &str,
+    kind: RuntimeEntryKind,
+    slot: u32,
+    digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        SEALED_ENTRY_AAD_DOMAIN.len() + application_id.len() + build_id.len() + 41 + 32,
+    );
+    aad.extend_from_slice(SEALED_ENTRY_AAD_DOMAIN);
+    append_component(&mut aad, application_id.as_bytes());
+    append_component(&mut aad, build_id.as_bytes());
+    aad.push(kind_byte(kind));
+    aad.extend_from_slice(&slot.to_le_bytes());
+    aad.extend_from_slice(digest);
+    aad
+}
+
+fn append_component(output: &mut Vec<u8>, component: &[u8]) {
+    output.extend_from_slice(&(component.len() as u64).to_le_bytes());
+    output.extend_from_slice(component);
 }
 
 impl RuntimeImage {
@@ -303,7 +405,7 @@ impl RuntimeImage {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schema != RUNTIME_IMAGE_SCHEMA
+        if (self.schema != RUNTIME_IMAGE_SCHEMA && self.schema != RUNTIME_IMAGE_SCHEMA_SEALED)
             || self.entries.is_empty()
             || self.entries.len() > MAX_ENTRIES
             || self.guard_key.is_some() != self.guard_binding.is_some()
@@ -315,6 +417,51 @@ impl RuntimeImage {
         for entry in &self.entries {
             if !slots.insert(entry.slot) || entry.plaintext.len() > MAX_ENTRY_BYTES {
                 return Err(RuntimeError("invalid runtime entry or duplicate slot"));
+            }
+            if entry.is_sealed() {
+                // Schema 3, structural checks only: the digest covers
+                // the plaintext, which is not available until the seal
+                // opens — `reveal_sealed_entries` verifies it then.
+                // A seal on a schema-2 image, or on a kind that stays
+                // in clear, is a malformed image, not a legacy one.
+                if self.schema != RUNTIME_IMAGE_SCHEMA_SEALED {
+                    return Err(RuntimeError("sealed runtime entry in an unsealed image"));
+                }
+                if !matches!(
+                    entry.kind,
+                    RuntimeEntryKind::String | RuntimeEntryKind::IntVm
+                ) {
+                    return Err(RuntimeError(
+                        "sealed runtime entry of a kind that stays in clear",
+                    ));
+                }
+                let Some(ciphertext) = entry.ciphertext.as_ref() else {
+                    return Err(RuntimeError("sealed runtime entry is malformed"));
+                };
+                if !entry.plaintext.is_empty()
+                    || entry.nonce.is_none()
+                    || ciphertext.len() < 16
+                    || ciphertext.len() > MAX_ENTRY_BYTES + 16
+                {
+                    return Err(RuntimeError("sealed runtime entry is malformed"));
+                }
+                total = total
+                    .checked_add(ciphertext.len())
+                    .ok_or(RuntimeError("runtime image too large"))?;
+                continue;
+            }
+            if entry.nonce.is_some() {
+                return Err(RuntimeError("runtime entry carries a nonce without a seal"));
+            }
+            if self.schema == RUNTIME_IMAGE_SCHEMA_SEALED
+                && matches!(
+                    entry.kind,
+                    RuntimeEntryKind::String | RuntimeEntryKind::IntVm
+                )
+            {
+                return Err(RuntimeError(
+                    "unsealed VM program or string in a sealed runtime image",
+                ));
             }
             if entry.digest
                 != entry_digest(
@@ -436,6 +583,160 @@ impl RuntimeImage {
         self.insert(slot, RuntimeEntryKind::IntVm, &encoded)
     }
 
+    /// Seal every String and IntVm entry of this image under the
+    /// per-entry image content keys (round 10 phase C, host side,
+    /// build time). Each entry is sealed with its own key —
+    /// `KeyDomain::RuntimeImage` with the entry slot as logical id —
+    /// and a deterministic nonce bound to the entry and to the
+    /// SHA-256 of its plaintext, the same recipe the `.so` replays
+    /// at reveal time. The digest (over the plaintext) is kept and
+    /// bound into the AEAD associated data, so a seal cannot move
+    /// between entries, slots or builds.
+    ///
+    /// Constants and resources are left in the clear by design
+    /// (plan §5): typed numeric constants are not secrets, and
+    /// resources stay digest-bound. After sealing, `plaintext` is
+    /// empty and the stored form carries only `ciphertext` + `nonce`;
+    /// the image schema becomes 3 when at least one entry was sealed
+    /// and stays 2 when there was nothing to seal. The sealed image
+    /// is what the executor writes to the runtime configuration and
+    /// what `build.rs` embeds in the `.so` — no plaintext of a
+    /// sealed entry ever reaches the shipped library.
+    /// # Errors
+    /// Fails closed when the image is not schema 2 (sealing twice,
+    /// or sealing an already sealed image, is a caller bug, not a
+    /// no-op), or when any key/nonce derivation or seal fails.
+    pub fn seal_entries(&mut self, schedule: &KeySchedule) -> Result<usize> {
+        if self.schema != RUNTIME_IMAGE_SCHEMA {
+            return Err(RuntimeError(
+                "runtime image sealing requires a schema 2 image",
+            ));
+        }
+        let mut sealed = 0_usize;
+        for entry in &mut self.entries {
+            if !matches!(
+                entry.kind,
+                RuntimeEntryKind::String | RuntimeEntryKind::IntVm
+            ) {
+                continue;
+            }
+            if entry.is_sealed() {
+                return Err(RuntimeError("runtime entry is already sealed"));
+            }
+            let logical_id = sealed_entry_logical_id(entry.slot);
+            let key = schedule
+                .content_key_for(KeyDomain::RuntimeImage, &logical_id)
+                .map_err(|_| RuntimeError("runtime image seal key derivation failed"))?;
+            let nonce = schedule
+                .nonce_for(
+                    KeyDomain::RuntimeImage,
+                    &logical_id,
+                    &sha256(&entry.plaintext),
+                )
+                .map_err(|_| RuntimeError("runtime image seal nonce derivation failed"))?;
+            let aad = sealed_entry_aad(
+                &self.application_id,
+                &self.build_id,
+                entry.kind,
+                entry.slot,
+                &entry.digest,
+            );
+            let ciphertext = seal_aead(&key, &nonce, &aad, &entry.plaintext)
+                .map_err(|_| RuntimeError("runtime image sealing failed"))?;
+            entry.plaintext.clear();
+            entry.ciphertext = Some(ciphertext);
+            entry.nonce = Some(nonce);
+            sealed += 1;
+        }
+        if sealed > 0 {
+            self.schema = RUNTIME_IMAGE_SCHEMA_SEALED;
+        }
+        self.validate()?;
+        Ok(sealed)
+    }
+
+    /// Open every sealed entry of this image under the per-entry
+    /// image content keys (round 10 phase C, `.so` side, reveal
+    /// time). The key, nonce and associated data are re-derived
+    /// exactly as `seal_entries` derived them; the tag verifies
+    /// first, then the digest is verified over the recovered
+    /// plaintext, then the deterministic nonce is checked against
+    /// the stored one. A changed byte anywhere — ciphertext, tag,
+    /// nonce, digest, slot or build identity — fails closed with
+    /// the exact reason; a failure never yields plaintext.
+    ///
+    /// The open runs in two phases: every sealed entry is opened
+    /// first, and only when all of them verify does the image
+    /// change — a failure leaves the image exactly as sealed, never
+    /// half-revealed. After a successful reveal the entries hold
+    /// plaintext again, the sealed form is cleared, and the schema
+    /// returns to 2: the revealed in-memory image is a plain
+    /// schema-2 image (the schema names the stored form, and the
+    /// stored form is gone). An image with no sealed entries is a
+    /// no-op success.
+    /// # Errors
+    /// Fails closed on any authentication, digest or nonce mismatch,
+    /// or on any key/nonce derivation failure.
+    pub fn reveal_sealed_entries(&mut self, schedule: &KeySchedule) -> Result<usize> {
+        let mut opened: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Some(ciphertext) = entry.ciphertext.as_ref() else {
+                continue;
+            };
+            let Some(nonce) = entry.nonce.as_ref() else {
+                return Err(RuntimeError("sealed runtime entry is missing its nonce"));
+            };
+            let logical_id = sealed_entry_logical_id(entry.slot);
+            let key = schedule
+                .content_key_for(KeyDomain::RuntimeImage, &logical_id)
+                .map_err(|_| RuntimeError("runtime image reveal key derivation failed"))?;
+            let aad = sealed_entry_aad(
+                &self.application_id,
+                &self.build_id,
+                entry.kind,
+                entry.slot,
+                &entry.digest,
+            );
+            let plaintext = open_aead(&key, nonce, &aad, ciphertext)
+                .map_err(|_| RuntimeError("sealed runtime image entry authentication failed"))?;
+            if entry.digest
+                != entry_digest(
+                    &self.application_id,
+                    &self.build_id,
+                    entry.kind,
+                    entry.slot,
+                    &plaintext,
+                )
+            {
+                return Err(RuntimeError(
+                    "sealed runtime image entry integrity digest mismatch",
+                ));
+            }
+            let expected_nonce = schedule
+                .nonce_for(KeyDomain::RuntimeImage, &logical_id, &sha256(&plaintext))
+                .map_err(|_| RuntimeError("runtime image reveal nonce derivation failed"))?;
+            if nonce != &expected_nonce {
+                return Err(RuntimeError("sealed runtime image entry nonce mismatch"));
+            }
+            opened.push((index, plaintext));
+        }
+        for (index, plaintext) in &opened {
+            let entry = &mut self.entries[*index];
+            entry.plaintext.clone_from(plaintext);
+            entry.ciphertext = None;
+            entry.nonce = None;
+        }
+        let revealed = opened.len();
+        if revealed > 0 {
+            // The stored sealed form is gone: the revealed image is
+            // a plain schema-2 image, and `validate()` holds it to
+            // the schema-2 contract (digests over plaintext).
+            self.schema = RUNTIME_IMAGE_SCHEMA;
+            self.validate()?;
+        }
+        Ok(revealed)
+    }
+
     fn insert(&mut self, slot: u32, kind: RuntimeEntryKind, plaintext: &[u8]) -> Result<()> {
         if plaintext.len() > MAX_ENTRY_BYTES / 2
             || self.entries.iter().any(|entry| entry.slot == slot)
@@ -448,6 +749,8 @@ impl RuntimeImage {
             kind,
             plaintext: plaintext.to_vec(),
             digest,
+            ciphertext: None,
+            nonce: None,
         });
         if let Err(error) = self.validate() {
             self.entries.pop();
@@ -459,6 +762,10 @@ impl RuntimeImage {
     /// Integrity-verified read of an entry. The name `decrypt` is kept
     /// for the existing callers; option B performs no decryption — it
     /// verifies the entry digest and returns the plaintext bytes.
+    /// A sealed entry (schema 3) fails here with the exact reason
+    /// until `reveal_sealed_entries` opens it: there is no plaintext
+    /// to return yet, and returning the ciphertext as if it were
+    /// plaintext would silently hand the caller garbage.
     fn read(&self, slot: u32, kind: RuntimeEntryKind) -> Result<SensitiveBytes> {
         self.validate()?;
         let entry = self
@@ -466,6 +773,9 @@ impl RuntimeImage {
             .iter()
             .find(|entry| entry.slot == slot && entry.kind == kind)
             .ok_or(RuntimeError("runtime slot or type unavailable"))?;
+        if entry.is_sealed() {
+            return Err(RuntimeError("runtime image entry is sealed"));
+        }
         Ok(SensitiveBytes::new(entry.plaintext.clone()))
     }
 
@@ -480,6 +790,13 @@ impl RuntimeImage {
     pub fn authenticate(&self) -> Result<()> {
         self.validate()?;
         for entry in &self.entries {
+            // Sealed entries authenticate at reveal: their digest is
+            // verified over the recovered plaintext when the seal
+            // opens. Checking them here would demand plaintext that
+            // does not exist yet.
+            if entry.is_sealed() {
+                continue;
+            }
             let _ = self.read(entry.slot, entry.kind)?;
         }
         Ok(())
@@ -666,3 +983,306 @@ fn validate_int_method(method: &VmMethod) -> Result<()> {
 #[path = "runtime_vm_evidence.rs"]
 mod vm_evidence;
 pub use vm_evidence::RuntimeVmEvidence;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use nexora_shield_crypto::{derive_content_root, BuildIdentity};
+    use nexora_shield_vm::{ConstantPool, VmInstruction as I, VmMethod, VmRegister as R};
+
+    fn test_identity() -> BuildIdentity {
+        BuildIdentity::new("dev.nexora.seal", "seal-build").expect("identity")
+    }
+
+    fn test_schedule() -> KeySchedule {
+        let identity = test_identity();
+        let root = derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity)
+            .expect("content root");
+        KeySchedule::new(root.as_ref(), identity).expect("schedule")
+    }
+
+    fn other_schedule() -> KeySchedule {
+        let identity = test_identity();
+        let root = derive_content_root(&[0x24_u8; 32], b"per-build constants", &identity)
+            .expect("other content root");
+        KeySchedule::new(root.as_ref(), identity).expect("schedule")
+    }
+
+    fn add_method() -> VmMethod {
+        VmMethod {
+            method_idx: 0,
+            register_count: 3,
+            parameter_registers: vec![R(1), R(2)],
+            constants: ConstantPool::default(),
+            handlers: vec![],
+            instructions: vec![
+                I::Add {
+                    dst: R(0),
+                    left: R(1),
+                    right: R(2),
+                },
+                I::Return { src: R(0) },
+            ],
+        }
+    }
+
+    fn mixed_image() -> RuntimeImage {
+        let mut image = RuntimeImage::new(test_identity()).expect("image");
+        image
+            .protect_string(0, "sealed secret string")
+            .expect("protect string");
+        image.protect_int_vm(1, &add_method()).expect("protect vm");
+        image
+            .protect_constant(2, &ConstantValue::I32(41))
+            .expect("protect constant");
+        image
+            .protect_resource(3, "assets/data.bin", b"resource bytes".to_vec())
+            .expect("protect resource");
+        image
+    }
+
+    #[test]
+    fn seal_reveal_round_trip_restores_string_and_vm_program() {
+        let mut image = mixed_image();
+        let schedule = test_schedule();
+        let sealed = image.seal_entries(&schedule).expect("seal");
+        assert_eq!(sealed, 2);
+        assert_eq!(image.schema, RUNTIME_IMAGE_SCHEMA_SEALED);
+        // Sealed entries carry no plaintext; constants and resources
+        // stay in the clear, exactly as the plan requires.
+        assert_eq!(image.entries[0].plaintext.len(), 0);
+        assert!(image.entries[0].ciphertext.is_some());
+        assert!(image.entries[0].nonce.is_some());
+        assert_eq!(image.entries[1].plaintext.len(), 0);
+        assert!(image.entries[1].ciphertext.is_some());
+        assert_ne!(image.entries[2].plaintext.len(), 0);
+        assert!(image.entries[2].ciphertext.is_none());
+        assert_ne!(image.entries[3].plaintext.len(), 0);
+        assert!(image.entries[3].ciphertext.is_none());
+        // The digests still cover the original plaintext.
+        let original = mixed_image();
+        assert_eq!(image.entries[0].digest, original.entries[0].digest);
+        assert_eq!(image.entries[1].digest, original.entries[1].digest);
+
+        let revealed = image.reveal_sealed_entries(&schedule).expect("reveal");
+        assert_eq!(revealed, 2);
+        // The revealed in-memory image is a plain schema-2 image.
+        assert_eq!(image.schema, RUNTIME_IMAGE_SCHEMA);
+        assert_eq!(image.entries, original.entries);
+        assert_eq!(
+            image.decrypt_string(0).expect("string").as_str(),
+            "sealed secret string"
+        );
+        assert_eq!(image.execute_int_vm(1, &[40, 2]).expect("vm"), 42);
+        assert_eq!(image.constant_bits(2).expect("constant"), 41);
+        image.authenticate().expect("authenticate");
+    }
+
+    #[test]
+    fn sealed_image_hides_plaintext_from_its_serialized_form() {
+        let mut image = mixed_image();
+        image.seal_entries(&test_schedule()).expect("seal");
+        let serialized = serde_json::to_vec(&image).expect("serialize");
+        // The shipped form is what `build.rs` embeds in the `.so`:
+        // no 64-byte probe of any protected plaintext may appear in
+        // it, while the (clear) constant and resource still do.
+        for probe in [
+            b"sealed secret string".as_slice(),
+            image.entries[1]
+                .ciphertext
+                .as_ref()
+                .expect("ciphertext")
+                .as_slice(),
+        ] {
+            assert!(
+                !serialized
+                    .windows(probe.len())
+                    .any(|window| window == probe)
+                    || probe.len() < 8,
+                "sealed bytes leaked into the serialized image"
+            );
+        }
+        let string_probe = b"sealed secret string";
+        assert!(
+            !serialized
+                .windows(string_probe.len())
+                .any(|window| window == string_probe),
+            "protected string plaintext is recoverable from the sealed image"
+        );
+        // The VM program JSON (the plaintext form) is gone too: the
+        // sealed entry's stored bytes are ciphertext, not the program.
+        let program_json =
+            serde_json::to_vec(&mixed_image().entries[1].plaintext).expect("program json");
+        assert!(
+            program_json.len() < 64
+                || !serialized
+                    .windows(64)
+                    .any(|window| window == &program_json[..64]),
+            "VM program plaintext is recoverable from the sealed image"
+        );
+    }
+
+    #[test]
+    fn sealed_entries_fail_closed_before_reveal_and_authenticate_structurally() {
+        let mut image = mixed_image();
+        image.seal_entries(&test_schedule()).expect("seal");
+        // The sealed image itself is valid: structure + commitment
+        // hold before any key exists in the process.
+        image.validate().expect("sealed validate");
+        image.authenticate().expect("sealed authenticate");
+        // But no sealed entry reads as plaintext yet.
+        let error = image
+            .decrypt_string(0)
+            .expect_err("sealed string must not read");
+        assert_eq!(error.0, "runtime image entry is sealed");
+        let error = image
+            .execute_int_vm(1, &[1, 2])
+            .expect_err("sealed VM program must not execute");
+        assert_eq!(error.0, "runtime image entry is sealed");
+        // Clear entries still work while the image is sealed.
+        assert_eq!(image.constant_bits(2).expect("constant"), 41);
+    }
+
+    #[test]
+    fn tampered_seal_fails_closed_with_the_exact_reason_and_leaves_the_image_sealed() {
+        let schedule = test_schedule();
+        for tamper in ["ciphertext", "tag", "nonce", "digest"] {
+            let mut image = mixed_image();
+            image.seal_entries(&schedule).expect("seal");
+            match tamper {
+                "ciphertext" => {
+                    let sealed = image.entries[0].ciphertext.as_mut().expect("ciphertext");
+                    sealed[0] ^= 0x01;
+                }
+                "tag" => {
+                    let sealed = image.entries[1].ciphertext.as_mut().expect("ciphertext");
+                    let last = sealed.len() - 1;
+                    sealed[last] ^= 0x01;
+                }
+                "nonce" => {
+                    image.entries[0].nonce.as_mut().expect("nonce")[0] ^= 0x01;
+                }
+                "digest" => {
+                    image.entries[0].digest[0] ^= 0x01;
+                }
+                _ => unreachable!(),
+            }
+            let error = image
+                .reveal_sealed_entries(&schedule)
+                .expect_err("tampered seal must fail");
+            assert!(
+                error.0.contains("authentication failed") || error.0.contains("nonce mismatch"),
+                "unexpected error for {tamper}: {error}"
+            );
+            // Two-phase reveal: a failed open leaves the image exactly
+            // as sealed, never half-revealed.
+            assert!(image.entries[0].is_sealed());
+            assert!(image.entries[1].is_sealed());
+            assert_eq!(image.entries[0].plaintext.len(), 0);
+        }
+    }
+
+    #[test]
+    fn seal_binds_slot_and_build_so_a_seal_cannot_move() {
+        let schedule = test_schedule();
+        let mut image = mixed_image();
+        image.seal_entries(&schedule).expect("seal");
+        // The seal of slot 0 does not open as slot 1: the slot is
+        // the logical id and sits in the associated data.
+        let mut swapped = image.clone();
+        let slot0 = swapped.entries[0].clone();
+        swapped.entries[1].ciphertext = slot0.ciphertext;
+        swapped.entries[1].nonce = slot0.nonce;
+        assert!(swapped.reveal_sealed_entries(&schedule).is_err());
+        // A seal from another build does not open either.
+        let mut foreign = RuntimeImage::new(
+            BuildIdentity::new("dev.nexora.seal", "other-build").expect("identity"),
+        )
+        .expect("image");
+        foreign
+            .protect_string(0, "sealed secret string")
+            .expect("protect");
+        foreign.seal_entries(&schedule).expect("seal");
+        assert!(foreign.reveal_sealed_entries(&other_schedule()).is_err());
+        // And a different signing certificate derives different keys:
+        // the right schedule opens, the other schedule does not.
+        assert!(image.reveal_sealed_entries(&other_schedule()).is_err());
+        assert_eq!(
+            image
+                .reveal_sealed_entries(&schedule)
+                .expect("right schedule opens"),
+            2
+        );
+    }
+
+    #[test]
+    fn schema2_images_still_read_and_serialize_as_before() {
+        let image = mixed_image();
+        let fingerprint = image.fingerprint().expect("fingerprint");
+        let serialized = serde_json::to_vec(&image).expect("serialize");
+        // No seal fields in a schema-2 serialization: the fingerprint
+        // of a legacy image is byte-identical to before phase C.
+        assert!(!serialized.windows(11).any(|w| w == b"ciphertext"));
+        assert!(!serialized.windows(5).any(|w| w == b"nonce"));
+        let rebuilt: RuntimeImage = serde_json::from_slice(&serialized).expect("deserialize");
+        assert_eq!(rebuilt, image);
+        assert_eq!(rebuilt.fingerprint().expect("fingerprint"), fingerprint);
+        // An old JSON document without the new fields still parses:
+        // `ciphertext`/`nonce` default to absent.
+        let legacy = serde_json::json!({
+            "schema": 2,
+            "application_id": "dev.nexora.seal",
+            "build_id": "seal-build",
+            "entries": [{
+                "slot": 0,
+                "kind": "String",
+                "plaintext": [104, 105],
+                "digest": image.entries[0].digest,
+            }],
+            "guard_key": null,
+            "guard_binding": null,
+        });
+        let parsed: RuntimeImage = serde_json::from_value(legacy).expect("legacy document parses");
+        assert_eq!(parsed.schema, 2);
+        assert!(!parsed.entries[0].is_sealed());
+    }
+
+    #[test]
+    fn schema_contract_rejects_mixed_and_misplaced_seals() {
+        // Sealing twice is a caller bug, not a no-op.
+        let mut image = mixed_image();
+        image.seal_entries(&test_schedule()).expect("seal");
+        assert!(image.seal_entries(&test_schedule()).is_err());
+        // A schema-3 image with a clear String entry is malformed.
+        let mut clear_string = mixed_image();
+        clear_string.schema = RUNTIME_IMAGE_SCHEMA_SEALED;
+        assert!(clear_string.validate().is_err());
+        // A seal on a Constant entry is malformed.
+        let mut sealed_constant = mixed_image();
+        sealed_constant.entries[2].ciphertext = Some(vec![0_u8; 32]);
+        sealed_constant.entries[2].nonce = Some([0_u8; 24]);
+        sealed_constant.schema = RUNTIME_IMAGE_SCHEMA_SEALED;
+        assert!(sealed_constant.validate().is_err());
+        // A seal on a schema-2 image is malformed.
+        let mut sealed_v2 = mixed_image();
+        sealed_v2.entries[0].ciphertext = Some(vec![0_u8; 32]);
+        sealed_v2.entries[0].nonce = Some([0_u8; 24]);
+        assert!(sealed_v2.validate().is_err());
+        // A nonce without a seal is malformed.
+        let mut nonce_only = mixed_image();
+        nonce_only.entries[0].nonce = Some([0_u8; 24]);
+        assert!(nonce_only.validate().is_err());
+    }
+
+    #[test]
+    fn seal_with_no_sealable_entries_is_a_noop() {
+        let mut image = RuntimeImage::new(test_identity()).expect("image");
+        image
+            .protect_constant(0, &ConstantValue::I32(7))
+            .expect("constant");
+        assert_eq!(image.seal_entries(&test_schedule()).expect("seal"), 0);
+        assert_eq!(image.schema, RUNTIME_IMAGE_SCHEMA);
+        assert_eq!(image.constant_bits(0).expect("constant"), 7);
+    }
+}

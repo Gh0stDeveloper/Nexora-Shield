@@ -15,6 +15,22 @@
 //! the APK guard (public, not secret) and is the only key-like field
 //! accepted.
 //!
+//! Schema 3 (sealed, round 10 phase C): `{ schema: 3, ... }` where
+//! `String` and `IntVm` entries carry `ciphertext` (XChaCha20-Poly1305
+//! `ciphertext || tag`) + `nonce` instead of plaintext, and
+//! `plaintext` is empty. The digest still covers the plaintext and
+//! is verified by the `.so` after the seal opens — this script
+//! cannot verify it (it never sees the plaintext), so for sealed
+//! entries it verifies structure only: the kind is sealable, the
+//! ciphertext length fits, the nonce is 24 bytes, the plaintext is
+//! empty. The stored `runtime-{slot}.bin` holds the ciphertext, and
+//! the generated `image()` carries the seal; the runtime reveals
+//! the entries before anything validates them. Constants and
+//! resources stay in the clear in schema 3 exactly as in schema 2
+//! — a sealed `Constant`/`Resource` entry, or a clear `String`/`IntVm`
+//! entry in a schema-3 document, fails the build instead of
+//! shipping a half-sealed image.
+//!
 //! String entries are the one exception to "plaintext in the shipped
 //! library": their bytes are stored obfuscated in the `runtime-{slot}.bin`
 //! (keyless digest-pad XOR, `nexora_shield_crypto::obscure_entry_bytes`)
@@ -77,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     match value["schema"].as_u64() {
-        Some(2) => {}
+        Some(2 | 3) => {}
         Some(1) => {
             return Err(
                 "runtime image schema 1 (key shares) is retired; rebuild the image with the option-B builder (schema 2, no key material)"
@@ -117,13 +133,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid runtime inventory size".into());
     }
     let mut seen_slots = std::collections::BTreeSet::new();
-    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: 2, application_id: {app:?}.into(), build_id: {build:?}.into(), entries: vec![");
+    let schema = value["schema"].as_u64().unwrap_or(2);
+    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: {schema}, application_id: {app:?}.into(), build_id: {build:?}.into(), entries: vec![");
     for entry in entries {
         append_entry(
             &mut source,
             output.parent().ok_or("invalid build output")?,
             app,
             build,
+            schema,
             entry,
             &mut seen_slots,
         )?;
@@ -136,14 +154,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Validate one entry, verify its integrity digest, write its plaintext
-/// bytes to `runtime-{slot}.bin`, and append its `RuntimeEntry` literal
-/// to the generated source.
+/// Validate one entry, verify its integrity digest (schema 2, or
+/// the clear entries of schema 3), write its stored bytes to
+/// `runtime-{slot}.bin`, and append its `RuntimeEntry` literal to
+/// the generated source.
+///
+/// Schema 3 sealed entries (`String`/`IntVm` with `ciphertext` +
+/// `nonce`) cannot have their digest verified here — the plaintext
+/// never reaches this script — so the check is structural: the
+/// kind is sealable, the plaintext is empty, the ciphertext fits
+/// the entry bounds plus the 16-byte tag, and the nonce is 24
+/// bytes. The runtime verifies the digest after the seal opens.
+/// A schema-3 document with a clear `String`/`IntVm` entry, or a
+/// sealed `Constant`/`Resource` entry, fails the build: the schema
+/// names the contract, and a half-sealed image ships neither
+/// secrecy nor an honest schema.
 fn append_entry(
     source: &mut String,
     out_dir: &std::path::Path,
     app: &str,
     build: &str,
+    schema: u64,
     entry: &Value,
     seen_slots: &mut std::collections::BTreeSet<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -162,6 +193,7 @@ fn append_entry(
         Some("Resource") => ("Resource", 4_u8),
         _ => return Err("unsupported runtime entry kind".into()),
     };
+    let sealable = matches!(kind.0, "String" | "IntVm");
     let plaintext = array(&entry["plaintext"])?;
     if plaintext.len() > 1024 * 1024 {
         return Err("runtime entry exceeds size limit".into());
@@ -170,11 +202,56 @@ fn append_entry(
     if expected_digest.len() != 32 {
         return Err("invalid runtime entry digest".into());
     }
-    // Verify the integrity digest before emitting anything.
+    let ciphertext = optional_bytes(&entry["ciphertext"])?;
+    let nonce = optional_bytes(&entry["nonce"])?;
+    let digest_array: [u8; 32] = expected_digest
+        .clone()
+        .try_into()
+        .map_err(|_| "invalid runtime entry digest")?;
+    let binary_name = format!("runtime-{slot}.bin");
+    if schema == 3 {
+        if sealable {
+            // Sealed entry: no plaintext to verify, structure only.
+            let Some(ciphertext) = ciphertext else {
+                return Err(
+                    "schema 3 string or VM program entry without a seal; rebuild the image with sealed entries"
+                        .into(),
+                );
+            };
+            let Some(nonce) = nonce else {
+                return Err("sealed runtime entry is missing its nonce".into());
+            };
+            if !plaintext.is_empty() {
+                return Err("sealed runtime entry carries plaintext".into());
+            }
+            if ciphertext.len() < 16 || ciphertext.len() > 1024 * 1024 + 16 {
+                return Err("sealed runtime entry exceeds size limit".into());
+            }
+            if nonce.len() != 24 {
+                return Err("sealed runtime entry nonce must be 24 bytes".into());
+            }
+            let nonce_array: [u8; 24] = nonce
+                .try_into()
+                .map_err(|_| "sealed runtime entry nonce must be 24 bytes")?;
+            fs::write(out_dir.join(&binary_name), &ciphertext)?;
+            write!(
+                source,
+                "crate::RuntimeEntry {{ slot: {slot}, kind: crate::RuntimeEntryKind::{}, plaintext: Vec::new(), digest: {expected_digest:?}, ciphertext: Some(std::hint::black_box(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{binary_name}\"))).to_vec()), nonce: Some({nonce_array:?}) }},",
+                kind.0
+            )?;
+            return Ok(());
+        }
+        if ciphertext.is_some() || nonce.is_some() {
+            return Err("schema 3 constant or resource entry must not carry a seal".into());
+        }
+    } else if ciphertext.is_some() || nonce.is_some() {
+        return Err("schema 2 entries carry no sealed bytes".into());
+    }
+    // Clear entry (schema 2, or schema-3 Constant/Resource):
+    // verify the integrity digest before emitting anything.
     if entry_digest(app, build, kind.1, slot_u32, &plaintext) != expected_digest {
         return Err("runtime entry integrity digest mismatch".into());
     }
-    let binary_name = format!("runtime-{slot}.bin");
     // String entries are stored obfuscated (keyless digest-pad XOR):
     // the shipped `.so` must not contain protected strings in
     // plaintext — the final verification sweep fails the build if one
@@ -183,10 +260,8 @@ fn append_entry(
     // the recovered plaintext. Other entry kinds ship as before: VM
     // programs already carry a per-build opcode permutation, constants
     // are typed numeric values, resources carry binding metadata.
-    let digest_array: [u8; 32] = expected_digest
-        .clone()
-        .try_into()
-        .map_err(|_| "invalid runtime entry digest")?;
+    // (Schema 3 replaces this obfuscation with the AEAD seal above;
+    // this path is the schema-2 legacy form.)
     let (stored, plaintext_expr) = if kind.0 == "String" {
         (
             obscure_entry_bytes(&digest_array, &plaintext),
@@ -203,7 +278,7 @@ fn append_entry(
         )
     };
     fs::write(out_dir.join(&binary_name), &stored)?;
-    write!(source,"crate::RuntimeEntry {{ slot: {slot}, kind: crate::RuntimeEntryKind::{}, plaintext: {plaintext_expr}, digest: {expected_digest:?} }},", kind.0)?;
+    write!(source,"crate::RuntimeEntry {{ slot: {slot}, kind: crate::RuntimeEntryKind::{}, plaintext: {plaintext_expr}, digest: {expected_digest:?}, ciphertext: None, nonce: None }},", kind.0)?;
     Ok(())
 }
 
@@ -244,6 +319,13 @@ fn array(value: &Value) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
                 })
                 .collect()
         })
+}
+
+fn optional_bytes(value: &Value) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(array(value)?))
 }
 
 fn optional_array(value: &Value) -> Result<String, Box<dyn std::error::Error>> {

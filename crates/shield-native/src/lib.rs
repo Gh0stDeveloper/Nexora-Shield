@@ -31,9 +31,9 @@ mod symbols;
 pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
 pub use content_decrypt::{
     build_constants, content_derivation_poisoned, open_packed_dex_v2, poison_content_derivation,
-    MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
-    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN,
-    PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    reveal_runtime_image, IMAGE_REVEAL_FAILURE, MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES,
+    NATIVE_CONSTANT_SLOTS, OPEN_FAILURE, PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC,
+    PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
@@ -42,5 +42,7 @@ pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};
 pub use runtime::{NativeRuntimeDescriptor, NATIVE_RUNTIME_API_VERSION};
 pub use runtime_guard::RuntimeApkGuard;
 pub use runtime_image::RuntimeVmEvidence;
-pub use runtime_image::{RuntimeEntry, RuntimeEntryKind, RuntimeError, RuntimeImage};
+pub use runtime_image::{
+    RuntimeEntry, RuntimeEntryKind, RuntimeError, RuntimeImage, RUNTIME_IMAGE_SCHEMA_SEALED,
+};
 pub use symbols::{ExportPolicy, REQUIRED_JNI_EXPORTS, RUNTIME_JNI_EXPORTS};

@@ -1,4 +1,5 @@
 //! JNI owns Android references; all cryptography and VM execution stay in safe Rust.
+use crate::content_decrypt;
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
@@ -20,12 +21,54 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/runtime_image.rs"));
 }
 static IMAGE: OnceLock<Option<RuntimeImage>> = OnceLock::new();
+/// The revealed runtime image (round 10 phase C): once the sealed
+/// entries of the embedded image have opened under the content root,
+/// the plaintext image lives here and `image()` serves it. The key
+/// itself is never stored — it is derived fresh per reveal and
+/// dropped — only the revealed entries persist, exactly as the
+/// plaintext image persisted before phase C.
+static REVEALED: OnceLock<RuntimeImage> = OnceLock::new();
 
-fn image() -> Result<&'static RuntimeImage, RuntimeError> {
+/// The embedded image as shipped in the `.so`: sealed (schema 3)
+/// or plain (schema 2). The reveal step never mutates it; it
+/// installs the opened copy in `REVEALED` instead.
+fn base_image() -> Result<&'static RuntimeImage, RuntimeError> {
     IMAGE
         .get_or_init(embedded::image)
         .as_ref()
         .ok_or(RuntimeError("runtime image is not configured"))
+}
+
+/// The runtime image as the callers see it: the revealed image
+/// once `reveal_image` has installed it, the embedded image
+/// before that. A sealed image is usable for the checks that do
+/// not need plaintext (commitment, guard binding, constants);
+/// sealed String/IntVm entries fail their reads with the exact
+/// reason until the reveal runs.
+fn image() -> Result<&'static RuntimeImage, RuntimeError> {
+    if let Some(revealed) = REVEALED.get() {
+        return Ok(revealed);
+    }
+    base_image()
+}
+
+/// Reveal the sealed entries of the embedded image under the
+/// signing-certificate lineage (round 10 phase C). Called from
+/// the packed-DEX open, which is the one entry point the stub
+/// hands the lineage to — and which always runs before any
+/// protected string or VM program is used, because the packed
+/// DEXes load before the original application code. Idempotent:
+/// a second call is a no-op once the revealed image is
+/// installed, and an image with nothing sealed reveals to
+/// itself. A failure keeps its exact reason (artifact
+/// integrity), never the generic DEX-open failure.
+fn reveal_image(certificates: &[[u8; 32]]) -> Result<(), RuntimeError> {
+    if REVEALED.get().is_some() {
+        return Ok(());
+    }
+    let revealed = content_decrypt::reveal_runtime_image(base_image()?, certificates)?;
+    let _ = REVEALED.set(revealed);
+    Ok(())
 }
 
 fn reject(env: &mut JNIEnv<'_>) {
@@ -141,5 +184,51 @@ fn box_constant<'local>(
         C::F32(v) => env.new_object("java/lang/Float", "(F)V", &[JValue::Float(*v)]),
         C::F64(v) => env.new_object("java/lang/Double", "(D)V", &[JValue::Double(*v)]),
         C::Bytes(_) => Err(jni::errors::Error::NullPtr("unsupported runtime constant")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use crate::RuntimeEntry;
+
+    /// The generated `image()` path, end to end (round 10 phase C).
+    ///
+    /// Runs only with `--features android-runtime` AND a runtime
+    /// image configured at build time (`NEXORA_RUNTIME_IMAGE`).
+    /// The config is produced by the `write_sealed_config_for_
+    /// generated_image_check` test in `tests/image_seal.rs`,
+    /// sealed under certificate `0x42 * 32` with the four
+    /// diversified constant words bound — the same recipe the
+    /// executor uses. The test asserts the generated image is the
+    /// sealed image (schema 3, sealed entries, commitment equal
+    /// to the sealed fingerprint) and that the lineage reveals it
+    /// to an authenticating image. Without a configured image, or
+    /// with an unsealed one, it skips: the unit and integration
+    /// suites cover those shapes without the generated code.
+    #[test]
+    fn generated_sealed_image_reveals() {
+        let Ok(image) = base_image() else {
+            println!("skipped: no runtime image configured");
+            return;
+        };
+        if !image.entries.iter().any(RuntimeEntry::is_sealed) {
+            println!("skipped: configured image is not sealed");
+            return;
+        }
+        assert_eq!(image.schema, crate::RUNTIME_IMAGE_SCHEMA_SEALED);
+        assert_eq!(
+            embedded::COMMITMENT,
+            format!(
+                "NEXORA_RUNTIME_V1:{}",
+                image.fingerprint().expect("sealed fingerprint")
+            )
+        );
+        let revealed = content_decrypt::reveal_runtime_image(image, &[[0x42_u8; 32]])
+            .expect("reveal generated sealed image");
+        revealed
+            .authenticate()
+            .expect("authenticate revealed image");
     }
 }

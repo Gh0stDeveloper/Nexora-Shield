@@ -54,7 +54,6 @@ fn open_packed(
     packed: &JByteArray<'_>,
     unit: &JString<'_>,
 ) -> Result<jbyteArray, RuntimeError> {
-    let image = super::image()?;
     let unit_name: String = env
         .get_string(unit)
         .map_err(|_| RuntimeError(OPEN_FAILURE))?
@@ -83,7 +82,20 @@ fn open_packed(
         let hash: [u8; 32] = bytes.try_into().map_err(|_| RuntimeError(OPEN_FAILURE))?;
         lineage.push(hash);
     }
-    let plain = content_decrypt::open_packed_dex_v2(image, &lineage, &packed_bytes, &unit_name)?;
+    // Reveal the sealed runtime-image entries with the same lineage
+    // that opens the DEX (round 10 phase C): the image key derives
+    // from the same content root, and the packed DEXes always load
+    // before any protected string or VM program is used. A reveal
+    // failure is an artifact-integrity failure and keeps its exact
+    // reason, so it is thrown here instead of through the generic
+    // DEX-open failure below — the pending exception makes `fail()`
+    // stand down.
+    if let Err(error) = super::reveal_image(&lineage) {
+        let _ = env.throw_new("java/lang/SecurityException", error.0);
+        return Err(error);
+    }
+    let plain =
+        content_decrypt::open_packed_dex_v2(super::image()?, &lineage, &packed_bytes, &unit_name)?;
     let array = env
         .byte_array_from_slice(&plain)
         .map_err(|_| RuntimeError(OPEN_FAILURE))?;

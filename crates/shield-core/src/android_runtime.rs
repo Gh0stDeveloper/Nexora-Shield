@@ -688,6 +688,22 @@ impl AndroidRuntimePlan {
         if self.packing.is_some() {
             return Err(refuse("encrypted packing is already attached"));
         }
+        // Round 10 phase C — seal the runtime image under the same
+        // schedule that seals the DEX units: the image entries are
+        // sealed here, at attach time, so everything downstream of
+        // the plan (guard binding, native build, final verify) sees
+        // the sealed image and the fingerprint binds it. Sealing
+        // happens before `bind_integrity_and_rasp` by construction:
+        // the plan this returns is the one the orchestrator binds.
+        // A plan with no String/IntVm entries seals nothing and
+        // stays schema 2; a sealing failure fails the run closed
+        // with the exact reason instead of shipping a half-sealed
+        // image.
+        let mut packing = packing;
+        packing.sealed_image_entries = self
+            .image
+            .seal_entries(&packing.schedule)
+            .map_err(|error| refuse(&format!("runtime image sealing failed: {error}")))?;
         self.packing = Some(packing);
         Ok(self)
     }

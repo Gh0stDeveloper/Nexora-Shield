@@ -15,7 +15,7 @@ use nexora_shield_crypto::{
 };
 use nexora_shield_native::{
     build_constants, content_derivation_poisoned, open_packed_dex_v2, poison_content_derivation,
-    RuntimeImage, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    reveal_runtime_image, RuntimeImage, IMAGE_REVEAL_FAILURE, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
 };
 
 fn sealed_fixture() -> (RuntimeImage, Vec<u8>) {
@@ -97,4 +97,34 @@ fn poison_blocks_a_valid_open_and_cannot_be_cleared() {
     poison_content_derivation();
     assert!(content_derivation_poisoned());
     assert!(open_packed_dex_v2(&image, &[[0x42_u8; 32]], &sealed, "classes.dat").is_err());
+}
+
+#[test]
+fn poison_blocks_image_reveal() {
+    // The phase-D poison refuses every derivation, including the
+    // image reveal: a sealed image never opens in a poisoned
+    // process, and the failure names the sealed image, not the DEX.
+    let mut image =
+        RuntimeImage::new(BuildIdentity::new("com.example.app", "build-1").expect("identity"))
+            .expect("image");
+    image
+        .protect_string(0, "poison hook image fixture")
+        .expect("protect string");
+    let constants = build_constants(&image).expect("constants");
+    let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+    let root = derive_content_root(&[0x42_u8; 32], &constants, &identity).expect("root");
+    let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+    image.seal_entries(&schedule).expect("seal");
+    assert_eq!(
+        reveal_runtime_image(&image, &[[0x42_u8; 32]])
+            .expect("image must reveal before poisoning")
+            .decrypt_string(0)
+            .expect("string")
+            .as_str(),
+        "poison hook image fixture"
+    );
+    poison_content_derivation();
+    let error = reveal_runtime_image(&image, &[[0x42_u8; 32]])
+        .expect_err("a poisoned derivation must fail the image reveal closed");
+    assert_eq!(error.to_string(), IMAGE_REVEAL_FAILURE);
 }

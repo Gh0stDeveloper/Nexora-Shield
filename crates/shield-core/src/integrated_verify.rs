@@ -10,7 +10,7 @@ use crate::{
 };
 use nexora_shield_dex::{canonical_dex_index, canonical_dex_name, DexParser};
 use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
-use nexora_shield_native::{RuntimeApkGuard, RuntimeEntryKind, RuntimeImage};
+use nexora_shield_native::{RuntimeApkGuard, RuntimeEntry, RuntimeEntryKind, RuntimeImage};
 use nexora_shield_package::{
     is_legacy_signature_entry, read_decoded_entry, read_zip_directory, sha256_file,
     verify_normalized_equivalence, verify_preserved_entry_payload, AndroidTools, SigningConfig,
@@ -347,12 +347,22 @@ fn verify_payloads(
     packing: Option<&PackingSchedule>,
 ) -> Result<()> {
     let directory = read_zip_directory(apk)?;
-    let strings = image
+    // Round 10 phase C — the string probes need plaintext: open
+    // the sealed entries of a COPY under the run's schedule. The
+    // sealed image itself is what `verify_library` checks below
+    // (its fingerprint marker binds the sealed form), so the
+    // reveal stays on the clone and never mutates the frozen plan
+    // image. A sealed image with no schedule fails closed: there
+    // is no key to open it with, and guessing is not verification.
+    // The reveal verifies every sealed digest, so the sweep probes
+    // the exact plaintext the `.so` will serve at runtime.
+    let revealed = reveal_image_for_sweep(image, packing)?;
+    let strings = revealed
         .entries
         .iter()
         .filter(|e| e.kind == RuntimeEntryKind::String)
         .map(|e| {
-            image
+            revealed
                 .decrypt_string(e.slot)
                 .map_err(|_| refuse("final string authentication failed"))
         })
@@ -417,6 +427,31 @@ fn verify_payloads(
         .authenticate()
         .map_err(|_| refuse("final runtime authentication failed"))?;
     Ok(())
+}
+
+/// Open the sealed entries of a runtime image for the final
+/// plaintext sweep, on a clone. Schema-2 images pass through
+/// untouched; a sealed image needs the run's packing schedule,
+/// and fails closed without one.
+fn reveal_image_for_sweep(
+    image: &RuntimeImage,
+    packing: Option<&PackingSchedule>,
+) -> Result<RuntimeImage> {
+    if !image.entries.iter().any(RuntimeEntry::is_sealed) {
+        return Ok(image.clone());
+    }
+    let packing = packing.ok_or_else(|| {
+        refuse("sealed runtime image without a packing schedule for the final sweep")
+    })?;
+    let mut revealed = image.clone();
+    revealed
+        .reveal_sealed_entries(&packing.schedule)
+        .map_err(|error| {
+            refuse(&format!(
+                "sealed runtime image does not open for the final sweep: {error}"
+            ))
+        })?;
+    Ok(revealed)
 }
 fn string_encodings(value: &str) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
     let units = zeroize::Zeroizing::new(value.encode_utf16().collect::<Vec<_>>());
@@ -1012,6 +1047,7 @@ mod packed_tests {
                 generated_keystore: None,
             },
             format: 2,
+            sealed_image_entries: 0,
             constants_source: "test",
         }
     }
@@ -1179,6 +1215,121 @@ mod packed_tests {
             error
                 .to_string()
                 .contains("decrypted DEX plaintext remains recoverable"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A sealed sweep image: the same protected string, sealed
+    /// under the run's schedule — the form the executor ships.
+    fn sealed_sweep_image(packing: &PackingSchedule) -> RuntimeImage {
+        let mut image = sweep_image();
+        image
+            .seal_entries(&packing.schedule)
+            .expect("seal sweep image");
+        image
+    }
+
+    #[test]
+    fn payloads_sealed_image_sweep_passes_and_leak_fails() {
+        // Round 10 phase C: final-verify opens the sealed image
+        // under the run's schedule and sweeps the final APK for the
+        // recovered plaintext — a sealed image must pass the sweep
+        // when nothing leaks, and fail it when the string plaintext
+        // is planted in the APK.
+        let directory = test_directory("sweep-sealed-ok");
+        let packing = test_packing([0x42; 32]);
+        let plaintext = sweep_plaintext();
+        let dat = pack_dex_v2(&plaintext, "classes.dat", &packing.schedule)
+            .expect("pack sweep plaintext v2");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+            (format!("{PACKED_DEX_ASSET_DIR}/classes.dat"), dat),
+        ];
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let apk = directory.join("protected.apk");
+        write_stored_zip(&apk, &refs);
+        verify_payloads(
+            &apk,
+            &sealed_sweep_image(&packing),
+            &BTreeSet::new(),
+            Some(&packing),
+        )
+        .expect("sealed image sweep must pass when nothing leaks");
+        let _ = fs::remove_dir_all(&directory);
+
+        let directory = test_directory("sweep-sealed-leak");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+            (
+                format!("{PACKED_DEX_ASSET_DIR}/classes.dat"),
+                pack_dex_v2(&plaintext, "classes.dat", &packing.schedule)
+                    .expect("pack sweep plaintext v2"),
+            ),
+            // The leak: the protected string plaintext shipped as
+            // an asset. The sweep recovers it only by opening the
+            // sealed image — a sealed image the verifier could not
+            // open would miss this leak entirely.
+            ("assets/leak.bin".to_owned(), b"sweep-test-string".to_vec()),
+        ];
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let apk = directory.join("protected.apk");
+        write_stored_zip(&apk, &refs);
+        let error = verify_payloads(
+            &apk,
+            &sealed_sweep_image(&packing),
+            &BTreeSet::new(),
+            Some(&packing),
+        )
+        .expect_err("a leaked protected string must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("selected plaintext string remains recoverable"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn payloads_sealed_image_without_schedule_fails_closed() {
+        // A sealed image with no schedule to open it with is not
+        // verifiable: the sweep cannot recover the plaintext to
+        // probe for, so it fails closed instead of passing blind.
+        let directory = test_directory("sweep-sealed-no-schedule");
+        let packing = test_packing([0x42; 32]);
+        let plaintext = sweep_plaintext();
+        let dat = pack_dex_v2(&plaintext, "classes.dat", &packing.schedule)
+            .expect("pack sweep plaintext v2");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+            (format!("{PACKED_DEX_ASSET_DIR}/classes.dat"), dat),
+        ];
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let apk = directory.join("protected.apk");
+        write_stored_zip(&apk, &refs);
+        let error = verify_payloads(&apk, &sealed_sweep_image(&packing), &BTreeSet::new(), None)
+            .expect_err("a sealed image without a schedule must fail closed");
+        assert!(
+            error.to_string().contains("without a packing schedule"),
             "unexpected error: {error}"
         );
         let _ = fs::remove_dir_all(&directory);
