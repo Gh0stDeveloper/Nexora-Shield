@@ -276,7 +276,14 @@ jobs:
           # that will actually install the APK. `--unsigned` cannot be
           # combined with `--keystore` (crates/shield-cli/src/main.rs),
           # and the signed lane always aligns, so both flags go away
-          # here. No `--min-sdk`: the CLI default (24) is also the
+          # here. Round 11 Paso 0 (Phase O run 47562957104): round 10
+          # phase G made the DEFAULT binding the input APK's signature,
+          # and this baseline is unsigned by design — so the keystore
+          # must be named explicitly as the binding source with
+          # `--signing-cert keystore` on every protect below, or protect
+          # rejects the input before sealing ("no verifiable
+          # signature"). The keystore is the same one F.19 already
+          # documents as the signer. No `--min-sdk`: the CLI default (24) is also the
           # production policy floor, and it is the only floor at which
           # the finish step passes — `apksigner verify
           # --min-sdk-version 28` never reports the v2 scheme as
@@ -294,6 +301,7 @@ jobs:
             protect build/o1-runtime/baseline-unsigned.apk \
             --output build/o1-protected/protected.apk \
             --profile standard --enable-control data-protection \
+            --signing-cert keystore \
             --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected/evidence-public.json \
@@ -351,6 +359,7 @@ jobs:
             protect build/o1-runtime/baseline-unsigned.apk \
             --output build/o1-protected-hardened/protected.apk \
             --profile hardened \
+            --signing-cert keystore \
             --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected-hardened/evidence-public.json \
@@ -364,6 +373,7 @@ jobs:
             protect build/o1-runtime-24/baseline-unsigned.apk \
             --output build/o1-protected-24/protected.apk \
             --profile standard --enable-control data-protection \
+            --signing-cert keystore \
             --keystore build/o1-runtime-24/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected-24/evidence-public.json \
@@ -378,6 +388,7 @@ jobs:
             protect build/o1-runtime-24/baseline-unsigned.apk \
             --output build/o1-protected-24-hardened/protected.apk \
             --profile hardened \
+            --signing-cert keystore \
             --keystore build/o1-runtime-24/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected-24-hardened/evidence-public.json \
