@@ -212,11 +212,15 @@ struct Material {
 fn capture_material(c: &IntegratedConfig) -> Result<Material> {
     let graph_key = read_key(&c.graph_key_file)?;
     let (seed, mode) = read_diversity(&c.diversity_file)?;
+    let root_key = read_key(&c.root_key_file)?;
     let retrace_key = c.retrace_key_file.as_deref().map(read_key).transpose()?;
     if let Some(key) = &retrace_key {
-        if key.as_ref() == graph_key.as_ref() || seed.matches_material(key.as_ref()) {
+        if key.as_ref() == graph_key.as_ref()
+            || key.as_ref() == root_key.as_ref()
+            || seed.matches_material(key.as_ref())
+        {
             return Err(refuse(
-                "private retrace key must be independent of graph and diversity keys",
+                "private retrace key must be independent of graph, diversity and root keys",
             ));
         }
     }

@@ -19,6 +19,7 @@ pub(super) struct IntegratedConfig {
     pub controls: Vec<String>,
     pub runtime_methods: Vec<String>,
     pub assets: Vec<String>,
+    pub root_key_file: PathBuf,
     pub diversity_file: PathBuf,
     pub graph_key_file: PathBuf,
     pub signer_sha256: String,
@@ -92,6 +93,7 @@ impl IntegratedConfig {
     }
     pub fn input_paths(&self) -> Vec<&PathBuf> {
         let mut p = vec![
+            &self.root_key_file,
             &self.diversity_file,
             &self.graph_key_file,
             &self.tools.java,
