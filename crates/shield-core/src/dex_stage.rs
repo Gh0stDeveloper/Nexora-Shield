@@ -68,10 +68,11 @@ pub struct StagedDexResult {
     /// Resource-XML class-reference changes applied by the same
     /// relinker (`res/**/*.xml`).
     pub resource_diff: Vec<ClassReferenceChange>,
-    /// DEX classes kept under their original names because
-    /// `resources.arsc` binds them (round 7, R4): the table rewriter
-    /// cannot safely relink every occurrence, so these classes never
-    /// entered the rename plan.
+    /// DEX classes kept under their original names by an explicit
+    /// caller exclusion (`RenameConfig.excluded_classes`). Classes
+    /// bound by `resources.arsc` are NOT listed here: since O.1.3
+    /// they are renamed and relinked by the bounded table relinker
+    /// when safe, and the stage fails closed otherwise.
     pub arsc_allowlisted_classes: Vec<String>,
     /// Per-DEX transform evidence, in canonical DEX order (round 6):
     /// what the transform did to each unit, so the evidence records
@@ -350,8 +351,8 @@ pub struct DexTransformReport {
     /// Resource-XML class-reference changes applied by the same
     /// relinker (see `StagedDexResult::resource_diff`).
     pub resource_diff: Vec<ClassReferenceChange>,
-    /// DEX classes kept under their original names because
-    /// `resources.arsc` binds them (see
+    /// DEX classes kept under their original names by an explicit
+    /// caller exclusion (see
     /// `StagedDexResult::arsc_allowlisted_classes`).
     pub arsc_allowlisted_classes: Vec<String>,
     /// Per-DEX transform evidence, in canonical DEX order (round 6):
@@ -697,24 +698,18 @@ impl ProductionBuildContext {
         // `stage_dex_rewrite_internal`). The candidate config is built
         // first so `decide_rename` can pre-check it against the linked
         // planner's shared-name criterion with the exact config the
-        // rewrite would use. Round 7 (R4): classes bound by
-        // `resources.arsc` are excluded from the candidate up front —
-        // the table rewriter cannot safely relink every occurrence,
-        // so those classes never enter the rename plan.
-        let mut rename_candidate = options.rename.then(|| RenameConfig {
+        // rewrite would use. Classes bound by `resources.arsc` are
+        // NOT excluded up front: the O.1.3 bounded table relinker
+        // rewrites a renamed class name when it sits in the global
+        // pool as a `TYPE_STRING`-referenced value of the same length,
+        // and fails the stage closed for every other binding
+        // (unreferenced, key/type-pool, styled pool, length change,
+        // collision) — see `verify_apk_compatibility`.
+        let rename_candidate = options.rename.then(|| RenameConfig {
             selectors: Vec::new(),
             seed: options.seed,
             ..RenameConfig::default()
         });
-        let arsc_allowlisted_classes: Vec<String> = match rename_candidate.as_mut() {
-            Some(candidate) => {
-                let excluded =
-                    crate::apk_compat::arsc_allowlisted_classes(&source, &directory, &set)?;
-                candidate.excluded_classes.extend(excluded.iter().cloned());
-                excluded.into_iter().collect()
-            }
-            None => Vec::new(),
-        };
         let rename = decide_rename(
             &set,
             &directory,
@@ -917,7 +912,11 @@ impl ProductionBuildContext {
             output_sha256,
             manifest_diff: linked.manifest_diff,
             resource_diff: linked.resource_diff,
-            arsc_allowlisted_classes,
+            arsc_allowlisted_classes: rewrite_config
+                .rename
+                .as_ref()
+                .map(|rename| rename.excluded_classes.iter().cloned().collect())
+                .unwrap_or_default(),
             units: transform_units,
             reflection_allowlist: rename
                 .reflection_allowlist
@@ -1039,16 +1038,15 @@ impl ProductionBuildContext {
             CoreError::InvalidRequest(format!("DEX staging validation: {error}"))
         })?;
         let selected = crate::dex_preflight::resolve_effective_selection(&set, self.selectors())?;
-        // Round 7 (R4): classes bound by `resources.arsc` never enter
-        // the rename plan. The exclusion is injected into a copy of
-        // the executor-provisioned config, so the retry below (which
-        // re-runs the rewrite from the same config) sees the same
-        // plan, and the staged result records the allowlist.
-        let mut effective_config = config.clone();
-        if let Some(rename) = effective_config.rename.as_mut() {
-            let excluded = crate::apk_compat::arsc_allowlisted_classes(&source, &directory, &set)?;
-            rename.excluded_classes.extend(excluded);
-        }
+        // Classes bound by `resources.arsc` are NOT excluded from
+        // the rename plan: the O.1.3 bounded table relinker rewrites
+        // a renamed class name when it sits in the global pool as a
+        // `TYPE_STRING`-referenced value of the same length, and
+        // fails the stage closed for every other binding — see
+        // `verify_apk_compatibility`. The config is still cloned so
+        // the retry below (which re-runs the rewrite from the same
+        // config) sees the same plan.
+        let effective_config = config.clone();
         // Round 7 (R6.3 #13): a planner refusal on a shared member name
         // retries once without renaming instead of failing the whole
         // protect; every other refusal still fails the stage.

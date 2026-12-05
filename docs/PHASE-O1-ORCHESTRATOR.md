@@ -289,8 +289,11 @@ wrong-namespace denial and compiled-Manifest staging regressions run under the
 Phase O CI job. The sample fixtures are **not installable Android apps**.
 Unrecognized or ambiguous XML references are rejected rather than patched,
 and standalone resource XML, arbitrary attribute values, and text manifests
-are **not** rewritten. A class name embedded in `resources.arsc` is still
-denied until an atomic table linker exists. Native/JNI and dynamic reflection
+are **not** rewritten. A class name embedded in `resources.arsc` is relinked
+by the bounded table linker below when it sits in the global pool as a
+`TYPE_STRING`-referenced value of the same length; every other ARSC binding
+(unreferenced, key/type-pool, styled pool, length change, collision) still
+fails the stage closed. Native/JNI and dynamic reflection
 remain restricted by the previous safety gate.
 
 This is **not** a full compiled XML serializer, variable-length pool rebuild,

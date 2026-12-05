@@ -64,55 +64,6 @@ pub(crate) struct LinkedEntries {
     pub resource_diff: Vec<ClassReferenceChange>,
 }
 
-/// Class names a `resources.arsc` table binds, so they must not be
-/// renamed (round 7, R4): the table rewriter can only relink a
-/// same-length global-pool `TYPE_STRING` value, and the replacement
-/// length is not knowable before the rename runs. Any DEX class whose
-/// dotted name, descriptor or slash form appears as an exact string
-/// in the table is therefore excluded from renaming up front — the
-/// conservative allowlist — instead of failing the whole protect
-/// after the rename when the relink proves unsafe.
-///
-/// Returns the excluded class descriptors (`Lcom/example/App;`).
-pub(crate) fn arsc_allowlisted_classes(
-    path: &Path,
-    directory: &ZipDirectory,
-    set: &MultiDexSet,
-) -> Result<BTreeSet<String>> {
-    let Some(entry) = directory
-        .entries
-        .iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case("resources.arsc"))
-    else {
-        return Ok(BTreeSet::new());
-    };
-    let bytes = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
-    let by_dotted: BTreeMap<String, String> = set
-        .units
-        .iter()
-        .flat_map(|unit| unit.dex.classes.iter().map(move |class| (unit, class)))
-        .filter_map(|(unit, class)| {
-            unit.dex.type_descriptor(class.class_idx).map(|descriptor| {
-                (
-                    descriptor
-                        .trim_start_matches('L')
-                        .trim_end_matches(';')
-                        .replace('/', "."),
-                    descriptor.to_owned(),
-                )
-            })
-        })
-        .collect();
-    let bound = crate::android_resources::arsc_bound_class_names(
-        &bytes,
-        &by_dotted.keys().cloned().collect(),
-    )?;
-    Ok(bound
-        .iter()
-        .filter_map(|dotted| by_dotted.get(dotted).cloned())
-        .collect())
-}
-
 fn checked_aliases(changed: &[ChangedName], package: &str) -> Result<BTreeMap<String, String>> {
     let mut aliases = BTreeMap::new();
     for record in changed
