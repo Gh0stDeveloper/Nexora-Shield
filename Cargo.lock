@@ -376,6 +376,7 @@ name = "nexora-shield-core"
 version = "1.0.0"
 dependencies = [
  "ed25519-dalek",
+ "nexora-shield-attestation",
  "nexora-shield-crypto",
  "nexora-shield-dex",
  "nexora-shield-diversity",
@@ -449,6 +450,7 @@ name = "nexora-shield-native"
 version = "1.0.0"
 dependencies = [
  "jni",
+ "nexora-shield-attestation",
  "nexora-shield-crypto",
  "nexora-shield-integrity",
  "nexora-shield-package",

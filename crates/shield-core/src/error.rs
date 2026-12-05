@@ -46,5 +46,11 @@ impl From<io::Error> for CoreError {
     }
 }
 
+impl From<nexora_shield_attestation::AttestationError> for CoreError {
+    fn from(error: nexora_shield_attestation::AttestationError) -> Self {
+        Self::InvalidRequest(format!("attestation failed: {error}"))
+    }
+}
+
 /// Core result type.
 pub type Result<T> = std::result::Result<T, CoreError>;

@@ -12,6 +12,7 @@ repository.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+nexora-shield-attestation = { path = "../shield-attestation" }
 nexora-shield-crypto = { path = "../shield-crypto" }
 nexora-shield-vm = { path = "../shield-vm" }
 nexora-shield-integrity = { path = "../shield-integrity" }

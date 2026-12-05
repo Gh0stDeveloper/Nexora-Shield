@@ -11,6 +11,7 @@ mod android_resources;
 mod android_runtime;
 mod apk_compat;
 mod attestation_executor;
+mod attestation_flow;
 mod dex_preflight;
 mod dex_selection;
 mod dex_stage;
@@ -46,6 +47,10 @@ pub use android_runtime::{
 pub use attestation_executor::{
     verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
     AttestationCheckVerdict, AttestationVerifier, NO_ATTESTATION_PROVIDER,
+};
+pub use attestation_flow::{
+    system_attestation_clock, AttestationClock, AttestationFlowVerifier, BUILD_ATTESTATION_FEATURE,
+    DEFAULT_ATTESTATION_PURPOSE,
 };
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};

@@ -18,6 +18,7 @@
 
 mod attestation;
 mod error;
+mod play_integrity;
 mod policy;
 mod privacy;
 mod server;
@@ -28,6 +29,12 @@ pub use attestation::{
     AttestationVerification, EvidenceAvailability, NoAttestationProvider,
 };
 pub use error::{AttestationError, Result};
+pub use play_integrity::{
+    play_integrity_nonce, PlayIntegrityEvidenceVerifier, PlayIntegrityVerdict,
+    PlayIntegrityVerdictPolicy, PLAY_INTEGRITY_DEFAULT_CHALLENGE_TTL_MS,
+    PLAY_INTEGRITY_MAX_CHALLENGE_TTL_MS, PLAY_INTEGRITY_PROVIDER,
+    SERVICE_ACCOUNT_KEY_ROTATION_DAYS,
+};
 pub use policy::{
     BuildRevocation, FeatureAccessDecision, FeatureDecisionReason, FeatureEvaluation,
     FeatureEvaluationContext, FeaturePolicy, OfflineAction, OfflinePolicy, PolicyAuthenticator,

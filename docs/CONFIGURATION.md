@@ -499,6 +499,8 @@ attestation:
 
 El cliente de producción solo acepta políticas firmadas con una clave pública confiable, con `sequence` no menor al último mínimo persistido. El ejemplo HMAC del crate existe únicamente para pruebas deterministas y no debe utilizarse como verificador compartido embebido en Android.
 
+La atestación con Play Integrity (fase G, ronda 10) se documenta en `docs/ATTESTATION-PLAY-INTEGRITY.md`: opción de perfil `attestation` (apagada por defecto en todos los perfiles), política de veredicto por defecto, TTL del reto (120 s, máx. 10 min), comportamiento sin red (`Deny` para lo que exige atestación) y rotación de claves de la cuenta de servicio (90 días).
+
 Las reglas por feature llegan dentro de la política firmada remota. Cada regla puede definir:
 
 - máximo `RiskLevel` local aceptado;

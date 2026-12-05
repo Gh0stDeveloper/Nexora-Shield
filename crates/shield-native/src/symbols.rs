@@ -3,7 +3,7 @@ pub const REQUIRED_JNI_EXPORTS: [&str; 2] = [
     "Java_dev_nexora_shield_NativeShield_nativeAbiCode",
 ];
 
-pub const RUNTIME_JNI_EXPORTS: [&str; 9] = [
+pub const RUNTIME_JNI_EXPORTS: [&str; 10] = [
     "Java_dev_nexora_shield_NativeShield_nBind",
     "Java_dev_nexora_shield_NativeShield_nInt",
     "Java_dev_nexora_shield_NativeShield_nString",
@@ -13,6 +13,7 @@ pub const RUNTIME_JNI_EXPORTS: [&str; 9] = [
     "Java_dev_nexora_shield_NativeShield_nOpenPackedDex",
     "Java_dev_nexora_shield_NativeShield_nExportRevealedImage",
     "Java_dev_nexora_shield_NativeShield_nImportRevealedImage",
+    "Java_dev_nexora_shield_NativeShield_nInstallPlayIntegrity",
 ];
 
 #[derive(Debug, Default, Clone, Copy)]

@@ -21,6 +21,8 @@ mod generated;
 mod hardening;
 mod integrity;
 mod jni_bridge;
+#[cfg(feature = "android-runtime")]
+mod play_integrity;
 mod runtime;
 mod runtime_guard;
 mod runtime_image;
@@ -40,6 +42,11 @@ pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
 pub use hardening::{HardeningFeature, HardeningProfile, PRODUCTION_LINKER_ARGS};
 pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};
+#[cfg(feature = "android-runtime")]
+pub use play_integrity::{
+    install_play_integrity_provider, play_integrity_error_code, play_integrity_provider,
+    PlayIntegrityProvider,
+};
 pub use runtime::{NativeRuntimeDescriptor, NATIVE_RUNTIME_API_VERSION};
 pub use runtime_guard::RuntimeApkGuard;
 pub use runtime_image::RuntimeVmEvidence;

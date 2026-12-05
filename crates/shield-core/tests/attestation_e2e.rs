@@ -22,6 +22,10 @@
 //! * reject: the stub returns `Rejected` → the run fails closed
 //!   after final verification, before any publication, with the
 //!   exact rejection reason and no output APK.
+//! * flow (round 10, phase G): the same seam, driven by the real
+//!   `AttestationFlowVerifier` over the HMAC sample double —
+//!   challenge, collect, single-use server verification —
+//!   promotes `Attestation` with the same evidence shape.
 //!
 //! What this does NOT cover: the no-provider gate (ungated,
 //! `tests/attestation.rs`,
@@ -33,11 +37,13 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+use nexora_shield_attestation::SampleHmacEvidenceAuthenticator;
 use nexora_shield_core::{
     execute_production_apk, AttestationCheckOutcome, AttestationCheckRequest,
-    AttestationCheckVerdict, AttestationVerifier, DexSelectorPolicy, OrdinaryProductionExecutor,
-    PlayCert, ProductionBuildContext, ProductionControl, ProductionOverrides, ProductionStage,
-    ProtectionProfile, ProtectionRequest, Result, SigningCertSource, StageIntegration,
+    AttestationCheckVerdict, AttestationFlowVerifier, AttestationVerifier, DexSelectorPolicy,
+    OrdinaryProductionExecutor, PlayCert, ProductionBuildContext, ProductionControl,
+    ProductionOverrides, ProductionStage, ProtectionProfile, ProtectionRequest, Result,
+    SigningCertSource, StageIntegration,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,6 +169,25 @@ fn executor_with_stub(
 ) -> OrdinaryProductionExecutor {
     OrdinaryProductionExecutor::from_request_and_environment(&request_for(input, output))
         .with_attestation_verifier(Rc::new(StubVerifier { verdict }))
+}
+
+fn executor_with_flow(input: &Path, output: &Path) -> OrdinaryProductionExecutor {
+    // Round 10, phase G: the same seam, driven by the real flow
+    // adapter over the HMAC sample double (provider + server
+    // verifier). The key is test-only; the production server
+    // attaches its own provider and verifier here instead.
+    let key = [0x42; 32];
+    let flow = AttestationFlowVerifier::with_default_ttl(
+        SampleHmacEvidenceAuthenticator::new("sample-hmac", key).expect("sample provider"),
+        SampleHmacEvidenceAuthenticator::new("sample-hmac", key).expect("sample verifier"),
+        "https://attestation.example.invalid/v1/verify",
+        key,
+        [0x24; 16],
+    )
+    .expect("flow verifier")
+    .with_provider_name("sample-hmac");
+    OrdinaryProductionExecutor::from_request_and_environment(&request_for(input, output))
+        .with_attestation_verifier(Rc::new(flow))
 }
 
 fn gate() -> bool {
@@ -298,6 +323,60 @@ fn attestation_e2e_stub_reject_fails_closed_with_exact_reason() {
         StageIntegration::ProductionIntegrated,
         "a rejected attestation must not promote"
     );
+    drop(context);
+    assert_no_workspace_leftovers(&directory);
+    cleanup(&directory);
+}
+
+/// The flow adapter accepts the final APK: the full
+/// challenge → collect → single-use server verification runs
+/// against the final signed APK, `Attestation` promotes, and the
+/// evidence detail names the provider, the server, the verdict
+/// and the final APK hash — the same shape the stub produces,
+/// through the code path the real provider will use.
+#[test]
+fn attestation_e2e_flow_accept_promotes_attestation() {
+    if !gate() {
+        return;
+    }
+    let directory = test_directory("flow-accept");
+    let input = fixture_input(&directory, "input.apk");
+    let output = directory.join("output.apk");
+    let (mut context, preflight) = ready_context(&input, &output);
+    let executor = executor_with_flow(&input, &output);
+
+    let evidence = execute_production_apk(&mut context, &preflight, &executor)
+        .expect("verified attestation flow must complete the run");
+    assert!(evidence.production_protected, "run must be protected");
+
+    let attestation = evidence
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "attestation")
+        .expect("attestation stage evidence present");
+    assert_eq!(
+        attestation.integration, "production-integrated",
+        "attestation must promote on a verified flow outcome"
+    );
+    assert!(
+        attestation.detail.contains("provider=sample-hmac"),
+        "detail must name the provider: {}",
+        attestation.detail
+    );
+    assert!(
+        attestation.detail.contains("verdict=verified"),
+        "detail must record the verdict: {}",
+        attestation.detail
+    );
+    assert!(
+        attestation
+            .detail
+            .contains(&format!("output_sha256={}", evidence.output_sha256)),
+        "detail must bind the final APK hash: {}",
+        attestation.detail
+    );
+    context.ensure_ready().expect("ensure_ready after accept");
+    drop(evidence);
     drop(context);
     assert_no_workspace_leftovers(&directory);
     cleanup(&directory);
