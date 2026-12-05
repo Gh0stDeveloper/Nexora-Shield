@@ -15,6 +15,7 @@
 )]
 
 mod abi;
+mod content_decrypt;
 mod error;
 mod generated;
 mod hardening;
@@ -28,6 +29,12 @@ mod runtime_jni;
 mod symbols;
 
 pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
+pub use content_decrypt::{
+    build_constants, content_derivation_poisoned, open_packed_dex_v2, poison_content_derivation,
+    MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN,
+    PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+};
 pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
 pub use hardening::{HardeningFeature, HardeningProfile, PRODUCTION_LINKER_ARGS};

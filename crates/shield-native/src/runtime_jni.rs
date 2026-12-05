@@ -2,6 +2,8 @@
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
+#[path = "content_jni.rs"]
+mod content;
 #[path = "runtime_guard_jni.rs"]
 mod guard;
 use jni::{

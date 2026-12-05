@@ -1,0 +1,316 @@
+//! Round 10 phase A, piece A3: the native runtime open of `.dat` v2.
+//!
+//! These tests exercise the public `content_decrypt` API of
+//! `nexora-shield-native` — the same code the JNI entry
+//! `nOpenPackedDex` calls — against seals built here with the
+//! documented v2 recipe (the host-side `pack_dex_v2` layout,
+//! replicated independently in the `seal_v2` helper so the test
+//! pins the wire format, not the packer's code): a seal the
+//! protector emits must open here, and a seal under another
+//! certificate, another unit, or with one tampered byte must fail
+//! closed with the generic error and never yield plaintext.
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use nexora_shield_crypto::{
+    derive_content_root, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain, KeySchedule,
+};
+use nexora_shield_native::{
+    build_constants, open_packed_dex_v2, RuntimeImage, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+};
+
+const CERT_A: [u8; 32] = [0x42; 32];
+const CERT_B: [u8; 32] = [0x43; 32];
+const CERT_OUTSIDER: [u8; 32] = [0x44; 32];
+const WORDS: [u64; 4] = [
+    0x0123_4567_89ab_cdef,
+    0xfedc_ba98_7654_3210,
+    0x0bad_f00d_dead_beef,
+    0x8000_0000_0000_0001,
+];
+
+fn test_image(with_constants: bool) -> RuntimeImage {
+    let mut image =
+        RuntimeImage::new(BuildIdentity::new("com.example.app", "build-1").expect("identity"))
+            .expect("image");
+    if with_constants {
+        for (index, slot) in NATIVE_CONSTANT_SLOTS.iter().enumerate() {
+            image
+                .protect_constant(
+                    *slot,
+                    &ConstantValue::I64(i64::from_le_bytes(WORDS[index].to_le_bytes())),
+                )
+                .expect("bind native constant word");
+        }
+    } else {
+        // A real image always carries entries (a diversity-off image
+        // still has strings/VM entries); an empty image fails
+        // `validate`, so the fallback case needs one entry to be a
+        // valid image at all.
+        image
+            .protect_string(0, "fallback image entry")
+            .expect("fallback image entry");
+    }
+    image
+}
+
+fn schedule_for(image: &RuntimeImage, cert: &[u8; 32]) -> KeySchedule {
+    let constants = build_constants(image).expect("build constants");
+    let identity = BuildIdentity::new(&image.application_id, &image.build_id).expect("identity");
+    let root = derive_content_root(cert, &constants, &identity).expect("root");
+    KeySchedule::new(root.as_ref(), identity).expect("schedule")
+}
+
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Independent replica of the host-side `pack_dex_v2` wire format:
+/// 57-byte header + `ciphertext || tag`, AAD = magic + version +
+/// salt + length-prefixed unit name + plaintext length. If this
+/// helper and the packer ever disagree, the round-trip test below
+/// (and the packer suite) catch it from opposite sides.
+fn seal_v2(plain: &[u8], unit: &str, schedule: &KeySchedule) -> Vec<u8> {
+    let key = schedule
+        .content_key_for(KeyDomain::DexUnit, unit)
+        .expect("content key");
+    let salt = schedule.salt_for(KeyDomain::DexUnit, unit).expect("salt");
+    let nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit, &sha256(plain))
+        .expect("nonce");
+    let len = u32::try_from(plain.len()).expect("DEX fits in u32");
+    let mut aad = Vec::new();
+    aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    aad.push(PACKED_DEX_V2_VERSION);
+    aad.extend_from_slice(&salt);
+    aad.extend_from_slice(&(unit.len() as u64).to_le_bytes());
+    aad.extend_from_slice(unit.as_bytes());
+    aad.extend_from_slice(&len.to_le_bytes());
+    let body = seal_aead(&key, &nonce, &aad, plain).expect("seal");
+    let mut out = Vec::with_capacity(PACKED_DEX_V2_HEADER_LEN + body.len());
+    out.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    out.push(PACKED_DEX_V2_VERSION);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&fnv1a32(plain).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn build_constants_match_the_host_recipe() {
+    let image = test_image(true);
+    let constants = build_constants(&image).expect("constants");
+    let mut expected = Vec::with_capacity(32);
+    for word in WORDS {
+        expected.extend_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(constants.as_slice(), expected.as_slice());
+}
+
+#[test]
+fn build_constants_fallback_matches_the_host_recipe_without_diversity() {
+    let image = test_image(false);
+    let constants = build_constants(&image).expect("constants");
+    let mut input = Vec::new();
+    input.extend_from_slice(b"NexoraShield:C:build-constants-fallback:v1");
+    for component in ["com.example.app", "build-1"] {
+        input.extend_from_slice(&(component.len() as u64).to_le_bytes());
+        input.extend_from_slice(component.as_bytes());
+    }
+    assert_eq!(constants.as_slice(), sha256(&input).as_slice());
+}
+
+#[test]
+fn build_constants_partial_binding_fails_closed() {
+    let mut image =
+        RuntimeImage::new(BuildIdentity::new("com.example.app", "build-1").expect("identity"))
+            .expect("image");
+    image
+        .protect_constant(
+            NATIVE_CONSTANT_SLOTS[0],
+            &ConstantValue::I64(i64::from_le_bytes(WORDS[0].to_le_bytes())),
+        )
+        .expect("bind one word");
+    assert!(build_constants(&image).is_err());
+}
+
+#[test]
+fn open_v2_round_trip_per_unit() {
+    let image = test_image(true);
+    let schedule = schedule_for(&image, &CERT_A);
+    for (unit, plain) in [
+        ("classes.dat", b"dex\n035\0first dex unit bytes".as_slice()),
+        (
+            "classes2.dat",
+            b"dex\n035\0second dex unit bytes".as_slice(),
+        ),
+    ] {
+        let sealed = seal_v2(plain, unit, &schedule);
+        assert_eq!(&sealed[..8], PACKED_DEX_V2_MAGIC);
+        assert_eq!(
+            sealed.len(),
+            PACKED_DEX_V2_HEADER_LEN + plain.len() + PACKED_DEX_V2_TAG_LEN
+        );
+        let opened = open_packed_dex_v2(&image, &[CERT_A], &sealed, unit).expect("open v2");
+        assert_eq!(opened, plain);
+        // The key of another unit never opens this one.
+        let other_unit = if unit == "classes.dat" {
+            "classes2.dat"
+        } else {
+            "classes.dat"
+        };
+        assert!(open_packed_dex_v2(&image, &[CERT_A], &sealed, other_unit).is_err());
+    }
+}
+
+#[test]
+fn open_v2_wrong_certificate_fails_closed_with_the_generic_error() {
+    let image = test_image(true);
+    let schedule = schedule_for(&image, &CERT_A);
+    let plain = b"dex\n035\0fake dex content for cert testing";
+    let sealed = seal_v2(plain, "classes.dat", &schedule);
+    let error = open_packed_dex_v2(&image, &[CERT_B], &sealed, "classes.dat")
+        .expect_err("another certificate must fail");
+    assert_eq!(error.to_string(), OPEN_FAILURE);
+    // The failure never yields plaintext, and the error names no
+    // internal cause.
+    assert!(!error.to_string().contains("AEAD"));
+    assert!(!error.to_string().contains("certificate"));
+}
+
+#[test]
+fn open_v2_tampered_seal_fails_closed() {
+    let image = test_image(true);
+    let schedule = schedule_for(&image, &CERT_A);
+    let plain = b"dex\n035\0fake dex content for v2 tamper testing";
+    let sealed = seal_v2(plain, "classes.dat", &schedule);
+    // One byte in the ciphertext body.
+    let mut tampered = sealed.clone();
+    tampered[PACKED_DEX_V2_HEADER_LEN] ^= 0xff;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered, "classes.dat").is_err());
+    // One byte in the tag (last byte).
+    let mut tampered_tag = sealed.clone();
+    let last = tampered_tag.len() - 1;
+    tampered_tag[last] ^= 0x01;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered_tag, "classes.dat").is_err());
+    // One byte in the header salt (covered by the AAD).
+    let mut tampered_salt = sealed.clone();
+    tampered_salt[10] ^= 0x01;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered_salt, "classes.dat").is_err());
+    // One byte in the header nonce.
+    let mut tampered_nonce = sealed.clone();
+    tampered_nonce[30] ^= 0x01;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered_nonce, "classes.dat").is_err());
+    // Truncated body.
+    assert!(open_packed_dex_v2(
+        &image,
+        &[CERT_A],
+        &sealed[..PACKED_DEX_V2_HEADER_LEN + 5],
+        "classes.dat"
+    )
+    .is_err());
+    // Wrong magic / wrong version.
+    let mut bad_magic = sealed.clone();
+    bad_magic[0] = b'X';
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &bad_magic, "classes.dat").is_err());
+    let mut bad_version = sealed.clone();
+    bad_version[8] = 3;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &bad_version, "classes.dat").is_err());
+}
+
+#[test]
+fn open_v2_lineage_accepts_the_rotated_certificate_and_rejects_outsiders() {
+    let image = test_image(true);
+    // Sealed under the rotated certificate B: the lineage [A, B]
+    // opens it (B is tried after A misses), and [B, A] opens it
+    // too. A lineage without B never opens it.
+    let schedule_b = schedule_for(&image, &CERT_B);
+    let plain = b"dex\n035\0fake dex content for lineage testing";
+    let sealed = seal_v2(plain, "classes.dat", &schedule_b);
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_A, CERT_B], &sealed, "classes.dat")
+            .expect("rotated certificate in lineage must open"),
+        plain
+    );
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_B, CERT_A], &sealed, "classes.dat")
+            .expect("current certificate first must open"),
+        plain
+    );
+    assert!(
+        open_packed_dex_v2(&image, &[CERT_A, CERT_OUTSIDER], &sealed, "classes.dat").is_err(),
+        "a lineage without the sealing certificate must fail closed"
+    );
+    // Sealed under A: the lineage [B, A] still opens it (A is
+    // tried second), the empty lineage and a lone outsider fail.
+    let schedule_a = schedule_for(&image, &CERT_A);
+    let sealed_a = seal_v2(plain, "classes.dat", &schedule_a);
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_B, CERT_A], &sealed_a, "classes.dat")
+            .expect("lineage member must open"),
+        plain
+    );
+    assert!(open_packed_dex_v2(&image, &[], &sealed_a, "classes.dat").is_err());
+    assert!(open_packed_dex_v2(&image, &[CERT_OUTSIDER], &sealed_a, "classes.dat").is_err());
+    // Bad unit names fail closed.
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &sealed_a, "").is_err());
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &sealed_a, "classes\0.dat").is_err());
+}
+
+/// Round-trip pack (host recipe) → stub/JNI open (this piece) with
+/// the real Nexora Player 3.0.7 DEX (6.806.608 B, single DEX).
+/// Gated on `NEXORA_SHIELD_REAL_DEX` (same variable as the packer
+/// suite): the input APK is only read, never modified, and the
+/// test skips when the variable is unset.
+#[test]
+fn open_v2_round_trip_real_nexora_player_dex() {
+    use nexora_shield_package::{read_decoded_entry, read_zip_directory};
+    let Some(apk) = std::env::var_os("NEXORA_SHIELD_REAL_DEX").map(std::path::PathBuf::from) else {
+        println!("skipped: NEXORA_SHIELD_REAL_DEX is not set");
+        return;
+    };
+    let directory = read_zip_directory(&apk).expect("read Player APK directory");
+    let entry = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name == "classes.dex")
+        .expect("Player APK must carry classes.dex");
+    let dex = read_decoded_entry(&apk, entry, 64 * 1024 * 1024).expect("read classes.dex");
+    assert_eq!(dex.len(), 6_806_608, "Player 3.0.7 DEX size");
+    assert_eq!(&dex[..4], b"dex\n", "Player DEX magic");
+    let mut image = RuntimeImage::new(
+        BuildIdentity::new("com.nexora.player", "player-3.0.7-test").expect("identity"),
+    )
+    .expect("image");
+    for (index, slot) in NATIVE_CONSTANT_SLOTS.iter().enumerate() {
+        image
+            .protect_constant(
+                *slot,
+                &ConstantValue::I64(i64::from_le_bytes(WORDS[index].to_le_bytes())),
+            )
+            .expect("bind native constant word");
+    }
+    let schedule = schedule_for(&image, &CERT_A);
+    let sealed = seal_v2(&dex, "classes.dat", &schedule);
+    assert_eq!(&sealed[..8], PACKED_DEX_V2_MAGIC);
+    // No 64-byte window of the real DEX survives in the sealed bytes.
+    for probe in [0_usize, dex.len() / 2, dex.len() - 64] {
+        let window = &dex[probe..probe + 64];
+        assert!(
+            !sealed.windows(64).any(|candidate| candidate == window),
+            "real DEX plaintext window at offset {probe} is recoverable from the v2 .dat"
+        );
+    }
+    let opened = open_packed_dex_v2(&image, &[CERT_A], &sealed, "classes.dat")
+        .expect("native open of the real Player DEX");
+    assert_eq!(opened, dex, "Player DEX must round-trip byte for byte");
+    // A different certificate does not open the real seal either.
+    assert!(open_packed_dex_v2(&image, &[CERT_B], &sealed, "classes.dat").is_err());
+}

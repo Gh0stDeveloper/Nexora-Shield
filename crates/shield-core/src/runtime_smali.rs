@@ -254,6 +254,9 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
 .end method
 
+.method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B
+.end method
+
 .method private static native nBind(Ljava/lang/String;)V
 .end method
 
@@ -743,5 +746,33 @@ mod tests {
         let a = ".class public Ltest/A;\n.method public static value()V\n.registers 1\nconst-string v0, \"0x811c9dc5\"\nreturn-void\n.end method\n";
         let b = a.replace("0x811c9dc5", "-0x7ee3623b");
         assert_ne!(normalize_smali_source(a), normalize_smali_source(&b));
+    }
+
+    #[test]
+    fn helper_declares_the_packed_dex_native_open() {
+        // Round 10 phase A, piece A3: the generated `NativeShield`
+        // class must declare the JNI entry the v2 loader calls —
+        // without the declaration the stub's `invoke-static` would
+        // fail with `NoSuchMethodError` at boot, after the `.so`
+        // already linked. The declaration takes the signing lineage
+        // (`[[B`), the encrypted `.dat` (`[B`) and the unit name,
+        // and returns the decrypted DEX bytes (`[B`).
+        let source = helper("deadbeef");
+        assert!(source
+            .contains(".method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B"));
+        // Every other native entry the `.so` exports stays declared.
+        for declaration in [
+            ".method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;",
+            ".method private static native nBind(Ljava/lang/String;)V",
+            ".method private static native nConstant(I)Ljava/lang/Object;",
+            ".method private static native nInt(I[I)I",
+            ".method private static native nString(I)Ljava/lang/String;",
+            ".method private static native nStart(Landroid/content/Context;)I",
+        ] {
+            assert!(
+                source.contains(declaration),
+                "NativeShield must still declare {declaration}"
+            );
+        }
     }
 }

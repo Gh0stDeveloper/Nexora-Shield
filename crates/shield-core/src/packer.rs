@@ -774,13 +774,37 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 
 /// Generate the `PackedDexLoader` helper (Smali) used by the stub.
 ///
-/// It reads each `assets/nexora-shield/packed/*.dat` asset, reverses the
-/// 4096-byte chunks, XORs with the same xorshift32 keystream seeded by the
-/// header checksum, verifies the checksum, and hands the decoded DEX bytes
-/// to `dalvik.system.InMemoryDexClassLoader` with the app class loader as
-/// parent. The decoded bytes live only in heap memory: this file contains no
-/// file-output API (`FileOutputStream`, `openFileOutput`, `getFilesDir`,
+/// It reads each `assets/nexora-shield/packed/*.dat` asset and hands
+/// the decoded DEX bytes to `dalvik.system.InMemoryDexClassLoader`
+/// with the app class loader as parent. The decoded bytes live only
+/// in heap memory: this file contains no file-output API
+/// (`FileOutputStream`, `openFileOutput`, `getFilesDir`,
 /// `getCacheDir`, `RandomAccessFile`) by construction — see the tests.
+///
+/// Per unit, the loader dispatches on the packed magic: a v2 asset
+/// (`NXPK0002`) goes to the native `.so` via
+/// `NativeShield.nOpenPackedDex`, which re-derives the per-unit
+/// content key from the APK's own signing certificate and opens the
+/// AEAD seal in native memory; a v1 asset (`NXPK0001`) takes the
+/// legacy in-Smali decode (`unpack`: reverse the 4096-byte chunks,
+/// XOR with the xorshift32 keystream seeded by the header checksum,
+/// verify the checksum). The v1 path is kept for the lane the
+/// executor no longer emits when encryption is requested — the
+/// executor only emits v2 then — but a v1 asset that reaches the
+/// stub still loads as before.
+///
+/// The certificate hashes are read once, before any unit loads,
+/// by `certificateHashes`: the stub reads the app's own signing
+/// certificates through `PackageManager` — `SigningInfo`
+/// (`getSigningCertificateHistory`, falling back to
+/// `getApkContentsSigners`) on API 28+, the `signatures` field
+/// (`GET_SIGNATURES`, flag `0x40`) on API 24–27 — and hashes each
+/// certificate DER with SHA-256. The whole v3 lineage is passed to
+/// the native open, which tries each hash until one derives a key
+/// whose AEAD tag verifies (a rotated certificate opens; a
+/// certificate outside the lineage fails closed with the generic
+/// decryption error). The key never crosses to Java: only the
+/// decrypted DEX bytes return from the native call.
 ///
 /// The installed loaders are **retained**: each `installDex` stores its
 /// `InMemoryDexClassLoader` in the static `loader` field (and returns
@@ -821,6 +845,8 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
         // `canonical_dex_name` (`classes.dat`, `classes2.dat`, …); the
         // loader opens it relative to `assets/`, so the `assets/`
         // prefix of the ZIP entry name is not part of the open path.
+        // The stem is also the v2 logical unit id (the `.dat` file
+        // name the native open derives the per-unit key with).
         let stem = if index == 1 {
             "classes.dat".to_owned()
         } else {
@@ -828,7 +854,7 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
         };
         let _ = write!(
             &mut loads,
-            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    invoke-static {{v4, v7}}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
+            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :installed_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :installed_{index}\n    invoke-static {{v4, v7}}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
         );
     }
     // Head: class header + the idempotency guard + the parent loader
@@ -841,13 +867,15 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
 .field private static loader:Ljava/lang/ClassLoader;
 
 .method public static loadPackedDex(Landroid/content/Context;)V
-    .registers 9
+    .registers 10
     sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     if-nez v7, :done
     invoke-virtual {p0}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
     move-result-object v7
     invoke-virtual {p0}, Landroid/content/Context;->getAssets()Landroid/content/res/AssetManager;
     move-result-object v0
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->certificateHashes(Landroid/content/Context;)[[B
+    move-result-object v8
 ",
     );
     out.push_str(&loads);
@@ -1021,6 +1049,93 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
     goto :loop
     :done
     return v0
+.end method
+
+.method private static isPackedDexV2([B)Z
+    .registers 4
+    array-length v0, p0
+    const/16 v1, 0x8
+    if-lt v0, v1, :not_v2
+    const/4 v1, 0x0
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->readInt([BI)I
+    move-result v1
+    const v2, 0x4b50584e
+    if-ne v1, v2, :not_v2
+    const/4 v1, 0x4
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->readInt([BI)I
+    move-result v1
+    const v2, 0x32303030
+    if-ne v1, v2, :not_v2
+    const/4 v0, 0x1
+    return v0
+    :not_v2
+    const/4 v0, 0x0
+    return v0
+.end method
+
+.method private static openPackedDexV2([[B[BLjava/lang/String;)[B
+    .registers 4
+    invoke-static {p0, p1, p2}, Ldev/nexora/shield/NativeShield;->nOpenPackedDex([[B[BLjava/lang/String;)[B
+    move-result-object v0
+    return-object v0
+.end method
+
+.method private static signingCertificates(Landroid/content/Context;)[Landroid/content/pm/Signature;
+    .registers 6
+    invoke-virtual {p0}, Landroid/content/Context;->getPackageManager()Landroid/content/pm/PackageManager;
+    move-result-object v0
+    invoke-virtual {p0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+    move-result-object v1
+    sget v2, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v3, 0x1c
+    if-ge v2, v3, :api28
+    const/16 v2, 0x40
+    invoke-virtual {v0, v1, v2}, Landroid/content/pm/PackageManager;->getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;
+    move-result-object v0
+    iget-object v0, v0, Landroid/content/pm/PackageInfo;->signatures:[Landroid/content/pm/Signature;
+    return-object v0
+    :api28
+    const v2, 0x08000000
+    invoke-virtual {v0, v1, v2}, Landroid/content/pm/PackageManager;->getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;
+    move-result-object v0
+    iget-object v0, v0, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    invoke-virtual {v0}, Landroid/content/pm/SigningInfo;->getSigningCertificateHistory()[Landroid/content/pm/Signature;
+    move-result-object v1
+    if-nez v1, :have
+    invoke-virtual {v0}, Landroid/content/pm/SigningInfo;->getApkContentsSigners()[Landroid/content/pm/Signature;
+    move-result-object v1
+    :have
+    return-object v1
+.end method
+
+.method private static certificateHashes(Landroid/content/Context;)[[B
+    .registers 8
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->signingCertificates(Landroid/content/Context;)[Landroid/content/pm/Signature;
+    move-result-object v0
+    array-length v1, v0
+    if-lez v1, :empty
+    new-array v3, v1, [[B
+    const-string v4, "SHA-256"
+    invoke-static {v4}, Ljava/security/MessageDigest;->getInstance(Ljava/lang/String;)Ljava/security/MessageDigest;
+    move-result-object v4
+    const/4 v2, 0x0
+    :loop
+    if-ge v2, v1, :done
+    aget-object v5, v0, v2
+    invoke-virtual {v5}, Landroid/content/pm/Signature;->toByteArray()[B
+    move-result-object v5
+    invoke-virtual {v4, v5}, Ljava/security/MessageDigest;->digest([B)[B
+    move-result-object v5
+    aput-object v5, v3, v2
+    add-int/lit8 v2, v2, 0x1
+    goto :loop
+    :done
+    return-object v3
+    :empty
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v1, "packed DEX has no signing certificates"
+    invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v0
 .end method
 
 .method private static installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;
@@ -1504,6 +1619,68 @@ mod tests {
             );
         }
         assert_generated_smali_registers_fit(&packed_dex_loader_smali(10), "loader-10");
+    }
+
+    /// Round 10 phase A, piece A3: the generated loader dispatches
+    /// v2 assets to the native open and reads the app's signing
+    /// lineage on both API paths (`SigningInfo` on 28+,
+    /// `GET_SIGNATURES` on 24–27).
+    #[test]
+    fn loader_v2_dispatch_reads_signing_lineage_and_calls_the_native_open() {
+        let loader = packed_dex_loader_smali(2);
+        // The certificate hashes are read once, before any unit loads.
+        let hashes = loader
+            .find("certificateHashes")
+            .expect("loader must read certificate hashes");
+        let first_asset = loader
+            .find("nexora-shield/packed/classes.dat")
+            .expect("loader must open classes.dat");
+        assert!(
+            hashes < first_asset,
+            "certificate hashes must be read before the first unit loads"
+        );
+        // Both API paths for reading the app's own signature.
+        assert!(loader.contains("SigningInfo"));
+        assert!(loader.contains("getSigningCertificateHistory"));
+        assert!(loader.contains("getApkContentsSigners"));
+        assert!(loader.contains("signatures:[Landroid/content/pm/Signature;"));
+        assert!(loader.contains("SDK_INT"));
+        assert!(
+            loader.contains("0x08000000"),
+            "GET_SIGNING_CERTIFICATES, API 28+"
+        );
+        assert!(loader.contains("0x40"), "GET_SIGNATURES, API 24-27");
+        // Each certificate is SHA-256 hashed (MessageDigest) and the
+        // lineage array is passed to the native open.
+        assert!(loader.contains("SHA-256"));
+        assert!(loader.contains("MessageDigest"));
+        assert!(loader.contains("nOpenPackedDex([[B[BLjava/lang/String;)[B"));
+        assert!(loader.contains("openPackedDexV2([[B[BLjava/lang/String;)[B"));
+        // The v2 dispatch checks the NXPK0002 magic (both words).
+        assert!(loader.contains("0x4b50584e"));
+        assert!(loader.contains("0x32303030"));
+        // Per-unit dispatch: the v2 branch passes the unit file name
+        // (the logical id the native key derivation uses) and the v1
+        // branch is still there for legacy assets.
+        assert!(loader.contains("const-string v6, \"classes.dat\""));
+        assert!(loader.contains("const-string v6, \"classes2.dat\""));
+        assert!(loader.contains("PackedDexLoader;->unpack([B)[B"));
+        assert!(loader.contains("InMemoryDexClassLoader"));
+        // The v2 path never writes to disk either.
+        for forbidden in [
+            "FileOutputStream",
+            "openFileOutput",
+            "getFilesDir",
+            "getCacheDir",
+            "RandomAccessFile",
+            "File;->",
+        ] {
+            assert!(
+                !loader.contains(forbidden),
+                "{forbidden} must not appear in the loader"
+            );
+        }
+        assert_generated_smali_registers_fit(&loader, "loader-v2");
     }
 
     fn assert_generated_smali_registers_fit(source: &str, what: &str) {

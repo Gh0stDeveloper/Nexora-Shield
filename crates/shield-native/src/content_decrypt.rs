@@ -1,0 +1,333 @@
+//! Runtime content decryption for `.dat` v2 (round 10 phase A, piece A3).
+//!
+//! This is the native half of the v2 open: the host-side packer
+//! (`shield-core::packer::pack_dex_v2`) seals each DEX unit with a
+//! per-unit content key, and this module re-derives that key in the
+//! `.so` at boot and opens the seal. It is the exact mirror of the
+//! packer — same header layout (57 B), same associated data, same
+//! checks in the same order — so a `.dat` the protector emits opens
+//! here, and nothing else does.
+//!
+//! # The key never leaves native memory
+//!
+//! The content root is derived per call from three ingredients
+//! (plan §3.1): the SHA-256 of the signing certificate the stub
+//! passes in, the per-build derivation constants the `.so` reads
+//! back from its own compiled runtime image, and the build identity
+//! the image carries. The root and every per-unit key live in
+//! `Zeroizing` buffers that are dropped (zeroed) when the open
+//! returns; no key is cached, no key is written to disk, no key is
+//! logged, and no key crosses to Java — only the decrypted DEX
+//! bytes cross the JNI boundary, because the class loader needs
+//! them. A failed open yields one generic error
+//! (`"packed DEX failed to open"`), never the internal cause: a
+//! wrong certificate, a tampered seal and a corrupt header are
+//! indistinguishable from outside.
+//!
+//! # Per-build constants (plan §3.1, ingredient 2)
+//!
+//! The constants are the four diversified native-constant words the
+//! executor binds into the runtime image (slots 4096–4099) when
+//! diversity is on, read back here with `RuntimeImage::constant_bits`
+//! and combined in slot order — the byte-exact recipe the host side
+//! uses in `AndroidRuntimePlan::derivation_build_constants`, so
+//! packer and stub agree. The words live scattered across four
+//! separate image entries in the compiled `.so`, never as one
+//! literal; the HKDF-SHA256 of `derive_content_root` (HMAC, whose
+//! compression XORs the key with its pads) is the combination step
+//! the plan calls "XOR + HKDF". No extra transform is applied on
+//! top of the host recipe: the A2 packer recipe is the binding
+//! contract, and any unilateral change here would break every v2
+//! `.dat` already packed. With diversity off there is no bound
+//! material, so the constants fall back to the same SHA-256 over
+//! the build identity the host side uses
+//! (`"NexoraShield:C:build-constants-fallback:v1"` + length-prefixed
+//! application id + build id) — deterministic and reproducible,
+//! recorded by the executor as the weaker recipe.
+//!
+//! # Certificate lineage v3 (plan §3.4)
+//!
+//! The stub passes every certificate hash of the APK's signing
+//! lineage (v3 proof-of-rotation), and the open tries each one
+//! until a root derives whose AEAD tag verifies. A rotated
+//! certificate opens; a certificate outside the lineage does not.
+//! The order is the stub's order; the first success wins.
+//!
+//! # Poison hook (phase D, prepared here, not implemented)
+//!
+//! `poison_content_derivation` is the point phase D will call when
+//! fused high-confidence RASP signals fire. There is no cached key
+//! to corrupt — keys are derived per call and dropped — so the
+//! poison is a process-lifetime refusal to derive: once set, every
+//! open fails closed and the flag cannot be cleared in the life of
+//! the process. Phase D owns the decision of *when* to call it;
+//! this module owns the *mechanism*.
+
+use crate::runtime_image::{RuntimeError, RuntimeImage};
+use nexora_shield_crypto::{
+    derive_content_root, open_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroizing;
+
+/// Magic at the start of every v2 packed `.dat` asset. Must match
+/// `shield-core::packer::PACKER_MAGIC_V2` byte for byte.
+pub const PACKED_DEX_V2_MAGIC: &[u8; 8] = b"NXPK0002";
+/// Format version carried in the v2 header. Must match the packer.
+pub const PACKED_DEX_V2_VERSION: u8 = 2;
+/// v2 header size: magic (8) + version (1) + salt (16) + nonce (24)
+/// + plaintext length (4) + FNV-1a-32 of the plaintext (4).
+pub const PACKED_DEX_V2_HEADER_LEN: usize = 57;
+/// Length of the Poly1305 tag appended to a v2 body.
+pub const PACKED_DEX_V2_TAG_LEN: usize = 16;
+/// Length of the per-build salt in the v2 header.
+pub const PACKED_DEX_V2_SALT_LEN: usize = 16;
+/// Length of the XChaCha20-Poly1305 nonce in the v2 header.
+pub const PACKED_DEX_V2_NONCE_LEN: usize = 24;
+/// Maximum size of one DEX unit accepted by the packer. Must match
+/// the packer limit.
+pub const MAX_PACKED_DEX_BYTES: usize = 64 * 1024 * 1024;
+/// Runtime-image slots carrying the four diversified native-constant
+/// words (plan §3.1, ingredient 2). Must match the executor's
+/// binding (`shield-core::runtime_diversity::NATIVE_CONSTANT_SLOTS`).
+pub const NATIVE_CONSTANT_SLOTS: [u32; 4] = [4096, 4097, 4098, 4099];
+/// Maximum certificates in a v3 signing lineage the open will try.
+/// A lineage longer than this fails closed rather than looping
+/// unboundedly over stub-supplied input.
+pub const MAX_LINEAGE_CERTIFICATES: usize = 8;
+
+/// The one generic failure every v2 open reports, whatever went
+/// wrong inside. It names no internal cause: a wrong certificate,
+/// a tampered seal, a corrupt header and a poisoned derivation all
+/// look the same from outside.
+pub const OPEN_FAILURE: &str = "packed DEX failed to open";
+
+/// Domain label of the identity-fallback constants. Must match the
+/// host side (`AndroidRuntimePlan::derivation_build_constants`)
+/// byte for byte.
+const FALLBACK_LABEL: &[u8] = b"NexoraShield:C:build-constants-fallback:v1";
+
+/// Phase-D poison flag: once set, no content key is derived for
+/// the life of the process. Set only by
+/// [`poison_content_derivation`]; there is deliberately no way to
+/// clear it.
+static CONTENT_POISONED: AtomicBool = AtomicBool::new(false);
+
+/// Arm the phase-D poison: from here on, every v2 open fails
+/// closed for the life of the process, and the derived keys can
+/// never be re-derived. Irreversible by design — phase D calls
+/// this when fused high-confidence signals fire, and nothing in
+/// the process may undo it.
+pub fn poison_content_derivation() {
+    CONTENT_POISONED.store(true, Ordering::SeqCst);
+}
+
+/// Whether the phase-D poison is armed.
+#[must_use]
+pub fn content_derivation_poisoned() -> bool {
+    CONTENT_POISONED.load(Ordering::SeqCst)
+}
+
+fn generic() -> RuntimeError {
+    RuntimeError(OPEN_FAILURE)
+}
+
+/// Per-build derivation constants for `derive_content_root`,
+/// read back from this build's own compiled runtime image.
+///
+/// With diversity on, the four bound native-constant words
+/// (slots 4096–4099), concatenated in slot order as 64-bit
+/// little-endian words — the byte-exact recipe the host side
+/// uses, so packer and stub derive the same root. A partially
+/// bound image (some slots present, some missing) fails closed:
+/// it is neither the diversified recipe nor the fallback, so
+/// there is no recipe to trust. With no bound words at all, the
+/// fallback is the SHA-256 over the build identity, exactly as
+/// the host side computes it.
+/// # Errors
+/// Fails closed on a corrupt image, a partial constant binding,
+/// or an unusable build identity.
+pub fn build_constants(image: &RuntimeImage) -> Result<Zeroizing<Vec<u8>>, RuntimeError> {
+    image.validate().map_err(|_| generic())?;
+    let mut present = 0_usize;
+    let mut constants = Zeroizing::new(Vec::with_capacity(32));
+    for slot in NATIVE_CONSTANT_SLOTS {
+        if let Ok(word) = image.constant_bits(slot) {
+            present += 1;
+            constants.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    if present == NATIVE_CONSTANT_SLOTS.len() {
+        return Ok(constants);
+    }
+    if present != 0 {
+        return Err(generic());
+    }
+    Ok(Zeroizing::new(
+        identity_fallback_constants(&image.application_id, &image.build_id).to_vec(),
+    ))
+}
+
+/// The identity-fallback constants: SHA-256 over the domain label
+/// plus the length-prefixed application id and build id. The
+/// encoding must match the host side byte for byte (label bytes,
+/// then `len u64 LE || bytes` per component).
+fn identity_fallback_constants(application_id: &str, build_id: &str) -> [u8; 32] {
+    let mut input =
+        Vec::with_capacity(FALLBACK_LABEL.len() + application_id.len() + build_id.len() + 16);
+    input.extend_from_slice(FALLBACK_LABEL);
+    append_component(&mut input, application_id.as_bytes());
+    append_component(&mut input, build_id.as_bytes());
+    sha256(&input)
+}
+
+fn append_component(output: &mut Vec<u8>, component: &[u8]) {
+    output.extend_from_slice(&(component.len() as u64).to_le_bytes());
+    output.extend_from_slice(component);
+}
+
+/// FNV-1a 32-bit checksum. Must match the packer: the v2 header
+/// carries the checksum of the plaintext, checked after the AEAD
+/// open as a post-decryption length/content check.
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Associated data for a v2 seal/open. Must match the packer byte
+/// for byte: magic + version + salt + unit name (length-prefixed)
+/// + plaintext length (u32 LE).
+fn v2_aad(salt: &[u8; PACKED_DEX_V2_SALT_LEN], unit_name: &str, plaintext_len: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        PACKED_DEX_V2_MAGIC.len() + 1 + PACKED_DEX_V2_SALT_LEN + 8 + unit_name.len() + 4,
+    );
+    aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    aad.push(PACKED_DEX_V2_VERSION);
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&(unit_name.len() as u64).to_le_bytes());
+    aad.extend_from_slice(unit_name.as_bytes());
+    aad.extend_from_slice(&plaintext_len.to_le_bytes());
+    aad
+}
+
+/// Open one v2 `.dat` asset payload back into DEX bytes, in memory
+/// only — the runtime counterpart of the host-side
+/// `pack_dex_v2` / `unpack_dex_v2`.
+///
+/// `certificate_sha256s` is the APK's signing lineage (v3): every
+/// certificate hash the stub read from the app's own signature,
+/// current signer first or in lineage order — each is tried until
+/// one derives a root whose AEAD tag verifies. `unit_name` is the
+/// `.dat` asset file name (`classes.dat`, `classes2.dat`, …): it
+/// selects the per-unit content key and is bound into the AEAD
+/// associated data, exactly as the packer sealed it.
+///
+/// The content root and the per-unit key are derived fresh for
+/// this call and live only in `Zeroizing` buffers dropped on
+/// return; nothing is cached. Every failure — poisoned derivation,
+/// bad lineage, corrupt header, salt mismatch, AEAD failure,
+/// checksum or nonce mismatch — reports the one generic error.
+/// # Errors
+/// Fails closed (generic error) on any mismatch; a failure never
+/// yields plaintext.
+pub fn open_packed_dex_v2(
+    image: &RuntimeImage,
+    certificate_sha256s: &[[u8; 32]],
+    packed: &[u8],
+    unit_name: &str,
+) -> Result<Vec<u8>, RuntimeError> {
+    if content_derivation_poisoned() {
+        return Err(generic());
+    }
+    if certificate_sha256s.is_empty()
+        || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES
+        || unit_name.is_empty()
+        || unit_name.as_bytes().contains(&0)
+    {
+        return Err(generic());
+    }
+    if packed.len() < PACKED_DEX_V2_HEADER_LEN || &packed[..8] != PACKED_DEX_V2_MAGIC {
+        return Err(generic());
+    }
+    if packed[8] != PACKED_DEX_V2_VERSION {
+        return Err(generic());
+    }
+    let constants = build_constants(image)?;
+    let identity =
+        BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| generic())?;
+    for certificate_sha256 in certificate_sha256s {
+        if let Ok(plain) =
+            try_open_once(&constants, &identity, certificate_sha256, packed, unit_name)
+        {
+            return Ok(plain);
+        }
+    }
+    Err(generic())
+}
+
+/// One lineage attempt: derive the root from this certificate,
+/// build the schedule, and run the packer's checks in the
+/// packer's order (header length, salt, AEAD tag, FNV checksum,
+/// deterministic nonce). Any failure is a plain miss — the
+/// caller tries the next certificate in the lineage.
+fn try_open_once(
+    constants: &[u8],
+    identity: &BuildIdentity,
+    certificate_sha256: &[u8; 32],
+    packed: &[u8],
+    unit_name: &str,
+) -> Result<Vec<u8>, RuntimeError> {
+    let root =
+        derive_content_root(certificate_sha256, constants, identity).map_err(|_| generic())?;
+    let schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
+    let salt: [u8; PACKED_DEX_V2_SALT_LEN] = packed[9..25].try_into().map_err(|_| generic())?;
+    let nonce: [u8; PACKED_DEX_V2_NONCE_LEN] = packed[25..49].try_into().map_err(|_| generic())?;
+    let len = u32::from_le_bytes(packed[49..53].try_into().map_err(|_| generic())?) as usize;
+    let expected_fnv = u32::from_le_bytes(packed[53..57].try_into().map_err(|_| generic())?);
+    if len > MAX_PACKED_DEX_BYTES
+        || packed.len() != PACKED_DEX_V2_HEADER_LEN + len + PACKED_DEX_V2_TAG_LEN
+    {
+        return Err(generic());
+    }
+    let expected_salt = schedule
+        .salt_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| generic())?;
+    if salt != expected_salt {
+        return Err(generic());
+    }
+    let key = schedule
+        .content_key_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| generic())?;
+    let len_u32 = u32::try_from(len).map_err(|_| generic())?;
+    let aad = v2_aad(&salt, unit_name, len_u32);
+    let plain = open_aead(&key, &nonce, &aad, &packed[PACKED_DEX_V2_HEADER_LEN..])
+        .map_err(|_| generic())?;
+    if plain.len() != len || fnv1a32(&plain) != expected_fnv {
+        return Err(generic());
+    }
+    let expected_nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(&plain))
+        .map_err(|_| generic())?;
+    if nonce != expected_nonce {
+        return Err(generic());
+    }
+    Ok(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn fnv1a32_matches_the_packer_checksum() {
+        assert_eq!(fnv1a32(b""), 0x811c_9dc5);
+        // One-byte input pins the multiply step: the well-known
+        // FNV-1a-32 of "a".
+        assert_eq!(fnv1a32(b"a"), 0xe40c_292c);
+    }
+}
