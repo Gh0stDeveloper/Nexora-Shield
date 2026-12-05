@@ -29,7 +29,11 @@ def verify(root,inspector):
     unique_image=json.loads((variant/'runtime.nshield-private').read_text())
     if image!=repeat_image:raise RuntimeError('private runtime image did not reproduce')
     if 'diversity-v1-' not in image['build_id'] or image['build_id']==unique_image['build_id']:raise RuntimeError('diversity identity is missing or unchanged')
-    if image['key_share_a']==unique_image['key_share_a']:raise RuntimeError('native generated constants did not diversify')
+    # Schema 2 has no key shares: the diversified native constants are
+    # plaintext Constant entries in the reserved slots 4096-4099
+    # (RuntimeDiversity::bind_native_constants), derived from the seed.
+    def native_constants(configuration):return [e['plaintext'] for e in configuration['entries'] if e['slot']>=4096]
+    if native_constants(image)==native_constants(unique_image):raise RuntimeError('native generated constants did not diversify')
     if [e['slot'] for e in image['entries']]==[e['slot'] for e in unique_image['entries']]:raise RuntimeError('DEX binding slots did not diversify')
     parsed=subprocess.run([str(inspector),str(root/'runtime.nshield-private'),str(repeated/'runtime.nshield-private'),str(variant/'runtime.nshield-private')],check=True,capture_output=True,text=True,timeout=120)
     programs=json.loads(parsed.stdout)
@@ -50,8 +54,28 @@ def verify(root,inspector):
             if name.startswith('lib/'):
                 for z,configuration in [(first,image),(repeat,repeat_image),(other,unique_image)]:
                     binary=z.read(name)
-                    if any(binary.count(bytes(entry['ciphertext']))!=1 for entry in configuration['entries']):raise RuntimeError('final native image does not contain the authenticated planned runtime payloads')
-            if name.endswith('.dex') or name.startswith('lib/') or name=='assets/secret-data.bin':
+                    # Schema 2 has no ciphertext: non-String entries ship
+                    # verbatim, String entries ship XOR-obfuscated with
+                    # their digest pad (obscure_entry_bytes). Short
+                    # constants cannot be uniquely located in a native
+                    # binary (a 2-byte value occurred 621 times, a 5-byte
+                    # value twice in a 1.3 MB .so), so only presence is
+                    # required below 8 stored bytes; at 8+ bytes the
+                    # stored payload must occur exactly once.
+                    for entry in configuration['entries']:
+                        stored=bytes(entry['plaintext'])
+                        if entry['kind']=='String':
+                            pad=bytes(entry['digest'])
+                            stored=bytes(b^pad[i%len(pad)] for i,b in enumerate(stored))
+                        count=binary.count(stored)
+                        if count==0 or (len(stored)>=8 and count!=1):raise RuntimeError('final native image does not contain the authenticated planned runtime payloads')
+            # Option B stores protected assets in the clear
+            # (protect_resource returns the bytes unchanged; only the
+            # binding lives in the image), so the asset file cannot
+            # diversify: only DEX and native libraries are diversified
+            # surfaces. The asset falls through to the unchanged-payload
+            # rule below, which is its correct expectation.
+            if name.endswith('.dex') or name.startswith('lib/'):
                 a,b=first.read(name),other.read(name)
                 if a==b:raise RuntimeError(f'delivered surface did not diversify: {name}')
                 surfaces[name]={'reproducible_private':digest(a),'unique_build':digest(b)}
@@ -66,9 +90,9 @@ def verify(root,inspector):
         if graphs[0]['distribution']['checks']==graphs[1]['distribution']['checks']:raise RuntimeError('integrity check assignment did not diversify')
         for name,items in [('integrity_edges',[g['graph']['edges'] for g in graphs]),('distributed_checks',[g['distribution']['checks'] for g in graphs])]:
             surfaces[name]={'reproducible_private':digest(json.dumps(items[0],sort_keys=True).encode()),'unique_build':digest(json.dumps(items[1],sort_keys=True).encode())}
-    for abi in ['arm64-v8a','x86_64']:
-        a=(root/f'jniLibs/{abi}/libnexora_shield_native.so').read_bytes()
-        b=(repeated/f'jniLibs/{abi}/libnexora_shield_native.so').read_bytes()
+    for abi in ['arm64-v8a','armeabi-v7a','x86_64','x86']:
+        a=(root/f'jniLibs/{abi}/libnexora_runtime.so').read_bytes()
+        b=(repeated/f'jniLibs/{abi}/libnexora_runtime.so').read_bytes()
         if a!=b:raise RuntimeError('independently compiled native library did not reproduce')
     result={'schema':1,'private_inputs_absent':True,'runtime_image_reproduced':True,'native_libraries_reproduced':True,'rebuilt_apk_reproduced':True,'unsigned_apk_sha256':digest((root/'runtime-unsigned.apk').read_bytes()),'unique_unsigned_apk_sha256':digest((variant/'runtime-unsigned.apk').read_bytes()),'surfaces':surfaces,'vm_programs':{'reproducible_private':programs[0],'unique_build':programs[2]},'vm_cfg_materialized':True,'vm_opcode_map_varied':True,'final_native_payloads_verified':True}
     (root/'diversity-evidence.json').write_text(json.dumps(result,indent=2)+'\n')

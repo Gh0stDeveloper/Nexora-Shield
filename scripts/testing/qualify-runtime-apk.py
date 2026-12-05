@@ -32,22 +32,35 @@ with zipfile.ZipFile(baseline) as z:
     if any(value not in original_dex for value in constant_probes): raise SystemExit('Baseline constant exposure probe is missing')
 with zipfile.ZipFile(staged) as z:
     names=set(z.namelist())
-    if not {'classes.dex','classes2.dex','lib/arm64-v8a/libnexora_shield_native.so','lib/x86_64/libnexora_shield_native.so'}<=names: raise SystemExit('Runtime APK inventory is incomplete')
+    if not {'classes.dex','classes2.dex','lib/arm64-v8a/libnexora_runtime.so','lib/armeabi-v7a/libnexora_runtime.so','lib/x86_64/libnexora_runtime.so','lib/x86/libnexora_runtime.so'}<=names: raise SystemExit('Runtime APK inventory is incomplete')
     root_key=(root/'root.key').read_bytes()
     for name in z.namelist():
         data=z.read(name)
-        if probe.encode() in data or cesu in data or b'Nexora private asset v1\x00\xff' in data or root_key in data or ((root/'guard-signing.key').exists() and (root/'guard-signing.key').read_bytes() in data): raise SystemExit('Final runtime APK exposes protected fixture material')
+        # Option B stores the protected asset in the clear
+        # (protect_resource returns the bytes unchanged), so its header
+        # legitimately appears in the staged APK; its protection is the
+        # image binding plus the call-site rewrite, enforced by the
+        # guard-host test over the tampered-asset cases. The terms that
+        # remain (protected string, its CESU-8 form, root/guard keys)
+        # must never appear anywhere in the final APK.
+        if probe.encode() in data or cesu in data or root_key in data or ((root/'guard-signing.key').exists() and (root/'guard-signing.key').read_bytes() in data): raise SystemExit('Final runtime APK exposes protected fixture material')
         if name.endswith('.dex') and any(value in data for value in constant_probes): raise SystemExit('Final DEX still exposes selected fixture constants')
         if name.endswith(('.key','.p12','.nshield-private')): raise SystemExit('Private build file entered APK')
-    binaries={abi:hashlib.sha256(z.read(f'lib/{abi}/libnexora_shield_native.so')).hexdigest() for abi in ['arm64-v8a','x86_64']}
-    payload=bytes(image['entries'][0]['ciphertext'])
-    native=z.read('lib/x86_64/libnexora_shield_native.so')
+    binaries={abi:hashlib.sha256(z.read(f'lib/{abi}/libnexora_runtime.so')).hexdigest() for abi in ['arm64-v8a','armeabi-v7a','x86_64','x86']}
+    # Schema 2 has no ciphertext: corrupt the longest non-String entry
+    # (the IntVm program here), whose plaintext ships verbatim in the
+    # .so; the uniqueness check below still fails closed if it is ever
+    # ambiguous. A String entry must never be used: its bytes ship
+    # XOR-obfuscated, so its plaintext is absent from the library.
+    probe_entry=max((e for e in image['entries'] if e['kind']!='String'),key=lambda e:len(e['plaintext']))
+    payload=bytes(probe_entry['plaintext'])
+    native=z.read('lib/x86_64/libnexora_runtime.so')
     at=native.find(payload)
     if at<0 or native.find(payload,at+1)>=0: raise SystemExit('Native corruption probe is ambiguous')
     corrupted=bytearray(native);corrupted[at+len(payload)-1]^=1
     with zipfile.ZipFile(root/'tampered-unsigned.apk','w') as out:
         for entry in z.infolist():
-            out.writestr(copy.copy(entry),corrupted if entry.filename=='lib/x86_64/libnexora_shield_native.so' else z.read(entry))
+            out.writestr(copy.copy(entry),corrupted if entry.filename=='lib/x86_64/libnexora_runtime.so' else z.read(entry))
 from runtime_signing import prepare
 if not (root/'ephemeral-test.p12').exists(): prepare(root,args.keytool)
 env=os.environ.copy()

@@ -6,10 +6,12 @@ runtime_ndk="${ANDROID_NDK_HOME:?ANDROID_NDK_HOME must point to pinned Android N
 runtime_toolchain="$runtime_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 grep -Eq '^Pkg.Revision *= *27\.3\.13750724$' "$runtime_ndk/source.properties"
 test -f "$runtime_config"
-mkdir -p "$runtime_output/arm64-v8a" "$runtime_output/x86_64"
+mkdir -p "$runtime_output/arm64-v8a" "$runtime_output/armeabi-v7a" "$runtime_output/x86_64" "$runtime_output/x86"
 export NEXORA_RUNTIME_IMAGE="$runtime_config"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$runtime_toolchain/aarch64-linux-android24-clang"
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$runtime_toolchain/armv7a-linux-androideabi24-clang"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$runtime_toolchain/x86_64-linux-android24-clang"
+export CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$runtime_toolchain/i686-linux-android24-clang"
 runtime_image_sha="$(python - "$runtime_config" <<'PY'
 import hashlib,sys
 from pathlib import Path
@@ -22,8 +24,8 @@ print(hashlib.sha256(configuration).hexdigest())
 PY
 )"
 runtime_cache="${CARGO_TARGET_DIR:-target}/runtime-images/$runtime_image_sha"
-rustup target add aarch64-linux-android x86_64-linux-android
-for runtime_pair in 'aarch64-linux-android arm64-v8a' 'x86_64-linux-android x86_64'; do
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+for runtime_pair in 'aarch64-linux-android arm64-v8a' 'armv7-linux-androideabi armeabi-v7a' 'x86_64-linux-android x86_64' 'i686-linux-android x86'; do
   read -r runtime_target runtime_abi <<< "$runtime_pair"
   export CARGO_TARGET_DIR="$runtime_cache/$runtime_target"
   cargo build --locked --release -p nexora-shield-native --features android-runtime --target "$runtime_target"
@@ -36,10 +38,14 @@ if len(configuration)>32*1024*1024 or hashlib.sha256(configuration).hexdigest()!
 image=json.loads(configuration)
 fingerprint=hashlib.sha256(json.dumps([image['schema'],image['application_id'],image['build_id'],image['entries'],image.get('guard_key'),image.get('guard_binding')],sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
 binary=Path(sys.argv[2]).read_bytes()
-machine={'arm64-v8a':183,'x86_64':62}[sys.argv[3]]
-if binary[:6]!=b'\x7fELF\x02\x01' or struct.unpack_from('<H',binary,18)[0]!=machine or binary.count(('NEXORA_RUNTIME_V1:'+fingerprint).encode())!=1:
+machine={'arm64-v8a':183,'armeabi-v7a':40,'x86_64':62,'x86':3}[sys.argv[3]]
+elf_class={'arm64-v8a':2,'armeabi-v7a':1,'x86_64':2,'x86':1}[sys.argv[3]]
+if binary[:4]!=b'\x7fELF' or binary[4]!=elf_class or binary[5]!=1 or struct.unpack_from('<H',binary,18)[0]!=machine or binary.count(('NEXORA_RUNTIME_V1:'+fingerprint).encode())!=1:
     raise SystemExit('Compiled Android library does not match its ABI and frozen private runtime image')
 PY
-  cp "${CARGO_TARGET_DIR:-target}/$runtime_target/release/libnexora_shield_native.so" "$runtime_output/$runtime_abi/"
+  # Packaged under the discreet runtime name the staging step expects
+  # (RUNTIME_LIBRARY_FILE_NAME / DISCREET_LIBRARY_FILE_NAME); the cargo
+  # artifact name (libnexora_shield_native.so) is only the build output.
+  cp "${CARGO_TARGET_DIR:-target}/$runtime_target/release/libnexora_shield_native.so" "$runtime_output/$runtime_abi/libnexora_runtime.so"
 done
 echo 'Build-bound Android runtime libraries created (configuration remains private)'

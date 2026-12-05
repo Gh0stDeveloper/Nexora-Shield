@@ -43,13 +43,13 @@ def build_cases(root, staged, image):
         dex[12:32] = hashlib.sha1(dex[32:]).digest()
         struct.pack_into('<I', dex, 8, zlib.adler32(dex[12:]) & 0xffffffff)
         variant('dex-tampered', {'classes.dex': dex})
-        name = 'lib/x86_64/libnexora_shield_native.so'
+        name = 'lib/x86_64/libnexora_runtime.so'
         native = bytearray(source.read(name))
         native.extend(b"NEXORA_TAMPER_PROBE")
         variant('native-tampered', {name: native})
         variant('provider-removed', {'AndroidManifest.xml': original_manifest})
         variant('extra-entry', additions={'assets/unplanned.bin': b'unplanned'})
-        foreign=(root/'unique/jniLibs/x86_64/libnexora_shield_native.so').read_bytes()
-        variant('foreign-native', {'lib/x86_64/libnexora_shield_native.so':foreign})
+        foreign=(root/'unique/jniLibs/x86_64/libnexora_runtime.so').read_bytes()
+        variant('foreign-native', {'lib/x86_64/libnexora_runtime.so':foreign})
         cases['resigned'] = staged
     return cases

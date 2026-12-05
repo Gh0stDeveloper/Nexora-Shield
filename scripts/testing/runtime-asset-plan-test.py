@@ -31,7 +31,7 @@ for name,body in [*methods.items(),('native-access',None)]:
         subprocess.run([a.java,'-cp',classpath,'com.android.tools.smali.smali.Main','assemble',str(source),'--api','28','--output',str(dex)],check=True,capture_output=True)
         additions['classes2.dex']=dex.read_bytes()
     else:
-        additions['lib/x86_64/libfixture.so']=(root/'jniLibs/x86_64/libnexora_shield_native.so').read_bytes()
+        additions['lib/x86_64/libfixture.so']=(root/'jniLibs/x86_64/libnexora_runtime.so').read_bytes()
     apk=directory/'input.apk'
     with zipfile.ZipFile(root/'baseline-unsigned.apk') as before,zipfile.ZipFile(apk,'w') as out:
         for entry in before.infolist():out.writestr(copy.copy(entry),before.read(entry))
