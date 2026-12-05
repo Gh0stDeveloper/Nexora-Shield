@@ -268,7 +268,22 @@ jobs:
           "$ADB" uninstall dev.nexora.runtime || true
           "$ADB" install build/o1-protected/protected-signed.apk
           "$ADB" logcat -c
-          "$ADB" shell am start -n dev.nexora.runtime/.MainActivity
+          # The protector renames the launcher Activity and relinks the
+          # manifest to the renamed name (dex-transform + the O.1.3
+          # compiled-manifest relink; crates/shield-core/tests/profile_e2e.rs
+          # asserts the protected manifest names the CURRENT name, never
+          # the original). The pre-rename name .MainActivity therefore no
+          # longer exists in the protected APK (Phase O run 47456015057:
+          # "Activity class {dev.nexora.runtime/dev.nexora.runtime.MainActivity}
+          # does not exist"), and the name is re-randomized on every run,
+          # so it cannot be hard-coded. Resolve the launchable activity
+          # from the signed APK that was just installed instead.
+          LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging build/o1-protected/protected-signed.apk | awk -F"'" '/^launchable-activity: name=/{print $2; exit}')"
+          [ -n "$LAUNCHABLE" ] || { echo 'protected APK declares no launchable activity' >&2; exit 1; }
+          [ "$LAUNCHABLE" != 'dev.nexora.runtime.MainActivity' ] || { echo 'protected APK still names the original MainActivity; rename did not run' >&2; exit 1; }
+          echo "Protected launchable activity: $LAUNCHABLE"
+          echo "$LAUNCHABLE" > build/o1-protected/launchable-activity.txt
+          "$ADB" shell am start -n "dev.nexora.runtime/$LAUNCHABLE"
           for _ in $(seq 1 600); do
             "$ADB" logcat -d > build/o1-protected/logcat.txt || true
             if grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt; then
@@ -304,6 +319,7 @@ jobs:
             build/o1-protected/evidence-private.json
             build/o1-protected/protect.log
             build/o1-protected/sign-verify.txt
+            build/o1-protected/launchable-activity.txt
             build/o1-protected/logcat.txt
             build/o1-runtime/emulator.log
           if-no-files-found: error
