@@ -142,7 +142,7 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
         );
     }
 
-    let loader = packed_dex_loader_smali(1);
+    let loader = packed_dex_loader_smali(1, false);
     assert!(loader.contains("InMemoryDexClassLoader"));
     assert!(loader.contains("ByteBuffer;->wrap"));
     assert!(loader.contains("loadPackedDex"));
@@ -168,14 +168,17 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     }
     assert!(memory.contains("InMemoryDexClassLoader"));
     // Nothing in the loader ever touches storage outside the app's
-    // private code cache dir.
+    // private directories. Round 10 phase B adds the one exception
+    // the plan requires: the first-boot rewrap stores its copies
+    // in `getFilesDir()` (private, MODE_PRIVATE, never external
+    // storage) — so `getFilesDir` is allowed, but only inside the
+    // rewrap methods, never in the memory/disk install paths.
     for forbidden in [
         "getExternalStorageDirectory",
         "getExternalFilesDir",
         "getExternalCacheDir",
         "Landroid/os/Environment;",
         "openFileOutput",
-        "getFilesDir",
         "getCacheDir",
         "RandomAccessFile",
     ] {
@@ -184,6 +187,18 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
             "{forbidden} must not appear in the loader"
         );
     }
+    assert!(loader.contains("getFilesDir"));
+    for method in ["installDex", "installDexOnDisk", "writeTempDex"] {
+        let body =
+            method_body(&loader, method).unwrap_or_else(|| panic!("loader must define {method}"));
+        assert!(
+            !body.contains("getFilesDir"),
+            "getFilesDir must not appear in {method}"
+        );
+    }
+    let rewrap_dir = method_body(&loader, "rewrapDir").expect("loader must define rewrapDir");
+    assert!(rewrap_dir.contains("getFilesDir"));
+    assert!(rewrap_dir.contains("\"nexora-shield-rewrap\""));
     // Default-application variant has no delegation target.
     assert!(!stub_application_smali(None).contains("forName"));
 }
@@ -328,8 +343,9 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
     let mut units = BTreeMap::new();
     units.insert("classes.dex".to_owned(), dex.clone());
     units.insert("classes2.dex".to_owned(), dex.clone());
-    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, Some("Lcom/test/A;"), None)
-        .expect("pack transformed units");
+    let delivery =
+        AndroidRuntimePlan::pack_transformed_dex(&units, Some("Lcom/test/A;"), None, false)
+            .expect("pack transformed units");
     assert_eq!(delivery.assets.len(), 2);
     assert_eq!(delivery.assets[0].dex_name, "classes.dex");
     assert_eq!(
@@ -364,19 +380,19 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
 #[test]
 fn pack_transformed_dex_refuses_empty_invalid_and_non_dex() {
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&BTreeMap::new(), None, None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&BTreeMap::new(), None, None, false).is_err(),
         "empty input must fail closed"
     );
     let mut bad_name = BTreeMap::new();
     bad_name.insert("foo.dex".to_owned(), real_dex_bytes());
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&bad_name, None, None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&bad_name, None, None, false).is_err(),
         "non-canonical DEX name must fail closed"
     );
     let mut not_dex = BTreeMap::new();
     not_dex.insert("classes.dex".to_owned(), fake_dex());
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&not_dex, None, None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&not_dex, None, None, false).is_err(),
         "bytes that do not parse as a DEX must fail closed"
     );
 }
@@ -470,7 +486,7 @@ fn packed_output_contains_no_key_material_markers() {
     let sources = format!(
         "{}{}",
         stub_application_smali(None),
-        packed_dex_loader_smali(1)
+        packed_dex_loader_smali(1, false)
     );
     for needle in [
         "key_share",

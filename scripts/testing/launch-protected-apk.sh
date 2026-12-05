@@ -5,18 +5,33 @@
 # launch/poll logic below is the job's original step, factored out
 # unchanged so both legs assert the same thing).
 #
-# Usage: launch-protected-apk.sh <protected-apk> <runtime-dir> <out-dir>
+# Usage: launch-protected-apk.sh <protected-apk> <runtime-dir> <out-dir> [expectation]
 #   <protected-apk>  the signed APK `protect` published
 #   <runtime-dir>    the fixture dir holding signer.sha256 (e.g.
 #                    build/o1-runtime or build/o1-runtime-24)
 #   <out-dir>        where sign-verify.txt, launchable-activity.txt and
 #                    logcat.txt are written (e.g. build/o1-protected)
+#   [expectation]    `boot` (default): the APK must reach
+#                    NEXORA_RUNTIME_OK and log the first-boot rewrap
+#                    marker (round 10 phase B). `fail-closed`: the
+#                    APK must refuse the boot with
+#                    NEXORA_REWRAP_HARDWARE_REQUIRED and never reach
+#                    NEXORA_RUNTIME_OK (the Hardened leg on an
+#                    emulator whose Keystore is software-backed).
 #
 # Requires SDK_ROOT and BUILD_TOOLS in the environment (set by the job).
 set -euo pipefail
 apk="$1"
 runtime_dir="$2"
 out_dir="$3"
+expectation="${4:-boot}"
+case "$expectation" in
+  boot|fail-closed) ;;
+  *)
+    echo "unknown expectation '$expectation' (want boot or fail-closed)" >&2
+    exit 1
+    ;;
+esac
 ADB="$SDK_ROOT/platform-tools/adb"
 mkdir -p "$out_dir"
 # `protect` already aligned and signed the APK in the previous step
@@ -53,7 +68,22 @@ echo "$LAUNCHABLE" > "$out_dir/launchable-activity.txt"
 "$ADB" shell am start -n "dev.nexora.runtime/$LAUNCHABLE"
 for _ in $(seq 1 600); do
   "$ADB" logcat -d > "$out_dir/logcat.txt" || true
-  if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
+  if [ "$expectation" = 'fail-closed' ]; then
+    # Round 10 phase B: the Hardened leg refuses the boot before
+    # any packed class loads, so NEXORA_RUNTIME_OK must NEVER
+    # appear. A boot here means the emulator's Keystore actually
+    # provides hardware backing — flip the leg to `boot` (see the
+    # phase-o.yml comment) instead of weakening the assertion.
+    if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
+      echo 'Fail-closed leg booted unexpectedly: the emulator Keystore provides hardware backing; flip the leg to boot' >&2
+      tail -n 80 "$out_dir/logcat.txt" >&2
+      exit 1
+    fi
+    if grep -q 'NEXORA_REWRAP_HARDWARE_REQUIRED' "$out_dir/logcat.txt"; then
+      echo 'Protected APK refused the boot as required: NEXORA_REWRAP_HARDWARE_REQUIRED'
+      break
+    fi
+  elif grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
     echo 'Protected APK booted: NEXORA_RUNTIME_OK'
     break
   fi
@@ -91,11 +121,31 @@ for _ in $(seq 1 600); do
   fi
   sleep 0.5
 done
-grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt" || {
-  echo 'Protected APK never reached its main screen; last logcat:' >&2
-  tail -n 80 "$out_dir/logcat.txt" >&2
-  exit 1
-}
+if [ "$expectation" = 'fail-closed' ]; then
+  grep -q 'NEXORA_REWRAP_HARDWARE_REQUIRED' "$out_dir/logcat.txt" || {
+    echo 'Protected APK never refused the boot with NEXORA_REWRAP_HARDWARE_REQUIRED; last logcat:' >&2
+    tail -n 80 "$out_dir/logcat.txt" >&2
+    exit 1
+  }
+  if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
+    echo 'Fail-closed leg reached NEXORA_RUNTIME_OK; the refusal did not hold' >&2
+    exit 1
+  fi
+else
+  grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt" || {
+    echo 'Protected APK never reached its main screen; last logcat:' >&2
+    tail -n 80 "$out_dir/logcat.txt" >&2
+    exit 1
+  }
+  # Round 10 phase B: a fresh install (the script uninstalls first)
+  # is a first boot, so the loader must have re-sealed the packed
+  # units under the Keystore key and recorded the backing it got.
+  grep -q 'NEXORA_REWRAP_FIRST_BOOT:backing=' "$out_dir/logcat.txt" || {
+    echo 'Protected APK booted without the first-boot rewrap marker; last logcat:' >&2
+    tail -n 80 "$out_dir/logcat.txt" >&2
+    exit 1
+  }
+fi
 if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' "$out_dir/logcat.txt"; then
   echo 'Protected APK crashed with a loader/linker error' >&2
   exit 1

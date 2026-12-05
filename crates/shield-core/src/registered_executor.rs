@@ -514,6 +514,7 @@ impl OrdinaryProductionExecutor {
             loader,
             loader_min_sdk: min_sdk,
             loader_profile: context.policy().profile,
+            require_hardware_keystore: context.policy().require_hardware_keystore(),
         })
     }
 
@@ -844,6 +845,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
                 &units,
                 delegate.as_deref(),
                 Some(&packing.schedule),
+                packing.require_hardware_keystore,
             )?;
             plan = plan.with_packed_dex_for_executor(delivery)?;
             plan = plan.with_content_packing_for_executor(packing)?;

@@ -45,4 +45,6 @@ pub use runtime_image::RuntimeVmEvidence;
 pub use runtime_image::{
     RuntimeEntry, RuntimeEntryKind, RuntimeError, RuntimeImage, RUNTIME_IMAGE_SCHEMA_SEALED,
 };
+#[cfg(feature = "android-runtime")]
+pub use runtime_jni::{export_revealed_image, import_revealed_image};
 pub use symbols::{ExportPolicy, REQUIRED_JNI_EXPORTS, RUNTIME_JNI_EXPORTS};

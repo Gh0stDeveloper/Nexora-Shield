@@ -8,8 +8,8 @@ mod content;
 #[path = "runtime_guard_jni.rs"]
 mod guard;
 use jni::{
-    objects::{JClass, JIntArray, JObject, JString, JValue},
-    sys::{jint, jobject, jstring},
+    objects::{JByteArray, JClass, JIntArray, JObject, JString, JValue},
+    sys::{jbyteArray, jint, jobject, jstring},
     JNIEnv,
 };
 use std::{
@@ -71,6 +71,48 @@ fn reveal_image(certificates: &[[u8; 32]]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Export the revealed runtime image for the first-boot rewrap
+/// (round 10 phase B): serialize the revealed image (schema 2,
+/// the form `RuntimeImage` deserializes) so the stub can re-seal
+/// it under the Keystore key. Requires a reveal to have run —
+/// the stub calls this after the first `nOpenPackedDex`, which
+/// reveals — and fails closed otherwise: exporting before a
+/// reveal would hand the stub bytes that skip the authentication
+/// the reveal performs. Only the image bytes cross to Java, never
+/// a key.
+/// # Errors
+/// Fails closed when no revealed image is installed or the
+/// serialization fails.
+pub fn export_revealed_image() -> Result<Vec<u8>, RuntimeError> {
+    let revealed = REVEALED
+        .get()
+        .ok_or(RuntimeError("runtime image has not been revealed"))?;
+    serde_json::to_vec(revealed)
+        .map_err(|_| RuntimeError("revealed runtime image failed to serialize"))
+}
+
+/// Install a previously exported revealed image (round 10 phase
+/// B): the later-boot counterpart of [`export_revealed_image`].
+/// The bytes are deserialized and validated, then installed as
+/// the revealed image, so later boots never need the boot-key
+/// reveal. Fails closed on malformed bytes, on a failed
+/// validation, and when an image is already installed — importing
+/// twice in one process would mean two different images, and the
+/// first one wins by construction.
+/// # Errors
+/// Fails closed when an image is already installed, the bytes do
+/// not deserialize, or the image does not validate.
+pub fn import_revealed_image(bytes: &[u8]) -> Result<(), RuntimeError> {
+    if REVEALED.get().is_some() {
+        return Err(RuntimeError("runtime image is already installed"));
+    }
+    let image: RuntimeImage = serde_json::from_slice(bytes)
+        .map_err(|_| RuntimeError("rewrapped runtime image is malformed"))?;
+    image.validate()?;
+    let _ = REVEALED.set(image);
+    Ok(())
+}
+
 fn reject(env: &mut JNIEnv<'_>) {
     if env.exception_check().unwrap_or(true) {
         return;
@@ -95,6 +137,66 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nBind(
     }) && image().and_then(RuntimeImage::authenticate).is_ok();
     if !valid {
         reject(&mut env);
+    }
+}
+
+/// JNI entry for the first-boot rewrap export (round 10 phase B):
+/// `NativeShield.nExportRevealedImage()[B` returns the serialized
+/// revealed image. A failure throws a `SecurityException` with the
+/// exact reason (the stub treats any failure as "skip the rewrap",
+/// never as a boot failure).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn Java_dev_nexora_shield_NativeShield_nExportRevealedImage(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(export_revealed_image));
+    match result {
+        Ok(Ok(bytes)) => {
+            if let Ok(array) = env.byte_array_from_slice(&bytes) {
+                array.into_raw()
+            } else {
+                reject(&mut env);
+                std::ptr::null_mut()
+            }
+        }
+        Ok(Err(error)) => {
+            let _ = env.throw_new("java/lang/SecurityException", error.0);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            reject(&mut env);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// JNI entry for the later-boot rewrap import (round 10 phase B):
+/// `NativeShield.nImportRevealedImage([B)V` installs a
+/// previously exported revealed image. A failure throws a
+/// `SecurityException` with the exact reason (the stub treats any
+/// failure as "discard the rewrapped copies and recover from the
+/// boot copies").
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn Java_dev_nexora_shield_NativeShield_nImportRevealedImage(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    image: JByteArray<'_>,
+) {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), RuntimeError> {
+        let bytes = env
+            .convert_byte_array(image)
+            .map_err(|_| RuntimeError("rewrapped runtime image is unreadable"))?;
+        import_revealed_image(&bytes)
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = env.throw_new("java/lang/SecurityException", error.0);
+        }
+        Err(_) => reject(&mut env),
     }
 }
 

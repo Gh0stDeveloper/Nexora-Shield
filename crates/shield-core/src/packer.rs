@@ -536,6 +536,11 @@ pub struct PackingSchedule {
     /// (`standard` allows the on-disk loader on 24–25;
     /// `hardened`/`maximum` do not).
     pub loader_profile: ProtectionProfile,
+    /// Round 10 phase B: whether the first boot must refuse
+    /// fail-closed when the device cannot provide hardware
+    /// Keystore. Baked into the generated stub as a constant, so
+    /// the profile decision travels with the artifact.
+    pub require_hardware_keystore: bool,
 }
 
 impl PartialEq for PackingSchedule {
@@ -548,6 +553,7 @@ impl PartialEq for PackingSchedule {
             && self.loader == other.loader
             && self.loader_min_sdk == other.loader_min_sdk
             && self.loader_profile == other.loader_profile
+            && self.require_hardware_keystore == other.require_hardware_keystore
     }
 }
 
@@ -559,18 +565,25 @@ impl PackingSchedule {
     /// constants recipe, binding evidence, sealed image entries) plus
     /// the packed-DEX loader the stub will use on the device (round 10
     /// phase E): the on-disk loader on 24–25 is recorded explicitly,
-    /// with the input minSdk and profile it was decided from.
+    /// with the input minSdk and profile it was decided from. Round 10
+    /// phase B adds the first-boot rewrap decision: whether the stub
+    /// refuses fail-closed without hardware Keystore, with the
+    /// rewrap alias and version (the backing actually obtained is
+    /// runtime evidence, recorded by the stub on the device).
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} rewrap_alias={} rewrap_version={}",
             self.format,
             self.constants_source,
             self.sealed_image_entries,
             self.binding.evidence_line(),
             self.loader.evidence_fragment(),
             self.loader_min_sdk,
-            self.loader_profile.as_str()
+            self.loader_profile.as_str(),
+            self.require_hardware_keystore,
+            crate::keystore_rewrap::REWRAP_KEY_ALIAS,
+            crate::keystore_rewrap::REWRAP_KEY_VERSION
         )
     }
 }
@@ -983,33 +996,71 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// an empty unit set, so it is at least 1 in production); the
 /// generated code loads exactly that many assets, in that order.
 ///
+/// Round 10 phase B (first-boot rewrap, plan §4): before the
+/// first-boot installs, `loadPackedDex` first tries the re-sealed
+/// copies in `getFilesDir()/nexora-shield-rewrap/` (marker-gated,
+/// `tryLoadRewrapped`); on any failure it discards them and runs
+/// the first-boot flow from the boot copies. The first boot opens
+/// every unit into memory, re-seals units plus the revealed runtime
+/// image under the Keystore key (`rewrapFirstBoot`, AES/GCM,
+/// alias `nexora-shield-rewrap-v1`), and writes the marker last.
+/// `require_hardware_keystore` is baked into the generated stub as
+/// a constant: when it is true the first boot refuses fail-closed
+/// on a software-only or absent Keystore, with the exact reason;
+/// when false it degrades with evidence and loads with the boot
+/// key. The backing actually obtained (`StrongBox`/TEE/software/
+/// none) is runtime evidence, logged by the stub as
+/// `NEXORA_REWRAP_FIRST_BOOT:backing=…` and stored in the marker
+/// file — it is not known at build time.
+///
 /// NOTE: this is generated source text, not assembled here. The rebuild stage
 /// assembles it with the pinned smali toolchain (`SmaliTools`) and the
 /// round-trip check in `android_runtime` verifies the assembled DEX.
 #[must_use]
 #[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
-pub fn packed_dex_loader_smali(dex_count: usize) -> String {
-    let mut loads = String::new();
-    for index in 1..=dex_count {
-        // Canonical asset stem, mirroring `packed_asset_name` +
-        // `canonical_dex_name` (`classes.dat`, `classes2.dat`, …); the
-        // loader opens it relative to `assets/`, so the `assets/`
-        // prefix of the ZIP entry name is not part of the open path.
-        // The stem is also the v2 logical unit id (the `.dat` file
-        // name the native open derives the per-unit key with).
-        let stem = if index == 1 {
-            "classes.dat".to_owned()
-        } else {
-            format!("classes{index}.dat")
-        };
+pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool) -> String {
+    // Canonical asset stem, mirroring `packed_asset_name` +
+    // `canonical_dex_name` (`classes.dat`, `classes2.dat`, …); the
+    // loader opens it relative to `assets/`, so the `assets/`
+    // prefix of the ZIP entry name is not part of the open path.
+    // The stem is also the v2 logical unit id (the `.dat` file
+    // name the native open derives the per-unit key with).
+    let stems: Vec<String> = (1..=dex_count)
+        .map(|index| {
+            if index == 1 {
+                "classes.dat".to_owned()
+            } else {
+                format!("classes{index}.dat")
+            }
+        })
+        .collect();
+    // Round 10 phase B: the first boot opens every unit into a
+    // `byte[][]` (v9) WITHOUT installing yet, then `rewrapFirstBoot`
+    // re-seals the units plus the revealed runtime image under the
+    // Keystore key, and only then does the install loop install
+    // from the array. The rewrap runs before any install so a
+    // fail-closed hardware requirement refuses before any packed
+    // class is loadable, and so a soft rewrap failure still leaves
+    // the boot bytes to install from.
+    let mut opens = String::new();
+    for (position, stem) in stems.iter().enumerate() {
+        let index = position + 1;
         let _ = write!(
-            &mut loads,
-            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :installed_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :installed_{index}\n    invoke-static {{v4, v7, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
+            &mut opens,
+            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :opened_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :opened_{index}\n    const v5, 0x{position:x}\n    aput-object v4, v9, v5\n"
+        );
+    }
+    let mut installs = String::new();
+    for position in 0..dex_count {
+        let _ = write!(
+            &mut installs,
+            "    const v5, 0x{position:x}\n    aget-object v4, v9, v5\n    invoke-static {{v4, v7, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
         );
     }
     // Head: class header + the idempotency guard + the parent loader
-    // and asset manager; the per-unit explicit loads follow, then
-    // the tail (return + the helper methods).
+    // and asset manager; the rewrapped-load attempt runs before the
+    // first-boot flow, then the per-unit opens, the rewrap, and the
+    // installs follow, then the tail (return + the helper methods).
     let mut out = String::from(
         r".class public final Ldev/nexora/shield/PackedDexLoader;
 .super Ljava/lang/Object;
@@ -1017,7 +1068,7 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
 .field private static loader:Ljava/lang/ClassLoader;
 
 .method public static loadPackedDex(Landroid/content/Context;)V
-    .registers 10
+    .registers 12
     sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     if-nez v7, :done
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->sweepStaleDexFiles(Landroid/content/Context;)V
@@ -1027,9 +1078,22 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
     move-result-object v0
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->certificateHashes(Landroid/content/Context;)[[B
     move-result-object v8
+    invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
+    move-result v10
+    if-eqz v10, :first_boot
+    goto :done
+    :first_boot
 ",
     );
-    out.push_str(&loads);
+    let _ = write!(
+        &mut out,
+        "    const v9, 0x{dex_count:x}\n    new-array v9, v9, [[B\n"
+    );
+    out.push_str(&opens);
+    out.push_str(
+        "    invoke-static {p0, v9}, Ldev/nexora/shield/PackedDexLoader;->rewrapFirstBoot(Landroid/content/Context;[[B)V\n",
+    );
+    out.push_str(&installs);
     out.push_str(r#"    :done
     return-void
 .end method
@@ -1422,6 +1486,485 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
     return-void
 .end method
 "#);
+    out.push_str(&rewrap_loader_smali(require_hardware_keystore, dex_count));
+    out
+}
+
+/// Generate the first-boot rewrap methods of `PackedDexLoader`
+/// (round 10 phase B, plan §4).
+///
+/// * `tryLoadRewrapped` — loads the re-sealed copies from
+///   `getFilesDir()/nexora-shield-rewrap/` (marker-gated) and
+///   imports the re-sealed runtime image. Any failure discards
+///   the whole re-sealed set and returns `false`, so the caller
+///   runs the first-boot flow from the boot copies (plan §4.4).
+/// * `rewrapFirstBoot` — exports the revealed image, ensures the
+///   Keystore key (`StrongBox` first on API 28+, then TEE, then
+///   software), refuses fail-closed when `require_hardware` is
+///   baked in and the backing is not hardware, re-seals every unit
+///   plus the image with AES/GCM, and writes the marker last.
+///   A soft failure (I/O, no Keystore without the requirement)
+///   logs and returns, leaving the boot bytes to install from.
+/// * Helpers: `rewrapDir`, `loadRewrapKey`, `keyInfo`,
+///   `backingOfKey` (`StrongBox`/TEE/software via `KeyInfo`,
+///   `getSecurityLevel()` on API 31+, `isInsideSecureHardware()`
+///   below), `ensureRewrapKey`, `tryGenerateStrongBoxKey`,
+///   `generateRewrapKey` (AES/GCM/NoPadding, 256 bits, no user
+///   authentication, randomized encryption required),
+///   `writeRewrappedBytes` (IV || ciphertext+tag),
+///   `openRewrappedBytes`, `deleteRewrappedDir`,
+///   `writeMarkerFile`, `logRewrap`.
+///
+/// The alias (`nexora-shield-rewrap-v1`) and version (1) match
+/// `crate::keystore_rewrap`; the reason strings thrown here match
+/// `HARDWARE_REQUIRED_*_REASON` byte for byte.
+#[allow(clippy::too_many_lines)] // one coherent Smali template: the whole rewrap flow
+fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> String {
+    let require = if require_hardware_keystore {
+        "0x1"
+    } else {
+        "0x0"
+    };
+    let require_word = if require_hardware_keystore {
+        "true"
+    } else {
+        "false"
+    };
+    let mut out = String::new();
+    out.push_str(
+        r#"
+.method public static tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
+    .registers 8
+    :try_rewrapped
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    const-string v1, "rewrap.complete"
+    new-instance v2, Ljava/io/File;
+    invoke-direct {v2, v0, v1}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {v2}, Ljava/io/File;->exists()Z
+    move-result v0
+    if-eqz v0, :no_rewrapped
+    const-string v1, "runtime-image.rw"
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B
+    move-result-object v1
+    invoke-static {v1}, Ldev/nexora/shield/NativeShield;->importRevealedImage([B)V
+"#,
+    );
+    for index in 1..=dex_count {
+        let name = if index == 1 {
+            "classes.rw".to_owned()
+        } else {
+            format!("classes{index}.rw")
+        };
+        let _ = write!(
+            &mut out,
+            "    const-string v1, \"{name}\"\n    invoke-static {{p0, v1}}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B\n    move-result-object v1\n    invoke-static {{v1, p1, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object p1\n"
+        );
+    }
+    let _ = write!(
+        &mut out,
+        "    const-string v0, \"NexoraShield\"\n    const-string v1, \"NEXORA_REWRAP_LOADED:units={dex_count}\"\n    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I\n    const/4 v0, 0x1\n    return v0\n    :try_rewrapped_end\n    .catch Ljava/lang/Exception; {{:try_rewrapped .. :try_rewrapped_end}} :rewrapped_failed\n    :no_rewrapped\n    const/4 v0, 0x0\n    return v0\n    :rewrapped_failed\n    move-exception v0\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n.end method\n",
+    );
+    out.push_str(
+        r#"
+.method private static rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    .registers 4
+    invoke-virtual {p0}, Landroid/content/Context;->getFilesDir()Ljava/io/File;
+    move-result-object v0
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-rewrap"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    return-object v1
+.end method
+
+.method private static logRewrap(Ljava/lang/String;)V
+    .registers 3
+    const-string v0, "NexoraShield"
+    invoke-static {v0, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    return-void
+.end method
+
+.method private static loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
+    .registers 4
+    const-string v0, "AndroidKeyStore"
+    invoke-static {v0}, Ljava/security/KeyStore;->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;
+    move-result-object v0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1, v1}, Ljava/security/KeyStore;->load(Ljava/io/InputStream;[C)V
+    const-string v1, "nexora-shield-rewrap-v1"
+    invoke-virtual {v0, v1}, Ljava/security/KeyStore;->containsAlias(Ljava/lang/String;)Z
+    move-result v2
+    if-eqz v2, :no_key
+    const/4 v2, 0x0
+    invoke-virtual {v0, v1, v2}, Ljava/security/KeyStore;->getKey(Ljava/lang/String;[C)Ljava/security/Key;
+    move-result-object v0
+    check-cast v0, Ljavax/crypto/SecretKey;
+    return-object v0
+    :no_key
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+.method private static keyInfo(Ljavax/crypto/SecretKey;)Landroid/security/keystore/KeyInfo;
+    .registers 4
+    const-string v0, "AES"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljava/security/KeyFactory;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;
+    move-result-object v0
+    const-class v1, Landroid/security/keystore/KeyInfo;
+    invoke-virtual {v0, p0, v1}, Ljava/security/KeyFactory;->getKeySpec(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
+    move-result-object v0
+    check-cast v0, Landroid/security/keystore/KeyInfo;
+    return-object v0
+.end method
+
+.method private static backingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
+    .registers 5
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->keyInfo(Ljavax/crypto/SecretKey;)Landroid/security/keystore/KeyInfo;
+    move-result-object v0
+    sget v1, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v2, 0x1f
+    if-ge v1, v2, :use_level
+    invoke-virtual {v0}, Landroid/security/keystore/KeyInfo;->isInsideSecureHardware()Z
+    move-result v0
+    if-eqz v0, :software
+    const-string v0, "tee"
+    return-object v0
+    :software
+    const-string v0, "software"
+    return-object v0
+    :use_level
+    invoke-virtual {v0}, Landroid/security/keystore/KeyInfo;->getSecurityLevel()I
+    move-result v0
+    const/4 v1, 0x2
+    if-eq v0, v1, :strongbox
+    const/4 v1, 0x1
+    if-eq v0, v1, :tee
+    const v1, -0x1
+    if-eq v0, v1, :tee
+    const-string v0, "software"
+    return-object v0
+    :strongbox
+    const-string v0, "strongbox"
+    return-object v0
+    :tee
+    const-string v0, "tee"
+    return-object v0
+.end method
+
+.method private static ensureRewrapKey(Landroid/content/Context;)Ljava/lang/String;
+    .registers 5
+    :try_ensure
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
+    move-result-object v0
+    if-nez v0, :have_key
+    sget v1, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v2, 0x1c
+    if-ge v1, v2, :try_strongbox
+    const/4 v1, 0x0
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
+    goto :key_ready
+    :try_strongbox
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->tryGenerateStrongBoxKey(Landroid/content/Context;)Z
+    move-result v1
+    if-nez v1, :strongbox_ready
+    const/4 v1, 0x0
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
+    goto :key_ready
+    :strongbox_ready
+    const-string v0, "strongbox"
+    return-object v0
+    :key_ready
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
+    move-result-object v0
+    :have_key
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->backingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+    :try_ensure_end
+    .catch Ljava/lang/Exception; {:try_ensure .. :try_ensure_end} :ensure_failed
+    :ensure_failed
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+.method private static tryGenerateStrongBoxKey(Landroid/content/Context;)Z
+    .registers 3
+    :try_sb
+    const/4 v0, 0x1
+    invoke-static {p0, v0}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
+    const/4 v0, 0x1
+    return v0
+    :try_sb_end
+    .catch Ljava/lang/Exception; {:try_sb .. :try_sb_end} :sb_failed
+    :sb_failed
+    const/4 v0, 0x0
+    return v0
+.end method
+
+.method private static generateRewrapKey(Landroid/content/Context;Z)V
+    .registers 8
+    const-string v0, "AES"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljavax/crypto/KeyGenerator;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;
+    move-result-object v0
+    new-instance v1, Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    const-string v2, "nexora-shield-rewrap-v1"
+    const/4 v3, 0x3
+    invoke-direct {v1, v2, v3}, Landroid/security/keystore/KeyGenParameterSpec$Builder;-><init>(Ljava/lang/String;I)V
+    const/16 v2, 0x100
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setKeySize(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/lang/String;
+    const/4 v3, 0x0
+    const-string v4, "GCM"
+    aput-object v4, v2, v3
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setBlockModes([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/lang/String;
+    const/4 v3, 0x0
+    const-string v4, "NONE"
+    aput-object v4, v2, v3
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setEncryptionPaddings([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setRandomizedEncryptionRequired(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    if-eqz p1, :no_strongbox
+    invoke-virtual {v1, p1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setIsStrongBoxBacked(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    :no_strongbox
+    invoke-virtual {v1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->build()Landroid/security/keystore/KeyGenParameterSpec;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljavax/crypto/KeyGenerator;->init(Ljava/security/spec/AlgorithmParameterSpec;)V
+    invoke-virtual {v0}, Ljavax/crypto/KeyGenerator;->generateKey()Ljava/security/Key;
+    return-void
+.end method
+
+.method private static writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V
+    .registers 9
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
+    move-result-object v0
+    if-eqz v0, :no_key
+    const-string v1, "AES/GCM/NoPadding"
+    invoke-static {v1}, Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;
+    move-result-object v1
+    const/4 v2, 0x1
+    invoke-virtual {v1, v2, v0}, Ljavax/crypto/Cipher;->init(ILjava/security/Key;)V
+    invoke-virtual {v1}, Ljavax/crypto/Cipher;->getIV()[B
+    move-result-object v2
+    invoke-virtual {v1, p1}, Ljavax/crypto/Cipher;->doFinal([B)[B
+    move-result-object v3
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v4
+    invoke-virtual {v4}, Ljava/io/File;->mkdirs()Z
+    move-result v5
+    new-instance v5, Ljava/io/File;
+    invoke-direct {v5, v4, p2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    :try_write
+    new-instance v4, Ljava/io/FileOutputStream;
+    invoke-direct {v4, v5}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    invoke-virtual {v4, v2}, Ljava/io/FileOutputStream;->write([B)V
+    invoke-virtual {v4, v3}, Ljava/io/FileOutputStream;->write([B)V
+    invoke-virtual {v4}, Ljava/io/FileOutputStream;->close()V
+    return-void
+    :try_write_end
+    .catch Ljava/lang/Exception; {:try_write .. :try_write_end} :write_failed
+    :write_failed
+    move-exception v4
+    invoke-virtual {v5}, Ljava/io/File;->delete()Z
+    move-result v4
+    throw v4
+    :no_key
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v1, "keystore rewrap key is missing"
+    invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v0
+.end method
+
+.method private static openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B
+    .registers 12
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    new-instance v1, Ljava/io/File;
+    invoke-direct {v1, v0, p1}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v2, Ljava/io/FileInputStream;
+    invoke-direct {v2, v1}, Ljava/io/FileInputStream;-><init>(Ljava/io/File;)V
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B
+    move-result-object v1
+    array-length v0, v1
+    const/16 v2, 0xd
+    if-lt v0, v2, :too_short
+    const/4 v2, 0x0
+    const/16 v3, 0xc
+    invoke-static {v1, v2, v3}, Ljava/util/Arrays;->copyOfRange([BII)[B
+    move-result-object v2
+    const/16 v3, 0xc
+    invoke-static {v1, v3, v0}, Ljava/util/Arrays;->copyOfRange([BII)[B
+    move-result-object v3
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
+    move-result-object v0
+    if-eqz v0, :no_key
+    const-string v4, "AES/GCM/NoPadding"
+    invoke-static {v4}, Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;
+    move-result-object v4
+    const/4 v5, 0x2
+    const/16 v6, 0x80
+    new-instance v7, Ljavax/crypto/spec/GCMParameterSpec;
+    invoke-direct {v7, v6, v2}, Ljavax/crypto/spec/GCMParameterSpec;-><init>(I[B)V
+    invoke-virtual {v4, v5, v0, v7}, Ljavax/crypto/Cipher;->init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V
+    invoke-virtual {v4, v3}, Ljavax/crypto/Cipher;->doFinal([B)[B
+    move-result-object v0
+    return-object v0
+    :too_short
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v1, "rewrapped copy is too short"
+    invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v0
+    :no_key
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v1, "keystore rewrap key is missing"
+    invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v0
+.end method
+
+.method private static deleteRewrappedDir(Landroid/content/Context;)V
+    .registers 6
+    :try_delete
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    move-result-object v1
+    if-eqz v1, :delete_dir
+    array-length v2, v1
+    const/4 v3, 0x0
+    :delete_loop
+    if-ge v3, v2, :delete_dir
+    aget-object v4, v1, v3
+    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    move-result v4
+    add-int/lit8 v3, v3, 0x1
+    goto :delete_loop
+    :delete_dir
+    invoke-virtual {v0}, Ljava/io/File;->delete()Z
+    move-result v0
+    return-void
+    :try_delete_end
+    .catch Ljava/lang/Exception; {:try_delete .. :try_delete_end} :delete_swallow
+    :delete_swallow
+    return-void
+.end method
+
+.method private static writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ)V
+    .registers 8
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v1, "NEXORA_REWRAP:backing="
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, ";alias=nexora-shield-rewrap-v1;version=1;units="
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0, p2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, ";require_hardware="
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0, p3}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/String;->getBytes()[B
+    move-result-object v0
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/io/File;->mkdirs()Z
+    move-result v2
+    new-instance v2, Ljava/io/File;
+    const-string v3, "rewrap.complete"
+    invoke-direct {v2, v1, v3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v1, Ljava/io/FileOutputStream;
+    invoke-direct {v1, v2}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    invoke-virtual {v1, v0}, Ljava/io/FileOutputStream;->write([B)V
+    invoke-virtual {v1}, Ljava/io/FileOutputStream;->close()V
+    return-void
+.end method
+"#,
+    );
+    // rewrapFirstBoot: the require flag is baked in as a constant
+    // (`const/4 v6`) and as a literal in the first-boot log line,
+    // so the generated stub carries the profile decision and no
+    // runtime input can change it.
+    let _ = write!(
+        &mut out,
+        r#"
+.method public static rewrapFirstBoot(Landroid/content/Context;[[B)V
+    .registers 10
+    :try_export
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->exportRevealedImage()[B
+    move-result-object v0
+    :try_export_end
+    .catch Ljava/lang/Exception; {{:try_export .. :try_export_end}} :export_failed
+    goto :have_image
+    :export_failed
+    move-exception v0
+    const-string v0, "NEXORA_REWRAP_IMAGE_SKIPPED:revealed-image-unavailable"
+    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    return-void
+    :have_image
+    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->ensureRewrapKey(Landroid/content/Context;)Ljava/lang/String;
+    move-result-object v1
+    const/4 v6, {require}
+    if-eqz v1, :no_keystore
+    if-eqz v6, :have_key
+    const-string v3, "software"
+    invoke-virtual {{v1, v3}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v3
+    if-eqz v3, :have_key
+    const-string v3, "NEXORA_REWRAP_HARDWARE_REQUIRED:backing=software"
+    invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    new-instance v2, Ljava/lang/SecurityException;
+    const-string v3, "keystore hardware required by profile but device provides only software-backed keystore"
+    invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v2
+    :no_keystore
+    if-eqz v6, :degrade_no_keystore
+    const-string v3, "NEXORA_REWRAP_HARDWARE_REQUIRED:backing=none"
+    invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    new-instance v2, Ljava/lang/SecurityException;
+    const-string v3, "keystore unavailable and profile requires hardware keystore"
+    invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v2
+    :degrade_no_keystore
+    const-string v3, "NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key"
+    invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    return-void
+    :have_key
+    :try_rewrap
+    const-string v2, "runtime-image.rw"
+    invoke-static {{p0, v0, v2}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V
+"#,
+    );
+    for index in 1..=dex_count {
+        let stem = if index == 1 {
+            "classes".to_owned()
+        } else {
+            format!("classes{index}")
+        };
+        let position = index - 1;
+        let _ = write!(
+            &mut out,
+            "    const v3, 0x{position:x}\n    aget-object v4, p1, v3\n    const-string v5, \"{stem}.rw\"\n    invoke-static {{p0, v4, v5}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V\n"
+        );
+    }
+    let _ = write!(
+        &mut out,
+        "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Exception; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
+    );
     out
 }
 
@@ -1691,7 +2234,7 @@ mod tests {
             &stub_application_smali(Some("Lcom/example/App;")),
             "stub-with-delegate",
         );
-        assert_generated_smali_registers_fit(&packed_dex_loader_smali(3), "loader");
+        assert_generated_smali_registers_fit(&packed_dex_loader_smali(3, false), "loader");
     }
 
     #[test]
@@ -1788,7 +2331,7 @@ mod tests {
         }
         assert!(stub.contains(".method public getApplicationContext()Landroid/content/Context;"));
         // The loader retains the installed loaders and exposes them.
-        let loader = packed_dex_loader_smali(1);
+        let loader = packed_dex_loader_smali(1, false);
         assert!(loader.contains(".field private static loader:Ljava/lang/ClassLoader;"));
         assert!(loader.contains("public static packedClassLoader()Ljava/lang/ClassLoader;"));
         assert!(loader.contains("installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;"));
@@ -1825,7 +2368,7 @@ mod tests {
         // stub could never instantiate its delegate. This test pins
         // the branch direction, which no assembly or structural check
         // can see (the inverted form assembles fine).
-        let loader = packed_dex_loader_smali(3);
+        let loader = packed_dex_loader_smali(3, false);
         let guard = loader
             .find("sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader")
             .expect("loader must read the retained loader");
@@ -1849,7 +2392,7 @@ mod tests {
         // listing anywhere: the 10-unit shape pins the boundary the
         // list-based loader got wrong (`classes10.dat` after
         // `classes9.dat`, never before `classes2.dat`).
-        let loader = packed_dex_loader_smali(10);
+        let loader = packed_dex_loader_smali(10, false);
         assert!(!loader.contains("AssetManager;->list"));
         let mut previous = 0_usize;
         for asset in [
@@ -1887,11 +2430,12 @@ mod tests {
                 .strip_prefix("assets/nexora-shield/packed/")
                 .expect("packed asset dir");
             assert!(
-                packed_dex_loader_smali(index).contains(&format!("nexora-shield/packed/{stem}")),
+                packed_dex_loader_smali(index, false)
+                    .contains(&format!("nexora-shield/packed/{stem}")),
                 "loader for {index} units must open {stem}"
             );
         }
-        assert_generated_smali_registers_fit(&packed_dex_loader_smali(10), "loader-10");
+        assert_generated_smali_registers_fit(&packed_dex_loader_smali(10, false), "loader-10");
     }
 
     /// Round 10 phase A, piece A3: the generated loader dispatches
@@ -1900,7 +2444,7 @@ mod tests {
     /// `GET_SIGNATURES` on 24–27).
     #[test]
     fn loader_v2_dispatch_reads_signing_lineage_and_calls_the_native_open() {
-        let loader = packed_dex_loader_smali(2);
+        let loader = packed_dex_loader_smali(2, false);
         // The certificate hashes are read once, before any unit loads.
         let hashes = loader
             .find("certificateHashes")
@@ -2066,6 +2610,7 @@ mod tests {
             loader: PackedDexLoaderKind::OnDisk,
             loader_min_sdk: 24,
             loader_profile: crate::ProtectionProfile::Standard,
+            require_hardware_keystore: false,
         };
         let line = on_disk.evidence_line();
         assert!(
@@ -2073,6 +2618,12 @@ mod tests {
                 && line.contains("min_sdk=24")
                 && line.contains("profile=standard"),
             "on-disk evidence line must name the loader: {line}"
+        );
+        assert!(
+            line.contains("require_hardware_keystore=false")
+                && line.contains("rewrap_alias=nexora-shield-rewrap-v1")
+                && line.contains("rewrap_version=1"),
+            "evidence line must record the rewrap decision: {line}"
         );
         let in_memory = PackingSchedule {
             schedule,
@@ -2083,6 +2634,7 @@ mod tests {
             loader: PackedDexLoaderKind::InMemory,
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Hardened,
+            require_hardware_keystore: true,
         };
         let line = in_memory.evidence_line();
         assert!(
@@ -2090,6 +2642,10 @@ mod tests {
                 && line.contains("min_sdk=26")
                 && line.contains("profile=hardened"),
             "in-memory evidence line must name the loader: {line}"
+        );
+        assert!(
+            line.contains("require_hardware_keystore=true"),
+            "hardened evidence line must require hardware: {line}"
         );
         assert_ne!(on_disk, in_memory, "loader is part of schedule equality");
     }
@@ -2100,7 +2656,7 @@ mod tests {
     /// one exactly as before.
     #[test]
     fn loader_dispatches_on_sdk_int_with_memory_and_disk_paths() {
-        let loader = packed_dex_loader_smali(2);
+        let loader = packed_dex_loader_smali(2, false);
         let dispatch = generated_method_body(&loader, "installDexForSdk")
             .expect("loader must define installDexForSdk");
         assert!(dispatch.contains("SDK_INT"), "dispatch reads SDK_INT");
@@ -2145,7 +2701,7 @@ mod tests {
     /// and sweeps leftovers from earlier boots before loading.
     #[test]
     fn loader_disk_path_is_private_temp_and_deleted() {
-        let loader = packed_dex_loader_smali(1);
+        let loader = packed_dex_loader_smali(1, false);
         let on_disk = generated_method_body(&loader, "installDexOnDisk")
             .expect("loader must define installDexOnDisk");
         assert!(on_disk.contains("getCodeCacheDir"));
@@ -2220,17 +2776,21 @@ mod tests {
     }
 
     /// Round 10 phase E: no path in the loader ever touches storage
-    /// outside the app's private code cache dir.
+    /// outside the app's private directories. Round 10 phase B
+    /// adds the one exception the plan requires: the first-boot
+    /// rewrap stores its copies in `getFilesDir()` (private,
+    /// `MODE_PRIVATE`, never external storage) — so `getFilesDir`
+    /// is allowed, but only inside the rewrap methods, never in
+    /// the memory/disk install paths.
     #[test]
     fn loader_never_touches_external_storage() {
-        let loader = packed_dex_loader_smali(2);
+        let loader = packed_dex_loader_smali(2, false);
         for forbidden in [
             "getExternalStorageDirectory",
             "getExternalFilesDir",
             "getExternalCacheDir",
             "Landroid/os/Environment;",
             "openFileOutput",
-            "getFilesDir",
             "getCacheDir",
             "RandomAccessFile",
         ] {
@@ -2239,10 +2799,206 @@ mod tests {
                 "{forbidden} must not appear in the loader"
             );
         }
-        // The only directory the loader asks the Context for is the
-        // private code cache dir.
+        // The only directories the loader asks the Context for are
+        // the private code cache dir (temporary DEX, phase E) and
+        // the private files dir (rewrapped copies, phase B).
         assert!(loader.contains("getCodeCacheDir"));
+        assert!(loader.contains("getFilesDir"));
+        // `getFilesDir` lives only in the rewrap methods: the
+        // memory-only install and the disk install never touch it.
+        for method in ["installDex", "installDexOnDisk", "writeTempDex"] {
+            let body = generated_method_body(&loader, method)
+                .unwrap_or_else(|| panic!("loader must define {method}"));
+            assert!(
+                !body.contains("getFilesDir"),
+                "getFilesDir must not appear in {method}"
+            );
+        }
+        let rewrap_dir =
+            generated_method_body(&loader, "rewrapDir").expect("loader must define rewrapDir");
+        assert!(rewrap_dir.contains("getFilesDir"));
+        assert!(rewrap_dir.contains("\"nexora-shield-rewrap\""));
         assert_generated_smali_registers_fit(&loader, "loader-no-external-storage");
+    }
+
+    /// Round 10 phase B: the loader tries the re-sealed copies
+    /// first (marker-gated), falls back to the first-boot flow
+    /// from the boot copies, re-seals units + image before any
+    /// install, and recovers from unopenable copies by discarding
+    /// them — never by bricking.
+    #[test]
+    fn loader_rewrap_flow_first_boot_then_rewrapped_load() {
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        // Rewrapped first: the attempt runs before the first boot
+        // asset is opened, and a success returns at once.
+        let attempt = load
+            .find("tryLoadRewrapped")
+            .expect("loadPackedDex must try the rewrapped copies first");
+        let first_asset = load
+            .find("nexora-shield/packed/classes.dat")
+            .expect("loader must open classes.dat");
+        assert!(
+            attempt < first_asset,
+            "the rewrapped attempt must run before the first boot asset opens"
+        );
+        // The rewrap runs after the boot units are open and before
+        // any install: the fail-closed hardware refusal happens
+        // before any packed class is loadable.
+        let rewrap = load
+            .find("rewrapFirstBoot")
+            .expect("first boot must rewrap before installing");
+        let first_install = load
+            .find("installDexForSdk")
+            .expect("first boot must install the units");
+        assert!(
+            first_asset < rewrap && rewrap < first_install,
+            "order must be: open boot units, rewrap, install"
+        );
+        // tryLoadRewrapped: marker-gated, image imported first,
+        // per-unit rewrapped copies, recovery on any failure.
+        let rewrapped = generated_method_body(&loader, "tryLoadRewrapped")
+            .expect("loader must define tryLoadRewrapped");
+        assert!(rewrapped.contains("\"rewrap.complete\""));
+        assert!(rewrapped.contains("\"runtime-image.rw\""));
+        assert!(rewrapped.contains("NativeShield;->importRevealedImage([B)V"));
+        assert!(rewrapped.contains("\"classes.rw\""));
+        assert!(rewrapped.contains("\"classes2.rw\""));
+        assert!(rewrapped.contains("NEXORA_REWRAP_LOADED:units=2"));
+        assert!(rewrapped.contains("NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable"));
+        assert!(rewrapped.contains("deleteRewrappedDir"));
+        // rewrapFirstBoot: the revealed image is exported first —
+        // without it there is no rewrap at all (a rewrapped load
+        // without the image would leave sealed entries unopenable).
+        let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+            .expect("loader must define rewrapFirstBoot");
+        let export = first_boot
+            .find("exportRevealedImage")
+            .expect("first boot must export the revealed image");
+        let ensure_key = first_boot
+            .find("ensureRewrapKey")
+            .expect("first boot must ensure the Keystore key");
+        assert!(
+            export < ensure_key,
+            "the image export must precede the key: without the image there is no rewrap"
+        );
+        assert!(first_boot.contains("NEXORA_REWRAP_IMAGE_SKIPPED:revealed-image-unavailable"));
+        assert!(first_boot.contains("\"runtime-image.rw\""));
+        assert!(first_boot.contains("\"classes.rw\""));
+        assert!(first_boot.contains("\"classes2.rw\""));
+        assert!(first_boot.contains("writeMarkerFile"));
+        assert!(first_boot.contains("NEXORA_REWRAP_FIRST_BOOT:backing="));
+        assert!(first_boot.contains("NEXORA_REWRAP_FAILED:rewrap-incomplete"));
+        assert_generated_smali_registers_fit(&loader, "loader-rewrap-flow");
+    }
+
+    /// Round 10 phase B: the rewrap key is AES/GCM/NoPadding,
+    /// 256 bits, in Android Keystore, with randomized encryption
+    /// required and NO user-authentication requirement (a unlock
+    /// requirement would break background boots). `StrongBox` is
+    /// attempted first on API 28+ only; the IV is random per seal
+    /// and travels prepended to the ciphertext.
+    #[test]
+    fn loader_rewrap_key_is_keystore_aes_gcm_256_without_user_auth() {
+        let loader = packed_dex_loader_smali(1, false);
+        let generate = generated_method_body(&loader, "generateRewrapKey")
+            .expect("loader must define generateRewrapKey");
+        assert!(generate.contains("Ljavax/crypto/KeyGenerator;->getInstance"));
+        assert!(generate.contains("\"AES\""));
+        assert!(generate.contains("\"AndroidKeyStore\""));
+        assert!(generate.contains("KeyGenParameterSpec$Builder"));
+        assert!(generate.contains("0x100"), "256-bit key");
+        assert!(generate.contains("\"GCM\""));
+        assert!(generate.contains("\"NONE\""));
+        assert!(generate.contains("setRandomizedEncryptionRequired"));
+        assert!(generate.contains("setIsStrongBoxBacked"));
+        // No user-authentication requirement anywhere in the
+        // loader: the key must be usable without the user present.
+        assert!(
+            !loader.contains("setUserAuthenticationRequired"),
+            "requiring user authentication would break background boots"
+        );
+        // StrongBox is attempted only on API 28+ (0x1c); below
+        // that the key generates without the flag.
+        let ensure = generated_method_body(&loader, "ensureRewrapKey")
+            .expect("loader must define ensureRewrapKey");
+        assert!(ensure.contains("0x1c"), "StrongBox attempt is API 28+ only");
+        assert!(ensure.contains("tryGenerateStrongBoxKey"));
+        assert!(ensure.contains("const-string v0, \"strongbox\""));
+        // The seal is AES/GCM with a random IV; the open uses a
+        // 128-bit GCM tag and fails closed on a bad tag or an
+        // invalidated key (both surface as exceptions to the
+        // recovery path, never as plaintext).
+        let write = generated_method_body(&loader, "writeRewrappedBytes")
+            .expect("loader must define writeRewrappedBytes");
+        assert!(write.contains("\"AES/GCM/NoPadding\""));
+        assert!(write.contains("getIV()"));
+        assert!(write.contains("doFinal"));
+        let open = generated_method_body(&loader, "openRewrappedBytes")
+            .expect("loader must define openRewrappedBytes");
+        assert!(open.contains("\"AES/GCM/NoPadding\""));
+        assert!(open.contains("GCMParameterSpec"));
+        assert!(open.contains("0x80"), "128-bit GCM tag");
+        assert!(open.contains("copyOfRange"));
+        // The alias is the fixed per-app alias, and the backing
+        // classification reads KeyInfo (hardware level on 31+,
+        // inside-secure-hardware below).
+        assert!(loader.contains("\"nexora-shield-rewrap-v1\""));
+        let backing = generated_method_body(&loader, "backingOfKey")
+            .expect("loader must define backingOfKey");
+        assert!(backing.contains("getSecurityLevel"));
+        assert!(backing.contains("isInsideSecureHardware"));
+        assert!(backing.contains("0x1f"), "getSecurityLevel is API 31+ only");
+        assert_generated_smali_registers_fit(&loader, "loader-rewrap-key");
+    }
+
+    /// Round 10 phase B: the profile's hardware requirement is
+    /// baked into the generated stub as a constant and as a
+    /// literal in the evidence, and the fail-closed reasons match
+    /// the host-side constants byte for byte.
+    #[test]
+    fn loader_rewrap_hardware_requirement_is_baked_in_and_fail_closed() {
+        use crate::keystore_rewrap::{
+            HARDWARE_REQUIRED_NO_KEYSTORE_REASON, HARDWARE_REQUIRED_SOFTWARE_REASON,
+        };
+        for require in [false, true] {
+            let loader = packed_dex_loader_smali(1, require);
+            let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+                .expect("loader must define rewrapFirstBoot");
+            // The exact refusal reasons, shared with the host model.
+            assert!(
+                first_boot.contains(HARDWARE_REQUIRED_SOFTWARE_REASON),
+                "software refusal reason must match the host constant"
+            );
+            assert!(
+                first_boot.contains(HARDWARE_REQUIRED_NO_KEYSTORE_REASON),
+                "no-keystore refusal reason must match the host constant"
+            );
+            assert!(first_boot.contains("NEXORA_REWRAP_HARDWARE_REQUIRED:backing=software"));
+            assert!(first_boot.contains("NEXORA_REWRAP_HARDWARE_REQUIRED:backing=none"));
+            assert!(first_boot.contains("NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key"));
+            let flag = if require { "0x1" } else { "0x0" };
+            assert!(
+                first_boot.contains(&format!("const/4 v6, {flag}")),
+                "require_hardware={require} must bake const/4 v6, {flag}"
+            );
+            assert!(
+                first_boot.contains(&format!(";require_hardware={require}")),
+                "first-boot log must record require_hardware={require}"
+            );
+            assert_generated_smali_registers_fit(&loader, "loader-rewrap-require");
+        }
+        // The marker records the same decision, so the device
+        // evidence and the build evidence agree.
+        let loader = packed_dex_loader_smali(2, true);
+        let marker = generated_method_body(&loader, "writeMarkerFile")
+            .expect("loader must define writeMarkerFile");
+        assert!(marker.contains("\"NEXORA_REWRAP:backing=\""));
+        assert!(marker.contains("\";alias=nexora-shield-rewrap-v1;version=1;units=\""));
+        assert!(marker.contains("\";require_hardware=\""));
+        assert!(marker.contains("\"rewrap.complete\""));
+        assert_generated_smali_registers_fit(&loader, "loader-rewrap-marker");
     }
 
     fn assert_generated_smali_registers_fit(source: &str, what: &str) {

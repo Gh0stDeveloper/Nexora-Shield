@@ -257,6 +257,12 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B
 .end method
 
+.method private static native nExportRevealedImage()[B
+.end method
+
+.method private static native nImportRevealedImage([B)V
+.end method
+
 .method private static native nBind(Ljava/lang/String;)V
 .end method
 
@@ -277,6 +283,19 @@ pub(crate) fn helper(fingerprint: &str) -> String {
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nConstant(I)Ljava/lang/Object;
     move-result-object p0
     return-object p0
+.end method
+
+.method public static exportRevealedImage()[B
+    .registers 1
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nExportRevealedImage()[B
+    move-result-object p0
+    return-object p0
+.end method
+
+.method public static importRevealedImage([B)V
+    .registers 1
+    invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nImportRevealedImage([B)V
+    return-void
 .end method
 
 .method public static install(Landroid/content/Context;)V

@@ -85,6 +85,11 @@ impl core::fmt::Display for ProfileBase {
 ///   crack all builds.
 /// * `attestation` — ask a remote attestation service to confirm the device
 ///   and app are genuine before sensitive work runs.
+/// * `require-hardware-keystore` — round 10 phase B: the first boot
+///   refuses fail-closed when the device cannot provide hardware
+///   Keystore (TEE or `StrongBox`). Omitted means the base default
+///   (`Hardened`/`Maximum` require hardware, `Standard`/`Custom`
+///   degrade with evidence).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UserProfile {
     pub base: ProfileBase,
@@ -97,6 +102,7 @@ pub struct UserProfile {
     pub rasp: Option<bool>,
     pub diversity: Option<bool>,
     pub attestation: Option<bool>,
+    pub require_hardware_keystore: Option<bool>,
 }
 
 /// A user profile resolved to the executable contract.
@@ -116,6 +122,11 @@ pub struct ResolvedUserProfile {
     pub rename: bool,
     /// Whether control-flow rewriting is requested.
     pub control_flow: bool,
+    /// Round 10 phase B: whether the first boot must refuse
+    /// fail-closed when the device cannot provide hardware
+    /// Keystore. Resolved from the explicit option or the base
+    /// default.
+    pub require_hardware_keystore: bool,
     carrier: ProtectionProfile,
     overrides: ProductionOverrides,
 }
@@ -157,12 +168,29 @@ impl UserProfile {
                 overrides.set(control, enabled)?;
             }
         }
+        // Round 10 phase B: the hardware-Keystore requirement
+        // resolves from the explicit option or the base default
+        // (`Hardened`/`Maximum` require hardware, `Standard`/
+        // `Custom` degrade with evidence). Only an explicit option
+        // travels on the overrides — the policy resolves the
+        // default itself (`policy.rs`), so an unspecified option
+        // leaves the overrides at their default and the evidence
+        // can still tell "the user asked for this" from "the base
+        // decided it". The resolved value is what the executor
+        // bakes into the generated stub.
+        let require_hardware_keystore = self
+            .require_hardware_keystore
+            .unwrap_or_else(|| crate::keystore_rewrap::require_hardware_keystore_for(carrier));
+        if let Some(explicit) = self.require_hardware_keystore {
+            overrides.require_hardware_keystore = Some(explicit);
+        }
         let policy = EffectiveProductionPolicy::resolve(carrier, &overrides)?;
         Ok(ResolvedUserProfile {
             base: self.base,
             policy,
             rename: self.rename.unwrap_or(true),
             control_flow: self.control_flow.unwrap_or(true),
+            require_hardware_keystore,
             carrier,
             overrides,
         })
@@ -179,6 +207,7 @@ impl UserProfile {
             "rasp" => &mut self.rasp,
             "diversity" => &mut self.diversity,
             "attestation" => &mut self.attestation,
+            "require-hardware-keystore" => &mut self.require_hardware_keystore,
             _ => {
                 return Err(CoreError::InvalidRequest(format!(
                     "unknown protection '{key}'"
@@ -440,5 +469,53 @@ mod tests {
         assert!(resolved.policy.enabled(ProductionControl::Attestation));
         // No a-la-carte option maps to the native shield in this round.
         assert!(!resolved.policy.enabled(ProductionControl::NativeShield));
+    }
+
+    /// Round 10 phase B: `require-hardware-keystore` parses as a
+    /// profile option, defaults by base, and an explicit value
+    /// overrides the default — and the policy and the resolved
+    /// profile agree on the value the executor bakes into the stub.
+    #[test]
+    fn hardware_keystore_option_defaults_by_base_and_overrides() {
+        // Standard defaults to degrading with evidence.
+        let standard = parse_user_profile("profile: standard\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert!(!standard.require_hardware_keystore);
+        assert!(!standard.policy.require_hardware_keystore());
+        // Hardened defaults to requiring hardware.
+        let hardened = parse_user_profile("profile: hardened\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert!(hardened.require_hardware_keystore);
+        assert!(hardened.policy.require_hardware_keystore());
+        // An explicit true under Standard requires hardware.
+        let strict = parse_user_profile(
+            "profile: standard\nprotections:\n  require-hardware-keystore: true\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(strict.require_hardware_keystore);
+        assert!(strict.policy.require_hardware_keystore());
+        let (_, overrides) = strict.production_inputs();
+        assert_eq!(overrides.require_hardware_keystore, Some(true));
+        // An explicit false under Hardened degrades.
+        let lenient = parse_user_profile(
+            "profile: hardened\nprotections:\n  require-hardware-keystore: false\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(!lenient.require_hardware_keystore);
+        assert!(!lenient.policy.require_hardware_keystore());
+        // Custom (no named base) defaults to degrading.
+        let custom = parse_user_profile("profile: custom\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert!(!custom.require_hardware_keystore);
     }
 }

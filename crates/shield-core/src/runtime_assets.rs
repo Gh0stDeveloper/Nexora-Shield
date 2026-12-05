@@ -108,6 +108,7 @@ impl AndroidRuntimePlan {
         units: &BTreeMap<String, Vec<u8>>,
         original_application: Option<&str>,
         schedule: Option<&KeySchedule>,
+        require_hardware_keystore: bool,
     ) -> Result<PackedDexDelivery> {
         if units.is_empty() {
             return Err(refuse(
@@ -136,7 +137,7 @@ impl AndroidRuntimePlan {
         Ok(PackedDexDelivery {
             assets,
             stub_application_smali: stub_application_smali(original_application),
-            loader_smali: packed_dex_loader_smali(units.len()),
+            loader_smali: packed_dex_loader_smali(units.len(), require_hardware_keystore),
         })
     }
 }

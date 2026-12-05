@@ -18,6 +18,7 @@ mod error;
 mod executor;
 mod input_snapshot;
 mod integrated;
+mod keystore_rewrap;
 // The packer is wired into data-protection by the registered executor
 // (round 4): `AndroidRuntimePlan::pack_transformed_dex` packs the
 // transformed DEX units and `with_packed_dex_for_executor` attaches the
@@ -65,6 +66,12 @@ pub use integrated::{
     publish, signer_digest, signing_payloads, verify_library, verify_packed_dex_assets,
     verify_signature_schemes, IntegratedBuildResult, NativeBuild as IntegratedNativeBuild,
     NativeToolchain, Workspace,
+};
+pub use keystore_rewrap::{
+    require_hardware_keystore_for, rewrapped_file_name, RewrapBacking, RewrapError, RewrapEvidence,
+    RewrapLoad, RewrapStore, HARDWARE_REQUIRED_NO_KEYSTORE_REASON,
+    HARDWARE_REQUIRED_SOFTWARE_REASON, REWRAP_DIR_NAME, REWRAP_FILE_SUFFIX, REWRAP_GCM_IV_LEN,
+    REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;

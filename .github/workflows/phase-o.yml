@@ -136,6 +136,20 @@ jobs:
   # job (Standard has no provider configured; selecting it would fail
   # the run closed — see `NO_ATTESTATION_PROVIDER`).
   #
+  # Round 10 phase B: the boot legs also exercise the first-boot
+  # rewrap. The Standard legs (API 35 in-memory, API 24 on-disk)
+  # degrade with evidence — the emulator Keystore is software-backed
+  # (or an emulated TEE), so they must log NEXORA_REWRAP_FIRST_BOOT
+  # with the backing they got and still reach NEXORA_RUNTIME_OK. The
+  # Hardened leg requires hardware (`require_hardware_keystore=true`),
+  # so on the emulator it must refuse the boot fail-closed with
+  # NEXORA_REWRAP_HARDWARE_REQUIRED and never reach NEXORA_RUNTIME_OK.
+  # That expectation rests on the emulator's Keystore being
+  # software-backed: if a future emulator image reports a hardware
+  # (TEE) backing, the Hardened leg will boot instead — flip it to
+  # the `boot` expectation and assert NEXORA_REWRAP_FIRST_BOOT there
+  # rather than weakening the fail-closed assertion.
+  #
   # Runner requirements:
   # * KVM (preferred): `/dev/kvm` must exist — the emulator runs with
   #   `-accel on` and boots in 1-3 min. GitHub-hosted `ubuntu-latest`
@@ -320,6 +334,11 @@ jobs:
           dp = next(stage for stage in public["stages"] if stage["stage"] == "data-protection")
           assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
           assert "min_sdk=28" in dp["detail"] and "profile=standard" in dp["detail"]
+          # Round 10 phase B: Standard degrades with evidence — the
+          # profile does not require a hardware Keystore, so the
+          # first boot re-seals under whatever backing the device
+          # provides and records the decision in the evidence.
+          assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
           print(f'PROTECTED_OK: output_sha256={public["output_sha256"]}')
           PY
           # Round 10 phase E: the other legs of the loader matrix.
@@ -380,6 +399,11 @@ jobs:
           dp = next(stage for stage in hardened["stages"] if stage["stage"] == "data-protection")
           assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
           assert "min_sdk=28" in dp["detail"] and "profile=hardened" in dp["detail"]
+          # Round 10 phase B: Hardened requires a hardware Keystore
+          # — the first boot refuses fail-closed on a software-only
+          # device, so the emulator leg expects that refusal (see the
+          # job header comment for when to flip it).
+          assert "require_hardware_keystore=true" in dp["detail"], dp["detail"]
           # Standard on minSdk 24: on-disk loader, recorded in evidence.
           api24 = json.loads(Path("build/o1-protected-24/evidence-public.json").read_text())
           assert api24["production_protected"] is True
@@ -387,6 +411,7 @@ jobs:
           dp24 = next(stage for stage in api24["stages"] if stage["stage"] == "data-protection")
           assert "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)" in dp24["detail"], dp24["detail"]
           assert "min_sdk=24" in dp24["detail"] and "profile=standard" in dp24["detail"]
+          assert "require_hardware_keystore=false" in dp24["detail"], dp24["detail"]
           print('PROTECTED_OK_HARDENED_AND_API24')
           PY
       - name: Boot representative Android device
@@ -397,9 +422,15 @@ jobs:
           set -euo pipefail
           # API 35: Standard (in-memory loader) and Hardened
           # (in-memory loader) on the same booted emulator, one
-          # after the other.
+          # after the other. The Standard leg boots and logs the
+          # first-boot rewrap (degrade with evidence); the Hardened
+          # leg refuses the boot fail-closed — the emulator Keystore
+          # is software-backed, and Hardened requires hardware. If
+          # the emulator ever reports a hardware backing, flip the
+          # second call to the default `boot` expectation (see the
+          # job header comment).
           bash scripts/testing/launch-protected-apk.sh build/o1-protected/protected.apk build/o1-runtime build/o1-protected
-          bash scripts/testing/launch-protected-apk.sh build/o1-protected-hardened/protected.apk build/o1-runtime build/o1-protected-hardened
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-hardened/protected.apk build/o1-runtime build/o1-protected-hardened fail-closed
       - name: Stop Android 35 emulator
         if: always()
         run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'

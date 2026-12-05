@@ -283,7 +283,7 @@ fn packed_protected_apk(
     for name in ["classes.dex", "classes2.dex", "classes3.dex"] {
         units.insert(name.to_owned(), read_entry(&staging, name));
     }
-    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, None, None)
+    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, None, None, false)
         .expect("pack the transformed DEX units");
     assert_eq!(delivery.assets.len(), 3);
     let expected_assets = [

@@ -723,7 +723,7 @@ mod tests {
         // 9 DEXes) can misload anything. The 10-unit shape pins the
         // boundary the list-based loader got wrong: `classes10.dat`
         // must come after `classes9.dat`, never before `classes2.dat`.
-        let smali = crate::packer::packed_dex_loader_smali(10);
+        let smali = crate::packer::packed_dex_loader_smali(10, false);
         assert!(smali.contains("nexora-shield/packed/classes.dat"));
         assert!(!smali.contains("AssetManager;->list"));
         assert!(!smali.contains("sort"), "loader must not reorder assets");
@@ -1054,6 +1054,7 @@ mod packed_tests {
             loader: crate::packer::PackedDexLoaderKind::InMemory,
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Standard,
+            require_hardware_keystore: false,
         }
     }
 

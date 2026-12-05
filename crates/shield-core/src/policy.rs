@@ -82,6 +82,16 @@ pub struct ProductionOverrides {
     /// `ResolvedUserProfile::production_inputs`, read by
     /// `ProductionBuildContext::prepare_with_resolved_policy`.
     pub requested_profile: Option<String>,
+    /// Round 10 phase B: whether the first boot must refuse
+    /// fail-closed when the device cannot provide hardware
+    /// Keystore (TEE or `StrongBox`). `None` means apply the
+    /// profile default (`Hardened`/`Maximum` require hardware,
+    /// `Standard` degrades with evidence — see
+    /// `keystore_rewrap::require_hardware_keystore_for`). This is
+    /// a profile option, not a control override: it never changes
+    /// which controls resolve. Set by
+    /// `ResolvedUserProfile::production_inputs`.
+    pub require_hardware_keystore: Option<bool>,
 }
 
 impl ProductionOverrides {
@@ -117,6 +127,11 @@ impl ProductionOverrides {
 pub struct EffectiveProductionPolicy {
     pub profile: ProtectionProfile,
     enabled_mask: u8,
+    /// Round 10 phase B: whether the first boot must refuse
+    /// fail-closed when the device cannot provide hardware
+    /// Keystore. Resolved from the profile default plus the
+    /// explicit profile option (see `resolve`).
+    require_hardware_keystore: bool,
 }
 
 impl EffectiveProductionPolicy {
@@ -147,12 +162,23 @@ impl EffectiveProductionPolicy {
         Ok(Self {
             profile,
             enabled_mask,
+            require_hardware_keystore: overrides
+                .require_hardware_keystore
+                .unwrap_or_else(|| crate::keystore_rewrap::require_hardware_keystore_for(profile)),
         })
     }
 
     #[must_use]
     pub const fn enabled(self, control: ProductionControl) -> bool {
         self.enabled_mask & control.mask() != 0
+    }
+
+    /// Round 10 phase B: whether the first boot must refuse
+    /// fail-closed when the device cannot provide hardware
+    /// Keystore (TEE or `StrongBox`).
+    #[must_use]
+    pub const fn require_hardware_keystore(self) -> bool {
+        self.require_hardware_keystore
     }
 }
 
@@ -230,5 +256,36 @@ mod tests {
         assert!(overrides.set(C::Diversity, true).is_ok());
         assert!(overrides.set(C::Diversity, false).is_err());
         assert!("native-shields".parse::<C>().is_err());
+    }
+
+    /// Round 10 phase B: the hardware-Keystore requirement
+    /// defaults by profile (Standard degrades, Hardened/Maximum
+    /// require hardware) and an explicit option overrides the
+    /// default either way.
+    #[test]
+    fn hardware_keystore_requirement_defaults_by_profile_and_is_overridable() {
+        let standard = P::resolve(ProtectionProfile::Standard, &O::default())
+            .unwrap_or_else(|_| unreachable!());
+        assert!(!standard.require_hardware_keystore());
+        let hardened = P::resolve(ProtectionProfile::Hardened, &O::default())
+            .unwrap_or_else(|_| unreachable!());
+        assert!(hardened.require_hardware_keystore());
+        let maximum = P::resolve(ProtectionProfile::Maximum, &O::default())
+            .unwrap_or_else(|_| unreachable!());
+        assert!(maximum.require_hardware_keystore());
+        let strict_standard = O {
+            require_hardware_keystore: Some(true),
+            ..O::default()
+        };
+        let resolved = P::resolve(ProtectionProfile::Standard, &strict_standard)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(resolved.require_hardware_keystore());
+        let lenient_hardened = O {
+            require_hardware_keystore: Some(false),
+            ..O::default()
+        };
+        let resolved = P::resolve(ProtectionProfile::Hardened, &lenient_hardened)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(!resolved.require_hardware_keystore());
     }
 }
