@@ -11,6 +11,7 @@ pub const NONCE_LEN: usize = 24;
 
 const CONTEXT_LABEL: &[u8] = b"NexoraShield:C:context:v1";
 const DERIVE_LABEL: &[u8] = b"NexoraShield:C:derive:v1";
+const CONTENT_ROOT_LABEL: &[u8] = b"NexoraShield:C:content-root:v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildIdentity {
@@ -53,6 +54,15 @@ pub enum KeyDomain {
     Constant = 2,
     Resource = 3,
     Metadata = 4,
+    /// One packed DEX unit (`.dat` v2, round 10 phase A): the content
+    /// key for a unit is derived from the runtime root with this domain
+    /// and the unit's DEX name as the logical id, so the key of
+    /// `classes2.dat` never opens `classes.dat`.
+    DexUnit = 5,
+    /// The runtime image (round 10 phase C): the content key for one
+    /// sealed image entry, derived with this domain and the entry slot
+    /// as the logical id.
+    RuntimeImage = 6,
     Generic = 255,
 }
 
@@ -64,6 +74,8 @@ impl KeyDomain {
             Self::Constant => b"constant",
             Self::Resource => b"resource",
             Self::Metadata => b"metadata",
+            Self::DexUnit => b"dex-unit",
+            Self::RuntimeImage => b"runtime-image",
             Self::Generic => b"generic",
         }
     }
@@ -139,6 +151,21 @@ impl KeySchedule {
             .map(Zeroizing::new)
     }
 
+    /// Derive the content key for one logical item (round 10 phase A):
+    /// the per-unit key for a packed DEX unit or the per-entry key for
+    /// a sealed runtime-image entry. The key lives in a `Zeroizing`
+    /// buffer and is never written to disk or logged.
+    /// # Errors
+    /// Rejects an empty logical id or an id containing NUL.
+    pub fn content_key_for(
+        &self,
+        domain: KeyDomain,
+        logical_id: &str,
+    ) -> Result<Zeroizing<[u8; CONTENT_KEY_LEN]>> {
+        let item_id = self.opaque_item_id(domain, logical_id)?;
+        self.content_key(domain, &item_id)
+    }
+
     pub(crate) fn nonce(
         &self,
         domain: KeyDomain,
@@ -146,6 +173,34 @@ impl KeySchedule {
         plaintext_hash: &[u8; 32],
     ) -> Result<[u8; NONCE_LEN]> {
         self.expand(domain, b"nonce", item_id, plaintext_hash)
+    }
+
+    /// Derive the nonce for one logical item (round 10 phase A): bound
+    /// to the item id and to the SHA-256 of the plaintext, so the same
+    /// plaintext sealed twice yields the same nonce only when the item
+    /// and the content are identical.
+    /// # Errors
+    /// Rejects an empty logical id or an id containing NUL.
+    pub fn nonce_for(
+        &self,
+        domain: KeyDomain,
+        logical_id: &str,
+        plaintext_hash: &[u8; 32],
+    ) -> Result<[u8; NONCE_LEN]> {
+        let item_id = self.opaque_item_id(domain, logical_id)?;
+        self.nonce(domain, &item_id, plaintext_hash)
+    }
+
+    /// Derive the public per-build salt for one logical item (round 10
+    /// phase A, `.dat` v2 header): 16 bytes, stored in the clear in the
+    /// packed header. The salt is derived, never random, so packing is
+    /// reproducible for a build; it is public by design (a salt is not
+    /// a secret) and enters the AEAD associated data.
+    /// # Errors
+    /// Rejects an empty logical id or an id containing NUL.
+    pub fn salt_for(&self, domain: KeyDomain, logical_id: &str) -> Result<[u8; 16]> {
+        let item_id = self.opaque_item_id(domain, logical_id)?;
+        self.expand(domain, b"salt", &item_id, &[])
     }
 
     fn expand<const N: usize>(
@@ -178,6 +233,62 @@ impl KeySchedule {
     }
 }
 
+/// Derive the runtime content root (round 10 phase A, plan §3.1):
+/// the 32-byte root secret from which every per-unit content key is
+/// derived, computed — never stored — from three ingredients:
+///
+/// 1. the SHA-256 of the certificate that signs the distributed APK
+///    (`certificate_sha256`, read in runtime from the app's own
+///    signature; a re-signed APK yields another root and the AEAD
+///    tags stop verifying);
+/// 2. the per-build diversified derivation constants
+///    (`build_constants`, several 32-bit values generated per build
+///    and scattered through the native library — never a fixed
+///    literal, never empty);
+/// 3. the build identity (`BuildIdentity { application_id, build_id }`),
+///    bound both as the HKDF salt (via its context hash) and in the
+///    `info`, so a root for one build never opens another build.
+///
+/// This is a pure function: it takes no stored secret and keeps no
+/// state. The caller feeds the returned root into
+/// [`KeySchedule::new`] and then derives per-unit keys with
+/// [`KeySchedule::content_key_for`] (`KeyDomain::DexUnit` per packed
+/// DEX unit, `KeyDomain::RuntimeImage` for the runtime image).
+/// The root lives in a `Zeroizing` buffer and must never be written
+/// to disk, logged, or handed to Java as a `String`.
+/// # Errors
+/// Rejects empty build constants: a root with no diversified
+/// material would be derivable from the certificate hash alone.
+pub fn derive_content_root(
+    certificate_sha256: &[u8; 32],
+    build_constants: &[u8],
+    identity: &BuildIdentity,
+) -> Result<Zeroizing<[u8; ROOT_SECRET_LEN]>> {
+    if build_constants.is_empty() {
+        return Err(DataProtectionError::KeyDerivation(
+            "build constants must not be empty".into(),
+        ));
+    }
+
+    let mut input_key_material = Vec::with_capacity(ROOT_SECRET_LEN + build_constants.len());
+    input_key_material.extend_from_slice(certificate_sha256);
+    input_key_material.extend_from_slice(build_constants);
+
+    let hkdf = Hkdf::<Sha256>::new(Some(&context_hash(identity)), &input_key_material);
+    let mut info = Vec::with_capacity(
+        CONTENT_ROOT_LABEL.len() + identity.application_id.len() + identity.build_id.len() + 24,
+    );
+    append_component(&mut info, CONTENT_ROOT_LABEL);
+    append_component(&mut info, identity.application_id.as_bytes());
+    append_component(&mut info, identity.build_id.as_bytes());
+
+    let mut root = [0_u8; ROOT_SECRET_LEN];
+    hkdf.expand(&info, &mut root).map_err(|_| {
+        DataProtectionError::KeyDerivation("HKDF output length was rejected".into())
+    })?;
+    Ok(Zeroizing::new(root))
+}
+
 fn context_hash(identity: &BuildIdentity) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(CONTEXT_LABEL);
@@ -207,4 +318,244 @@ pub fn hex_lower(data: &[u8]) -> String {
         output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+
+    fn hex_decode(hex: &str) -> Vec<u8> {
+        let hex = hex.as_bytes();
+        assert_eq!(hex.len() % 2, 0, "hex input must have even length");
+        let nibble = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => panic!("invalid hex digit"),
+            }
+        };
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| (nibble(hex[i]) << 4) | nibble(hex[i + 1]))
+            .collect()
+    }
+
+    fn test_identity() -> BuildIdentity {
+        BuildIdentity::new("com.example.app", "build-1").expect("identity")
+    }
+
+    /// RFC 5869 test case 1 (HKDF-SHA256): IKM = 0x0b * 22,
+    /// salt = 00..0c, info = f0..f9, L = 42.
+    #[test]
+    fn hkdf_rfc5869_case_1() {
+        let ikm = vec![0x0b_u8; 22];
+        let salt = hex_decode("000102030405060708090a0b0c");
+        let info = hex_decode("f0f1f2f3f4f5f6f7f8f9");
+        let expected_prk =
+            hex_decode("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        let expected_okm = hex_decode(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        );
+        let (prk, okm) = hkdf_extract_expand(&salt, &ikm, &info, 42);
+        assert_eq!(prk, expected_prk);
+        assert_eq!(okm, expected_okm);
+    }
+
+    /// RFC 5869 test case 2 (HKDF-SHA256): 80-byte IKM/salt/info, L = 82.
+    #[test]
+    fn hkdf_rfc5869_case_2() {
+        let ikm: Vec<u8> = (0x00_u8..=0x4f).collect();
+        let salt: Vec<u8> = (0x60_u8..=0xaf).collect();
+        let info: Vec<u8> = (0xb0_u8..=0xff).collect();
+        let expected_prk =
+            hex_decode("06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244");
+        let expected_okm = hex_decode(
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+        );
+        let (prk, okm) = hkdf_extract_expand(&salt, &ikm, &info, 82);
+        assert_eq!(prk, expected_prk);
+        assert_eq!(okm, expected_okm);
+    }
+
+    /// RFC 5869 test case 3 (HKDF-SHA256): empty salt and info, L = 42.
+    #[test]
+    fn hkdf_rfc5869_case_3() {
+        let ikm = vec![0x0b_u8; 22];
+        let expected_prk =
+            hex_decode("19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04");
+        let expected_okm = hex_decode(
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        );
+        let (prk, okm) = hkdf_extract_expand(&[], &ikm, &[], 42);
+        assert_eq!(prk, expected_prk);
+        assert_eq!(okm, expected_okm);
+    }
+
+    /// Extract + expand through the same `hkdf` crate the schedule
+    /// uses, returning (PRK, OKM). An empty salt means "no salt"
+    /// (`Hkdf::extract(None, ..)`), matching RFC 5869 case 3.
+    fn hkdf_extract_expand(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> (Vec<u8>, Vec<u8>) {
+        let salt = if salt.is_empty() { None } else { Some(salt) };
+        let (prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm);
+        let mut okm = vec![0_u8; len];
+        hkdf.expand(info, &mut okm).expect("expand");
+        (prk.as_slice().to_vec(), okm)
+    }
+
+    #[test]
+    fn content_root_is_deterministic_and_bound_to_all_three_inputs() {
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&cert, constants, &identity).expect("root");
+        let again = derive_content_root(&cert, constants, &identity).expect("root again");
+        assert_eq!(root.as_ref(), again.as_ref());
+
+        // A different signing certificate yields a different root:
+        // a re-signed APK cannot derive the original content keys.
+        let mut other_cert = cert;
+        other_cert[0] ^= 0x01;
+        let changed_cert = derive_content_root(&other_cert, constants, &identity).expect("root");
+        assert_ne!(root.as_ref(), changed_cert.as_ref());
+
+        // Different per-build constants yield a different root.
+        let changed_constants =
+            derive_content_root(&cert, b"per-build constants, build 2", &identity).expect("root");
+        assert_ne!(root.as_ref(), changed_constants.as_ref());
+
+        // A different build identity yields a different root.
+        let other_identity = BuildIdentity::new("com.example.app", "build-2").expect("identity");
+        let changed_identity =
+            derive_content_root(&cert, constants, &other_identity).expect("root");
+        assert_ne!(root.as_ref(), changed_identity.as_ref());
+        let other_app = BuildIdentity::new("com.example.other", "build-1").expect("identity");
+        let changed_app = derive_content_root(&cert, constants, &other_app).expect("root");
+        assert_ne!(root.as_ref(), changed_app.as_ref());
+    }
+
+    #[test]
+    fn content_root_rejects_empty_build_constants() {
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        assert!(derive_content_root(&cert, b"", &identity).is_err());
+    }
+
+    #[test]
+    fn content_root_feeds_key_schedule() {
+        let identity = test_identity();
+        let cert = [0x22_u8; 32];
+        let root = derive_content_root(&cert, b"constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let key = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("content key");
+        assert_eq!(key.len(), CONTENT_KEY_LEN);
+        assert!(key.iter().any(|b| *b != 0));
+    }
+
+    #[test]
+    fn content_keys_are_separated_by_domain_and_unit() {
+        let schedule = KeySchedule::new(&[0x5a_u8; 32], test_identity()).expect("schedule");
+        let classes = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("classes key");
+        let classes2 = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes2.dat")
+            .expect("classes2 key");
+        // Same domain, different unit: different keys.
+        assert_ne!(classes.as_ref(), classes2.as_ref());
+        // Same unit id, different domain (DEX unit vs runtime image):
+        // different keys.
+        let image = schedule
+            .content_key_for(KeyDomain::RuntimeImage, "classes.dat")
+            .expect("image key");
+        assert_ne!(classes.as_ref(), image.as_ref());
+        // Deterministic: same domain and id derive the same key.
+        let again = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("classes key again");
+        assert_eq!(classes.as_ref(), again.as_ref());
+        // Consistent with the two-step derivation underneath.
+        let item_id = schedule
+            .opaque_item_id(KeyDomain::DexUnit, "classes.dat")
+            .expect("item id");
+        let direct = schedule
+            .content_key(KeyDomain::DexUnit, &item_id)
+            .expect("direct key");
+        assert_eq!(classes.as_ref(), direct.as_ref());
+    }
+
+    #[test]
+    fn content_key_for_rejects_bad_logical_ids() {
+        let schedule = KeySchedule::new(&[0x5a_u8; 32], test_identity()).expect("schedule");
+        assert!(schedule.content_key_for(KeyDomain::DexUnit, "").is_err());
+        assert!(schedule
+            .content_key_for(KeyDomain::DexUnit, "classes\0.dat")
+            .is_err());
+    }
+
+    #[test]
+    fn nonces_are_deterministic_and_bound_to_unit_and_plaintext() {
+        let schedule = KeySchedule::new(&[0x5a_u8; 32], test_identity()).expect("schedule");
+        let digest_a = sha256(b"dex unit bytes, version A");
+        let digest_b = sha256(b"dex unit bytes, version B");
+        let nonce_a = schedule
+            .nonce_for(KeyDomain::DexUnit, "classes.dat", &digest_a)
+            .expect("nonce");
+        let nonce_a_again = schedule
+            .nonce_for(KeyDomain::DexUnit, "classes.dat", &digest_a)
+            .expect("nonce again");
+        assert_eq!(nonce_a, nonce_a_again);
+        assert_eq!(nonce_a.len(), NONCE_LEN);
+        // Same unit, different plaintext: different nonce.
+        let nonce_b = schedule
+            .nonce_for(KeyDomain::DexUnit, "classes.dat", &digest_b)
+            .expect("nonce b");
+        assert_ne!(nonce_a, nonce_b);
+        // Same plaintext, different unit: different nonce.
+        let nonce_other = schedule
+            .nonce_for(KeyDomain::DexUnit, "classes2.dat", &digest_a)
+            .expect("nonce other");
+        assert_ne!(nonce_a, nonce_other);
+        // Same unit and plaintext, different domain: different nonce.
+        let nonce_image = schedule
+            .nonce_for(KeyDomain::RuntimeImage, "classes.dat", &digest_a)
+            .expect("nonce image");
+        assert_ne!(nonce_a, nonce_image);
+    }
+
+    #[test]
+    fn salts_are_deterministic_and_distinct_per_unit() {
+        let schedule = KeySchedule::new(&[0x5a_u8; 32], test_identity()).expect("schedule");
+        let salt = schedule
+            .salt_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("salt");
+        assert_eq!(salt.len(), 16);
+        let salt_again = schedule
+            .salt_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("salt again");
+        assert_eq!(salt, salt_again);
+        // Different unit: different salt.
+        let salt_other = schedule
+            .salt_for(KeyDomain::DexUnit, "classes2.dat")
+            .expect("salt other");
+        assert_ne!(salt, salt_other);
+        // Different domain, same id: different salt.
+        let salt_image = schedule
+            .salt_for(KeyDomain::RuntimeImage, "classes.dat")
+            .expect("salt image");
+        assert_ne!(salt, salt_image);
+        // Different identity: different salt.
+        let other_schedule = KeySchedule::new(
+            &[0x5a_u8; 32],
+            BuildIdentity::new("com.example.app", "build-2").expect("identity"),
+        )
+        .expect("schedule");
+        let salt_other_build = other_schedule
+            .salt_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("salt other build");
+        assert_ne!(salt, salt_other_build);
+    }
 }

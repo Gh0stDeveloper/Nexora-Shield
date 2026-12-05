@@ -3,7 +3,10 @@
 //! This crate provides sensitivity classification, authenticated encrypted
 //! containers, per-build/per-item key derivation, decrypt-on-use lifetime
 //! controls, typed constant protection, safe resource bundles, private
-//! metadata and plaintext-exposure measurement.
+//! metadata and plaintext-exposure measurement. Raw XChaCha20-Poly1305
+//! AEAD (`seal_aead`/`open_aead`) is available for callers that own
+//! their own header format (round 10 phase A: `.dat` v2, sealed
+//! runtime-image entries).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -16,6 +19,7 @@
     clippy::too_many_lines
 )]
 
+mod aead;
 mod benchmark;
 mod constant;
 mod container;
@@ -28,6 +32,7 @@ mod retrace;
 mod runtime;
 mod sensitivity;
 
+pub use aead::{open_aead, seal_aead};
 pub use benchmark::{ExposureBenchmark, ExposureFinding, ExposureProbe, ExposureReport};
 pub use constant::{
     decode as decode_constant, encode as encode_constant, protect_constant, unprotect_constant,
@@ -40,8 +45,8 @@ pub use container::{
 pub use entry_obfuscation::{obscure_entry_bytes, reveal_entry_bytes};
 pub use error::{DataProtectionError, Result};
 pub use key::{
-    hex_lower, sha256, BuildIdentity, KeyDomain, KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN,
-    NONCE_LEN, ROOT_SECRET_LEN,
+    derive_content_root, hex_lower, sha256, BuildIdentity, KeyDomain, KeySchedule, CONTENT_KEY_LEN,
+    ITEM_ID_LEN, NONCE_LEN, ROOT_SECRET_LEN,
 };
 pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,
