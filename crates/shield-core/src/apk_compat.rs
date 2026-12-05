@@ -1175,11 +1175,20 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Audit one native library against DEX renaming. It blocks renaming
-/// when the library registers natives dynamically (`JNI_OnLoad`),
-/// exports a static JNI binding for any of `class_descriptors`, or
-/// contains any of those descriptors as bytes (a `FindClass` string
-/// literal, full `L...;` form or slash form). Returns the blocking
-/// reason, or `None` when the library is inert for renaming. Short
+/// when the library cannot be parsed as an ELF — the inspector's
+/// specific reason is carried, not swallowed, so a hollow dynamic
+/// export (a defined function symbol that resolves to no code
+/// section) is refused here as an unverifiable JNI contract — when
+/// it registers natives dynamically (`JNI_OnLoad`), exports a static
+/// JNI binding for any of `class_descriptors`, or contains any of
+/// those descriptors as bytes (a `FindClass` string literal, full
+/// `L...;` form or slash form). Returns the blocking reason, or
+/// `None` when the library is inert for renaming: it touches no
+/// renamed class, so it is copied byte-for-byte. A library with no
+/// JNI surface at all is inert on this evidence (the round-5
+/// foreign-library passthrough): only its exports are evidence, and
+/// an export that resolves to real code is verifiable evidence; a
+/// hollow export is not, and the inspector refuses it. Short
 /// descriptors (fewer than 4 bytes in the scanned form) are not
 /// byte-scanned: they would match everywhere, and their JNI binding
 /// is still caught by the export check above.
@@ -1188,10 +1197,17 @@ pub(crate) fn audit_native_library_bytes(
     name: &str,
     class_descriptors: &[&str],
 ) -> Option<String> {
-    let Ok(evidence) = crate::android_jni::inspect_native_elf(bytes, name) else {
-        return Some(format!(
-            "native library {name} cannot be parsed as an ELF; renaming refused"
-        ));
+    let evidence = match crate::android_jni::inspect_native_elf(bytes, name) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            let detail = match &error {
+                CoreError::InvalidRequest(message) => message.clone(),
+                other => other.to_string(),
+            };
+            return Some(format!(
+                "native library {name} cannot be parsed as an ELF ({detail}); renaming refused"
+            ));
+        }
     };
     if evidence.has_jni_onload {
         return Some(format!(
@@ -1365,6 +1381,9 @@ fn verify_non_dex_entries(
             // binding, no FindClass reference to a renamed class). A
             // library that touches no renamed class is inert for
             // renaming and passes; it is copied byte-for-byte below.
+            // The inspector already refused hollow exports (a defined
+            // function symbol that resolves to no code section), so
+            // an inert library's exports are verifiable evidence.
             // Renaming is only enabled when `decide_rename` already
             // proved every library unrelated, so this is the second
             // line of defence, not a blind opt-in.

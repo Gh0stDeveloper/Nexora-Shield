@@ -344,7 +344,12 @@ section tables, runtime `dlsym`, signature-overloaded JNI exports and
 transitive cross-library references cannot be proven safe by an export list.
 The inspector provides earlier, specific reasons for denying incompatible
 static exports, dynamic native registration, wrong-ABI or malformed native
-objects. No native library is mutated, relinked or signed by this work.
+objects; the unparseable-ELF reason carries the inspector's specific
+finding (for example the ELF type/machine/version mismatch) instead of a
+generic parse failure. A defined function export that resolves to no
+code section is hollow evidence and is refused as opaque: its dynamic
+JNI contracts remain unverified. No native library is mutated, relinked
+or signed by this work.
 
 Host unit tests exercise synthetic 32-bit ARM and 64-bit ARM ELF exports,
 JNI name escaping, invalid offsets and ABI mismatches. Phase O uses

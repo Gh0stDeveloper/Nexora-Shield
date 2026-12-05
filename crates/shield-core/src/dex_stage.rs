@@ -1442,10 +1442,11 @@ pub(crate) fn decide_rename(
         }
     }
     // Foreign-library gate: renaming is refused when the DEX loads a
-    // native library, a NativeActivity is in use, or a `.so` binds or
-    // references a DEX class (see `foreign_library_blocks_rename` —
-    // the orchestrator re-checks the same verdict after the transform
-    // as a fail-closed invariant).
+    // native library, a NativeActivity is in use, or a `.so` cannot be
+    // parsed as an ELF (including a hollow dynamic export), registers
+    // natives dynamically, or binds or references a DEX class (see
+    // `foreign_library_blocks_rename` — the orchestrator re-checks the
+    // same verdict after the transform as a fail-closed invariant).
     if let Some(reason) = foreign_library_blocks_rename(set, directory, source) {
         return RenameDecision {
             enabled: false,
@@ -1587,14 +1588,18 @@ fn manifest_names_native_activity(directory: &ZipDirectory, source: &Path) -> bo
 
 /// Audit every native library in the APK against renaming, with all
 /// defined class descriptors: a library blocks renaming when it
-/// registers natives dynamically, binds a DEX class, or contains a
-/// class descriptor as bytes. Returns the blocking reason, or `None`
+/// cannot be parsed as an ELF (including a hollow dynamic export,
+/// whose function symbol resolves to no code section), registers
+/// natives dynamically, binds a DEX class, or contains a class
+/// descriptor as bytes. Returns the blocking reason, or `None`
 /// when every library is inert for renaming.
 /// Whether a foreign native library blocks DEX renaming for this input,
-/// using exactly the three predicates `decide_rename` applies (same
+/// using exactly the predicates `decide_rename` applies (same
 /// order, same reasons): the DEX loads a native library, a
-/// `NativeActivity` is in use, or a `.so` binds or references a DEX
-/// class. `None` means renaming is not blocked on foreign-library
+/// `NativeActivity` is in use, or a `.so` cannot be parsed as an ELF
+/// (including a hollow dynamic export), registers natives
+/// dynamically, or binds or references a DEX class. `None` means
+/// renaming is not blocked on foreign-library
 /// grounds (it may still be disabled for reflection, native methods or
 /// a shared member name — those are `decide_rename`'s other gates, not
 /// this one).

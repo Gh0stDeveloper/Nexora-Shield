@@ -145,24 +145,35 @@ with zipfile.ZipFile(directory / "compressed-dex.apk", "w", compression=zipfile.
     output.writestr("classes.dex", first)
 
 # O.1.3: synthetic ELF64 dynamic exports. These are structural JNI
-# fixtures, not loadable machine-code implementations.
-def elf64_jni_export(symbol: str) -> bytes:
+# fixtures, not loadable machine-code implementations. By default the
+# exported symbol resolves to a real code section (SHT_PROGBITS
+# `.text` holding an AArch64 `ret`), as a genuine shared object
+# would. With `hollow=True` the export instead points at the dynamic
+# symbol table itself with no address and no size: hollow evidence
+# the O.1.3 inspector must refuse, because the library's dynamic JNI
+# contracts cannot be verified from it. Only the opaque fixture uses
+# the hollow form, on purpose: it exercises exactly that denial.
+def elf64_jni_export(symbol: str, hollow: bool = False) -> bytes:
     names = b"\x00" + symbol.encode("ascii") + b"\x00"
     dynstr = 64
     dynsym = dynstr + len(names)
     shoff = dynsym + 2 * 24
-    result = bytearray(shoff + 3 * 64)
+    section_count = 3 if hollow else 4
+    text_off = shoff + section_count * 64
+    result = bytearray(text_off + 8)
     result[:4] = b"\x7fELF"
     result[4:7] = bytes([2, 1, 1])
     struct.pack_into("<HHI", result, 16, 3, 183, 1)  # ET_DYN + AArch64
     struct.pack_into("<Q", result, 40, shoff)
     struct.pack_into("<HHH", result, 52, 64, 0, 0)
-    struct.pack_into("<HH", result, 58, 64, 3)
+    struct.pack_into("<HH", result, 58, 64, section_count)
     result[dynstr:dynstr + len(names)] = names
     symbol_at = dynsym + 24
     struct.pack_into("<I", result, symbol_at, 1)
     result[symbol_at + 4] = 0x12  # STB_GLOBAL | STT_FUNC
-    struct.pack_into("<H", result, symbol_at + 6, 1)
+    struct.pack_into("<H", result, symbol_at + 6, 1 if hollow else 3)
+    struct.pack_into("<Q", result, symbol_at + 8, 0 if hollow else text_off)
+    struct.pack_into("<Q", result, symbol_at + 16, 0 if hollow else 8)
     symhdr = shoff + 64
     strhdr = shoff + 2 * 64
     struct.pack_into("<I", result, symhdr + 4, 11)  # SHT_DYNSYM
@@ -171,6 +182,11 @@ def elf64_jni_export(symbol: str) -> bytes:
     struct.pack_into("<Q", result, symhdr + 56, 24)
     struct.pack_into("<I", result, strhdr + 4, 3)   # SHT_STRTAB
     struct.pack_into("<QQ", result, strhdr + 24, dynstr, len(names))
+    if not hollow:
+        texthdr = shoff + 3 * 64
+        struct.pack_into("<I", result, texthdr + 4, 1)  # SHT_PROGBITS
+        struct.pack_into("<QQ", result, texthdr + 24, text_off, 8)
+        result[text_off:text_off + 4] = bytes([0xC0, 0x03, 0x5F, 0xD6])  # AArch64 ret
     return bytes(result)
 
 
@@ -219,7 +235,7 @@ abi_variants = {
     ),
     "native-jni-opaque": (
         manifest,
-        {"lib/arm64-v8a/libexample.so": elf64_jni_export("other_symbol")},
+        {"lib/arm64-v8a/libexample.so": elf64_jni_export("other_symbol", hollow=True)},
     ),
     "native-jni-wrong-abi": (
         manifest,

@@ -10,6 +10,7 @@ const MAX_SYMBOLS: usize = 131_072;
 const MAX_EXPORT_NAME: usize = 4096;
 const SHT_DYNSYM: u32 = 11;
 const SHT_STRTAB: u32 = 3;
+const SHT_PROGBITS: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeExports {
@@ -153,11 +154,31 @@ fn collect_dynamic_exports(
             let info = *area(bytes, at + if wide { 4 } else { 12 }, 1)?
                 .first()
                 .ok_or_else(|| reject("missing dynamic symbol flags"))?;
-            let defined = number16(bytes, at + if wide { 6 } else { 14 })? != 0;
+            let section_index = usize::from(number16(bytes, at + if wide { 6 } else { 14 })?);
+            let defined = section_index != 0;
             let global = matches!(info >> 4, 1 | 2);
             let function = matches!(info & 0xf, 0 | 2);
             if !defined || !global || !function || name_offset == 0 {
                 continue;
+            }
+            // A defined global function export must resolve to a real
+            // code section. An export whose section index names the
+            // symbol table itself (or any non-code section) is hollow
+            // evidence: the entry claims a function exists, but no
+            // code backs it, so the library's dynamic JNI contracts
+            // cannot be verified from the export list at all. Only
+            // `STT_FUNC` is checked: a `STT_NOTYPE` symbol may name
+            // data legitimately, and a data object (`STT_OBJECT`) may
+            // live in a non-code section. `STT_GNU_IFUNC` is not
+            // collected as a function export, so it never reaches here.
+            if info & 0xf == 2
+                && sections
+                    .get(section_index)
+                    .is_none_or(|section| section.kind != SHT_PROGBITS)
+            {
+                return Err(reject(
+                    "exported dynamic function does not resolve to a code section; dynamic JNI contracts remain unverified",
+                ));
             }
             let name = parse_export_name(names, name_offset)?;
             if name == "JNI_OnLoad" {
@@ -182,7 +203,11 @@ fn collect_dynamic_exports(
 /// # Errors
 ///
 /// Refuses unsupported ABI paths, non-little-endian or non-ET_DYN ELF, missing
-/// dynamic symbol tables, malformed bounds, and invalid symbol name offsets.
+/// dynamic symbol tables, malformed bounds, invalid symbol name offsets, and
+/// hollow dynamic exports: a defined global function symbol whose section
+/// index does not name a code (`SHT_PROGBITS`) section carries no verifiable
+/// JNI contract, so the library is refused rather than trusted on the
+/// strength of its header alone.
 pub(crate) fn inspect_native_elf(bytes: &[u8], path: &str) -> Result<NativeExports> {
     if bytes.len() < 52 || area(bytes, 0, 4)? != b"\x7fELF" {
         return Err(reject("not a complete ELF shared object"));
@@ -270,7 +295,13 @@ mod tests {
         let dynstr = header;
         let dynsym = dynstr + names.len();
         let headers = dynsym + 3 * entry;
-        let mut bytes = vec![0_u8; headers + 3 * section];
+        // Four section headers: null, dynamic symbols, string table,
+        // and a real code section the exported symbols resolve to.
+        // The symbols are backed by that code section (shndx 3):
+        // a synthetic ELF whose exports point at the symbol table
+        // itself would be hollow evidence and must be refused.
+        let text_off = headers + 4 * section;
+        let mut bytes = vec![0_u8; text_off + 8];
         bytes[0..4].copy_from_slice(b"\x7fELF");
         bytes[4] = if wide { 2 } else { 1 };
         bytes[5] = 1;
@@ -288,7 +319,7 @@ mod tests {
             if wide { 58 } else { 46 },
             u16::try_from(section).unwrap_or(0),
         );
-        write16(&mut bytes, if wide { 60 } else { 48 }, 3);
+        write16(&mut bytes, if wide { 60 } else { 48 }, 4);
         if wide {
             write64(&mut bytes, 40, u64::try_from(headers).unwrap_or(0));
         } else {
@@ -299,12 +330,21 @@ mod tests {
             let at = dynsym + (index + 1) * entry;
             write32(&mut bytes, at, *name_at);
             bytes[at + if wide { 4 } else { 12 }] = 0x12;
-            write16(&mut bytes, at + if wide { 6 } else { 14 }, 1);
+            write16(&mut bytes, at + if wide { 6 } else { 14 }, 3);
+            if wide {
+                write64(&mut bytes, at + 8, u64::try_from(text_off).unwrap_or(0));
+                write64(&mut bytes, at + 16, 8);
+            } else {
+                write32(&mut bytes, at + 4, u32::try_from(text_off).unwrap_or(0));
+                write32(&mut bytes, at + 8, 8);
+            }
         }
         let sym = headers + section;
         let strings = headers + section * 2;
+        let text = headers + section * 3;
         write32(&mut bytes, sym + 4, 11);
         write32(&mut bytes, strings + 4, 3);
+        write32(&mut bytes, text + 4, 1);
         if wide {
             write64(&mut bytes, sym + 24, u64::try_from(dynsym).unwrap_or(0));
             write64(&mut bytes, sym + 32, u64::try_from(3 * entry).unwrap_or(0));
@@ -316,6 +356,8 @@ mod tests {
                 strings + 32,
                 u64::try_from(names.len()).unwrap_or(0),
             );
+            write64(&mut bytes, text + 24, u64::try_from(text_off).unwrap_or(0));
+            write64(&mut bytes, text + 32, 8);
         } else {
             write32(&mut bytes, sym + 16, u32::try_from(dynsym).unwrap_or(0));
             write32(&mut bytes, sym + 20, u32::try_from(3 * entry).unwrap_or(0));
@@ -327,6 +369,8 @@ mod tests {
                 strings + 20,
                 u32::try_from(names.len()).unwrap_or(0),
             );
+            write32(&mut bytes, text + 16, u32::try_from(text_off).unwrap_or(0));
+            write32(&mut bytes, text + 20, 8);
         }
         bytes
     }
@@ -342,6 +386,39 @@ mod tests {
             assert!(report.as_ref().is_some_and(|value| {
                 value.static_jni == ["Java_com_test_A_run"] && value.has_jni_onload
             }));
+        }
+    }
+
+    #[test]
+    fn o13_jni_rejects_hollow_dynamic_export() {
+        // A defined global function export whose section index names
+        // the dynamic symbol table itself (or the string table) is
+        // hollow evidence: no code backs the claimed function, so the
+        // library's dynamic JNI contracts remain unverified.
+        for (wide, path) in [
+            (true, "lib/arm64-v8a/libsample.so"),
+            (false, "lib/armeabi-v7a/libsample.so"),
+        ] {
+            let header = if wide { 64 } else { 52 };
+            let entry = if wide { 24 } else { 16 };
+            let names_len = b"\0Java_com_test_A_run\0JNI_OnLoad\0".len();
+            let first_symbol = header + names_len + entry;
+            for hollow_section in [1_u16, 2] {
+                let mut bytes = sample(wide);
+                write16(
+                    &mut bytes,
+                    first_symbol + if wide { 6 } else { 14 },
+                    hollow_section,
+                );
+                let message = inspect_native_elf(&bytes, path)
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_default();
+                assert!(
+                    message.contains("dynamic JNI contracts remain unverified"),
+                    "hollow export must be refused as unverified, got: {message}"
+                );
+            }
         }
     }
 
