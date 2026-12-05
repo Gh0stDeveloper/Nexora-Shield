@@ -15,6 +15,11 @@ parser.add_argument('--java', default='java')
 parser.add_argument('--smali', type=Path, required=True)
 parser.add_argument('--aapt2', type=Path, required=True)
 parser.add_argument('--android-jar', type=Path, required=True)
+# Round 10 phase E: the protected-boot job builds a second baseline
+# with minSdk 24 so the on-disk loader leg can install it on an API
+# 24 emulator (a minSdk 28 baseline cannot install there:
+# INSTALL_FAILED_OLDER_SDK). Default 28 preserves the existing leg.
+parser.add_argument('--min-sdk', type=int, default=28)
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=False)
 source = args.output / 'smali/dev/nexora/runtime'
@@ -231,8 +236,8 @@ activity.write_text(activity.read_text().replace('    const-string v0, "NEXORA_R
 # keep-rule input in the tree, so the fixture de-collides its label instead
 # (same precedent as R6.3 #14, where fixture data avoids renamed names).
 manifest = args.output / 'AndroidManifest.xml'
-manifest.write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.nexora.runtime">
-<uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.nexora.runtime">
+<uses-sdk android:minSdkVersion="{args.min_sdk}" android:targetSdkVersion="35"/>
 <application android:label="Nexora Runtime" android:hasCode="true" android:extractNativeLibs="true">
 <activity android:name=".MainActivity" android:exported="true"><intent-filter>
 <action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>

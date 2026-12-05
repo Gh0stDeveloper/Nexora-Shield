@@ -18,8 +18,10 @@ and rebuild.
 
 - Package `dev.nexora.shield.fixture`, `minSdk 26`, `targetSdk 34`,
   `versionCode 1`, `versionName 1.0`. Round 4 raised minSdk from 24 to
-  26: the packed DEX loader uses `InMemoryDexClassLoader` (API 26+),
-  so the executor refuses packing below 26.
+  26: the packed DEX loader used `InMemoryDexClassLoader` (API 26+)
+  only, so the executor refused packing below 26. Round 10 phase E
+  added the on-disk loader for API 24–25 (Standard/Custom only), so
+  the minSdk 24/25 variants live in `../minsdk24_fixture/`.
 - 2 ZIP entries: `AndroidManifest.xml` (binary AXML, 1,600 B, STORED),
   `classes.dex` (1,468 B, DEFLATED).
 - DEX `037`: 3 classes, 14 methods (11 defined + 3 framework refs),

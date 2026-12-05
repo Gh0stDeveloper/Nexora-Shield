@@ -62,6 +62,10 @@
 //! (~23:28 UTC) the gate started accepting it — the preflight proves
 //! it delegatable — and the next blocker surfaced: **minSdk 24**
 //! (data-protection requires minSdk 26 under the Hardened profile).
+//! Round 10 phase E kept the blocker but changed its reason: the
+//! Hardened profile now allows only the in-memory packed DEX loader
+//! (minSdk 26+), so minSdk 24 refuses with the profile-scoped reason
+//! while Standard would pass this gate via the on-disk loader.
 //! Note the correction this records: Nexora Player 3.0.7-build-40 is
 //! SINGLE-DEX (one `classes.dex`, 6,806,608 B), so
 //! `cross_dex_reflection_risk` never fires for it and reflection was
@@ -533,20 +537,21 @@ fn multidex_e2e_nexora_player_status() {
         !message.contains("required stages not integrated"),
         "rejection must name the ineligibility, not the generic missing-executor reason: {message}"
     );
-    // Current state (2026-12-03 ~23:28 UTC, after R2 landed — verified
-    // by `protect --plan-only` on the snapshot CLI and by the
-    // round-5 `executor_e2e_nexora_player_rejected` failure, which
-    // surfaced the same reason): the first blocker is minSdk 24,
-    // because the Hardened profile enables data-protection and the
-    // packed DEX loader needs minSdk 26. The Application is no longer
-    // a blocker — the preflight proves `NexoraApplication`
-    // delegatable. If R2's successor rounds change this again, the
-    // printed message above is the new exact reason — update this
-    // test to it (do NOT assume "reflection": see the module docs
-    // for why the gate cannot reject this single-DEX APK for
-    // reflection, and note the minSdk blocker is profile-dependent).
+    // Current state (round 10 phase E, 2026-12-05): the first blocker
+    // is still minSdk 24, but the reason changed with the loader
+    // scope (PLAN §14.4): the Hardened profile allows only the
+    // in-memory packed DEX loader (minSdk 26+), so a minSdk 24 APK
+    // under Hardened refuses with the profile reason — under
+    // Standard the same APK would pass this gate and meet the next
+    // stage instead. The Application is no longer a blocker — the
+    // preflight proves `NexoraApplication` delegatable. If a later
+    // round changes this again, the printed message above is the new
+    // exact reason — update this test to it (do NOT assume
+    // "reflection": see the module docs for why the gate cannot
+    // reject this single-DEX APK for reflection, and note the
+    // minSdk blocker is profile-dependent).
     assert!(
-        message.contains("data-protection requires minSdk 26")
+        message.contains("data-protection requires minSdk 26 for profile 'hardened'")
             && message.contains("manifest declares minSdk 24"),
         "Nexora Player rejection reason changed — read the gate status line above and update this pin: {message}"
     );

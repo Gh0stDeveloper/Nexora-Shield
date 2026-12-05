@@ -137,9 +137,11 @@ fn boot_job_yaml_names_the_emulator_job_and_its_timeout() {
 /// step "Detect emulator acceleration (KVM or software fallback)"
 /// sets `NEXORA_EMULATOR_ACCEL=on` when `/dev/kvm` is present and
 /// `=off` (software emulation, TCG) when it is not, and the job
-/// carries a 60-minute timeout for the slow TCG boot. There is NO
-/// hard KVM gate anymore — GitHub-hosted `ubuntu-latest` has no
-/// `/dev/kvm`, and that is exactly the case the fallback covers.
+/// carries a 90-minute timeout: round 10 phase E added a second
+/// emulator boot (API 24, on-disk loader leg) on top of the slow
+/// TCG boot. There is NO hard KVM gate anymore — GitHub-hosted
+/// `ubuntu-latest` has no `/dev/kvm`, and that is exactly the case
+/// the fallback covers.
 /// The job is still marked NOT YET RUN: it has never run in CI,
 /// and this VM cannot run it either (see the documented-skip test
 /// below). The assertions pin the job as written, not as run.
@@ -171,8 +173,8 @@ fn boot_job_yaml_names_the_protected_boot_job() {
         "the protected-boot job must NOT reintroduce a hard KVM gate"
     );
     assert!(
-        yaml.contains("timeout-minutes: 60"),
-        "the protected-boot job must carry the 60-minute timeout for the slow TCG boot"
+        yaml.contains("timeout-minutes: 90"),
+        "the protected-boot job must carry the 90-minute timeout for the two boots (API 35 + API 24) under the slow TCG fallback"
     );
     assert!(
         yaml.contains("Protect the baseline with the production executor"),
@@ -181,6 +183,32 @@ fn boot_job_yaml_names_the_protected_boot_job() {
     assert!(
         yaml.contains("--profile standard"),
         "the protected-boot job must protect with the Standard profile"
+    );
+    // Round 10 phase E: the second leg — API 24 image, minSdk 24
+    // baseline, Hardened leg, and the shared launch helper.
+    assert!(
+        yaml.contains("system-images;android-24;google_apis;x86"),
+        "the protected-boot job must install the API 24 google_apis image (aosp_atd does not exist for 24)"
+    );
+    assert!(
+        yaml.contains("--min-sdk 24"),
+        "the protected-boot job must build a minSdk 24 baseline for the on-disk loader leg"
+    );
+    assert!(
+        yaml.contains("--profile hardened"),
+        "the protected-boot job must also protect with the Hardened profile (in-memory loader)"
+    );
+    assert!(
+        yaml.contains("launch-protected-apk.sh"),
+        "the protected-boot job must launch each protected APK through the shared helper"
+    );
+    assert!(
+        yaml.contains("Boot Android 24 device"),
+        "the protected-boot job must boot a second emulator on API 24"
+    );
+    assert!(
+        yaml.contains("packed_dex_loader=on-disk"),
+        "the protected-boot job must assert the on-disk loader in the API 24 evidence"
     );
     assert!(
         yaml.contains("NOT YET RUN"),
@@ -191,8 +219,9 @@ fn boot_job_yaml_names_the_protected_boot_job() {
         "the protected-boot job must install the protected APK and assert the boot marker"
     );
     assert!(
-        yaml.contains("ClassNotFoundException|VerifyError|UnsatisfiedLinkError"),
-        "the protected-boot job must fail on loader/linker crash classes"
+        script_text("launch-protected-apk.sh")
+            .contains("ClassNotFoundException|VerifyError|UnsatisfiedLinkError"),
+        "the launch helper must fail on loader/linker crash classes"
     );
     assert!(
         yaml.contains("o1-protected-boot-evidence"),
@@ -206,6 +235,9 @@ fn boot_job_yaml_names_the_protected_boot_job() {
 #[test]
 fn boot_scripts_exist_and_the_emulator_script_is_executable() {
     assert_executable("start-runtime-emulator.sh");
+    // Round 10 phase E: the protected-boot job launches each protected
+    // APK through this helper (API 35 and API 24 legs share it).
+    assert_executable("launch-protected-apk.sh");
     assert_exists("runtime-device-test.py");
     assert_exists("integrated-runtime-test.py");
     for name in ["runtime-device-test.py", "integrated-runtime-test.py"] {
@@ -236,6 +268,16 @@ fn boot_scripts_require_the_documented_boot_markers() {
     assert!(
         emulator.contains("system-images;android-35;aosp_atd;x86_64"),
         "the emulator script must install the documented system image"
+    );
+    // Round 10 phase E: the API 24 leg overrides the image, AVD and
+    // log through the environment (defaults preserve the API 35 leg).
+    assert!(
+        emulator.contains("NEXORA_RUNTIME_IMAGE"),
+        "the emulator script must allow overriding the system image for the API 24 leg"
+    );
+    assert!(
+        emulator.contains("NEXORA_RUNTIME_AVD"),
+        "the emulator script must allow overriding the AVD name for the API 24 leg"
     );
 
     let device = script_text("runtime-device-test.py");

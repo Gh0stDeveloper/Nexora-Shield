@@ -160,7 +160,7 @@ jobs:
   o1-protected-boot:
     name: O.1 protected APK boot in emulator
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
@@ -182,7 +182,13 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "platform-tools" "emulator" "system-images;android-35;aosp_atd;x86_64"
+          # Round 10 phase E: second emulator image for the on-disk
+          # loader leg (API 24). `aosp_atd` does not exist for API 24,
+          # so the leg uses the published `google_apis` x86 image
+          # (`system-images;android-24;google_apis;x86` — the image
+          # listed in the public SDK repository for API 24; the job
+          # itself is the live check that sdkmanager still serves it).
+          timeout 600 "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724" "build-tools;35.0.0" "build-tools;37.0.0" "platforms;android-35" "platform-tools" "emulator" "system-images;android-35;aosp_atd;x86_64" "system-images;android-24;google_apis;x86"
           echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
           echo "BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
@@ -196,7 +202,7 @@ jobs:
             ls -l /dev/kvm
           else
             echo 'No /dev/kvm on this runner: falling back to software emulation (-accel off, TCG).' >&2
-            echo 'Boot will take 8-20 minutes; the job timeout is 60 minutes.' >&2
+            echo 'Boot will take 8-20 minutes; the job timeout is 90 minutes.' >&2
             echo 'NEXORA_EMULATOR_ACCEL=off' >> "$GITHUB_ENV"
           fi
           free -h
@@ -208,6 +214,17 @@ jobs:
             --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
           python scripts/testing/runtime_signing.py build/o1-runtime
           python scripts/testing/runtime_diversity.py prepare build/o1-runtime
+          # Round 10 phase E: second baseline with minSdk 24 for the
+          # on-disk loader leg — a minSdk 28 baseline cannot install
+          # on an API 24 emulator (INSTALL_FAILED_OLDER_SDK). Same
+          # fixture, same signer flow, own directory (its own
+          # ephemeral keystore and diversity seed).
+          python scripts/testing/make-runtime-fixture.py build/o1-runtime-24 \
+            --min-sdk 24 \
+            --smali build/tools/smali --aapt2 "$BUILD_TOOLS/aapt2" \
+            --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
+          python scripts/testing/runtime_signing.py build/o1-runtime-24
+          python scripts/testing/runtime_diversity.py prepare build/o1-runtime-24
       - name: Protect the baseline with the production executor
         shell: bash
         env:
@@ -262,7 +279,7 @@ jobs:
             cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime/baseline-unsigned.apk \
             --output build/o1-protected/protected.apk \
-            --profile standard \
+            --profile standard --enable-control data-protection \
             --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-protected/evidence-public.json \
@@ -295,7 +312,82 @@ jobs:
           assert private["executed_controls"]["attestation"] is False
           assert private["attestation"] == "disabled"
           assert "attestation" not in [stage["stage"] for stage in public["stages"]]
+          # Round 10 phase E: the Standard leg enables data-protection
+          # explicitly (Standard alone does not select it), so this
+          # boot exercises the in-memory packed DEX loader on API 35
+          # — the memory-path regression. The evidence records the
+          # loader, the input minSdk and the profile.
+          dp = next(stage for stage in public["stages"] if stage["stage"] == "data-protection")
+          assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
+          assert "min_sdk=28" in dp["detail"] and "profile=standard" in dp["detail"]
           print(f'PROTECTED_OK: output_sha256={public["output_sha256"]}')
+          PY
+          # Round 10 phase E: the other legs of the loader matrix.
+          # (1) Hardened on the minSdk 28 baseline: the in-memory
+          # loader again (data-protection is mandatory under
+          # Hardened), booted on API 35 below.
+          mkdir -p build/o1-protected-hardened
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime/signing-password.nshield-private)" \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime/baseline-unsigned.apk \
+            --output build/o1-protected-hardened/protected.apk \
+            --profile hardened \
+            --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-hardened/evidence-public.json \
+            --private-report build/o1-protected-hardened/evidence-private.json \
+            > build/o1-protected-hardened/protect.log 2>&1
+          # (2) Standard on the minSdk 24 baseline: the on-disk loader
+          # (data-protection enabled explicitly, as above).
+          mkdir -p build/o1-protected-24
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-24/signing-password.nshield-private)" \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-24/baseline-unsigned.apk \
+            --output build/o1-protected-24/protected.apk \
+            --profile standard --enable-control data-protection \
+            --keystore build/o1-runtime-24/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-24/evidence-public.json \
+            --private-report build/o1-protected-24/evidence-private.json \
+            > build/o1-protected-24/protect.log 2>&1
+          # (3) Hardened on the minSdk 24 baseline must fail closed:
+          # the Hardened profile allows only the in-memory loader
+          # (minSdk 26+). There is no Hardened APK for API 24.
+          mkdir -p build/o1-protected-24-hardened
+          if NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-24/signing-password.nshield-private)" \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-24/baseline-unsigned.apk \
+            --output build/o1-protected-24-hardened/protected.apk \
+            --profile hardened \
+            --keystore build/o1-runtime-24/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-24-hardened/evidence-public.json \
+            --private-report build/o1-protected-24-hardened/evidence-private.json \
+            > build/o1-protected-24-hardened/protect.log 2>&1; then
+            echo 'protect with profile hardened on a minSdk 24 input must fail closed' >&2
+            exit 1
+          fi
+          grep -q "data-protection requires minSdk 26 for profile 'hardened'" build/o1-protected-24-hardened/protect.log
+          grep -q "manifest declares minSdk 24" build/o1-protected-24-hardened/protect.log
+          [ ! -e build/o1-protected-24-hardened/protected.apk ]
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          # Hardened on minSdk 28: in-memory loader, recorded in evidence.
+          hardened = json.loads(Path("build/o1-protected-hardened/evidence-public.json").read_text())
+          assert hardened["production_protected"] is True
+          assert hardened["profile"] == "hardened"
+          dp = next(stage for stage in hardened["stages"] if stage["stage"] == "data-protection")
+          assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
+          assert "min_sdk=28" in dp["detail"] and "profile=hardened" in dp["detail"]
+          # Standard on minSdk 24: on-disk loader, recorded in evidence.
+          api24 = json.loads(Path("build/o1-protected-24/evidence-public.json").read_text())
+          assert api24["production_protected"] is True
+          assert api24["profile"] == "standard"
+          dp24 = next(stage for stage in api24["stages"] if stage["stage"] == "data-protection")
+          assert "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)" in dp24["detail"], dp24["detail"]
+          assert "min_sdk=24" in dp24["detail"] and "profile=standard" in dp24["detail"]
+          print('PROTECTED_OK_HARDENED_AND_API24')
           PY
       - name: Boot representative Android device
         run: bash scripts/testing/start-runtime-emulator.sh
@@ -303,91 +395,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ADB="$SDK_ROOT/platform-tools/adb"
-          # `protect` already aligned and signed the APK in the previous
-          # step (F.19: signing must happen inside protect, before the
-          # guard is sealed — a post-hoc sign would bind nothing and the
-          # guard would reject the APK on the device). Verify here,
-          # independently, that the artifact about to be installed is the
-          # signed one protect published, and that its signer is the
-          # pinned ephemeral test certificate
-          # (build/o1-runtime/signer.sha256). The verify floor is 24,
-          # the same floor protect signed at: at 28 apksigner never
-          # reports v2 as verified (see the step-8 comment).
-          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --print-certs \
-            build/o1-protected/protected.apk > build/o1-protected/sign-verify.txt
-          grep -q "$(cat build/o1-runtime/signer.sha256)" build/o1-protected/sign-verify.txt
-          "$BUILD_TOOLS/zipalign" -c -P 16 4 build/o1-protected/protected.apk
-          "$ADB" uninstall dev.nexora.runtime || true
-          "$ADB" install build/o1-protected/protected.apk
-          "$ADB" logcat -c
-          # The protector renames the launcher Activity and relinks the
-          # manifest to the renamed name (dex-transform + the O.1.3
-          # compiled-manifest relink; crates/shield-core/tests/profile_e2e.rs
-          # asserts the protected manifest names the CURRENT name, never
-          # the original). The pre-rename name .MainActivity therefore no
-          # longer exists in the protected APK (Phase O run 47456015057:
-          # "Activity class {dev.nexora.runtime/dev.nexora.runtime.MainActivity}
-          # does not exist"), and the name is re-randomized on every run,
-          # so it cannot be hard-coded. Resolve the launchable activity
-          # from the signed APK that was just installed instead.
-          LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging build/o1-protected/protected.apk | awk -F"'" '/^launchable-activity: name=/{print $2; exit}')"
-          [ -n "$LAUNCHABLE" ] || { echo 'protected APK declares no launchable activity' >&2; exit 1; }
-          [ "$LAUNCHABLE" != 'dev.nexora.runtime.MainActivity' ] || { echo 'protected APK still names the original MainActivity; rename did not run' >&2; exit 1; }
-          echo "Protected launchable activity: $LAUNCHABLE"
-          echo "$LAUNCHABLE" > build/o1-protected/launchable-activity.txt
-          "$ADB" shell am start -n "dev.nexora.runtime/$LAUNCHABLE"
-          for _ in $(seq 1 600); do
-            "$ADB" logcat -d > build/o1-protected/logcat.txt || true
-            if grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt; then
-              echo 'Protected APK booted: NEXORA_RUNTIME_OK'
-              break
-            fi
-            # Fail fast on a guard rejection: the provider
-            # (dev.nexora.shield.NexoraProvider) logs NEXORA_GUARD_REJECTED
-            # and rethrows before MainActivity ever runs, so the
-            # fixture's NEXORA_RUNTIME_* markers never appear and waiting
-            # out the whole 5-minute poll only hides the cause (Phase O
-            # run 47467665805: the app died at 02:32:16, one second after
-            # launch, and the job reported it only at 02:37:36 as "never
-            # reached its main screen" — the old post-loop rejection
-            # checks never ran because the `|| { ...; exit 1; }` block
-            # after the loop exited first). The provider markers are
-            # crates/shield-core/src/runtime_provider.smali:
-            # NEXORA_GUARD_REJECTED / NEXORA_GUARD_UNEXPECTED_FAILURE.
-            # The NEXORA_RUNTIME_* markers are logged by the activity
-            # itself when it runs and install fails there, so they are
-            # checked here too — inside the loop, where they can still
-            # fail fast.
-            if grep -q 'NEXORA_GUARD_REJECTED' build/o1-protected/logcat.txt; then
-              echo 'Protected APK was rejected by its own guard; last logcat:' >&2
-              tail -n 80 build/o1-protected/logcat.txt >&2
-              exit 1
-            fi
-            if grep -q 'NEXORA_GUARD_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
-              echo 'Protected APK failed unexpectedly in its guard provider; last logcat:' >&2
-              tail -n 80 build/o1-protected/logcat.txt >&2
-              exit 1
-            fi
-            if grep -q 'NEXORA_RUNTIME_REJECTED' build/o1-protected/logcat.txt; then
-              echo 'Protected APK was rejected by its own guard' >&2
-              exit 1
-            fi
-            if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' build/o1-protected/logcat.txt; then
-              echo 'Protected APK failed unexpectedly at startup' >&2
-              exit 1
-            fi
-            sleep 0.5
-          done
-          grep -q 'NEXORA_RUNTIME_OK' build/o1-protected/logcat.txt || {
-            echo 'Protected APK never reached its main screen; last logcat:' >&2
-            tail -n 80 build/o1-protected/logcat.txt >&2
-            exit 1
-          }
-          if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' build/o1-protected/logcat.txt; then
-            echo 'Protected APK crashed with a loader/linker error' >&2
-            exit 1
-          fi
+          # API 35: Standard (in-memory loader) and Hardened
+          # (in-memory loader) on the same booted emulator, one
+          # after the other.
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected/protected.apk build/o1-runtime build/o1-protected
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-hardened/protected.apk build/o1-runtime build/o1-protected-hardened
+      - name: Stop Android 35 emulator
+        if: always()
+        run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'
+      - name: Boot Android 24 device
+        env:
+          NEXORA_RUNTIME_IMAGE: system-images;android-24;google_apis;x86
+          NEXORA_RUNTIME_AVD: nexora_o1_runtime_api24
+          NEXORA_RUNTIME_LOG: build/o1-runtime-24/emulator.log
+        run: bash scripts/testing/start-runtime-emulator.sh
+      - name: Install protected API 24 APK, launch, assert boot marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          # API 24, Standard: the on-disk loader leg. The boot marker
+          # plus the absence of loader/linker errors is the
+          # verification that the temporary DEX was written, loaded
+          # and deleted on a real API 24 device.
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-24/protected.apk build/o1-runtime-24 build/o1-protected-24
       - name: Publish protected-boot evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -401,6 +431,20 @@ jobs:
             build/o1-protected/launchable-activity.txt
             build/o1-protected/logcat.txt
             build/o1-runtime/emulator.log
+            build/o1-protected-hardened/evidence-public.json
+            build/o1-protected-hardened/evidence-private.json
+            build/o1-protected-hardened/protect.log
+            build/o1-protected-hardened/sign-verify.txt
+            build/o1-protected-hardened/launchable-activity.txt
+            build/o1-protected-hardened/logcat.txt
+            build/o1-protected-24/evidence-public.json
+            build/o1-protected-24/evidence-private.json
+            build/o1-protected-24/protect.log
+            build/o1-protected-24/sign-verify.txt
+            build/o1-protected-24/launchable-activity.txt
+            build/o1-protected-24/logcat.txt
+            build/o1-runtime-24/emulator.log
+            build/o1-protected-24-hardened/protect.log
           if-no-files-found: error
       - name: Stop Android emulator
         if: always()

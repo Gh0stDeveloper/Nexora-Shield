@@ -614,17 +614,23 @@ impl AndroidRuntimePlan {
     /// the rewritten bytes are packed inside `stage_inner`, so the
     /// shipped `.dat` assets always carry the runtime bindings.
     ///
-    /// The packed loader needs `InMemoryDexClassLoader` (API 26+), so a
-    /// manifest below 26 refuses packing with a specific reason instead
-    /// of shipping an APK that cannot start on its own minSdk. Packing
-    /// attaches before guard binding: the stub manifest rewrite happens
-    /// in staging, before the guard entry is computed over the final
-    /// payloads.
+    /// The packed loader is chosen at runtime from the manifest
+    /// minSdk (round 10 phase E): `InMemoryDexClassLoader` on API
+    /// 26+, the on-disk loader on API 24–25 under Standard/Custom,
+    /// and no loader below 24 or for Hardened/Maximum on 24–25 — so
+    /// a manifest that cannot load refuses packing with a specific
+    /// reason instead of shipping an APK that cannot start on its
+    /// own minSdk. The decision is the same `packed_dex_loader_for`
+    /// the executor gate consults, so the plan and the run can never
+    /// disagree. Packing attaches before guard binding: the stub
+    /// manifest rewrite happens in staging, before the guard entry
+    /// is computed over the final payloads.
     ///
     /// # Errors
     /// Rejects an empty delivery, a delivery whose units do not match
-    /// this plan's units, a manifest below API 26, and attaching after
-    /// the guard is bound.
+    /// this plan's units, a manifest the packed loader cannot serve
+    /// (below API 24, or API 24–25 under Hardened/Maximum), and
+    /// attaching after the guard is bound.
     pub fn with_packed_dex_for_executor(mut self, delivery: PackedDexDelivery) -> Result<Self> {
         if self.guard.is_some() {
             return Err(refuse(
@@ -660,11 +666,14 @@ impl AndroidRuntimePlan {
             read_decoded_entry(&self.snapshot.path(), entry, 16 * 1024 * 1024)?
         };
         let (_, min_sdk) = runtime_manifest_contract(&manifest)?;
-        if min_sdk < 26 {
-            return Err(refuse(&format!(
-                "packed DEX delivery requires minSdk 26 (InMemoryDexClassLoader); manifest declares minSdk {min_sdk}"
-            )));
-        }
+        // Round 10 phase E: loader-aware gate — the same decision
+        // the executor eligibility gate makes (see
+        // `packed_dex_loader_for`): minSdk 24+ with the on-disk
+        // loader for 24–25 under Standard/Custom, in-memory only
+        // for Hardened/Maximum. A manifest that cannot load refuses
+        // here, before the guard is bound, with the exact reason.
+        crate::packer::packed_dex_loader_for(self.policy().profile, min_sdk)
+            .map_err(|reason| refuse(&reason))?;
         self.packed = Some(delivery);
         Ok(self)
     }

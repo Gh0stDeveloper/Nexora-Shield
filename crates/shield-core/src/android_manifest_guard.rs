@@ -698,6 +698,19 @@ mod tests {
         read_decoded_entry(&apk, entry, 16 * 1024 * 1024).expect("decode fixture manifest")
     }
 
+    fn fixture_manifest_at(relative: &str) -> Vec<u8> {
+        let apk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(relative);
+        let directory = read_zip_directory(&apk).expect("fixture ZIP directory");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "AndroidManifest.xml")
+            .expect("fixture manifest");
+        read_decoded_entry(&apk, entry, 16 * 1024 * 1024).expect("decode fixture manifest")
+    }
+
     #[test]
     fn fixture_application_is_default() {
         let manifest = fixture_manifest();
@@ -707,7 +720,35 @@ mod tests {
         );
         let (_, min_sdk) = crate::android_binary_xml::runtime_manifest_contract(&manifest)
             .expect("manifest contract");
-        assert!(min_sdk >= 26, "fixture minSdk is {min_sdk}");
+        assert_eq!(min_sdk, 26, "fixture minSdk is {min_sdk}");
+    }
+
+    /// Round 10 phase E: the minSdk 24/25 fixture family reads its
+    /// contract exactly — the minimal fixtures keep the default
+    /// Application, the multidex fixture keeps its own `.App` — so
+    /// the loader decision downstream is made from real manifest
+    /// values, not from a rewritten test double.
+    #[test]
+    fn minsdk_fixture_family_reads_its_contract() {
+        for (relative, expected_min_sdk, expected_application) in [
+            ("minsdk24_fixture/executor_fixture_minsdk24.apk", 24, None),
+            ("minsdk24_fixture/executor_fixture_minsdk25.apk", 25, None),
+            (
+                "minsdk24_multidex/multidex_delegating_minsdk24.apk",
+                24,
+                Some(".App"),
+            ),
+        ] {
+            let manifest = fixture_manifest_at(relative);
+            let (_, min_sdk) = crate::android_binary_xml::runtime_manifest_contract(&manifest)
+                .unwrap_or_else(|error| panic!("{relative} contract must read: {error}"));
+            assert_eq!(min_sdk, expected_min_sdk, "{relative} minSdk is {min_sdk}");
+            assert_eq!(
+                runtime_manifest_application(&manifest).expect("read application"),
+                expected_application.map(str::to_owned),
+                "{relative} application"
+            );
+        }
     }
 
     #[test]

@@ -67,13 +67,26 @@
 //! encryption is requested.
 //!
 //! The packed DEX is delivered as an asset (`assets/nexora-shield/packed/
-//! <stem>.dat`) and is loaded **only in memory** by the generated stub
-//! Application via `dalvik.system.InMemoryDexClassLoader` (API 26+). Nothing
-//! is ever written to disk: the generated Smali contains no file-output API
-//! (see the `packer_rasp` tests, which assert that).
+//! <stem>.dat`) and is loaded by the generated stub Application through
+//! one of two loaders, chosen **at runtime** from `Build.VERSION.SDK_INT`
+//! (round 10 phase E, PLAN §7.1): `dalvik.system.InMemoryDexClassLoader`
+//! (API 26+) — the DEX bytes never touch disk — or, on API 24–25,
+//! `dalvik.system.DexClassLoader` over a temporary `.dex` written to the
+//! app's private code cache dir (`getCodeCacheDir()`, API 21+) and
+//! deleted immediately after the loader is created, with a sweep of
+//! leftovers on the next boot. The on-disk path carries honest risks
+//! (PLAN §7.2: a plaintext window on disk, a persistent compiled
+//! `.oat`, a crash between write and delete, possible Play flagging),
+//! so the profile decides whether it is allowed at all (PLAN §14.4):
+//! Standard/Custom may use it on 24–25 (recorded in evidence),
+//! Hardened/Maximum allow only the in-memory loader (minSdk 26+),
+//! and below minSdk 24 the lane refuses outright (v2 signing floor).
+//! The generated Smali contains file-output APIs only inside the
+//! on-disk path (see the `packer` tests, which assert exactly that).
 //!
 //! Limits mirror the O1 preflight: one DEX unit at most 64 MiB.
 
+use crate::ProtectionProfile;
 use nexora_shield_crypto::{open_aead, seal_aead, sha256, KeyDomain, KeySchedule};
 use std::fmt;
 use std::fmt::Write as _;
@@ -112,6 +125,93 @@ pub const STUB_APPLICATION_CLASS: &str = "Ldev/nexora/shield/PackedApplication;"
 pub const STUB_APPLICATION_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 /// Fully qualified Smali class of the generated in-memory loader helper.
 pub const PACKED_DEX_LOADER_CLASS: &str = "Ldev/nexora/shield/PackedDexLoader;";
+
+/// Which packed-DEX loader the generated stub uses on the device
+/// (round 10 phase E, PLAN §7.1): chosen at runtime from
+/// `Build.VERSION.SDK_INT`, never at build time — the same APK serves
+/// both paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedDexLoaderKind {
+    /// `InMemoryDexClassLoader` (API 26+): the decrypted DEX bytes
+    /// live only in heap memory and never touch disk.
+    InMemory,
+    /// `DexClassLoader` over a temporary `.dex` in the app's private
+    /// code cache dir (API 24–25): the file is deleted immediately
+    /// after the loader is created, with a sweep of leftovers on the
+    /// next boot. Carries the PLAN §7.2 risks (plaintext window on
+    /// disk, persistent compiled `.oat`, crash between write and
+    /// delete), which is why only some profiles allow it.
+    OnDisk,
+}
+
+impl PackedDexLoaderKind {
+    /// Short evidence token: `in-memory` / `on-disk`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InMemory => "in-memory",
+            Self::OnDisk => "on-disk",
+        }
+    }
+
+    /// Evidence fragment for the `DataProtection` stage detail: the
+    /// loader plus what the disk path does with the temporary file,
+    /// so the evidence states the weaker path explicitly instead of
+    /// hiding it behind "packed".
+    #[must_use]
+    pub const fn evidence_fragment(self) -> &'static str {
+        match self {
+            Self::InMemory => "packed_dex_loader=in-memory",
+            Self::OnDisk => "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)",
+        }
+    }
+}
+
+/// Decide the packed-DEX loader for a run profile + input manifest
+/// minSdk (round 10 phase E, PLAN §7.1/§14.4). This is the single
+/// authority both gates consult — the executor eligibility gate
+/// (`check_o1_eligibility`) and the runtime plan gate
+/// (`with_packed_dex_for_executor`) — so the plan and the run can
+/// never disagree about which loader a run uses.
+///
+/// * minSdk < 24: refused outright (v2 signing floor; the O1 lane
+///   cannot sign below 24, PLAN §7.4).
+/// * Hardened/Maximum with minSdk 24–25: refused — those profiles
+///   allow only the in-memory loader (minSdk 26+). The on-disk
+///   loader's plaintext window and persistent `.oat` (PLAN §7.2)
+///   are not compatible with what those profiles promise.
+/// * Standard (and Custom, which resolves to the Standard carrier)
+///   with minSdk 24–25: the on-disk loader, recorded in evidence.
+/// * minSdk >= 26: the in-memory loader, for every profile.
+///
+/// # Errors
+///
+/// Returns the exact refusal reason (fail-closed) when the
+/// combination cannot use any packed DEX loader.
+pub fn packed_dex_loader_for(
+    profile: ProtectionProfile,
+    min_sdk: u32,
+) -> Result<PackedDexLoaderKind, String> {
+    if min_sdk < 24 {
+        return Err(format!(
+            "data-protection requires minSdk 24 (packed DEX loader needs API 24 or later); manifest declares minSdk {min_sdk}"
+        ));
+    }
+    if min_sdk < 26 {
+        match profile {
+            ProtectionProfile::Hardened | ProtectionProfile::Maximum => {
+                return Err(format!(
+                    "data-protection requires minSdk 26 for profile '{}' (the {} profile allows only the in-memory packed DEX loader; the on-disk loader for minSdk 24-25 is not permitted); manifest declares minSdk {min_sdk}",
+                    profile.as_str(),
+                    profile.as_str()
+                ));
+            }
+            ProtectionProfile::Standard => {}
+        }
+        return Ok(PackedDexLoaderKind::OnDisk);
+    }
+    Ok(PackedDexLoaderKind::InMemory)
+}
 
 /// Error returned by the packer. All failures are fail-closed: a bad packed
 /// blob never produces a DEX.
@@ -426,6 +526,16 @@ pub struct PackingSchedule {
     /// the build identity — deterministic, reproducible by the stub,
     /// recorded as the weaker recipe).
     pub constants_source: &'static str,
+    /// Which packed-DEX loader the stub will use on the device
+    /// (round 10 phase E), decided from the run profile + input
+    /// minSdk at schedule time by [`packed_dex_loader_for`].
+    pub loader: PackedDexLoaderKind,
+    /// The input manifest minSdk the loader decision was made from.
+    pub loader_min_sdk: u32,
+    /// The run profile the loader decision was made from
+    /// (`standard` allows the on-disk loader on 24–25;
+    /// `hardened`/`maximum` do not).
+    pub loader_profile: ProtectionProfile,
 }
 
 impl PartialEq for PackingSchedule {
@@ -435,6 +545,9 @@ impl PartialEq for PackingSchedule {
             && self.format == other.format
             && self.sealed_image_entries == other.sealed_image_entries
             && self.constants_source == other.constants_source
+            && self.loader == other.loader
+            && self.loader_min_sdk == other.loader_min_sdk
+            && self.loader_profile == other.loader_profile
     }
 }
 
@@ -443,15 +556,21 @@ impl Eq for PackingSchedule {}
 impl PackingSchedule {
     /// Evidence line for the `DataProtection` stage detail: encryption
     /// requested (data-protection on) frente a aplicado (v2, source,
-    /// constants recipe, binding evidence, sealed image entries).
+    /// constants recipe, binding evidence, sealed image entries) plus
+    /// the packed-DEX loader the stub will use on the device (round 10
+    /// phase E): the on-disk loader on 24–25 is recorded explicitly,
+    /// with the input minSdk and profile it was decided from.
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={}",
             self.format,
             self.constants_source,
             self.sealed_image_entries,
-            self.binding.evidence_line()
+            self.binding.evidence_line(),
+            self.loader.evidence_fragment(),
+            self.loader_min_sdk,
+            self.loader_profile.as_str()
         )
     }
 }
@@ -519,8 +638,11 @@ pub struct PackedDexAsset {
 /// packed assets plus the generated stub Application and loader Smali.
 /// The stub (`PackedApplication`) replaces the manifest's
 /// `android:name`; the loader (`PackedDexLoader`) reads the `.dat`
-/// assets, decodes them in memory, and installs them with
-/// `InMemoryDexClassLoader` (API 26+). Nothing here writes to disk.
+/// assets, decodes them in memory, and installs them through the
+/// runtime-chosen loader — `InMemoryDexClassLoader` on API 26+,
+/// `DexClassLoader` over a temporary file in the private code cache
+/// dir on API 24–25 (deleted right after the loader is created;
+/// round 10 phase E).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedDexDelivery {
     /// Packed assets, in canonical DEX order.
@@ -536,10 +658,12 @@ pub struct PackedDexDelivery {
 ///
 /// The stub extends `android.app.Application`. In `attachBaseContext` it
 /// calls `PackedDexLoader.loadPackedDex(context)` — which reads the `.dat`
-/// assets, decodes them in memory, and installs them with
-/// `InMemoryDexClassLoader` (API 26+) — and then delegates to the app's
-/// original `Application` class (if any) by loading it from the packed DEX.
-/// The stub never writes to disk and never touches the original DEX files:
+/// assets, decodes them in memory, and installs them through the
+/// runtime-chosen loader (`InMemoryDexClassLoader` on API 26+,
+/// `DexClassLoader` over a deleted-after-install temporary file on
+/// API 24–25) — and then delegates to the app's original
+/// `Application` class (if any) by loading it from the packed DEX.
+/// The stub never touches the original DEX files:
 /// the manifest's `android:name` is rewritten to this class by the rebuild
 /// stage (not here), and the original application class name is passed
 /// through so the delegation target survives.
@@ -781,12 +905,26 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 
 /// Generate the `PackedDexLoader` helper (Smali) used by the stub.
 ///
-/// It reads each `assets/nexora-shield/packed/*.dat` asset and hands
-/// the decoded DEX bytes to `dalvik.system.InMemoryDexClassLoader`
-/// with the app class loader as parent. The decoded bytes live only
-/// in heap memory: this file contains no file-output API
-/// (`FileOutputStream`, `openFileOutput`, `getFilesDir`,
-/// `getCacheDir`, `RandomAccessFile`) by construction — see the tests.
+/// It reads each `assets/nexora-shield/packed/*.dat` asset, decodes
+/// it in memory, and installs the DEX bytes through one of two
+/// loaders chosen at runtime from `Build.VERSION.SDK_INT` (round 10
+/// phase E, PLAN §7.1): `dalvik.system.InMemoryDexClassLoader` on
+/// API 26+ (the decoded bytes live only in heap memory) or
+/// `dalvik.system.DexClassLoader` on API 24–25, over a temporary
+/// `.dex` written to the app's private code cache dir
+/// (`getCodeCacheDir()`, never external storage) and deleted
+/// immediately after the loader is created. The disk path's risks
+/// (PLAN §7.2: plaintext window on disk, persistent compiled
+/// `.oat`, crash between write and delete) are why the profile
+/// gate — not the stub — decides whether the disk path may run at
+/// all; the stub only dispatches on the SDK level. File-output APIs
+/// (`FileOutputStream`, `File;->`, `getCodeCacheDir`) appear only
+/// inside the disk path (`installDexOnDisk` / `writeTempDex` /
+/// `sweepStaleDexFiles`); the memory path (`installDex`) contains
+/// none of them — see the tests, which assert exactly that split.
+/// A stale temporary file left by a crash is swept at the start of
+/// the next `loadPackedDex` (`sweepStaleDexFiles`); the temporary
+/// name is random per boot (`UUID.randomUUID`), never predictable.
 ///
 /// Per unit, the loader dispatches on the packed magic: a v2 asset
 /// (`NXPK0002`) goes to the native `.so` via
@@ -813,10 +951,10 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// decryption error). The key never crosses to Java: only the
 /// decrypted DEX bytes return from the native call.
 ///
-/// The installed loaders are **retained**: each `installDex` stores its
-/// `InMemoryDexClassLoader` in the static `loader` field (and returns
-/// it, so `loadPackedDex` chains the next unit's loader onto the
-/// previous one instead of onto the app loader — a class in
+/// The installed loaders are **retained**: each `installDex` /
+/// `installDexOnDisk` stores its loader in the static `loader` field
+/// (and returns it, so `loadPackedDex` chains the next unit's loader
+/// onto the previous one instead of onto the app loader — a class in
 /// `classes2.dat` must resolve through the `classes.dat` loader's
 /// chain). `packedClassLoader()` exposes the head of that chain, which
 /// is what the delegating stub passes to the three-argument
@@ -827,6 +965,11 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// (the guard returns when the retained loader is already set —
 /// `if-nez`, never `if-eqz`: returning on a *null* loader would make
 /// the first call a no-op and the packed DEXes would never load).
+/// Before loading, `loadPackedDex` sweeps stale temporary `.dex`
+/// files from earlier boots (`sweepStaleDexFiles`): a crash between
+/// writing a temporary DEX and deleting it leaves exactly one such
+/// file behind, and the sweep — never the current boot's load — is
+/// what removes it.
 ///
 /// Load order is explicit, never listed: `loadPackedDex` opens each
 /// packed asset by its canonical name (`classes.dat`, `classes2.dat`,
@@ -861,7 +1004,7 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
         };
         let _ = write!(
             &mut loads,
-            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :installed_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :installed_{index}\n    invoke-static {{v4, v7}}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
+            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :installed_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :installed_{index}\n    invoke-static {{v4, v7, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object v7\n"
         );
     }
     // Head: class header + the idempotency guard + the parent loader
@@ -877,6 +1020,7 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
     .registers 10
     sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     if-nez v7, :done
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->sweepStaleDexFiles(Landroid/content/Context;)V
     invoke-virtual {p0}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
     move-result-object v7
     invoke-virtual {p0}, Landroid/content/Context;->getAssets()Landroid/content/res/AssetManager;
@@ -1154,6 +1298,128 @@ pub fn packed_dex_loader_smali(dex_count: usize) -> String {
     invoke-direct {v1, v0, v2, p1}, Ldalvik/system/InMemoryDexClassLoader;-><init>(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V
     sput-object v1, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     return-object v1
+.end method
+
+.method private static installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
+    .registers 5
+    sget v0, Landroid/os/Build$VERSION;->SDK_INT:I
+    const/16 v1, 0x1a
+    if-ge v0, v1, :memory
+    invoke-static {p0, p1, p2}, Ldev/nexora/shield/PackedDexLoader;->installDexOnDisk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
+    move-result-object v0
+    return-object v0
+    :memory
+    invoke-static {p0, p1}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method private static installDexOnDisk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
+    .registers 8
+    :try_install
+    invoke-static {p0, p2}, Ldev/nexora/shield/PackedDexLoader;->writeTempDex([BLandroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {p2}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    move-result-object v2
+    new-instance v3, Ldalvik/system/DexClassLoader;
+    invoke-direct {v3, v1, v2, p1}, Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V
+    invoke-virtual {v0}, Ljava/io/File;->delete()Z
+    move-result v1
+    sput-object v3, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
+    return-object v3
+    :try_install_end
+    .catch Ljava/lang/Exception; {:try_install .. :try_install_end} :install_failed
+    :install_failed
+    move-exception v4
+    if-eqz v0, :rethrow
+    invoke-virtual {v0}, Ljava/io/File;->delete()Z
+    move-result v1
+    :rethrow
+    throw v4
+.end method
+
+.method private static writeTempDex([BLandroid/content/Context;)Ljava/io/File;
+    .registers 7
+    invoke-virtual {p1}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    move-result-object v0
+    if-eqz v0, :no_code_cache
+    invoke-static {}, Ljava/util/UUID;->randomUUID()Ljava/util/UUID;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/util/UUID;->toString()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v3, "nxshield-"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, ".dex"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/io/File;
+    invoke-direct {v2, v0, v1}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    :try_write
+    new-instance v3, Ljava/io/FileOutputStream;
+    invoke-direct {v3, v2}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    invoke-virtual {v3, p0}, Ljava/io/FileOutputStream;->write([B)V
+    invoke-virtual {v3}, Ljava/io/FileOutputStream;->close()V
+    return-object v2
+    :try_write_end
+    .catch Ljava/lang/Exception; {:try_write .. :try_write_end} :write_failed
+    :write_failed
+    move-exception v4
+    invoke-virtual {v2}, Ljava/io/File;->delete()Z
+    move-result v1
+    throw v4
+    :no_code_cache
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v1, "packed DEX has no code cache directory"
+    invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v0
+.end method
+
+.method private static sweepStaleDexFiles(Landroid/content/Context;)V
+    .registers 7
+    :try_sweep
+    invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    move-result-object v0
+    if-eqz v0, :sweep_done
+    invoke-virtual {v0}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    move-result-object v1
+    if-eqz v1, :sweep_done
+    array-length v2, v1
+    const/4 v3, 0x0
+    :sweep_loop
+    if-ge v3, v2, :sweep_done
+    aget-object v4, v1, v3
+    invoke-virtual {v4}, Ljava/io/File;->getName()Ljava/lang/String;
+    move-result-object v5
+    const-string v0, "nxshield-"
+    invoke-virtual {v5, v0}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :sweep_next
+    const-string v0, ".dex"
+    invoke-virtual {v5, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :sweep_next
+    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    move-result v0
+    :sweep_next
+    add-int/lit8 v3, v3, 0x1
+    goto :sweep_loop
+    :sweep_done
+    return-void
+    :try_sweep_end
+    .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
+    :sweep_swallow
+    return-void
 .end method
 "#);
     out
@@ -1673,21 +1939,310 @@ mod tests {
         assert!(loader.contains("const-string v6, \"classes2.dat\""));
         assert!(loader.contains("PackedDexLoader;->unpack([B)[B"));
         assert!(loader.contains("InMemoryDexClassLoader"));
-        // The v2 path never writes to disk either.
+        // Round 10 phase E: the v2 native open itself never writes to
+        // disk — file output lives only in the on-disk loader path
+        // (`installDexOnDisk` / `writeTempDex`), gated on SDK < 26
+        // (see `loader_disk_path_is_private_temp_and_deleted`); the
+        // whole-loader "no file API at all" assertion of the memory-
+        // only era no longer holds, and must not be re-added.
+        let native_open = generated_method_body(&loader, "openPackedDexV2")
+            .expect("loader must define openPackedDexV2");
+        for forbidden in ["FileOutputStream", "File;->", "getCodeCacheDir"] {
+            assert!(
+                !native_open.contains(forbidden),
+                "{forbidden} must not appear in the native v2 open"
+            );
+        }
+        assert_generated_smali_registers_fit(&loader, "loader-v2");
+    }
+
+    /// Body of one generated Smali method (header line through
+    /// `.end method`), for assertions that must hold of a single
+    /// method rather than of the whole generated loader.
+    fn generated_method_body<'a>(source: &'a str, method: &str) -> Option<&'a str> {
+        let mut search_from = 0;
+        loop {
+            let header = source[search_from..]
+                .find(".method ")?
+                .checked_add(search_from)?;
+            let line_end = source[header..].find('\n')?.checked_add(header)?;
+            let header_line = &source[header..line_end];
+            if header_line.contains(method) {
+                let end = source[line_end..]
+                    .find(".end method")?
+                    .checked_add(line_end)?;
+                return Some(&source[header..end]);
+            }
+            search_from = line_end + 1;
+        }
+    }
+
+    /// Round 10 phase E: the loader decision is a pure function of
+    /// profile + minSdk — the single authority both gates consult.
+    #[test]
+    fn packed_dex_loader_for_decides_by_profile_and_min_sdk() {
+        use crate::ProtectionProfile;
+        // Below 24: refused outright, for every profile (v2 signing floor).
+        for profile in [
+            ProtectionProfile::Standard,
+            ProtectionProfile::Hardened,
+            ProtectionProfile::Maximum,
+        ] {
+            let error = packed_dex_loader_for(profile, 23).expect_err("minSdk 23 must refuse");
+            assert!(
+                error.contains("data-protection requires minSdk 24")
+                    && error.contains("manifest declares minSdk 23"),
+                "unexpected refusal: {error}"
+            );
+        }
+        // 24-25: Standard gets the on-disk loader; Hardened and
+        // Maximum refuse with the exact profile reason.
+        for min_sdk in [24, 25] {
+            assert_eq!(
+                packed_dex_loader_for(ProtectionProfile::Standard, min_sdk)
+                    .expect("standard must allow 24-25"),
+                PackedDexLoaderKind::OnDisk
+            );
+            for profile in [ProtectionProfile::Hardened, ProtectionProfile::Maximum] {
+                let error = packed_dex_loader_for(profile, min_sdk)
+                    .expect_err("hardened/maximum must refuse 24-25");
+                assert!(
+                    error.contains(&format!(
+                        "data-protection requires minSdk 26 for profile '{}'",
+                        profile.as_str()
+                    )) && error.contains(&format!("manifest declares minSdk {min_sdk}")),
+                    "unexpected refusal: {error}"
+                );
+            }
+        }
+        // 26+: the in-memory loader, for every profile.
+        for profile in [
+            ProtectionProfile::Standard,
+            ProtectionProfile::Hardened,
+            ProtectionProfile::Maximum,
+        ] {
+            for min_sdk in [26, 34, 35] {
+                assert_eq!(
+                    packed_dex_loader_for(profile, min_sdk).expect("26+ must allow"),
+                    PackedDexLoaderKind::InMemory
+                );
+            }
+        }
+        assert_eq!(PackedDexLoaderKind::InMemory.as_str(), "in-memory");
+        assert_eq!(PackedDexLoaderKind::OnDisk.as_str(), "on-disk");
+        assert!(PackedDexLoaderKind::OnDisk
+            .evidence_fragment()
+            .contains("packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)"));
+        assert_eq!(
+            PackedDexLoaderKind::InMemory.evidence_fragment(),
+            "packed_dex_loader=in-memory"
+        );
+    }
+
+    /// Round 10 phase E: the packing schedule's evidence line records
+    /// the loader, the minSdk it was decided from, and the profile —
+    /// so a run on 24–25 under Standard states the on-disk loader
+    /// instead of hiding it behind "packed".
+    #[test]
+    fn packing_schedule_evidence_line_records_the_loader() {
+        use crate::signing_cert::ResolvedSigningCert;
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let binding = ResolvedSigningCert {
+            certificate_sha256: [0x42_u8; 32],
+            source_label: "test",
+            warnings: Vec::new(),
+            generated_keystore: None,
+        };
+        let on_disk = PackingSchedule {
+            schedule: schedule.clone(),
+            binding: binding.clone(),
+            format: 2,
+            sealed_image_entries: 0,
+            constants_source: "test",
+            loader: PackedDexLoaderKind::OnDisk,
+            loader_min_sdk: 24,
+            loader_profile: crate::ProtectionProfile::Standard,
+        };
+        let line = on_disk.evidence_line();
+        assert!(
+            line.contains("packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)")
+                && line.contains("min_sdk=24")
+                && line.contains("profile=standard"),
+            "on-disk evidence line must name the loader: {line}"
+        );
+        let in_memory = PackingSchedule {
+            schedule,
+            binding,
+            format: 2,
+            sealed_image_entries: 0,
+            constants_source: "test",
+            loader: PackedDexLoaderKind::InMemory,
+            loader_min_sdk: 26,
+            loader_profile: crate::ProtectionProfile::Hardened,
+        };
+        let line = in_memory.evidence_line();
+        assert!(
+            line.contains("packed_dex_loader=in-memory")
+                && line.contains("min_sdk=26")
+                && line.contains("profile=hardened"),
+            "in-memory evidence line must name the loader: {line}"
+        );
+        assert_ne!(on_disk, in_memory, "loader is part of schedule equality");
+    }
+
+    /// Round 10 phase E: each unit installs through the SDK dispatch,
+    /// which picks the in-memory loader on API 26+ and the on-disk
+    /// loader on 24–25, chaining each unit's loader onto the previous
+    /// one exactly as before.
+    #[test]
+    fn loader_dispatches_on_sdk_int_with_memory_and_disk_paths() {
+        let loader = packed_dex_loader_smali(2);
+        let dispatch = generated_method_body(&loader, "installDexForSdk")
+            .expect("loader must define installDexForSdk");
+        assert!(dispatch.contains("SDK_INT"), "dispatch reads SDK_INT");
+        assert!(
+            dispatch.contains("0x1a"),
+            "dispatch compares against API 26"
+        );
+        assert!(
+            dispatch.contains("installDexOnDisk"),
+            "dispatch calls the on-disk loader below 26"
+        );
+        assert!(
+            dispatch.contains("installDex([BLjava/lang/ClassLoader;)"),
+            "dispatch calls the in-memory loader on 26+"
+        );
+        // Per-unit code goes through the dispatch (with the Context),
+        // never straight to the memory-only install.
+        assert!(
+            loader.contains(
+                "installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;"
+            ),
+            "per-unit installs must call installDexForSdk"
+        );
+        assert!(
+            !loader.contains(
+                "invoke-static {v4, v7}, Ldev/nexora/shield/PackedDexLoader;->installDex("
+            ),
+            "no per-unit install may bypass the SDK dispatch"
+        );
+        // Multi-DEX chaining is unchanged: the dispatch returns the
+        // new loader into v7, the next unit's parent.
+        assert!(
+            loader.matches("installDexForSdk").count() >= 2,
+            "each unit must install through the dispatch"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-dispatch");
+    }
+
+    /// Round 10 phase E: the disk path writes only to the private
+    /// code cache dir, under a random per-boot name, deletes the
+    /// temporary DEX after creating the loader (and on failure too),
+    /// and sweeps leftovers from earlier boots before loading.
+    #[test]
+    fn loader_disk_path_is_private_temp_and_deleted() {
+        let loader = packed_dex_loader_smali(1);
+        let on_disk = generated_method_body(&loader, "installDexOnDisk")
+            .expect("loader must define installDexOnDisk");
+        assert!(on_disk.contains("getCodeCacheDir"));
+        assert!(on_disk.contains("DexClassLoader"));
+        assert!(
+            on_disk.contains("Ljava/io/File;->delete()Z"),
+            "the temporary DEX must be deleted after the loader is created"
+        );
+        assert!(
+            on_disk.contains("move-exception"),
+            "a failed install must still delete the temporary DEX"
+        );
+        assert!(
+            on_disk.contains("sput-object"),
+            "the disk loader must be retained like the memory loader"
+        );
+        let write = generated_method_body(&loader, "writeTempDex")
+            .expect("loader must define writeTempDex");
+        assert!(write.contains("UUID;->randomUUID()"), "random temp name");
+        assert!(write.contains("\"nxshield-\""), "temp name prefix");
+        assert!(write.contains("\".dex\""), "temp name suffix");
+        assert!(write.contains("FileOutputStream"));
+        assert!(write.contains("getCodeCacheDir"));
+        assert!(
+            write.contains("move-exception"),
+            "a failed write must delete the partial temporary file"
+        );
+        // The sweep runs before any unit loads, and only removes files
+        // this loader could have left: the `nxshield-*.dex` temps.
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let sweep_call = load
+            .find("sweepStaleDexFiles")
+            .expect("loadPackedDex must sweep stale temps");
+        let first_asset = load
+            .find("nexora-shield/packed/classes.dat")
+            .expect("loader must open classes.dat");
+        assert!(
+            sweep_call < first_asset,
+            "the sweep must run before the first unit loads"
+        );
+        let sweep = generated_method_body(&loader, "sweepStaleDexFiles")
+            .expect("loader must define sweepStaleDexFiles");
+        assert!(sweep.contains("getCodeCacheDir"));
+        assert!(sweep.contains("listFiles"));
+        assert!(sweep.contains("\"nxshield-\""));
+        assert!(sweep.contains("\".dex\""));
+        assert!(sweep.contains("startsWith"));
+        assert!(sweep.contains("endsWith"));
+        assert!(sweep.contains("Ljava/io/File;->delete()Z"));
+        assert!(
+            sweep.contains("return-void"),
+            "the sweep must never throw: a failed sweep is swallowed, never fatal"
+        );
+        // The memory path writes nothing to disk, by method, not by
+        // whole-loader assertion (the disk path legitimately writes).
+        let memory =
+            generated_method_body(&loader, "installDex").expect("loader must define installDex");
         for forbidden in [
             "FileOutputStream",
+            "File;->",
+            "getCodeCacheDir",
+            "Ldalvik/system/DexClassLoader;",
+        ] {
+            assert!(
+                !memory.contains(forbidden),
+                "{forbidden} must not appear in the memory-only installDex"
+            );
+        }
+        assert!(memory.contains("InMemoryDexClassLoader"));
+        assert_generated_smali_registers_fit(&loader, "loader-disk-path");
+    }
+
+    /// Round 10 phase E: no path in the loader ever touches storage
+    /// outside the app's private code cache dir.
+    #[test]
+    fn loader_never_touches_external_storage() {
+        let loader = packed_dex_loader_smali(2);
+        for forbidden in [
+            "getExternalStorageDirectory",
+            "getExternalFilesDir",
+            "getExternalCacheDir",
+            "Landroid/os/Environment;",
             "openFileOutput",
             "getFilesDir",
             "getCacheDir",
             "RandomAccessFile",
-            "File;->",
         ] {
             assert!(
                 !loader.contains(forbidden),
                 "{forbidden} must not appear in the loader"
             );
         }
-        assert_generated_smali_registers_fit(&loader, "loader-v2");
+        // The only directory the loader asks the Context for is the
+        // private code cache dir.
+        assert!(loader.contains("getCodeCacheDir"));
+        assert_generated_smali_registers_fit(&loader, "loader-no-external-storage");
     }
 
     fn assert_generated_smali_registers_fit(source: &str, what: &str) {

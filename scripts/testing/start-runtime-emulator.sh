@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 runtime_sdk="${SDK_ROOT:?SDK_ROOT required}"
-runtime_log="build/o1-runtime/emulator.log"
-runtime_avd="nexora_o1_runtime"
+# Round 10 phase E: the protected-boot job boots a second emulator
+# (API 24, on-disk loader leg). The image, AVD name and log are
+# overridable by environment; the defaults preserve the existing
+# API 35 leg exactly.
+runtime_log="${NEXORA_RUNTIME_LOG:-build/o1-runtime/emulator.log}"
+runtime_avd="${NEXORA_RUNTIME_AVD:-nexora_o1_runtime}"
 export ANDROID_AVD_HOME="$HOME/.android/avd"
 mkdir -p "$ANDROID_AVD_HOME"
 runtime_manager="$runtime_sdk/cmdline-tools/latest/bin/sdkmanager"
 runtime_emulator="$runtime_sdk/emulator/emulator"
 runtime_adb="$runtime_sdk/platform-tools/adb"
-runtime_image="system-images;android-35;aosp_atd;x86_64"
+runtime_image="${NEXORA_RUNTIME_IMAGE:-system-images;android-35;aosp_atd;x86_64}"
 # Acceleration: "on" (KVM, default — behaviour unchanged) or "off"
 # (software emulation / TCG, no /dev/kvm required). The CI job
 # o1-protected-boot sets NEXORA_EMULATOR_ACCEL=off on runners without

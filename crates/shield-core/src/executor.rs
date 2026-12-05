@@ -403,8 +403,12 @@ fn build_rich_evidence(
 ///   for fails closed with the specific reason — the stub cannot be
 ///   asked to instantiate a class that is not there, or not an
 ///   Application;
-/// * `minSdk` below 26 while data-protection is enabled (the packed DEX
-///   loader needs `InMemoryDexClassLoader`, API 26+).
+/// * `minSdk` below 24 while data-protection is enabled (the packed DEX
+///   loader needs API 24 at least — the v2 signing floor), or minSdk
+///   24–25 under the Hardened/Maximum profiles (those profiles allow
+///   only the in-memory packed DEX loader, minSdk 26+; the on-disk
+///   loader for 24–25 is a Standard/Custom allowance, round 10
+///   phase E).
 ///
 /// The same function backs `protect --plan-only`'s "Production ready",
 /// so the plan and the run can never disagree about eligibility.
@@ -478,10 +482,15 @@ pub fn check_o1_eligibility(
             )));
         }
     }
-    if policy.enabled(ProductionControl::DataProtection) && min_sdk < 26 {
-        return Err(CoreError::InvalidRequest(format!(
-            "data-protection requires minSdk 26 (packed DEX loader needs InMemoryDexClassLoader); manifest declares minSdk {min_sdk}"
-        )));
+    if policy.enabled(ProductionControl::DataProtection) {
+        // Round 10 phase E: the packed DEX loader floor is minSdk 24
+        // (API 24+), with the on-disk loader for 24–25 allowed only
+        // under Standard/Custom — Hardened/Maximum refuse 24–25
+        // fail-closed. `packed_dex_loader_for` is the single
+        // authority, shared with the runtime plan gate, so the plan
+        // and the run can never disagree.
+        crate::packer::packed_dex_loader_for(policy.profile, min_sdk)
+            .map_err(CoreError::InvalidRequest)?;
     }
     Ok(())
 }
@@ -936,7 +945,7 @@ impl StageSelection {
     /// the run is refused with the exact reason before any executor
     /// method runs — the dependency is never silently auto-included,
     /// because auto-inclusion would change the artifact's shape
-    /// (packed DEX, minSdk 26, stub `Application`) behind the user's
+    /// (packed DEX, minSdk 24+, stub `Application`) behind the user's
     /// back, and the evidence contract is "profile requested ==
     /// profile applied".
     ///
@@ -2202,6 +2211,135 @@ mod tests {
         let preflight = gate_preflight(None, None, false, false);
         check_o1_eligibility(&input, &preflight, gate_policy())
             .expect("default Application must still pass the gate");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    // --- Round 10 phase E: the minSdk 24-25 gate --------------------
+    //
+    // The new fixtures are the round-4 executor fixture with only the
+    // manifest minSdk changed (24/25/23) and the round-6
+    // multidex-delegating fixture with minSdk 24; see their READMEs.
+
+    fn minsdk_fixture_apk(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minsdk24_fixture")
+            .join(name)
+    }
+
+    fn multidex24_fixture_apk() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/minsdk24_multidex/multidex_delegating_minsdk24.apk")
+    }
+
+    fn policy_for(profile: ProtectionProfile) -> EffectiveProductionPolicy {
+        EffectiveProductionPolicy::resolve(profile, &ProductionOverrides::default())
+            .expect("resolve test policy")
+    }
+
+    #[test]
+    fn gate_accepts_minsdk24_and_25_under_standard_with_the_on_disk_loader() {
+        for name in [
+            "executor_fixture_minsdk24.apk",
+            "executor_fixture_minsdk25.apk",
+        ] {
+            let directory = test_directory("gate-minsdk-standard");
+            let input = minsdk_fixture_apk(name);
+            let preflight = gate_preflight(None, None, false, false);
+            check_o1_eligibility(&input, &preflight, policy_for(ProtectionProfile::Standard))
+                .unwrap_or_else(|error| {
+                    panic!("Standard must accept {name} through the on-disk loader: {error}")
+                });
+            let _ = fs::remove_dir_all(&directory);
+        }
+    }
+
+    #[test]
+    fn gate_rejects_minsdk24_and_25_under_hardened_and_maximum_with_the_exact_profile_reason() {
+        for (name, min_sdk) in [
+            ("executor_fixture_minsdk24.apk", 24),
+            ("executor_fixture_minsdk25.apk", 25),
+        ] {
+            for profile in [ProtectionProfile::Hardened, ProtectionProfile::Maximum] {
+                let directory = test_directory("gate-minsdk-profile");
+                let input = minsdk_fixture_apk(name);
+                let preflight = gate_preflight(None, None, false, false);
+                let error = check_o1_eligibility(&input, &preflight, policy_for(profile))
+                    .expect_err("Hardened/Maximum must refuse minSdk 24-25");
+                assert!(
+                    error.to_string().contains(&format!(
+                        "data-protection requires minSdk 26 for profile '{}'",
+                        profile.as_str()
+                    )) && error
+                        .to_string()
+                        .contains(&format!("manifest declares minSdk {min_sdk}")),
+                    "unexpected error: {error}"
+                );
+                let _ = fs::remove_dir_all(&directory);
+            }
+        }
+    }
+
+    #[test]
+    fn gate_rejects_minsdk_below_24_at_the_manifest_contract() {
+        // minSdk 23 never reaches the loader decision: the manifest
+        // contract itself requires an unambiguous numeric minSdk >= 24
+        // (the v2 signing floor), so the gate refuses while reading
+        // the contract — still fail-closed, with the contract's exact
+        // reason.
+        let directory = test_directory("gate-minsdk-23");
+        let input = minsdk_fixture_apk("executor_fixture_minsdk23.apk");
+        let preflight = gate_preflight(None, None, false, false);
+        let error =
+            check_o1_eligibility(&input, &preflight, policy_for(ProtectionProfile::Standard))
+                .expect_err("minSdk 23 must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read the input manifest contract")
+                && error.to_string().contains("minSdk >= 24"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_accepts_multidex_delegating_minsdk24_under_standard() {
+        // The multidex fixture declares its Application relatively
+        // (`.App`); the gate compares the raw manifest value, so the
+        // preflight vouches for `.App` with the resolved descriptor.
+        let directory = test_directory("gate-multidex24-standard");
+        let input = multidex24_fixture_apk();
+        let preflight = gate_preflight(
+            Some(".App"),
+            Some("Ldev/nexora/shield/multidex/App;"),
+            true,
+            false,
+        );
+        check_o1_eligibility(&input, &preflight, policy_for(ProtectionProfile::Standard))
+            .expect("Standard must accept the multidex fixture on minSdk 24");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn gate_rejects_multidex_delegating_minsdk24_under_hardened() {
+        let directory = test_directory("gate-multidex24-hardened");
+        let input = multidex24_fixture_apk();
+        let preflight = gate_preflight(
+            Some(".App"),
+            Some("Ldev/nexora/shield/multidex/App;"),
+            true,
+            false,
+        );
+        let error =
+            check_o1_eligibility(&input, &preflight, policy_for(ProtectionProfile::Hardened))
+                .expect_err("Hardened must refuse the multidex fixture on minSdk 24");
+        assert!(
+            error
+                .to_string()
+                .contains("data-protection requires minSdk 26 for profile 'hardened'")
+                && error.to_string().contains("manifest declares minSdk 24"),
+            "unexpected error: {error}"
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 

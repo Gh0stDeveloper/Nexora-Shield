@@ -13,8 +13,10 @@ use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Pack one DEX unit for Option B delivery: the packed bytes go to
-/// `assets/nexora-shield/packed/<stem>.dat` and are loaded only in memory by
-/// the generated stub Application (`InMemoryDexClassLoader`, API 26+).
+/// `assets/nexora-shield/packed/<stem>.dat` and are loaded by the
+/// generated stub Application through the runtime-chosen loader
+/// (`InMemoryDexClassLoader` on API 26+, the on-disk loader on API
+/// 24–25; round 10 phase E).
 /// There is no key: the layer is encoding/obfuscation, not encryption
 /// (see `crate::packer` docs). The original `classes*.dex` entry is dropped
 /// from the rebuilt APK by the rebuild stage; this function only produces
@@ -86,7 +88,8 @@ impl AndroidRuntimePlan {
     /// `loader_smali` into the APK (the stub class is
     /// `Ldev/nexora/shield/PackedApplication;`) and rewrite the
     /// manifest's `android:name` to it, and (4) verify the rebuilt APK
-    /// (the loader requires minSdk 26 for `InMemoryDexClassLoader`).
+    /// (the loader is `InMemoryDexClassLoader` on API 26+, the on-disk
+    /// loader on API 24–25 under Standard/Custom).
     /// `original_application` is the app's own `Application` class —
     /// a Smali descriptor (e.g. `Lcom/example/App;`) or a binary name
     /// (e.g. `com.example.App`, as read from the manifest) — or `None`

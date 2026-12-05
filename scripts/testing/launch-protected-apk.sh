@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Install one protected APK on the booted emulator, launch it, and assert
+# the boot marker — shared by the API 35 and API 24 legs of the
+# o1-protected-boot job (round 10 phase E added the second leg; the
+# launch/poll logic below is the job's original step, factored out
+# unchanged so both legs assert the same thing).
+#
+# Usage: launch-protected-apk.sh <protected-apk> <runtime-dir> <out-dir>
+#   <protected-apk>  the signed APK `protect` published
+#   <runtime-dir>    the fixture dir holding signer.sha256 (e.g.
+#                    build/o1-runtime or build/o1-runtime-24)
+#   <out-dir>        where sign-verify.txt, launchable-activity.txt and
+#                    logcat.txt are written (e.g. build/o1-protected)
+#
+# Requires SDK_ROOT and BUILD_TOOLS in the environment (set by the job).
+set -euo pipefail
+apk="$1"
+runtime_dir="$2"
+out_dir="$3"
+ADB="$SDK_ROOT/platform-tools/adb"
+mkdir -p "$out_dir"
+# `protect` already aligned and signed the APK in the previous step
+# (F.19: signing must happen inside protect, before the guard is
+# sealed — a post-hoc sign would bind nothing and the guard would
+# reject the APK on the device). Verify here, independently, that the
+# artifact about to be installed is the signed one protect published,
+# and that its signer is the pinned ephemeral test certificate
+# ($runtime_dir/signer.sha256). The verify floor is 24, the same floor
+# protect signed at: at 28 apksigner never reports v2 as verified (see
+# the protect step comment).
+"$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --print-certs \
+  "$apk" > "$out_dir/sign-verify.txt"
+grep -q "$(cat "$runtime_dir/signer.sha256")" "$out_dir/sign-verify.txt"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+"$ADB" uninstall dev.nexora.runtime || true
+"$ADB" install "$apk"
+"$ADB" logcat -c
+# The protector renames the launcher Activity and relinks the manifest
+# to the renamed name (dex-transform + the O.1.3 compiled-manifest
+# relink; crates/shield-core/tests/profile_e2e.rs asserts the protected
+# manifest names the CURRENT name, never the original). The pre-rename
+# name .MainActivity therefore no longer exists in the protected APK
+# (Phase O run 47456015057: "Activity class
+# {dev.nexora.runtime/dev.nexora.runtime.MainActivity} does not
+# exist"), and the name is re-randomized on every run, so it cannot be
+# hard-coded. Resolve the launchable activity from the signed APK that
+# was just installed instead.
+LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging "$apk" | awk -F"'" '/^launchable-activity: name=/{print $2; exit}')"
+[ -n "$LAUNCHABLE" ] || { echo 'protected APK declares no launchable activity' >&2; exit 1; }
+[ "$LAUNCHABLE" != 'dev.nexora.runtime.MainActivity' ] || { echo 'protected APK still names the original MainActivity; rename did not run' >&2; exit 1; }
+echo "Protected launchable activity: $LAUNCHABLE"
+echo "$LAUNCHABLE" > "$out_dir/launchable-activity.txt"
+"$ADB" shell am start -n "dev.nexora.runtime/$LAUNCHABLE"
+for _ in $(seq 1 600); do
+  "$ADB" logcat -d > "$out_dir/logcat.txt" || true
+  if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
+    echo 'Protected APK booted: NEXORA_RUNTIME_OK'
+    break
+  fi
+  # Fail fast on a guard rejection: the provider
+  # (dev.nexora.shield.NexoraProvider) logs NEXORA_GUARD_REJECTED
+  # and rethrows before MainActivity ever runs, so the fixture's
+  # NEXORA_RUNTIME_* markers never appear and waiting out the whole
+  # 5-minute poll only hides the cause (Phase O run 47467665805: the
+  # app died at 02:32:16, one second after launch, and the job
+  # reported it only at 02:37:36 as "never reached its main screen" —
+  # the old post-loop rejection checks never ran because the `|| {
+  # ...; exit 1; }` block after the loop exited first). The provider
+  # markers are crates/shield-core/src/runtime_provider.smali:
+  # NEXORA_GUARD_REJECTED / NEXORA_GUARD_UNEXPECTED_FAILURE. The
+  # NEXORA_RUNTIME_* markers are logged by the activity itself when
+  # it runs and install fails there, so they are checked here too —
+  # inside the loop, where they can still fail fast.
+  if grep -q 'NEXORA_GUARD_REJECTED' "$out_dir/logcat.txt"; then
+    echo 'Protected APK was rejected by its own guard; last logcat:' >&2
+    tail -n 80 "$out_dir/logcat.txt" >&2
+    exit 1
+  fi
+  if grep -q 'NEXORA_GUARD_UNEXPECTED_FAILURE' "$out_dir/logcat.txt"; then
+    echo 'Protected APK failed unexpectedly in its guard provider; last logcat:' >&2
+    tail -n 80 "$out_dir/logcat.txt" >&2
+    exit 1
+  fi
+  if grep -q 'NEXORA_RUNTIME_REJECTED' "$out_dir/logcat.txt"; then
+    echo 'Protected APK was rejected by its own guard' >&2
+    exit 1
+  fi
+  if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' "$out_dir/logcat.txt"; then
+    echo 'Protected APK failed unexpectedly at startup' >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt" || {
+  echo 'Protected APK never reached its main screen; last logcat:' >&2
+  tail -n 80 "$out_dir/logcat.txt" >&2
+  exit 1
+}
+if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' "$out_dir/logcat.txt"; then
+  echo 'Protected APK crashed with a loader/linker error' >&2
+  exit 1
+fi

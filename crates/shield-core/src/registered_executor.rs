@@ -469,16 +469,26 @@ impl OrdinaryProductionExecutor {
     ///
     /// The build identity is the plan image's own identity (the
     /// transformed APK's package + the `shield-<sha>` build id), so
-    /// the schedule belongs to exactly this build.
+    /// the schedule belongs to exactly this build. `min_sdk` is the
+    /// transformed APK's manifest minSdk: the schedule records the
+    /// packed-DEX loader decided from it and the run profile (round
+    /// 10 phase E), so the evidence states which loader the stub
+    /// will use — the gate already refused combinations that cannot
+    /// load, and this is the second, schedule-time check of the same
+    /// decision.
     /// # Errors
     /// Rejects an unresolvable binding, missing derivation constants,
-    /// and any key-derivation failure.
+    /// any key-derivation failure, and a profile + minSdk combination
+    /// the packed DEX loader cannot serve.
     fn resolve_content_packing(
         &self,
         context: &ProductionBuildContext,
         plan: &AndroidRuntimePlan,
+        min_sdk: u32,
     ) -> Result<PackingSchedule> {
         let binding = self.resolve_signing_certificate(context)?;
+        let loader = crate::packer::packed_dex_loader_for(context.policy().profile, min_sdk)
+            .map_err(CoreError::InvalidRequest)?;
         let constants_source = if plan.diversity_enabled() {
             "diversity-native-constants"
         } else {
@@ -501,6 +511,9 @@ impl OrdinaryProductionExecutor {
             format: crate::packer::PACKER_VERSION_V2,
             sealed_image_entries: 0,
             constants_source,
+            loader,
+            loader_min_sdk: min_sdk,
+            loader_profile: context.policy().profile,
         })
     }
 
@@ -799,8 +812,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // Identity: the transformed APK's own package, plus a build id
         // derived from the transformed bytes — stable within the run,
         // unique per input, no operator input invented.
-        let (package, _min_sdk, original_application) =
-            Self::transformed_manifest(transformed_apk)?;
+        let (package, min_sdk, original_application) = Self::transformed_manifest(transformed_apk)?;
         let transformed_sha256 = sha256_file(transformed_apk)?;
         let build_id = format!("shield-{}", &transformed_sha256[..16]);
         let identity = BuildIdentity::new(&package, &build_id)
@@ -819,7 +831,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             // every transformed DEX unit into a v2 `.dat` asset under
             // that schedule, and attach the schedule to the plan so
             // staging, rebuild and final-verify all open the same seals.
-            let packing = self.resolve_content_packing(context, &plan)?;
+            let packing = self.resolve_content_packing(context, &plan, min_sdk)?;
             let units = Self::transformed_dex_units(transformed_apk)?;
             // The manifest value is a raw `android:name` (".App",
             // "App", or a binary name); the stub's `Class.forName`

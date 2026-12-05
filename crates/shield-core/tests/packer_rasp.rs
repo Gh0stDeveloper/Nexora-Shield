@@ -84,10 +84,39 @@ fn packer_asset_names_are_canonical() {
     assert!(packed_asset_name("AndroidManifest.xml").is_err());
 }
 
-// --- Stub Application + loader: valid, in-memory only ---
+// --- Stub Application + loader: valid, disk only on the 24-25 path ---
+//
+// Round 10 phase E: the loader gained the on-disk path for API 24-25
+// (`DexClassLoader` over a temporary `.dex` in the private code cache
+// dir, deleted after install). The whole-loader "no file API at all"
+// assertion of the memory-only era is therefore replaced by the split
+// assertion: the memory path writes nothing, the disk path is the only
+// place that writes, it writes only to the private code cache dir,
+// and nothing ever touches external storage.
+
+/// Body of one generated Smali method (header line through `.end
+/// method`), for assertions that must hold of a single method rather
+/// than of the whole generated loader.
+fn method_body<'a>(source: &'a str, method: &str) -> Option<&'a str> {
+    let mut search_from = 0;
+    loop {
+        let header = source[search_from..]
+            .find(".method ")?
+            .checked_add(search_from)?;
+        let line_end = source[header..].find('\n')?.checked_add(header)?;
+        let header_line = &source[header..line_end];
+        if header_line.contains(method) {
+            let end = source[line_end..]
+                .find(".end method")?
+                .checked_add(line_end)?;
+            return Some(&source[header..end]);
+        }
+        search_from = line_end + 1;
+    }
+}
 
 #[test]
-fn stub_application_is_valid_and_disk_free() {
+fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     let stub = stub_application_smali(Some("Lcom/example/MyApp;"));
     assert!(stub.contains("Ldev/nexora/shield/PackedApplication;"));
     assert!(stub.contains("attachBaseContext"));
@@ -99,7 +128,7 @@ fn stub_application_is_valid_and_disk_free() {
         !stub.contains("Lcom/example/MyApp;"),
         "the stub must not pass a descriptor to Class.forName"
     );
-    // No disk-write API anywhere in the stub.
+    // No disk-write API anywhere in the stub Application itself.
     for forbidden in [
         "FileOutputStream",
         "openFileOutput",
@@ -118,13 +147,37 @@ fn stub_application_is_valid_and_disk_free() {
     assert!(loader.contains("ByteBuffer;->wrap"));
     assert!(loader.contains("loadPackedDex"));
     assert!(loader.contains("packed DEX failed integrity check"));
+    // The disk path exists, is gated on SDK < 26, and is the only
+    // place that writes — to the private code cache dir, under a
+    // random name, deleted after install.
+    assert!(loader.contains("installDexForSdk"));
+    assert!(loader.contains("installDexOnDisk"));
+    assert!(loader.contains("getCodeCacheDir"));
+    assert!(loader.contains("Ldalvik/system/DexClassLoader;"));
+    let memory = method_body(&loader, "installDex").expect("installDex method");
     for forbidden in [
         "FileOutputStream",
+        "File;->",
+        "getCodeCacheDir",
+        "Ldalvik/system/DexClassLoader;",
+    ] {
+        assert!(
+            !memory.contains(forbidden),
+            "{forbidden} must not appear in the memory-only installDex"
+        );
+    }
+    assert!(memory.contains("InMemoryDexClassLoader"));
+    // Nothing in the loader ever touches storage outside the app's
+    // private code cache dir.
+    for forbidden in [
+        "getExternalStorageDirectory",
+        "getExternalFilesDir",
+        "getExternalCacheDir",
+        "Landroid/os/Environment;",
         "openFileOutput",
         "getFilesDir",
         "getCacheDir",
         "RandomAccessFile",
-        "File;->",
     ] {
         assert!(
             !loader.contains(forbidden),

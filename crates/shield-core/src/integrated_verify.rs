@@ -1049,6 +1049,11 @@ mod packed_tests {
             format: 2,
             sealed_image_entries: 0,
             constants_source: "test",
+            // The test schedule is for the in-memory lane (the
+            // fixture manifest is minSdk 26, Standard profile).
+            loader: crate::packer::PackedDexLoaderKind::InMemory,
+            loader_min_sdk: 26,
+            loader_profile: crate::ProtectionProfile::Standard,
         }
     }
 
