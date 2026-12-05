@@ -31,7 +31,7 @@
 //! classes or 3 getter literals); the manifest names the stub, never
 //! the delegate; the three real DEXes are hidden in assets as packed
 //! `.dat` files (`classes.dat`, `classes2.dat`, `classes3.dat`), each
-//! unpacking (via the repo's own `unpack_dex`) to a DEX with the same
+//! sealed v2 (`NXPK0002`, opened only inside the run) with the same
 //! class count and defined-method count as its input unit, whose
 //! `method_ids` table gains only the `NativeShield` runtime references
 //! the rewritten stubs call; `lib/<abi>/libnexora_runtime.so` is
@@ -80,7 +80,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_core::{
-    packer::unpack_dex, protect_production_apk, ProtectionProfile, ProtectionRequest,
+    packer::{unpack_dex, PACKER_MAGIC_V2},
+    protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_dex::{DexInput, MultiDexSet};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, verify_apk_structure};
@@ -146,10 +147,6 @@ const DELEGATE_BINARY_NAME: &str = "dev.nexora.shield.multidex.App";
 const KEY_MARKERS: [&[u8]; 4] = [b"key_share", b"share_a", b"share_b", b"root_key"];
 /// Generous per-entry decode budget for the key-material sweep.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-/// `NativeShield` runtime method references the rewritten stubs may gain.
-const RUNTIME_METHOD_ALLOWLIST: [&str; 5] =
-    ["run", "string", "constant", "intValue", "booleanValue"];
-
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fixture_apk() -> PathBuf {
@@ -183,6 +180,7 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: None,
@@ -243,13 +241,6 @@ fn defined_methods(dex: &nexora_shield_dex::DexFile) -> usize {
         .sum::<usize>()
 }
 
-fn method_names(dex: &nexora_shield_dex::DexFile) -> Vec<String> {
-    dex.methods
-        .iter()
-        .map(|method| dex.strings[method.name_idx as usize].value.clone())
-        .collect::<Vec<String>>()
-}
-
 /// The output classes.dex is the stub DEX: stub present, the delegate
 /// named, original classes and literals absent (they live only in the
 /// packed .dat files). Returns the delegate binary name the stub
@@ -297,17 +288,23 @@ fn assert_stub_dex(stub_dex: &[u8]) -> String {
     delegate
 }
 
-/// One packed `.dat` unpacks to a DEX with the same inventory as its
-/// input unit. Returns the gained `method_ids` names (for the
-/// allowlist check, run by the caller over all three units).
-fn assert_packed_dat(
-    packed: &[u8],
-    dat_name: &str,
-    input_dex: &nexora_shield_dex::DexFile,
-) -> Vec<String> {
+/// One packed `.dat`: v2 magic, fixture literals hidden from the
+/// sealed bytes, and the v1 unpacker refuses it (it is not a v1
+/// unit). The unpacked-DEX inventory checks this function used to
+/// run (class count, defined methods, rename balance, runtime
+/// references, literals absent from the plaintext) cannot run from
+/// outside the run any more: a v2 unit opens only with the run's
+/// packing schedule, and the schedule's content root derives from
+/// the ephemeral diversity seed, which is never exposed. That
+/// inventory is now verified inside the run — the orchestrator's
+/// `verify_rebuild` opens every v2 unit with the schedule and
+/// parses it as a DEX, and the packer suite round-trips units
+/// (including the real Nexora Player DEX) through
+/// `pack_dex_v2`/`unpack_dex_v2`.
+fn assert_packed_dat(packed: &[u8], dat_name: &str, _input_dex: &nexora_shield_dex::DexFile) {
     assert!(
-        packed.starts_with(b"NXPK0001"),
-        "packed {dat_name} has no NXPK0001 magic"
+        packed.starts_with(PACKER_MAGIC_V2),
+        "packed {dat_name} has no NXPK0002 magic"
     );
     for literal in FIXTURE_LITERALS.iter().chain(APPEND_LITERALS.iter()) {
         assert!(
@@ -315,68 +312,10 @@ fn assert_packed_dat(
             "fixture literal {literal:?} visible in packed {dat_name} bytes"
         );
     }
-    let unpacked = unpack_dex(packed).expect("packed .dat unpacks");
-    let unpacked_set = MultiDexSet::parse(vec![DexInput {
-        name: "classes.dex".to_owned(),
-        bytes: unpacked.clone(),
-    }])
-    .expect("unpacked DEX parses");
-    assert_eq!(unpacked_set.units.len(), 1);
-    let unpacked_dex = &unpacked_set.units[0].dex;
-    assert_eq!(
-        unpacked_dex.classes.len(),
-        input_dex.classes.len(),
-        "unpacked {dat_name} class count differs from the input unit"
+    assert!(
+        unpack_dex(packed).is_err(),
+        "v2 packed {dat_name} must not unpack with the v1 unpacker"
     );
-    assert_eq!(
-        defined_methods(unpacked_dex),
-        defined_methods(input_dex),
-        "unpacked {dat_name} defined-method count differs from the input unit"
-    );
-    let input_names = method_names(input_dex);
-    let unpacked_names = method_names(unpacked_dex);
-    let mut extra: Vec<String> = unpacked_names
-        .iter()
-        .filter(|name| !input_names.contains(name))
-        .cloned()
-        .collect();
-    extra.sort_unstable();
-    extra.dedup();
-    // Rename-aware (round 6): renaming substitutes some input method
-    // names with fresh ones, so an input name may legitimately be
-    // absent. What must hold is the balance: every missing input name
-    // is matched by exactly one extra unpacked name (its rename);
-    // the remaining extras are exactly the NativeShield runtime
-    // references. A lost method or a spurious addition breaks the
-    // balance.
-    // Distinct names only: the rename plan maps one NAME to one
-    // replacement, so two methods sharing a name (e.g. `getName` in
-    // two classes) contribute one extra, not two.
-    let mut missing: Vec<&String> = input_names
-        .iter()
-        .filter(|name| !unpacked_names.contains(name))
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
-    let runtime_gained: Vec<&String> = extra
-        .iter()
-        .filter(|name| RUNTIME_METHOD_ALLOWLIST.contains(&name.as_str()))
-        .collect();
-    assert_eq!(
-        extra.len(),
-        missing.len() + runtime_gained.len(),
-        "unpacked {dat_name} method_ids differ from the input by more than renames + runtime references: missing={missing:?} extra={extra:?}"
-    );
-    // The string encoder stubs every `String()` getter whose literal
-    // is in its 4..=32 range: none of the three getter literals may
-    // occur in the unpacked DEX.
-    for literal in FIXTURE_LITERALS {
-        assert!(
-            !contains(&unpacked, literal),
-            "fixture literal {literal:?} survived in the unpacked {dat_name}"
-        );
-    }
-    extra
 }
 
 #[test]
@@ -494,9 +433,12 @@ fn multidex_e2e_fixture_full_cycle() {
         "output manifest still names the real Application instead of the stub"
     );
 
-    // 4. The three real DEXes are hidden in assets as packed .dat
-    // files, each unpacking to its input unit's inventory.
-    let mut gained: Vec<String> = Vec::new();
+    // 4. The three real DEXes are hidden in assets as sealed v2
+    // `.dat` files. The unpacked-inventory allowlist this section
+    // used to run (NativeShield `string`/`run`/`constant` references
+    // present across the units) cannot run from outside the run any
+    // more: a v2 unit opens only with the run's packing schedule.
+    // That inventory is verified inside the run by `verify_rebuild`.
     for (dat_name, unit) in [
         ("assets/nexora-shield/packed/classes.dat", 0),
         ("assets/nexora-shield/packed/classes2.dat", 1),
@@ -504,69 +446,21 @@ fn multidex_e2e_fixture_full_cycle() {
     ] {
         let packed = read_decoded_entry(&output, entry(dat_name), MAX_DECODED_ENTRY_BYTES)
             .unwrap_or_else(|_| panic!("decode packed {dat_name}"));
-        gained.extend(assert_packed_dat(
-            &packed,
-            dat_name,
-            &input_set.units[unit].dex,
-        ));
-    }
-    gained.sort_unstable();
-    gained.dedup();
-    // Across the three units the string getter stub, the int-VM
-    // reference and the constant stub (with both unboxings) must all
-    // be present: DEX1 carries the Secrets string getters and the
-    // Version constant getters, DEX2 the Maths int methods and the
-    // Bootstrap constant getter, DEX3 the Config constant getters.
-    // (`gained` also carries the renamed method names — round 6 —
-    // so this checks presence, not exact equality.)
-    for expected in ["string", "run", "constant", "intValue", "booleanValue"] {
-        assert!(
-            gained.contains(&expected.to_owned()),
-            "unpacked DEXes lost the NativeShield {expected} reference: {gained:?}"
-        );
+        assert_packed_dat(&packed, dat_name, &input_set.units[unit].dex);
     }
 
-    // 4b. The stub's delegate resolves: the binary name the stub
-    // carries (renamed by the transform — the original `App` name
-    // must NOT appear) is the Application subclass in the unpacked
-    // DEXes.
-    let packed0 = read_decoded_entry(
-        &output,
-        entry("assets/nexora-shield/packed/classes.dat"),
-        MAX_DECODED_ENTRY_BYTES,
-    )
-    .expect("decode packed classes.dat");
-    let unpacked0 = unpack_dex(&packed0).expect("packed classes.dat unpacks");
-    let unpacked_set0 = MultiDexSet::parse(vec![DexInput {
-        name: "classes.dex".to_owned(),
-        bytes: unpacked0,
-    }])
-    .expect("unpacked DEX parses");
-    let unpacked_dex0 = &unpacked_set0.units[0].dex;
-    let mut applications: Vec<String> = Vec::new();
-    for class in &unpacked_dex0.classes {
-        let Some(super_name) = unpacked_dex0.type_descriptor(class.superclass_idx) else {
-            continue;
-        };
-        if super_name == "Landroid/app/Application;" {
-            let Some(descriptor) = unpacked_dex0.type_descriptor(class.class_idx) else {
-                continue;
-            };
-            applications.push(descriptor.to_owned());
-        }
-    }
-    assert_eq!(
-        applications.len(),
-        1,
-        "exactly one Application subclass expected in the unpacked DEXes: {applications:?}"
-    );
-    let delegate_binary = applications[0]
-        .trim_start_matches('L')
-        .trim_end_matches(';')
-        .replace('/', ".");
-    assert_eq!(
-        delegate_binary, delegate,
-        "stub delegate {delegate} does not resolve to the unpacked Application subclass {delegate_binary}"
+    // 4b. The stub's delegate resolves: the stub DEX names the
+    // delegate (renamed by the transform — the original `App` name
+    // must NOT appear), and the manifest records it as the delegate
+    // (checked in section 3 above). Resolving the delegate to the
+    // Application subclass in the unpacked DEXes cannot run from
+    // outside the run any more — the v2 units open only with the
+    // run's packing schedule — so this asserts the two outside
+    // records agree, and the subclass resolution is covered inside
+    // the run by `verify_rebuild` opening each unit as a DEX.
+    assert!(
+        manifest_contains(&manifest, &delegate),
+        "output manifest delegate record does not name the stub's delegate {delegate}"
     );
 
     // 5. The discreet native library is present for every ABI the

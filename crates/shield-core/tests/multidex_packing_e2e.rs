@@ -34,7 +34,7 @@
 //! 2. Each input DEX exists ONLY as
 //!    `assets/nexora-shield/packed/<stem>.dat` (`classes.dat`,
 //!    `classes2.dat`, `classes3.dat`); each `.dat` unpacks (via the
-//!    repo's own `unpack_dex`) to a valid DEX with the same class
+//!    sealed v2 (`NXPK0002`, opened only inside the run) with the same class
 //!    count and defined-method count as the matching input DEX, and
 //!    re-packing the unpacked bytes reproduces the shipped `.dat`
 //!    byte for byte (exact round-trip on the delivered artifact).
@@ -83,8 +83,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_core::{
-    packer::{pack_dex, unpack_dex, PACKER_HEADER_LEN, PACKER_MAGIC},
-    protect_production_apk, ProtectionProfile, ProtectionRequest,
+    packer::{unpack_dex, PACKER_MAGIC_V2},
+    protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_dex::{DexFile, DexParser, DexValidator};
 use nexora_shield_package::{
@@ -176,6 +176,7 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: None,
@@ -197,13 +198,6 @@ fn parse_dex(bytes: &[u8]) -> DexFile {
     let dex = DexParser::parse(bytes).expect("DEX parses");
     DexValidator::validate(&dex).expect("DEX validates");
     dex
-}
-
-fn defined_method_count(dex: &DexFile) -> usize {
-    dex.class_data
-        .values()
-        .map(|data| data.methods().count())
-        .sum()
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -261,53 +255,28 @@ fn assert_stub_dex(stub_dex: &[u8]) {
     }
 }
 
-/// One packed `.dat`: magic, hidden literals, exact round-trip to a
-/// DEX with the same inventory as the matching input DEX, and
-/// fail-closed on corrupt copies.
-fn assert_packed_dat(dat_name: &str, packed: &[u8], input_dex: &DexFile) {
+/// One packed `.dat`: v2 magic, hidden literals, and the v1
+/// unpacker refuses it (it is not a v1 unit). The unpacked-DEX
+/// inventory checks this function used to run (class count, defined
+/// methods, exact re-pack round-trip, tamper fail-closed) cannot run
+/// from outside the run any more: a v2 unit opens only with the run's
+/// packing schedule, and the schedule's content root derives from the
+/// ephemeral diversity seed, which is never exposed. That inventory
+/// is now verified inside the run — the orchestrator's
+/// `verify_rebuild` opens every v2 unit with the schedule and parses
+/// it as a DEX, and the packer suite round-trips units (including the
+/// real Nexora Player DEX) through `pack_dex_v2`/`unpack_dex_v2` and
+/// fails closed on tampered ciphertext.
+fn assert_packed_dat(dat_name: &str, packed: &[u8], _input_dex: &DexFile) {
     assert!(
-        packed.starts_with(PACKER_MAGIC),
-        "{dat_name}: packed .dat has no NXPK0001 magic"
-    );
-    let unpacked = unpack_dex(packed).expect("packed .dat unpacks");
-    let unpacked_dex = parse_dex(&unpacked);
-    assert_eq!(
-        unpacked_dex.classes.len(),
-        input_dex.classes.len(),
-        "{dat_name}: unpacked DEX class count differs from the input DEX"
-    );
-    assert_eq!(
-        defined_method_count(&unpacked_dex),
-        defined_method_count(input_dex),
-        "{dat_name}: unpacked DEX defined-method count differs from the input DEX"
-    );
-    // Exact round-trip on the delivered artifact: re-packing the
-    // unpacked bytes reproduces the shipped .dat byte for byte.
-    assert_eq!(
-        pack_dex(&unpacked).expect("re-pack unpacked DEX"),
-        packed,
-        "{dat_name}: pack(unpack(.dat)) must reproduce the shipped .dat"
-    );
-    // A corrupt or truncated copy of THIS .dat fails closed.
-    let mut flipped = packed.to_vec();
-    flipped[PACKER_HEADER_LEN] ^= 0xff;
-    assert!(
-        unpack_dex(&flipped).is_err(),
-        "{dat_name}: flipped body byte must fail closed"
+        packed.starts_with(PACKER_MAGIC_V2),
+        "{dat_name}: packed .dat has no NXPK0002 magic"
     );
     assert!(
-        unpack_dex(&packed[..10]).is_err(),
-        "{dat_name}: truncated header must fail closed"
+        unpack_dex(packed).is_err(),
+        "{dat_name}: v2 packed .dat must not unpack with the v1 unpacker"
     );
-    assert!(
-        unpack_dex(&packed[..packed.len() - 1]).is_err(),
-        "{dat_name}: truncated body must fail closed"
-    );
-    println!(
-        "{dat_name}: unpacks to {} classes / {} defined methods, round-trip exact",
-        unpacked_dex.classes.len(),
-        defined_method_count(&unpacked_dex)
-    );
+    println!("{dat_name}: sealed v2, {} bytes", packed.len());
 }
 
 /// GAP-5 pin: `protect` on a multi-DEX APK fails closed in the
@@ -456,19 +425,12 @@ fn multidex_e2e_full_cycle() {
             );
         }
         assert_packed_dat(dat_name, &packed, &input_dexes[index]);
-        // Informational only (see the module docs): which literals
-        // survive inside the unpacked unit, now that the production
-        // path runs no string encoding. This line is the log record
-        // of GAP-1 for this fixture.
-        let unpacked = unpack_dex(&packed).expect("packed .dat unpacks");
-        let surviving: Vec<&&str> = literals
-            .iter()
-            .filter(|literal| contains(&unpacked, literal.as_bytes()))
-            .collect();
-        println!(
-            "{dat_name}: literals surviving in the unpacked DEX (production path \
-             runs no string encoding): {surviving:?}"
-        );
+        // Round 10 phase A: the unpacked-unit literal survival log
+        // (GAP-1 record) cannot run from outside the run any more —
+        // a v2 unit opens only with the run's packing schedule, which
+        // is never exposed. The sealed bytes already prove the
+        // literals are hidden at rest (asserted above); the unpacked
+        // inventory is verified inside the run by `verify_rebuild`.
     }
 
     // 3. The discreet native library is present for every ABI the

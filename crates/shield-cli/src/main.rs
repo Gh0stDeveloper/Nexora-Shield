@@ -21,7 +21,8 @@ use nexora_shield_core::{
     apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
     protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
     ProductionBuildContext, ProductionControl, ProductionOverrides, ProtectionProfile,
-    ProtectionRequest, CONFIG_SCHEMA_VERSION,
+    ProtectionRequest, SigningCertSource, CONFIG_SCHEMA_VERSION, GENERATED_KEYSTORE_PASSWORD_ENV,
+    INPUT_SIGNATURE_WARNING,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -444,6 +445,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
     let mut zipalign = None;
     let mut apksigner = None;
     let mut keystore = None;
+    let mut signing_cert_spec = None;
     let mut alias = None;
     let mut ks_pass_env = None;
     let mut key_pass_env = None;
@@ -552,6 +554,13 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             }
             "--keystore" => {
                 keystore = Some(PathBuf::from(require_value(args, index, "--keystore")?));
+                index += 2;
+            }
+            "--signing-cert" => {
+                if signing_cert_spec.is_some() {
+                    return Err("duplicate --signing-cert".into());
+                }
+                signing_cert_spec = Some(require_value(args, index, "--signing-cert")?.to_owned());
                 index += 2;
             }
             "--alias" => {
@@ -672,6 +681,55 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         None
     };
 
+    // Round 10 phase A — `--signing-cert` (three sources, §3.4).
+    // Parsed here, after `--output` is known (the `generate` source
+    // derives its default keystore path from it), and validated
+    // fail-fast before any work starts; the executor re-checks the
+    // same combinations from its own material. No password is ever
+    // read or printed: the generated keystore's password lives only
+    // in the named environment variable.
+    let signing_cert = match signing_cert_spec {
+        Some(spec) => {
+            let source =
+                SigningCertSource::parse(&spec, &output).map_err(|error| error.to_string())?;
+            match &source {
+                SigningCertSource::UserKeystore => {
+                    if signing.is_none() {
+                        return Err(
+                            "--signing-cert keystore requires --keystore (the certificate is exported from the signing keystore)".into(),
+                        );
+                    }
+                }
+                SigningCertSource::Play(_) => {
+                    if signing.is_some() {
+                        return Err(
+                            "--signing-cert play: cannot be combined with --keystore: the protector would sign with the upload key while the content binds to the Play signing certificate (which the protector does not hold) — run unsigned and let Play sign after upload, or bind to the upload keystore with --signing-cert keystore".into(),
+                        );
+                    }
+                }
+                SigningCertSource::Generate { .. } => {
+                    if signing.is_some() {
+                        return Err(
+                            "--signing-cert generate cannot be combined with --keystore: the protector generates the signing keystore for this run".into(),
+                        );
+                    }
+                    if allow_unsigned {
+                        return Err(
+                            "--signing-cert generate cannot be combined with --unsigned: the generated keystore signs the output".into(),
+                        );
+                    }
+                    if std::env::var_os(GENERATED_KEYSTORE_PASSWORD_ENV).is_none() {
+                        return Err(format!(
+                            "--signing-cert generate requires the {GENERATED_KEYSTORE_PASSWORD_ENV} environment variable to be set (the generated keystore password; never pass it on the command line)"
+                        ));
+                    }
+                }
+            }
+            Some(source)
+        }
+        None => None,
+    };
+
     let request = ProtectionRequest {
         input,
         output,
@@ -680,6 +738,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         allow_unsigned,
         overwrite,
         signing,
+        signing_cert,
         zipalign,
         apksigner,
         public_report,
@@ -742,6 +801,20 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         }
         println!("DEX units: {}", dex.units.len());
         println!("Total decoded DEX bytes: {}", dex.total_decoded_bytes);
+        // Round 10 phase A — certificate binding, plan-only: no
+        // resolution happens here (no keytool/apksigner runs), so the
+        // plan states the chosen source, or the default with its
+        // explicit warning. The production run resolves the source
+        // and records the binding in its evidence.
+        match &request.signing_cert {
+            Some(source) => println!(
+                "Signing certificate source: {} (resolved at run time; see evidence)",
+                source.label()
+            ),
+            None => println!(
+                "Signing certificate source: input-apk-signature (default) — WARNING: {INPUT_SIGNATURE_WARNING}"
+            ),
+        }
         println!(
             "Cross-DEX reflection risk: {}",
             dex.cross_dex_reflection_risk
@@ -847,6 +920,15 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             .count(),
         evidence.stages.len()
     );
+    // Round 10 phase A — the data-protection stage detail carries the
+    // requested-vs-applied encryption record (format, certificate
+    // source, fingerprint, constants source); print it when the stage
+    // ran so the receipt says what was actually encrypted and bound.
+    for stage in &evidence.stages {
+        if stage.stage == "data-protection" && !stage.detail.is_empty() {
+            println!("Data protection: {}", stage.detail);
+        }
+    }
     Ok(())
 }
 
@@ -981,6 +1063,7 @@ OPTIONS:\n\
   --alias <name>              Signing key alias\n\
   --ks-pass-env <name>        Environment variable containing keystore password\n\
   --key-pass-env <name>       Environment variable containing key password\n\
+  --signing-cert <spec>       Certificate the encrypted packing binds to: play:<pem>|play:<sha256-fingerprint>, keystore, or generate[:<path>] (default: input APK signature; see --help note below)\n\
   --min-sdk <api>             Minimum SDK for signing (default: 24)\n\
   --zipalign <path>           Explicit official zipalign path\n\
   --apksigner <path>          Explicit official apksigner path\n\

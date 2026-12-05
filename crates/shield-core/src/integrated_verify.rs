@@ -1,7 +1,10 @@
 use super::native::{run, verify_library};
 use crate::{
     android_runtime::AndroidAbi,
-    packer::{packed_asset_name, unpack_dex, PACKED_DEX_ASSET_DIR},
+    packer::{
+        packed_asset_name, unpack_dex, unpack_dex_v2, PackingSchedule, PACKED_DEX_ASSET_DIR,
+        PACKER_MAGIC, PACKER_MAGIC_V2,
+    },
     runtime_smali::refuse,
     ProtectionRequest, Result,
 };
@@ -98,6 +101,7 @@ pub(super) fn final_guard(
     cert: Sha256Digest,
     version: u64,
     mode: PolicyMode,
+    packing: Option<&PackingSchedule>,
 ) -> Result<usize> {
     // Integrated lane: fixed four-ABI set (`AndroidAbi::ALL`, the same
     // set `compile` builds). Byte-identical behaviour.
@@ -108,6 +112,7 @@ pub(super) fn final_guard(
         version,
         mode,
         &AndroidAbi::ALL.into_iter().collect(),
+        packing,
     )
 }
 
@@ -121,6 +126,13 @@ pub(super) fn final_guard(
 /// `expected_abis` is the input APK's ABI set from `executor_abis`:
 /// the final APK must contain exactly one fingerprint-verified runtime
 /// library per expected ABI — no more, no less.
+///
+/// `packing` is the round 10 phase A v2 schedule, when the run packed
+/// encrypted: `verify_payloads` opens each `.dat` to plaintext and
+/// sweeps the final APK for recoverable plaintext probes, and
+/// `verify_packed_dex_assets` (called from the orchestrator, not from
+/// here) opens v2 units with it. `None` is the v1 lane — a v2 `.dat`
+/// with no schedule fails closed.
 /// # Errors
 /// Rejects a failed graph, a wrong RASP response, a recoverable
 /// protected string, or a missing/extra runtime ABI.
@@ -131,6 +143,7 @@ pub fn final_guard_for_abis(
     version: u64,
     mode: PolicyMode,
     expected_abis: &BTreeSet<AndroidAbi>,
+    packing: Option<&PackingSchedule>,
 ) -> Result<usize> {
     let guard = RuntimeApkGuard::verify(
         apk,
@@ -167,7 +180,7 @@ pub fn final_guard_for_abis(
     if traced.effective_response != expected {
         return Err(refuse("final RASP response differs from selected mode"));
     }
-    verify_payloads(apk, image, expected_abis)?;
+    verify_payloads(apk, image, expected_abis, packing)?;
     Ok(guard.checks_verified)
 }
 /// Canonical packed-`.dat` load order for a protected APK built from
@@ -206,7 +219,11 @@ pub fn packed_load_order(dex_count: usize) -> Vec<String> {
 /// # Errors
 /// Rejects any missing, extra, out-of-order or corrupt packed unit,
 /// and any visible DEX beyond the stub.
-pub fn verify_packed_dex_assets(apk: &Path, expected_dex_count: usize) -> Result<Vec<String>> {
+pub fn verify_packed_dex_assets(
+    apk: &Path,
+    expected_dex_count: usize,
+    packing: Option<&PackingSchedule>,
+) -> Result<Vec<String>> {
     let expected = packed_load_order(expected_dex_count);
     if expected.len() != expected_dex_count {
         return Err(refuse(
@@ -256,7 +273,7 @@ pub fn verify_packed_dex_assets(apk: &Path, expected_dex_count: usize) -> Result
             .find(|entry| &entry.name == asset)
             .ok_or_else(|| refuse("packed DEX asset disappeared during verification"))?;
         let packed = read_decoded_entry(apk, entry, 64 * 1024 * 1024)?;
-        let unpacked = unpack_dex(&packed).map_err(|error| {
+        let unpacked = unpack_packed_asset(&packed, asset, packing).map_err(|error| {
             refuse(&format!(
                 "packed DEX asset {asset} does not unpack: {error}"
             ))
@@ -270,10 +287,64 @@ pub fn verify_packed_dex_assets(apk: &Path, expected_dex_count: usize) -> Result
     Ok(expected)
 }
 
+/// Open one packed `.dat` asset to its plaintext DEX, dispatching on
+/// the format magic: v1 (`NXPK0001`) unpacks as before, v2
+/// (`NXPK0002`) opens with the run's packing schedule, and any other
+/// magic fails closed — a shipped `.dat` in an unknown format is
+/// never treated as a valid unit.
+fn unpack_packed_asset(
+    packed: &[u8],
+    asset: &str,
+    packing: Option<&PackingSchedule>,
+) -> Result<Vec<u8>> {
+    if packed.starts_with(PACKER_MAGIC) {
+        return unpack_dex(packed).map_err(|error| refuse(&format!("v1 unpack failed: {error}")));
+    }
+    if packed.starts_with(PACKER_MAGIC_V2) {
+        let packing = packing.ok_or_else(|| {
+            refuse(&format!(
+                "packed DEX asset {asset} is encrypted (v2) but no packing schedule was provided for verification"
+            ))
+        })?;
+        // Logical unit id = the `.dat` asset file name (e.g.
+        // `classes.dat`) — the name the runtime stub opens the asset
+        // by, and the id the packer sealed under.
+        let unit_name = asset.rsplit('/').next().unwrap_or(asset);
+        return unpack_dex_v2(packed, unit_name, &packing.schedule)
+            .map_err(|error| refuse(&format!("v2 unpack failed: {error}")));
+    }
+    Err(refuse(&format!(
+        "packed DEX asset {asset} has an unknown format magic"
+    )))
+}
+
+/// 64-byte probes cut from a decrypted DEX plaintext for the
+/// recoverability sweep in `verify_payloads`: start, middle and end
+/// (or the whole plaintext when it is 32–63 bytes). A probe shorter
+/// than 32 bytes is skipped — it could match by chance and proves
+/// nothing. DEXes are never that small in practice (the header alone
+/// is 112 bytes).
+fn plaintext_probes(plaintext: &[u8]) -> Vec<&[u8]> {
+    const PROBE: usize = 64;
+    if plaintext.len() >= PROBE {
+        let middle = plaintext.len() / 2;
+        vec![
+            &plaintext[..PROBE],
+            &plaintext[middle - PROBE / 2..middle + PROBE / 2],
+            &plaintext[plaintext.len() - PROBE..],
+        ]
+    } else if plaintext.len() >= 32 {
+        vec![plaintext]
+    } else {
+        Vec::new()
+    }
+}
+
 fn verify_payloads(
     apk: &Path,
     image: &RuntimeImage,
     expected_abis: &BTreeSet<AndroidAbi>,
+    packing: Option<&PackingSchedule>,
 ) -> Result<()> {
     let directory = read_zip_directory(apk)?;
     let strings = image
@@ -286,6 +357,27 @@ fn verify_payloads(
                 .map_err(|_| refuse("final string authentication failed"))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Round 10 phase A — plaintext sweep: open every packed `.dat`
+    // to its plaintext DEX and cut probes from it. The sweep below
+    // then asserts no probe appears in ANY decoded entry of the
+    // final APK — which also catches a shipped v1/plaintext `.dat`,
+    // whose packed bytes would still contain the plaintext.
+    let mut probes: Vec<Vec<u8>> = Vec::new();
+    for entry in &directory.entries {
+        if !entry.name.starts_with(&format!("{PACKED_DEX_ASSET_DIR}/")) {
+            continue;
+        }
+        let packed = read_decoded_entry(apk, entry, 64 * 1024 * 1024)?;
+        let plaintext = unpack_packed_asset(&packed, &entry.name, packing).map_err(|error| {
+            refuse(&format!(
+                "packed DEX asset {} does not unpack for the plaintext sweep: {error}",
+                entry.name
+            ))
+        })?;
+        for probe in plaintext_probes(&plaintext) {
+            probes.push(probe.to_vec());
+        }
+    }
     let mut abis = BTreeSet::new();
     for e in &directory.entries {
         let bytes = read_decoded_entry(apk, e, 64 * 1024 * 1024)?;
@@ -296,6 +388,14 @@ fn verify_payloads(
                         "selected plaintext string remains recoverable from final APK payloads",
                     ));
                 }
+            }
+        }
+        for probe in &probes {
+            if !probe.is_empty() && bytes.windows(probe.len()).any(|v| v == probe.as_slice()) {
+                return Err(refuse(&format!(
+                    "decrypted DEX plaintext remains recoverable from final APK entry {}",
+                    e.name
+                )));
             }
         }
         if let Some(abi) = e
@@ -621,9 +721,13 @@ mod tests {
 #[cfg(test)]
 mod packed_tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-    use super::{packed_load_order, verify_packed_dex_assets};
-    use crate::packer::{pack_dex, PACKED_DEX_ASSET_DIR};
+    use super::{packed_load_order, plaintext_probes, verify_packed_dex_assets, verify_payloads};
+    use crate::packer::{pack_dex, pack_dex_v2, PackingSchedule, PACKED_DEX_ASSET_DIR};
+    use crate::signing_cert::ResolvedSigningCert;
+    use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+    use nexora_shield_native::RuntimeImage;
     use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
+    use std::collections::BTreeSet;
     use std::fs::{self, File};
     use std::io::{Seek, Write};
     use std::path::{Path, PathBuf};
@@ -771,7 +875,7 @@ mod packed_tests {
         let directory = test_directory("three-ok");
         let apk = protected_apk(&directory, "protected.apk", &three_dats());
         assert_eq!(
-            verify_packed_dex_assets(&apk, 3).expect("N=3 packed APK must verify"),
+            verify_packed_dex_assets(&apk, 3, None).expect("N=3 packed APK must verify"),
             packed_load_order(3)
         );
         let _ = fs::remove_dir_all(&directory);
@@ -785,8 +889,8 @@ mod packed_tests {
         // The two survivors are stored as classes.dat and
         // classes2.dat, so the missing asset is classes3.dat.
         let apk = protected_apk(&directory, "protected.apk", &dats);
-        let error =
-            verify_packed_dex_assets(&apk, 3).expect_err("a missing classes3.dat must fail closed");
+        let error = verify_packed_dex_assets(&apk, 3, None)
+            .expect_err("a missing classes3.dat must fail closed");
         assert!(
             error
                 .to_string()
@@ -812,7 +916,7 @@ mod packed_tests {
         ];
         let path = directory.join("protected.apk");
         write_stored_zip(&path, &entries);
-        let error = verify_packed_dex_assets(&path, 3)
+        let error = verify_packed_dex_assets(&path, 3, None)
             .expect_err("a visible classes2.dex must fail closed");
         assert!(
             error.to_string().contains("exactly the stub DEX"),
@@ -837,7 +941,7 @@ mod packed_tests {
         ];
         let path = directory.join("protected.apk");
         write_stored_zip(&path, &entries);
-        let error = verify_packed_dex_assets(&path, 3)
+        let error = verify_packed_dex_assets(&path, 3, None)
             .expect_err("an unexpected classes9.dat must fail closed");
         assert!(
             error.to_string().contains("unexpected packed DEX asset"),
@@ -867,7 +971,7 @@ mod packed_tests {
         let path = directory.join("protected.apk");
         write_stored_zip(&path, &entries);
         assert_eq!(
-            verify_packed_dex_assets(&path, 3).expect("stored order must not matter"),
+            verify_packed_dex_assets(&path, 3, None).expect("stored order must not matter"),
             packed_load_order(3)
         );
         let _ = fs::remove_dir_all(&directory);
@@ -880,9 +984,201 @@ mod packed_tests {
         let len = dats[1].len();
         dats[1][len - 1] ^= 0xff;
         let apk = protected_apk(&directory, "protected.apk", &dats);
-        let error = verify_packed_dex_assets(&apk, 3).expect_err("a corrupt .dat must fail closed");
+        let error =
+            verify_packed_dex_assets(&apk, 3, None).expect_err("a corrupt .dat must fail closed");
         assert!(
             error.to_string().contains("does not unpack"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A v2 packing schedule for tests, bound to the given test
+    /// certificate fingerprint. The constants are a fixed test
+    /// vector (not the diversity recipe); the point is the
+    /// schedule's shape, not the recipe — the recipe is covered by
+    /// the executor's `resolve_content_packing`.
+    fn test_packing(certificate: [u8; 32]) -> PackingSchedule {
+        let identity = BuildIdentity::new("dev.nexora.shield.test", "test").expect("test identity");
+        let root = derive_content_root(&certificate, &[0u8; 32], &identity)
+            .expect("derive test content root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("test content schedule");
+        PackingSchedule {
+            schedule,
+            binding: ResolvedSigningCert {
+                certificate_sha256: certificate,
+                source_label: "test",
+                warnings: Vec::new(),
+                generated_keystore: None,
+            },
+            format: 2,
+            constants_source: "test",
+        }
+    }
+
+    fn v2_dats(count: usize, packing: &PackingSchedule) -> Vec<Vec<u8>> {
+        let dex = fixture_bytes("classes.dex");
+        (0..count)
+            .map(|index| {
+                let unit = if index == 0 {
+                    "classes.dat".to_owned()
+                } else {
+                    format!("classes{}.dat", index + 1)
+                };
+                pack_dex_v2(&dex, &unit, &packing.schedule).expect("pack fixture DEX v2")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packed_assets_v2_pass_with_schedule() {
+        let directory = test_directory("v2-ok");
+        let packing = test_packing([0x42; 32]);
+        let apk = protected_apk(&directory, "protected.apk", &v2_dats(3, &packing));
+        assert_eq!(
+            verify_packed_dex_assets(&apk, 3, Some(&packing))
+                .expect("N=3 v2 packed APK must verify"),
+            packed_load_order(3)
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_v2_fail_closed_without_schedule() {
+        let directory = test_directory("v2-no-schedule");
+        let packing = test_packing([0x42; 32]);
+        let apk = protected_apk(&directory, "protected.apk", &v2_dats(3, &packing));
+        let error = verify_packed_dex_assets(&apk, 3, None)
+            .expect_err("a v2 .dat with no schedule must fail closed");
+        assert!(
+            error.to_string().contains("no packing schedule"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_v2_fail_closed_on_wrong_certificate() {
+        let directory = test_directory("v2-wrong-cert");
+        let packing = test_packing([0x42; 32]);
+        let apk = protected_apk(&directory, "protected.apk", &v2_dats(1, &packing));
+        let other = test_packing([0x24; 32]);
+        let error = verify_packed_dex_assets(&apk, 1, Some(&other))
+            .expect_err("a v2 .dat opened with another certificate's schedule must fail closed");
+        assert!(
+            error.to_string().contains("does not unpack"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn packed_assets_fail_closed_on_unknown_magic() {
+        let directory = test_directory("unknown-magic");
+        let mut dat = b"GARBAGE!".to_vec();
+        dat.extend_from_slice(&fixture_bytes("classes.dex"));
+        let apk = protected_apk(&directory, "protected.apk", &[dat]);
+        let error = verify_packed_dex_assets(&apk, 1, None)
+            .expect_err("a .dat with unknown magic must fail closed");
+        assert!(
+            error.to_string().contains("unknown format magic"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn plaintext_probes_cover_start_middle_end() {
+        let plaintext: Vec<u8> = (0..200)
+            .map(|i| u8::try_from(i % 251).expect("test byte"))
+            .collect();
+        let probes = plaintext_probes(&plaintext);
+        assert_eq!(probes.len(), 3);
+        assert_eq!(probes[0], &plaintext[..64]);
+        assert_eq!(probes[1], &plaintext[68..132]);
+        assert_eq!(probes[2], &plaintext[136..]);
+        assert_eq!(plaintext_probes(&plaintext[..40]).len(), 1);
+        assert_eq!(plaintext_probes(&plaintext[..31]), Vec::<&[u8]>::new());
+    }
+
+    /// A minimal image for the `verify_payloads` sweep: one protected
+    /// string (so the image authenticates), no runtime libraries (so
+    /// the expected ABI set is empty).
+    fn sweep_image() -> RuntimeImage {
+        let identity = BuildIdentity::new("dev.nexora.shield.test", "test").expect("test identity");
+        let mut image = RuntimeImage::new(identity).expect("test image");
+        image
+            .protect_string(0, "sweep-test-string")
+            .expect("protect test string");
+        image
+    }
+
+    /// Synthetic "DEX plaintext" for the sweep tests: DEX-magic
+    /// header plus deterministic patterned bytes, deliberately
+    /// distinct from the fixture stub DEX. (The sweep test must not
+    /// pack the fixture DEX itself: `protected_apk` uses the fixture
+    /// DEX as the visible stub, so its bytes would — correctly —
+    /// trip the sweep. In production the stub is a different DEX
+    /// from every hidden unit.)
+    fn sweep_plaintext() -> Vec<u8> {
+        let mut plaintext = b"dex\n035\0".to_vec();
+        plaintext.extend((0..600u32).map(|i| u8::try_from(i * 7 % 251).expect("test byte")));
+        plaintext
+    }
+
+    #[test]
+    fn payloads_v2_no_plaintext_recoverable() {
+        let directory = test_directory("sweep-ok");
+        let packing = test_packing([0x42; 32]);
+        let plaintext = sweep_plaintext();
+        let dat = pack_dex_v2(&plaintext, "classes.dat", &packing.schedule)
+            .expect("pack sweep plaintext v2");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+            (format!("{PACKED_DEX_ASSET_DIR}/classes.dat"), dat),
+        ];
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let apk = directory.join("protected.apk");
+        write_stored_zip(&apk, &refs);
+        verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing))
+            .expect("sealed v2 .dat must leave no recoverable plaintext");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn payloads_fail_closed_when_plaintext_leaks() {
+        let directory = test_directory("sweep-leak");
+        let packing = test_packing([0x42; 32]);
+        let plaintext = sweep_plaintext();
+        let dat = pack_dex_v2(&plaintext, "classes.dat", &packing.schedule)
+            .expect("pack sweep plaintext v2");
+        let manifest = fixture_bytes("AndroidManifest.xml");
+        let stub = fixture_bytes("classes.dex");
+        let entries: Vec<(String, Vec<u8>)> = vec![
+            ("AndroidManifest.xml".to_owned(), manifest),
+            ("classes.dex".to_owned(), stub),
+            (format!("{PACKED_DEX_ASSET_DIR}/classes.dat"), dat),
+            // The leak: the raw plaintext shipped as an asset.
+            ("assets/leak.bin".to_owned(), plaintext),
+        ];
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let apk = directory.join("protected.apk");
+        write_stored_zip(&apk, &refs);
+        let error = verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing))
+            .expect_err("a leaked DEX plaintext must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("decrypted DEX plaintext remains recoverable"),
             "unexpected error: {error}"
         );
         let _ = fs::remove_dir_all(&directory);

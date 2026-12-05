@@ -31,6 +31,7 @@ mod profile;
 mod registered_executor;
 mod report;
 mod runtime_smali;
+mod signing_cert;
 
 use core::fmt;
 use core::str::FromStr;
@@ -79,6 +80,11 @@ pub use report::{
     apk_inspection_json, applied_stage_names, build_production_evidence, derive_profile_evidence,
     write_report_atomic, PrivateBuildReport, ProductionEvidenceInput, ProductionStageEvidence,
     ProfileDegradation, ProfileEvidence, PublicBuildReport,
+};
+pub use signing_cert::{
+    GeneratedKeystore, PlayCert, ResolvedSigningCert, SigningCertSource,
+    GENERATED_KEYSTORE_PASSWORD_ENV, INPUT_SIGNATURE_WARNING, ROTATION_LINEAGE_NOTE,
+    USER_KEYSTORE_PLAY_WARNING,
 };
 
 /// Current configuration schema supported by the foundation.

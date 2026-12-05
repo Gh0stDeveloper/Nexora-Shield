@@ -17,7 +17,10 @@ use crate::{
     android_binary_xml::{runtime_manifest_contract, set_application_name},
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
-    packer::{pack_dex, unpack_dex, PackedDexDelivery, STUB_APPLICATION_BINARY_NAME},
+    packer::{
+        pack_dex, pack_dex_v2, packed_asset_file_name, unpack_dex, unpack_dex_v2,
+        PackedDexDelivery, PackingSchedule, STUB_APPLICATION_BINARY_NAME,
+    },
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
 };
@@ -193,6 +196,13 @@ pub struct AndroidRuntimePlan {
     /// the single stub DEX (`classes.dex`). `None` is the unpacked lane
     /// (original DEX units stay, helper DEX is added as `classesN+1.dex`).
     packed: Option<PackedDexDelivery>,
+    /// Encrypted packing (round 10 phase A): when set, staging packs
+    /// with the v2 AEAD format under this schedule instead of the v1
+    /// encoding, and the plan's binding evidence travels with it to
+    /// rebuild/final-verify. `None` is the v1 lane (the integrated
+    /// lane, which has no content schedule, and any executor run
+    /// whose profile did not ask for encryption).
+    packing: Option<PackingSchedule>,
 }
 impl fmt::Debug for AndroidRuntimePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -362,6 +372,11 @@ impl ProductionBuildContext {
         Ok(())
     }
 
+    // Round 10 phase A: the packing field pushed this function one
+    // line past the 100-line lint; the function is one coherent
+    // preparation flow (the same reason `promote_runtime_stages`
+    // carries this allow), so the allow stays local to it.
+    #[allow(clippy::too_many_lines)]
     fn prepare_runtime(
         &self,
         mut identity: BuildIdentity,
@@ -468,6 +483,7 @@ impl ProductionBuildContext {
             asset_calls: 0,
             diversity,
             packed: None,
+            packing: None,
         })
     }
 }
@@ -478,6 +494,16 @@ impl AndroidRuntimePlan {
         self.diversity
             .as_ref()
             .map(diversity::RuntimeDiversity::evidence)
+    }
+
+    /// Whether this plan was prepared with diversity (the runtime
+    /// image carries the diversified native-constant words the
+    /// content derivation reads). Round 10 phase A: the derivation
+    /// constants come from the image when this is true, from the
+    /// identity fallback otherwise.
+    #[must_use]
+    pub fn diversity_enabled(&self) -> bool {
+        self.diversity.is_some()
     }
 
     /// Evidence-visible record of how this plan's diversity seed was
@@ -642,6 +668,77 @@ impl AndroidRuntimePlan {
         self.packed = Some(delivery);
         Ok(self)
     }
+
+    /// Attach an encrypted-packing schedule to the plan (round 10
+    /// phase A). Requires a packed delivery already attached: a
+    /// schedule without `.dat` assets to seal is a no-op, and no-ops
+    /// fail closed. Staging then packs v2 under this schedule;
+    /// `rebuild_align_sign` copies it onto the `RebuildOutcome` so
+    /// rebuild/final-verify can open the sealed units and record the
+    /// binding evidence.
+    /// # Errors
+    /// Rejects attaching without a packed delivery, and attaching
+    /// twice.
+    pub fn with_content_packing_for_executor(mut self, packing: PackingSchedule) -> Result<Self> {
+        if self.packed.is_none() {
+            return Err(refuse(
+                "encrypted packing requires a packed DEX delivery first",
+            ));
+        }
+        if self.packing.is_some() {
+            return Err(refuse("encrypted packing is already attached"));
+        }
+        self.packing = Some(packing);
+        Ok(self)
+    }
+
+    /// The encrypted-packing schedule, when the plan packs v2.
+    #[must_use]
+    pub fn packing_schedule(&self) -> Option<&PackingSchedule> {
+        self.packing.as_ref()
+    }
+
+    /// Per-build derivation constants for `derive_content_root`
+    /// (plan §3.1, ingredient 2): the material the runtime stub
+    /// re-derives the content root from, so packer and stub must
+    /// agree on the recipe exactly.
+    ///
+    /// With diversity on, the constants are the four diversified
+    /// native-constant words bound into the runtime image (slots
+    /// 4096–4099): generated per build from the private seed, they
+    /// are the same words the native side reads from the compiled
+    /// image, so the stub reproduces them from the `.so`.
+    ///
+    /// With diversity off there is no per-build material to read, so
+    /// the constants fall back to SHA-256 over the build identity
+    /// (domain label + length-prefixed `application_id` + `build_id`):
+    /// deterministic and reproducible by the stub from the image, but
+    /// not diversified per build — the evidence records
+    /// `constants_source=identity-fallback` so the weaker recipe is
+    /// never silent. The fallback never invents a literal: the bytes
+    /// are a hash of the build's own identity.
+    /// # Errors
+    /// Rejects a diversity plan whose image does not carry the bound
+    /// native-constant words.
+    pub fn derivation_build_constants(&self) -> Result<Vec<u8>> {
+        if self.diversity.is_some() {
+            let mut constants = Vec::with_capacity(32);
+            for slot in diversity::RuntimeDiversity::NATIVE_CONSTANT_SLOTS {
+                let word = self
+                    .image
+                    .constant_bits(slot)
+                    .map_err(|_| refuse("native constant binding missing from runtime image"))?;
+                constants.extend_from_slice(&word.to_le_bytes());
+            }
+            return Ok(constants);
+        }
+        let mut input = Vec::with_capacity(64);
+        input.extend_from_slice(b"NexoraShield:C:build-constants-fallback:v1");
+        append_component(&mut input, self.image.application_id.as_bytes());
+        append_component(&mut input, self.image.build_id.as_bytes());
+        Ok(sha256(&input).to_vec())
+    }
+
     /// Build-private runtime image (option B: plaintext entries with
     /// SHA-256 integrity, no key material); never publish it.
     /// # Errors
@@ -822,10 +919,29 @@ impl AndroidRuntimePlan {
                         .bytes
                         .clone(),
                 };
-                let packed_bytes = pack_dex(&bytes).map_err(|error| refuse(&error.to_string()))?;
+                let packed_bytes = match &self.packing {
+                    Some(packing) => {
+                        // Round 10 phase A: v2 AEAD under the run's
+                        // content schedule. The logical unit id is the
+                        // `.dat` asset file name (`classes.dat`), the
+                        // name the runtime stub opens the asset by.
+                        let unit_name = packed_asset_file_name(&asset.asset_name);
+                        pack_dex_v2(&bytes, unit_name, &packing.schedule)
+                            .map_err(|error| refuse(&error.to_string()))?
+                    }
+                    None => pack_dex(&bytes).map_err(|error| refuse(&error.to_string()))?,
+                };
                 // Round-trip proof on the exact bytes that ship.
-                let unpacked =
-                    unpack_dex(&packed_bytes).map_err(|error| refuse(&error.to_string()))?;
+                let unpacked = match &self.packing {
+                    Some(packing) => {
+                        let unit_name = packed_asset_file_name(&asset.asset_name);
+                        unpack_dex_v2(&packed_bytes, unit_name, &packing.schedule)
+                            .map_err(|error| refuse(&error.to_string()))?
+                    }
+                    None => {
+                        unpack_dex(&packed_bytes).map_err(|error| refuse(&error.to_string()))?
+                    }
+                };
                 if unpacked != bytes {
                     return Err(refuse("packed DEX round-trip mismatch"));
                 }
@@ -987,6 +1103,11 @@ impl AndroidRuntimePlan {
         }
         Ok(replacements)
     }
+}
+
+fn append_component(output: &mut Vec<u8>, component: &[u8]) {
+    output.extend_from_slice(&(component.len() as u64).to_le_bytes());
+    output.extend_from_slice(component);
 }
 
 fn assemble_verified(

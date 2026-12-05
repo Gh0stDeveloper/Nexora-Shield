@@ -275,7 +275,7 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
     let mut units = BTreeMap::new();
     units.insert("classes.dex".to_owned(), dex.clone());
     units.insert("classes2.dex".to_owned(), dex.clone());
-    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, Some("Lcom/test/A;"))
+    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, Some("Lcom/test/A;"), None)
         .expect("pack transformed units");
     assert_eq!(delivery.assets.len(), 2);
     assert_eq!(delivery.assets[0].dex_name, "classes.dex");
@@ -311,19 +311,19 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
 #[test]
 fn pack_transformed_dex_refuses_empty_invalid_and_non_dex() {
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&BTreeMap::new(), None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&BTreeMap::new(), None, None).is_err(),
         "empty input must fail closed"
     );
     let mut bad_name = BTreeMap::new();
     bad_name.insert("foo.dex".to_owned(), real_dex_bytes());
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&bad_name, None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&bad_name, None, None).is_err(),
         "non-canonical DEX name must fail closed"
     );
     let mut not_dex = BTreeMap::new();
     not_dex.insert("classes.dex".to_owned(), fake_dex());
     assert!(
-        AndroidRuntimePlan::pack_transformed_dex(&not_dex, None).is_err(),
+        AndroidRuntimePlan::pack_transformed_dex(&not_dex, None, None).is_err(),
         "bytes that do not parse as a DEX must fail closed"
     );
 }

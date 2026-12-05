@@ -1,12 +1,13 @@
 use super::AndroidRuntimePlan;
 use crate::{
     packer::{
-        pack_dex, packed_asset_name, packed_dex_loader_smali, stub_application_smali,
-        PackedDexAsset, PackedDexDelivery, PackerError,
+        pack_dex, pack_dex_v2, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali,
+        stub_application_smali, PackedDexAsset, PackedDexDelivery, PackerError,
     },
     runtime_smali::refuse,
     CoreError, Result,
 };
+use nexora_shield_crypto::KeySchedule;
 use nexora_shield_dex::{DexParser, DexValidator};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,15 +20,32 @@ use std::collections::{BTreeMap, BTreeSet};
 /// from the rebuilt APK by the rebuild stage; this function only produces
 /// the `(asset_name, packed_bytes)` pair.
 ///
+/// With a content schedule (`Some`), the unit is packed with the v2
+/// AEAD format instead (round 10 phase A): same asset path, same
+/// loader contract, but the body is ciphertext under the per-unit
+/// content key. `None` keeps the v1 encoding (the integrated lane,
+/// which has no content schedule).
+///
 /// # Errors
 /// Rejects non-canonical DEX names and units over the 64 MiB packer limit.
-pub fn pack_dex_asset(dex_name: &str, dex_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+pub fn pack_dex_asset(
+    dex_name: &str,
+    dex_bytes: &[u8],
+    schedule: Option<&KeySchedule>,
+) -> Result<(String, Vec<u8>)> {
     let asset = packed_asset_name(dex_name).map_err(|error| match error {
         PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
             CoreError::InvalidRequest(error.to_string())
         }
     })?;
-    let packed = pack_dex(dex_bytes).map_err(|error| match error {
+    let packed = match schedule {
+        Some(schedule) => {
+            let unit_name = packed_asset_file_name(&asset);
+            pack_dex_v2(dex_bytes, unit_name, schedule)
+        }
+        None => pack_dex(dex_bytes),
+    }
+    .map_err(|error| match error {
         PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
             CoreError::InvalidRequest(error.to_string())
         }
@@ -50,6 +68,13 @@ impl AndroidRuntimePlan {
     ///
     /// Option B: there is no key anywhere. The `.dat` layer is
     /// encoding/obfuscation, not encryption (see `crate::packer` docs).
+    ///
+    /// Round 10 phase A: with a content schedule (`Some`), the proof
+    /// bytes are v2 AEAD seals under the per-unit content keys; the
+    /// rebuild stage re-packs the call-site-rewritten bytes under the
+    /// same schedule (see `AndroidRuntimePlan::packing_schedule`), so
+    /// proof and shipped bytes are the same format. `None` keeps the
+    /// v1 encoding.
     ///
     /// # Rebuild contract (the executor owns this)
     ///
@@ -79,6 +104,7 @@ impl AndroidRuntimePlan {
     pub fn pack_transformed_dex(
         units: &BTreeMap<String, Vec<u8>>,
         original_application: Option<&str>,
+        schedule: Option<&KeySchedule>,
     ) -> Result<PackedDexDelivery> {
         if units.is_empty() {
             return Err(refuse(
@@ -97,7 +123,7 @@ impl AndroidRuntimePlan {
                     "transformed DEX unit '{dex_name}' does not validate: {error}"
                 ))
             })?;
-            let (asset_name, packed_bytes) = pack_dex_asset(dex_name, dex_bytes)?;
+            let (asset_name, packed_bytes) = pack_dex_asset(dex_name, dex_bytes, schedule)?;
             assets.push(PackedDexAsset {
                 dex_name: dex_name.clone(),
                 asset_name,

@@ -36,8 +36,8 @@
 use nexora_shield_core::{
     execute_production_apk, AttestationCheckOutcome, AttestationCheckRequest,
     AttestationCheckVerdict, AttestationVerifier, DexSelectorPolicy, OrdinaryProductionExecutor,
-    ProductionBuildContext, ProductionControl, ProductionOverrides, ProductionStage,
-    ProtectionProfile, ProtectionRequest, Result, StageIntegration,
+    PlayCert, ProductionBuildContext, ProductionControl, ProductionOverrides, ProductionStage,
+    ProtectionProfile, ProtectionRequest, Result, SigningCertSource, StageIntegration,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,7 @@ fn request_for(input: &Path, output: &Path) -> ProtectionRequest {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: None,

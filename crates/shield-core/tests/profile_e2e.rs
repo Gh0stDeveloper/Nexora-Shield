@@ -156,9 +156,9 @@
 
 use nexora_shield_core::{
     parse_user_profile, protect_production_apk_with_overrides,
-    protect_production_apk_with_selection, DexSelectorPolicy, EffectiveProductionPolicy,
+    protect_production_apk_with_selection, DexSelectorPolicy, EffectiveProductionPolicy, PlayCert,
     ProductionControl, ProductionEvidence, ProductionOverrides, ProtectionProfile,
-    ProtectionRequest,
+    ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_dex::{DexFile, DexInput, MultiDexSet};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, verify_apk_structure};
@@ -248,6 +248,7 @@ fn protection_request(
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: Some(report_dir.join("public-report.json")),
@@ -849,8 +850,8 @@ fn profile_e2e_hardened_packed_lane() {
         );
         let packed = read_entry(&output, dat);
         assert!(
-            packed.starts_with(b"NXPK0001"),
-            "packed {dat} has no NXPK0001 magic"
+            packed.starts_with(b"NXPK0002"),
+            "packed {dat} has no NXPK0002 magic"
         );
     }
     let stub_dex = read_entry(&output, "classes.dex");

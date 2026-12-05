@@ -97,6 +97,7 @@ fn request_for(input: &Path, output: &Path, profile: ProtectionProfile) -> Prote
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: None,
         zipalign: None,
         apksigner: None,
         public_report: None,

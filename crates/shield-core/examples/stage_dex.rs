@@ -42,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: None,
         zipalign: None,
         apksigner: None,
         public_report: None,

@@ -7,7 +7,7 @@ use crate::{
     },
     CoreError, DexPreflight, DexSelectorPolicy, EffectiveProductionPolicy,
     OrdinaryProductionExecutor, ProductionControl, ProductionOverrides, ProtectionProfile,
-    ProtectionRequest, Result,
+    ProtectionRequest, Result, SigningCertSource,
 };
 use nexora_shield_package::{sha256_file, verify_apk_structure};
 use std::fs;
@@ -506,7 +506,17 @@ impl ProductionBuildContext {
                 "resolved production policy does not match the requested profile".into(),
             ));
         }
-        if request.allow_unsigned && request.signing.is_some() {
+        // Round 10 phase A: a protector-generated certificate
+        // (`--signing-cert generate`) signs the output, so the run
+        // signs even with no `--keystore`: `Sign` is Required and
+        // `--unsigned` cannot combine with it, exactly as with an
+        // explicit signing configuration.
+        let signs = request.signing.is_some()
+            || matches!(
+                request.signing_cert,
+                Some(SigningCertSource::Generate { .. })
+            );
+        if request.allow_unsigned && signs {
             return Err(CoreError::InvalidRequest(
                 "unsigned consent cannot be combined with signing".into(),
             ));
@@ -535,7 +545,7 @@ impl ProductionBuildContext {
         if request.output.exists() && !request.overwrite {
             return Err(CoreError::InvalidRequest("output already exists".into()));
         }
-        if request.signing.is_none() && !request.allow_unsigned {
+        if !signs && !request.allow_unsigned {
             return Err(CoreError::InvalidRequest(
                 "unsigned production output requires explicit consent".into(),
             ));
@@ -558,7 +568,7 @@ impl ProductionBuildContext {
             requested_profile: requested_profile.to_owned(),
             policy,
             selectors: selectors.clone(),
-            stages: Self::stage_graph_for_policy(policy, request.align, request.signing.is_some()),
+            stages: Self::stage_graph_for_policy(policy, request.align, signs),
         })
     }
 

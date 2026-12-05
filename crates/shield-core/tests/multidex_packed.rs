@@ -166,6 +166,7 @@ fn context_for(
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: None,
         zipalign: None,
         apksigner: None,
         public_report: None,
@@ -282,7 +283,7 @@ fn packed_protected_apk(
     for name in ["classes.dex", "classes2.dex", "classes3.dex"] {
         units.insert(name.to_owned(), read_entry(&staging, name));
     }
-    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, None)
+    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, None, None)
         .expect("pack the transformed DEX units");
     assert_eq!(delivery.assets.len(), 3);
     let expected_assets = [
@@ -336,7 +337,8 @@ fn transform_and_pack_covers_all_three_dexes_in_load_order() {
             && Path::new(name).extension().is_some_and(|ext| ext == "dex")),
         "no visible classes*.dex may remain besides the stub: {names:?}"
     );
-    let load_order = verify_packed_dex_assets(&protected, 3).expect("N=3 packed APK must verify");
+    let load_order =
+        verify_packed_dex_assets(&protected, 3, None).expect("N=3 packed APK must verify");
     assert_eq!(
         load_order,
         vec![
@@ -353,7 +355,7 @@ fn transform_and_pack_covers_all_three_dexes_in_load_order() {
 fn packed_assets_fail_closed_on_a_missing_dat() {
     let directory = test_directory("pack-missing");
     let (protected, _) = packed_protected_apk(&directory, &[0, 1]);
-    let error = verify_packed_dex_assets(&protected, 3)
+    let error = verify_packed_dex_assets(&protected, 3, None)
         .expect_err("a missing classes3.dat must fail closed");
     assert!(
         error
@@ -372,7 +374,7 @@ fn packed_assets_accept_shuffled_dat_order() {
     // load order stays canonical.
     let directory = test_directory("pack-order");
     let (protected, _) = packed_protected_apk(&directory, &[1, 0, 2]);
-    let load_order = verify_packed_dex_assets(&protected, 3)
+    let load_order = verify_packed_dex_assets(&protected, 3, None)
         .expect("stored .dat order must not matter: the loader opens each asset by name");
     assert_eq!(
         load_order,

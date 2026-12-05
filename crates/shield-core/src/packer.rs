@@ -1,6 +1,7 @@
-//! Option B packer (data-protection stage): DEX packing WITHOUT encryption.
+//! Option B packer (data-protection stage): DEX packing, format v1
+//! (encoding) and format v2 (authenticated encryption, round 10 phase A).
 //!
-//! # Hard rule (Option B)
+//! # Format v1 (Option B, unchanged)
 //!
 //! There is NO key anywhere in this module, in the packed output, or in the
 //! protected app. The `.dat` layer is **encoding / obfuscation, not
@@ -23,6 +24,48 @@
 //!    closed on any mismatch — a flipped byte never yields a silently
 //!    corrupted DEX.
 //!
+//! # Format v2 (round 10 phase A, `.dat` v2)
+//!
+//! The same delivery (a `.dat` asset per DEX unit, loaded only in memory
+//! by the generated stub Application) but the body is **authenticated
+//! encryption**, not encoding: XChaCha20-Poly1305 over the DEX bytes,
+//! with a per-unit content key derived from the runtime content root
+//! (`shield-crypto`: `derive_content_root` + `KeySchedule::content_key_for`
+//! with `KeyDomain::DexUnit` and the `.dat` asset file name as the
+//! logical id, e.g. `classes.dat`). The key is never stored in the APK:
+//! the runtime stub re-derives it from the APK signature (see
+//! `crate::signing_cert`).
+//!
+//! Header (57 bytes, all in the clear — none of it is secret):
+//! magic `NXPK0002` (8 B) + version `2` (1 B) + per-build salt (16 B,
+//! `KeySchedule::salt_for`, public by design) + nonce (24 B) +
+//! plaintext length (u32 LE) + FNV-1a-32 of the plaintext (u32 LE).
+//! Body: `ciphertext || tag` (16-byte Poly1305 tag appended).
+//!
+//! The nonce is **deterministic** (`KeySchedule::nonce_for`: bound to
+//! the unit id and the SHA-256 of the plaintext), not random per
+//! sealing. That is safe here, and it is the deliberate choice (see
+//! `REPORT-A2.md`): the key is per-unit, so the same key + nonce pair
+//! can only recur for the identical unit with identical plaintext —
+//! which seals to the identical ciphertext anyway, leaking nothing
+//! beyond equality that the identical `.dat` lengths already show.
+//! A random nonce would also be safe, but it would make packing
+//! unreproducible for a build, and the nonce must travel in the
+//! header either way (the runtime stub cannot recompute it: it needs
+//! the plaintext hash, which only exists after decryption).
+//!
+//! Associated data bound into the tag: magic + version + salt + unit
+//! name + plaintext length. FNV-1a-32 is kept as a post-decryption
+//! length/content check, but the real integrity is the AEAD tag: one
+//! changed byte anywhere (header field covered by the AAD, ciphertext,
+//! tag) fails closed with an authentication error, never silently
+//! corrupted plaintext.
+//!
+//! The executor emits v2 whenever the profile asks for data-protection
+//! encryption; v1 is still unpackable (host-side tests and the
+//! no-regression check) but the executor never emits it when
+//! encryption is requested.
+//!
 //! The packed DEX is delivered as an asset (`assets/nexora-shield/packed/
 //! <stem>.dat`) and is loaded **only in memory** by the generated stub
 //! Application via `dalvik.system.InMemoryDexClassLoader` (API 26+). Nothing
@@ -31,6 +74,7 @@
 //!
 //! Limits mirror the O1 preflight: one DEX unit at most 64 MiB.
 
+use nexora_shield_crypto::{open_aead, seal_aead, sha256, KeyDomain, KeySchedule};
 use std::fmt;
 use std::fmt::Write as _;
 
@@ -38,6 +82,19 @@ use std::fmt::Write as _;
 pub const PACKER_MAGIC: &[u8; 8] = b"NXPK0001";
 /// Header size: magic (8) + seed (4) + original length (4).
 pub const PACKER_HEADER_LEN: usize = 16;
+/// Magic at the start of every v2 (encrypted) packed `.dat` asset.
+pub const PACKER_MAGIC_V2: &[u8; 8] = b"NXPK0002";
+/// Format version carried in the v2 header, after the magic.
+pub const PACKER_VERSION_V2: u8 = 2;
+/// v2 header size: magic (8) + version (1) + salt (16) + nonce (24) +
+/// plaintext length (4) + FNV-1a-32 of the plaintext (4).
+pub const PACKER_HEADER_LEN_V2: usize = 57;
+/// Length of the Poly1305 tag appended to a v2 body.
+pub const PACKER_TAG_LEN_V2: usize = 16;
+/// Length of the per-build salt in the v2 header (public by design).
+pub const PACKER_SALT_LEN_V2: usize = 16;
+/// Length of the XChaCha20-Poly1305 nonce in the v2 header.
+pub const PACKER_NONCE_LEN_V2: usize = 24;
 /// Maximum size of one DEX unit accepted by the packer (matches O1 preflight).
 pub const MAX_PACKED_DEX_BYTES: usize = 64 * 1024 * 1024;
 /// Chunk size for the reversal permutation step.
@@ -184,6 +241,214 @@ pub fn unpack_dex(packed: &[u8]) -> Result<Vec<u8>, PackerError> {
     Ok(plain)
 }
 
+/// Associated data for a v2 seal/open: magic + version + salt + unit
+/// name (length-prefixed, so no unit name can smear into the length)
+/// and plaintext length (u32 LE). Every field the tag binds is either
+/// in the header or the unit name the caller passes; a `.dat` moved
+/// to another unit, re-salted, or re-versioned fails authentication.
+fn v2_aad(salt: &[u8; PACKER_SALT_LEN_V2], unit_name: &str, plaintext_len: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        PACKER_MAGIC_V2.len() + 1 + PACKER_SALT_LEN_V2 + 8 + unit_name.len() + 4,
+    );
+    aad.extend_from_slice(PACKER_MAGIC_V2);
+    aad.push(PACKER_VERSION_V2);
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&(unit_name.len() as u64).to_le_bytes());
+    aad.extend_from_slice(unit_name.as_bytes());
+    aad.extend_from_slice(&plaintext_len.to_le_bytes());
+    aad
+}
+
+/// The per-unit content key for a v2 pack/unpack: derived from the
+/// run's content schedule with `KeyDomain::DexUnit` and the `.dat`
+/// asset file name as the logical id (e.g. `classes.dat` — the name
+/// the runtime stub opens the asset by, so packer and stub agree).
+fn v2_content_key(
+    schedule: &KeySchedule,
+    unit_name: &str,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, PackerError> {
+    if unit_name.is_empty() || unit_name.as_bytes().contains(&0) {
+        return Err(PackerError::BadName);
+    }
+    schedule
+        .content_key_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| PackerError::Corrupt("content key derivation failed"))
+}
+
+/// Pack one DEX unit's bytes into a v2 (encrypted) `.dat` asset
+/// payload: `header || seal_aead(plaintext)`.
+///
+/// `unit_name` is the `.dat` asset file name (`classes.dat`,
+/// `classes2.dat`, …): it selects the per-unit content key and is
+/// bound into the AEAD associated data. `schedule` is the run's
+/// content schedule (root derived from the bound certificate, the
+/// per-build constants and the build identity).
+/// # Errors
+/// Rejects inputs larger than [`MAX_PACKED_DEX_BYTES`], an empty or
+/// NUL-bearing unit name, and any key/nonce/salt derivation failure.
+pub fn pack_dex_v2(
+    dex_bytes: &[u8],
+    unit_name: &str,
+    schedule: &KeySchedule,
+) -> Result<Vec<u8>, PackerError> {
+    if dex_bytes.len() > MAX_PACKED_DEX_BYTES {
+        return Err(PackerError::TooLarge);
+    }
+    let key = v2_content_key(schedule, unit_name)?;
+    let salt = schedule
+        .salt_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| PackerError::Corrupt("salt derivation failed"))?;
+    let nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(dex_bytes))
+        .map_err(|_| PackerError::Corrupt("nonce derivation failed"))?;
+    let len = u32::try_from(dex_bytes.len()).map_err(|_| PackerError::TooLarge)?;
+    let aad = v2_aad(&salt, unit_name, len);
+    let body = seal_aead(&key, &nonce, &aad, dex_bytes)
+        .map_err(|_| PackerError::Corrupt("AEAD sealing failed"))?;
+    let mut out = Vec::with_capacity(PACKER_HEADER_LEN_V2 + body.len());
+    out.extend_from_slice(PACKER_MAGIC_V2);
+    out.push(PACKER_VERSION_V2);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&fnv1a32(dex_bytes).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Unpack a v2 `.dat` asset payload back into DEX bytes, **in memory
+/// only**. Host-side counterpart of the runtime stub's v2 open (piece
+/// A3 implements the stub; this function is what the protector's own
+/// tests and final verification use).
+///
+/// Checks, in order: header length, magic, version, plaintext
+/// length against the 64 MiB limit and the total size, the header
+/// salt against `salt_for` (a salt from another schedule means
+/// another build/certificate), the AEAD tag against the AAD, the
+/// FNV-1a-32 of the recovered plaintext, and the header nonce against
+/// `nonce_for` (the deterministic nonce pins the seal to this unit
+/// and this plaintext: a header transplanted from another seal fails
+/// here even if its tag somehow verified).
+/// # Errors
+/// Fails closed on any mismatch; a failure never yields plaintext.
+pub fn unpack_dex_v2(
+    packed: &[u8],
+    unit_name: &str,
+    schedule: &KeySchedule,
+) -> Result<Vec<u8>, PackerError> {
+    if packed.len() < PACKER_HEADER_LEN_V2 {
+        return Err(PackerError::Corrupt("truncated v2 header"));
+    }
+    if &packed[..8] != PACKER_MAGIC_V2 {
+        return Err(PackerError::Corrupt("bad v2 magic"));
+    }
+    if packed[8] != PACKER_VERSION_V2 {
+        return Err(PackerError::Corrupt("unsupported v2 version"));
+    }
+    let salt: [u8; PACKER_SALT_LEN_V2] = packed[9..25]
+        .try_into()
+        .map_err(|_| PackerError::Corrupt("bad v2 salt"))?;
+    let nonce: [u8; PACKER_NONCE_LEN_V2] = packed[25..49]
+        .try_into()
+        .map_err(|_| PackerError::Corrupt("bad v2 nonce"))?;
+    let len = u32::from_le_bytes(
+        packed[49..53]
+            .try_into()
+            .map_err(|_| PackerError::Corrupt("bad v2 length"))?,
+    ) as usize;
+    let expected_fnv = u32::from_le_bytes(
+        packed[53..57]
+            .try_into()
+            .map_err(|_| PackerError::Corrupt("bad v2 checksum"))?,
+    );
+    if len > MAX_PACKED_DEX_BYTES || packed.len() != PACKER_HEADER_LEN_V2 + len + PACKER_TAG_LEN_V2
+    {
+        return Err(PackerError::Corrupt("v2 length mismatch"));
+    }
+    let expected_salt = schedule
+        .salt_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| PackerError::Corrupt("salt derivation failed"))?;
+    if salt != expected_salt {
+        return Err(PackerError::Corrupt(
+            "v2 salt does not match this build (another certificate or build)",
+        ));
+    }
+    let key = v2_content_key(schedule, unit_name)?;
+    let len_u32 = u32::try_from(len).map_err(|_| PackerError::Corrupt("v2 length mismatch"))?;
+    let aad = v2_aad(&salt, unit_name, len_u32);
+    let plain = open_aead(&key, &nonce, &aad, &packed[PACKER_HEADER_LEN_V2..])
+        .map_err(|_| PackerError::Corrupt("v2 AEAD authentication failed"))?;
+    if plain.len() != len || fnv1a32(&plain) != expected_fnv {
+        return Err(PackerError::Corrupt("v2 checksum mismatch"));
+    }
+    let expected_nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(&plain))
+        .map_err(|_| PackerError::Corrupt("nonce derivation failed"))?;
+    if nonce != expected_nonce {
+        return Err(PackerError::Corrupt(
+            "v2 nonce does not match the sealed plaintext",
+        ));
+    }
+    Ok(plain)
+}
+
+/// What the executor carries for one run's encrypted packing (round
+/// 10 phase A): the content schedule plus the resolved certificate
+/// binding and the recipe notes the runtime stub (piece A3) must
+/// mirror. The schedule holds the derived root secret in a
+/// `Zeroizing` buffer: it is never serialized, never logged, and
+/// never leaves this process — `RebuildOutcome` and the evidence
+/// carry only the public binding facts, never the schedule itself.
+///
+/// Equality is over the public binding only (source, certificate
+/// fingerprint, format, constants source): two schedules derived
+/// from the same binding are equal even though their secret roots
+/// are never compared — comparing secrets is not something an
+/// equality check should do.
+#[derive(Debug, Clone)]
+pub struct PackingSchedule {
+    /// The run's content schedule (root derived from the bound
+    /// certificate + per-build constants + build identity).
+    pub schedule: KeySchedule,
+    /// The resolved certificate binding this schedule derives from.
+    pub binding: crate::signing_cert::ResolvedSigningCert,
+    /// Format version emitted (`2`).
+    pub format: u8,
+    /// Where the per-build derivation constants came from:
+    /// `"diversity-native-constants"` (the diversified native-constant
+    /// words bound into the runtime image, the recipe the `.so`
+    /// carries) or `"identity-fallback"` (diversity off: SHA-256 over
+    /// the build identity — deterministic, reproducible by the stub,
+    /// recorded as the weaker recipe).
+    pub constants_source: &'static str,
+}
+
+impl PartialEq for PackingSchedule {
+    fn eq(&self, other: &Self) -> bool {
+        self.binding.certificate_sha256 == other.binding.certificate_sha256
+            && self.binding.source_label == other.binding.source_label
+            && self.format == other.format
+            && self.constants_source == other.constants_source
+    }
+}
+
+impl Eq for PackingSchedule {}
+
+impl PackingSchedule {
+    /// Evidence line for the `DataProtection` stage detail: encryption
+    /// requested (data-protection on) frente a aplicado (v2, source,
+    /// constants recipe, binding evidence).
+    #[must_use]
+    pub fn evidence_line(&self) -> String {
+        format!(
+            "encryption requested=true applied=v2 format={} constants_source={} {}",
+            self.format,
+            self.constants_source,
+            self.binding.evidence_line()
+        )
+    }
+}
+
 /// Asset path for a canonical DEX name, e.g. `classes.dex` →
 /// `assets/nexora-shield/packed/classes.dat`.
 /// # Errors
@@ -198,6 +463,14 @@ pub fn packed_asset_name(dex_name: &str) -> Result<String, PackerError> {
         return Err(PackerError::BadName);
     }
     Ok(format!("{PACKED_DEX_ASSET_DIR}/{stem}.dat"))
+}
+
+/// File name of a packed asset path
+/// (`assets/nexora-shield/packed/classes.dat` → `classes.dat`): the
+/// v2 logical unit id, the name the runtime stub opens the asset by.
+#[must_use]
+pub fn packed_asset_file_name(asset_name: &str) -> &str {
+    asset_name.rsplit('/').next().unwrap_or(asset_name)
 }
 
 /// Inverse of [`packed_asset_name`]: `assets/nexora-shield/packed/classes2.dat`
@@ -791,6 +1064,208 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(unpack_dex(&bad_magic).is_err());
         assert!(unpack_dex(&packed[..10]).is_err());
+    }
+
+    /// Round 10 phase A: v2 round-trip per unit — seal, open, same DEX.
+    /// The header carries the deterministic salt + nonce in the clear,
+    /// the body is ciphertext + tag, and the plaintext never appears
+    /// in the packed bytes.
+    #[test]
+    fn v2_round_trip_per_unit() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        for (unit, len) in [
+            ("classes.dat", 0_usize),
+            ("classes.dat", 1),
+            ("classes.dat", 4096),
+            ("classes.dat", 5000),
+            ("classes2.dat", 65536),
+        ] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i.wrapping_mul(31) % 251).expect("test byte in range"))
+                .collect();
+            let packed = pack_dex_v2(&plain, unit, &schedule).expect("pack v2");
+            assert_eq!(&packed[..8], PACKER_MAGIC_V2);
+            assert_eq!(packed[8], PACKER_VERSION_V2);
+            assert_eq!(packed.len(), PACKER_HEADER_LEN_V2 + len + PACKER_TAG_LEN_V2);
+            // The plaintext never occurs in the packed bytes (not even
+            // its first bytes: the body is ciphertext, the header is
+            // salt/nonce/length/checksum).
+            if len >= 32 {
+                assert!(
+                    !packed.windows(32).any(|window| window == &plain[..32]),
+                    "v2 packed bytes must not contain DEX plaintext"
+                );
+            }
+            assert_eq!(
+                unpack_dex_v2(&packed, unit, &schedule).expect("unpack v2"),
+                plain
+            );
+            // Deterministic: sealing the same unit twice gives the
+            // same bytes (same key, same deterministic nonce).
+            assert_eq!(
+                pack_dex_v2(&plain, unit, &schedule).expect("pack again"),
+                packed
+            );
+        }
+    }
+
+    /// Round 10 phase A: one changed byte anywhere in a v2 seal fails
+    /// closed — header field covered by the AAD, ciphertext, or tag.
+    #[test]
+    fn v2_tampered_ciphertext_fails_closed() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let plain = b"dex\n035\0fake dex content for v2 tamper testing";
+        let packed = pack_dex_v2(plain, "classes.dat", &schedule).expect("pack v2");
+        // One byte in the ciphertext body.
+        let mut tampered = packed.clone();
+        tampered[PACKER_HEADER_LEN_V2] ^= 0xff;
+        assert!(unpack_dex_v2(&tampered, "classes.dat", &schedule).is_err());
+        // One byte in the tag (last byte).
+        let mut tampered_tag = packed.clone();
+        let last = tampered_tag.len() - 1;
+        tampered_tag[last] ^= 0x01;
+        assert!(unpack_dex_v2(&tampered_tag, "classes.dat", &schedule).is_err());
+        // One byte in the header salt (covered by the AAD).
+        let mut tampered_salt = packed.clone();
+        tampered_salt[10] ^= 0x01;
+        assert!(unpack_dex_v2(&tampered_salt, "classes.dat", &schedule).is_err());
+        // One byte in the header nonce (covered by the tag).
+        let mut tampered_nonce = packed.clone();
+        tampered_nonce[30] ^= 0x01;
+        assert!(unpack_dex_v2(&tampered_nonce, "classes.dat", &schedule).is_err());
+        // One byte in the length field (covered by the AAD).
+        let mut tampered_len = packed.clone();
+        tampered_len[49] ^= 0x01;
+        assert!(unpack_dex_v2(&tampered_len, "classes.dat", &schedule).is_err());
+        // Truncated body.
+        assert!(unpack_dex_v2(
+            &packed[..PACKER_HEADER_LEN_V2 + 5],
+            "classes.dat",
+            &schedule
+        )
+        .is_err());
+    }
+
+    /// Round 10 phase A: a different signing certificate derives a
+    /// different root, so the sealed unit no longer opens — the
+    /// re-signed APK fails AEAD, it does not silently decrypt.
+    #[test]
+    fn v2_rejects_a_different_signing_certificate() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let plain = b"dex\n035\0fake dex content for cert rotation testing";
+        let packed = pack_dex_v2(plain, "classes.dat", &schedule).expect("pack v2");
+        let mut other_cert = [0x42_u8; 32];
+        other_cert[0] ^= 0x01;
+        let other_root = derive_content_root(
+            &other_cert,
+            b"per-build constants",
+            &BuildIdentity::new("com.example.app", "build-1").expect("identity"),
+        )
+        .expect("other root");
+        let other_schedule = KeySchedule::new(
+            other_root.as_ref(),
+            BuildIdentity::new("com.example.app", "build-1").expect("identity"),
+        )
+        .expect("other schedule");
+        assert!(unpack_dex_v2(&packed, "classes.dat", &other_schedule).is_err());
+        // The key of another unit never opens this one either.
+        assert!(unpack_dex_v2(&packed, "classes2.dat", &schedule).is_err());
+    }
+
+    /// Round 10 phase A: a v2 blob with the wrong magic or version is
+    /// refused before any decryption is attempted.
+    #[test]
+    fn v2_rejects_wrong_magic_or_version() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let plain = b"dex\n035\0fake dex content for version testing";
+        let packed = pack_dex_v2(plain, "classes.dat", &schedule).expect("pack v2");
+        let mut bad_magic = packed.clone();
+        bad_magic[0] = b'X';
+        assert!(unpack_dex_v2(&bad_magic, "classes.dat", &schedule).is_err());
+        let mut bad_version = packed.clone();
+        bad_version[8] = 3;
+        assert!(unpack_dex_v2(&bad_version, "classes.dat", &schedule).is_err());
+        // A v1 blob is not a v2 blob: the v2 opener refuses it (the v1
+        // opener still handles it — see `v1_still_unpacks`).
+        let v1 = pack_dex(plain).expect("pack v1");
+        assert!(unpack_dex_v2(&v1, "classes.dat", &schedule).is_err());
+    }
+
+    /// Round 10 phase A, no-regression: the v1 format still
+    /// unpacks (host-side tests and the old lane), even though the
+    /// executor never emits it when encryption is requested.
+    #[test]
+    fn v1_still_unpacks() {
+        let plain = b"dex\n035\0fake dex content for v1 regression testing";
+        let packed = pack_dex(plain).expect("pack v1");
+        assert_eq!(unpack_dex(&packed).expect("unpack v1"), plain);
+    }
+
+    /// Round 10 phase A: the real Nexora Player 3.0.7 DEX
+    /// (6.806.608 B, single DEX) packs to v2 and round-trips byte
+    /// for byte, without corrupting the input. Gated on
+    /// `NEXORA_SHIELD_REAL_DEX` (same variable as the `shield-dex`
+    /// gated tests): the input is only read, never modified, and the
+    /// test skips when the variable is unset.
+    #[test]
+    fn v2_round_trip_real_nexora_player_dex() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        use nexora_shield_package::{read_decoded_entry, read_zip_directory};
+        let Some(apk) = std::env::var_os("NEXORA_SHIELD_REAL_DEX").map(std::path::PathBuf::from)
+        else {
+            println!("skipped: NEXORA_SHIELD_REAL_DEX is not set");
+            return;
+        };
+        let directory = read_zip_directory(&apk).expect("read Player APK directory");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "classes.dex")
+            .expect("Player APK must carry classes.dex");
+        let dex = read_decoded_entry(&apk, entry, 64 * 1024 * 1024).expect("read classes.dex");
+        assert_eq!(dex.len(), 6_806_608, "Player 3.0.7 DEX size");
+        assert_eq!(&dex[..4], b"dex\n", "Player DEX magic");
+        let identity =
+            BuildIdentity::new("com.nexora.player", "player-3.0.7-test").expect("identity");
+        let root =
+            derive_content_root(&[0x42_u8; 32], b"per-build constants", &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let packed = pack_dex_v2(&dex, "classes.dat", &schedule).expect("pack Player DEX v2");
+        assert_eq!(&packed[..8], PACKER_MAGIC_V2);
+        assert_eq!(
+            packed.len(),
+            PACKER_HEADER_LEN_V2 + dex.len() + PACKER_TAG_LEN_V2
+        );
+        // No 64-byte window of the real DEX survives in the packed
+        // bytes: the plaintext is not recoverable from the `.dat`.
+        for probe in [0_usize, dex.len() / 2, dex.len() - 64] {
+            let window = &dex[probe..probe + 64];
+            assert!(
+                !packed.windows(64).any(|candidate| candidate == window),
+                "real DEX plaintext window at offset {probe} is recoverable from the v2 .dat"
+            );
+        }
+        let opened = unpack_dex_v2(&packed, "classes.dat", &schedule).expect("unpack Player DEX");
+        assert_eq!(opened, dex, "Player DEX must round-trip byte for byte");
+        // The input APK is untouched (read-only test): its bytes still
+        // hash the same after the round-trip.
+        let _ = read_zip_directory(&apk).expect("re-read Player APK directory");
     }
 
     #[test]

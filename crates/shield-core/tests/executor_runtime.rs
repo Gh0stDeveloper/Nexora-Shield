@@ -56,6 +56,7 @@ fn fixture_context(directory: &Path) -> (ProductionBuildContext, PathBuf) {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: None,
         zipalign: None,
         apksigner: None,
         public_report: None,

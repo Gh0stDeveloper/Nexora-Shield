@@ -51,6 +51,10 @@ pub struct ProtectionRequest {
     pub apksigner: Option<PathBuf>,
     pub public_report: Option<PathBuf>,
     pub private_report: Option<PathBuf>,
+    /// Round 10 phase A: which certificate the content keys bind to
+    /// (`--signing-cert`). `None` is the default: the signature of
+    /// the input APK, with the explicit warning in the evidence.
+    pub signing_cert: Option<crate::SigningCertSource>,
 }
 
 /// Successful pipeline output.

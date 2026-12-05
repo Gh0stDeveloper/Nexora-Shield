@@ -45,7 +45,7 @@
 //! `finish_production_apk_with_tools` enforces that the final APK's
 //! actual signer digest equals the bound digest.
 //!
-//! # Option B: no keys anywhere
+//! # Option B: no keys anywhere — and round 10 phase A: keys derived, never stored
 //!
 //! There is no client root key, no key share and no ciphertext in this
 //! executor: the guard key is build-private (signing key never leaves
@@ -55,6 +55,16 @@
 //! the user selected `RaspRuntime`, `ReportOnly` otherwise — the guard
 //! binds either way (integrity needs it), but enforces only a chosen
 //! control.
+//!
+//! Round 10 phase A adds encrypted packing on top, without changing
+//! that posture: the `.dat` v2 body is XChaCha20-Poly1305 under a
+//! per-unit content key derived at pack time from the bound
+//! certificate + per-build constants + build identity
+//! (`protect_data_and_runtime` resolves the binding and the schedule).
+//! The key is never stored anywhere — not in the APK, not in a file,
+//! not in the evidence: the runtime stub re-derives it from the APK
+//! signature. What the executor records is only the public binding
+//! (source, certificate fingerprint, warnings).
 
 use crate::{
     android_binary_xml::{
@@ -67,13 +77,20 @@ use crate::{
     },
     dex_stage::decide_rename,
     executor::{check_o1_eligibility, requirement_of},
+    packer::PackingSchedule,
     runtime_smali::refuse,
+    signing_cert::{
+        generate_keystore_certificate_sha256, input_signer_sha256, keystore_certificate_sha256,
+        pem_certificate_sha256, resolve_apksigner, GeneratedKeystore, PlayCert,
+        ResolvedSigningCert, SigningCertSource, GENERATED_CERT_NOTE, GENERATED_KEY_ALIAS,
+        INPUT_SIGNATURE_WARNING, USER_KEYSTORE_PLAY_WARNING,
+    },
     AndroidAbi, AndroidRuntimePlan, CoreError, DiversitySeedSource, EffectiveProductionPolicy,
     FinalVerification, GuardKeySource, NativeBuild, NativeToolchain, ProductionBuildContext,
     ProductionControl, ProductionExecutor, ProductionStage, ProtectionRequest, RebuildOutcome,
     Result, SmaliTools, StageRequirement, TransformedDex,
 };
-use nexora_shield_crypto::BuildIdentity;
+use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
 use nexora_shield_dex::{
     canonical_dex_index, DexInput, FlowLayerConfig, MultiDexRewriteConfig, MultiDexSet,
     RenameConfig,
@@ -87,8 +104,8 @@ use nexora_shield_rasp::PolicyMode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Construction material for the ordinary production executor.
 ///
@@ -105,6 +122,9 @@ pub struct OrdinaryExecutorMaterial {
     pub diversity_seed_source: DiversitySeedSource,
     /// Signing configuration from the request (`None` = unsigned lane).
     pub signing: Option<nexora_shield_package::SigningConfig>,
+    /// Certificate binding source from the request (`--signing-cert`;
+    /// `None` = default: the input APK's signature).
+    pub signing_cert: Option<SigningCertSource>,
     /// Whether the frozen graph requires alignment.
     pub align: bool,
     /// NDK directory override (`None` → `ANDROID_NDK_HOME` at probe time).
@@ -133,6 +153,7 @@ impl OrdinaryExecutorMaterial {
             guard_key_source: GuardKeySource::Ephemeral,
             diversity_seed_source: DiversitySeedSource::Ephemeral,
             signing: request.signing.clone(),
+            signing_cert: request.signing_cert.clone(),
             align: request.align,
             ndk_directory: None,
             native_source: None,
@@ -257,6 +278,23 @@ impl OrdinaryProductionExecutor {
         ))
     }
 
+    /// Resolve the JDK `keytool` binary next to the resolved `java`.
+    fn keytool(&self) -> Result<PathBuf> {
+        let java = self.java()?;
+        let keytool = java
+            .parent()
+            .map(|dir| dir.join("keytool"))
+            .ok_or_else(|| {
+                crate::runtime_smali::refuse("JDK java has no parent directory for keytool")
+            })?;
+        if !keytool.is_file() {
+            return Err(crate::runtime_smali::refuse(
+                "keytool is unavailable next to the JDK java; the signed lane needs a JDK to read the signer certificate",
+            ));
+        }
+        Ok(keytool)
+    }
+
     /// The certificate digest bound into the integrity guard.
     ///
     /// Signed lane: the SHA-256 of the DER certificate exported from
@@ -273,42 +311,7 @@ impl OrdinaryProductionExecutor {
         let Some(signing) = &self.material.signing else {
             return Ok([0u8; 32]);
         };
-        let java = self.java()?;
-        let keytool = java
-            .parent()
-            .map(|dir| dir.join("keytool"))
-            .ok_or_else(|| {
-                crate::runtime_smali::refuse("JDK java has no parent directory for keytool")
-            })?;
-        if !keytool.is_file() {
-            return Err(crate::runtime_smali::refuse(
-                "keytool is unavailable next to the JDK java; the signed lane needs a JDK to read the signer certificate",
-            ));
-        }
-        let output = Command::new(&keytool)
-            .arg("-exportcert")
-            .arg("-alias")
-            .arg(&signing.key_alias)
-            .arg("-keystore")
-            .arg(&signing.keystore)
-            .arg("-storepass:env")
-            .arg(&signing.keystore_password_env)
-            .output()
-            .map_err(|error| {
-                CoreError::InvalidRequest(format!(
-                    "keytool could not run to export the signer certificate: {error}"
-                ))
-            })?;
-        if !output.status.success() {
-            return Err(CoreError::InvalidRequest(
-                "keytool could not export the signer certificate from the keystore (check --alias and the keystore password)".into(),
-            ));
-        }
-        if output.stdout.is_empty() {
-            return Err(CoreError::InvalidRequest(
-                "keytool exported an empty signer certificate".into(),
-            ));
-        }
+        let keytool = self.keytool()?;
         // Hash the DER certificate, not keytool's raw stdout: some JDKs
         // (Temurin prints `Command line args: [...]` on stdout before
         // the DER bytes) prefix the export with a banner, and hashing
@@ -317,10 +320,187 @@ impl OrdinaryProductionExecutor {
         // mismatch that looks like a wrong keystore. `extract_der_certificate`
         // finds the DER SEQUENCE that exactly consumes the rest of
         // stdout; anything else fails closed here.
-        let certificate = extract_der_certificate(&output.stdout).ok_or_else(|| {
-            CoreError::InvalidRequest("keytool output contains no DER signer certificate".into())
+        keystore_certificate_sha256(
+            &keytool,
+            &signing.keystore,
+            &signing.key_alias,
+            &signing.keystore_password_env,
+        )
+    }
+
+    /// Resolve the certificate binding for this run (round 10 phase A,
+    /// plan §3.4): the SHA-256 the content root derives from, from the
+    /// source the request chose, plus the evidence for that source.
+    ///
+    /// * No `--signing-cert` (default): the signature of the input APK
+    ///   (`apksigner verify --print-certs`), with the explicit
+    ///   re-signing warning. An unsigned input fails closed here.
+    /// * `play:`: the Play Console certificate (PEM file or
+    ///   fingerprint). No warning: this is the correct source for
+    ///   Play-distributed apps.
+    /// * `keystore`: the certificate exported from the signing
+    ///   keystore (`--keystore`/`--alias`), with the Play warning.
+    /// * `generate`: a keypair + certificate generated with `keytool`
+    ///   (refusing to overwrite an existing keystore), with the Play
+    ///   note; the generated keystore also becomes the run's signing
+    ///   keystore (see `rebuild_align_sign`).
+    ///
+    /// No secret is ever returned: only the certificate hash, the
+    /// source label, warnings, and (for source 3) the generated
+    /// keystore's path/alias/password-variable name.
+    /// # Errors
+    /// Rejects an unsigned input for the default, a missing tool, a
+    /// missing keystore, an ambiguous signer, and a generate request
+    /// without its password variable or with an existing keystore path.
+    fn resolve_signing_certificate(
+        &self,
+        context: &ProductionBuildContext,
+    ) -> Result<ResolvedSigningCert> {
+        match &self.material.signing_cert {
+            None => {
+                let apksigner = resolve_apksigner(self.material.apksigner.as_deref())?;
+                let certificate = input_signer_sha256(&apksigner, context.input())?;
+                // When the run also signs the output, the signer that
+                // will sign it must be the certificate the content
+                // binds to: the finish step enforces that the final
+                // signer equals the bound certificate, and the runtime
+                // stub derives from the distributed signature. An
+                // input signed with another key than the output
+                // keystore would protect an APK that can never start —
+                // fail closed now, with the exact fix, instead of
+                // late at the finish step with a confusing mismatch.
+                if self.material.signing.is_some() {
+                    let output_signer = self.guard_certificate()?;
+                    if output_signer != certificate {
+                        return Err(crate::runtime_smali::refuse(
+                            "input APK is signed with a different certificate than the keystore that will sign the output; the content binding (input signature) and the output signer disagree — bind explicitly with --signing-cert keystore (to the output signer) or sign the output with the key that signed the input",
+                        ));
+                    }
+                }
+                Ok(ResolvedSigningCert {
+                    certificate_sha256: certificate,
+                    source_label: "input-apk-signature",
+                    warnings: vec![INPUT_SIGNATURE_WARNING.to_owned()],
+                    generated_keystore: None,
+                })
+            }
+            Some(SigningCertSource::Play(play)) => {
+                // The Play signing certificate is the certificate of
+                // the APK Play distributes — which the protector never
+                // signs with (the user does not hold Play's signing
+                // key). Signing the protector output with the upload
+                // keystore while binding to the Play certificate would
+                // fail the finish step's signer enforcement, so this
+                // combination is refused here: the Play flow runs
+                // unsigned and lets Play sign after upload.
+                if self.material.signing.is_some() {
+                    return Err(crate::runtime_smali::refuse(
+                        "--signing-cert play: cannot be combined with --keystore: the protector would sign with the upload key while the content binds to the Play signing certificate (which the protector does not hold) — run unsigned and let Play sign after upload, or bind to the upload keystore with --signing-cert keystore",
+                    ));
+                }
+                let certificate = match play {
+                    PlayCert::PemFile(path) => pem_certificate_sha256(path)?,
+                    PlayCert::Fingerprint(fingerprint) => *fingerprint,
+                };
+                Ok(ResolvedSigningCert {
+                    certificate_sha256: certificate,
+                    source_label: "play-console",
+                    warnings: Vec::new(),
+                    generated_keystore: None,
+                })
+            }
+            Some(SigningCertSource::UserKeystore) => {
+                let signing = self.material.signing.as_ref().ok_or_else(|| {
+                    crate::runtime_smali::refuse(
+                        "--signing-cert keystore requires --keystore/--alias: there is no signing keystore to read the certificate from",
+                    )
+                })?;
+                let keytool = self.keytool()?;
+                let certificate = keystore_certificate_sha256(
+                    &keytool,
+                    &signing.keystore,
+                    &signing.key_alias,
+                    &signing.keystore_password_env,
+                )?;
+                Ok(ResolvedSigningCert {
+                    certificate_sha256: certificate,
+                    source_label: "user-keystore",
+                    warnings: vec![USER_KEYSTORE_PLAY_WARNING.to_owned()],
+                    generated_keystore: None,
+                })
+            }
+            Some(SigningCertSource::Generate {
+                keystore,
+                password_env,
+            }) => {
+                // The generated keystore becomes the run's signing
+                // keystore (see `rebuild_align_sign`): combining it
+                // with an explicit `--keystore` would leave two
+                // signers for one output, so it is refused here.
+                if self.material.signing.is_some() {
+                    return Err(crate::runtime_smali::refuse(
+                        "--signing-cert generate cannot be combined with --keystore: the protector generates the signing keystore for this run",
+                    ));
+                }
+                let keytool = self.keytool()?;
+                let certificate =
+                    generate_keystore_certificate_sha256(&keytool, keystore, password_env)?;
+                Ok(ResolvedSigningCert {
+                    certificate_sha256: certificate,
+                    source_label: "generated",
+                    warnings: vec![GENERATED_CERT_NOTE.to_owned()],
+                    generated_keystore: Some(GeneratedKeystore {
+                        keystore: keystore.clone(),
+                        key_alias: GENERATED_KEY_ALIAS.to_owned(),
+                        keystore_password_env: password_env.clone(),
+                        key_password_env: password_env.clone(),
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Build the run's encrypted-packing schedule (round 10 phase A):
+    /// resolve the certificate binding, derive the per-build
+    /// constants from the plan (diversified native-constant words
+    /// when diversity is on, the identity fallback otherwise), and
+    /// derive the content root + schedule from the three ingredients
+    /// (certificate hash, constants, build identity).
+    ///
+    /// The build identity is the plan image's own identity (the
+    /// transformed APK's package + the `shield-<sha>` build id), so
+    /// the schedule belongs to exactly this build.
+    /// # Errors
+    /// Rejects an unresolvable binding, missing derivation constants,
+    /// and any key-derivation failure.
+    fn resolve_content_packing(
+        &self,
+        context: &ProductionBuildContext,
+        plan: &AndroidRuntimePlan,
+    ) -> Result<PackingSchedule> {
+        let binding = self.resolve_signing_certificate(context)?;
+        let constants_source = if plan.diversity_enabled() {
+            "diversity-native-constants"
+        } else {
+            "identity-fallback"
+        };
+        let mut constants = Zeroizing::new(plan.derivation_build_constants()?);
+        let identity = BuildIdentity::new(&plan.image().application_id, &plan.image().build_id)
+            .map_err(|_| crate::runtime_smali::refuse("invalid runtime build identity"))?;
+        let root = derive_content_root(&binding.certificate_sha256, &constants, &identity)
+            .map_err(|error| {
+                CoreError::InvalidRequest(format!("content root derivation failed: {error}"))
+            })?;
+        let schedule = KeySchedule::new(root.as_ref(), identity).map_err(|error| {
+            CoreError::InvalidRequest(format!("content schedule failed: {error}"))
         })?;
-        Ok(Sha256Digest::of(certificate).0)
+        constants.zeroize();
+        Ok(PackingSchedule {
+            schedule,
+            binding,
+            format: crate::packer::PACKER_VERSION_V2,
+            constants_source,
+        })
     }
 
     /// Read the transformed APK's manifest once: package, minSdk and
@@ -597,6 +777,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             allow_unsigned: true,
             overwrite: false,
             signing: None,
+            signing_cert: None,
             zipalign: None,
             apksigner: None,
             public_report: None,
@@ -631,10 +812,13 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             &selected,
         )?;
         if context.policy().enabled(ProductionControl::DataProtection) {
-            // Data-protection: pack every transformed DEX unit into a
-            // `.dat` asset (the packer gets the call-site-rewritten
-            // bytes from staging, never the delivery's own packed copy —
-            // see `with_packed_dex_for_executor`).
+            // Data-protection with encryption (round 10 phase A):
+            // resolve the certificate binding and the per-unit content
+            // schedule first — packing a unit needs its key — then pack
+            // every transformed DEX unit into a v2 `.dat` asset under
+            // that schedule, and attach the schedule to the plan so
+            // staging, rebuild and final-verify all open the same seals.
+            let packing = self.resolve_content_packing(context, &plan)?;
             let units = Self::transformed_dex_units(transformed_apk)?;
             // The manifest value is a raw `android:name` (".App",
             // "App", or a binary name); the stub's `Class.forName`
@@ -643,8 +827,13 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             let delegate = original_application
                 .as_deref()
                 .map(|name| crate::packer::resolve_delegate_binary_name(&package, name));
-            let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, delegate.as_deref())?;
+            let delivery = AndroidRuntimePlan::pack_transformed_dex(
+                &units,
+                delegate.as_deref(),
+                Some(&packing.schedule),
+            )?;
             plan = plan.with_packed_dex_for_executor(delivery)?;
+            plan = plan.with_content_packing_for_executor(packing)?;
         }
         Ok(plan)
     }
@@ -695,7 +884,17 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
     }
 
     fn bind_integrity_and_rasp(&self, plan: AndroidRuntimePlan) -> Result<AndroidRuntimePlan> {
-        let certificate = self.guard_certificate()?;
+        // Round 10 phase A: when the plan packs encrypted, the guard
+        // binds the SAME certificate the content keys derive from —
+        // the guard's signer binding and the content binding must
+        // agree, or the final signer check and the runtime derivation
+        // would point at different certificates. Otherwise the guard
+        // certificate comes from the signing keystore as before (or
+        // the zero digest on the unsigned lane).
+        let certificate = match plan.packing_schedule() {
+            Some(packing) => packing.binding.certificate_sha256,
+            None => self.guard_certificate()?,
+        };
         // RASP mode follows the frozen policy (round 8): `Enforce`
         // only when the user selected `RaspRuntime`, `ReportOnly`
         // otherwise — the guard binds either way (integrity needs
@@ -737,7 +936,17 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             runtime_manifest_version(&bytes)?
         };
         let mut tool_versions: BTreeMap<String, String> = native.evidence.tool_versions.clone();
-        let (signed_apk, sha256, aligned, signed) = if let Some(signing) = &self.material.signing {
+        // Round 10 phase A: when source 3 generated a keystore, it
+        // signs the output (the run has no explicit `--keystore`);
+        // otherwise the material's signing configuration signs.
+        let generated_signing = plan
+            .packing_schedule()
+            .and_then(|packing| packing.binding.generated_keystore.as_ref())
+            .map(GeneratedKeystore::signing_config);
+        let effective_signing = generated_signing
+            .as_ref()
+            .or(self.material.signing.as_ref());
+        let (signed_apk, sha256, aligned, signed) = if let Some(signing) = effective_signing {
             // Signed lane: align + sign inside the workspace and
             // enforce that the final signer digest equals the
             // certificate bound into the guard. The finish step
@@ -797,6 +1006,12 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             rasp_mode,
             tool_versions,
             diversity_seed: plan.diversity_seed_evidence(),
+            // Round 10 phase A: the packing schedule travels with the
+            // rebuild so `verify_rebuild` can open the sealed units
+            // and `final_verify` can sweep for recoverable plaintext.
+            // It holds the derived root secret in memory only — never
+            // serialized, never logged.
+            packing: plan.packing_schedule().cloned(),
         })
     }
 
@@ -824,6 +1039,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             rebuild.version,
             rebuild.rasp_mode,
             &expected_abis,
+            rebuild.packing.as_ref(),
         )?;
         // ROUND 5, ANALYST 3 — foreign-library passthrough (region
         // end): the final APK's foreign libraries must be exactly the
@@ -883,57 +1099,11 @@ fn rasp_mode_for(policy: EffectiveProductionPolicy) -> PolicyMode {
         PolicyMode::ReportOnly
     }
 }
-///
-/// keytool writes the raw DER certificate to stdout, but some JDKs
-/// prefix it with a banner on the same stream (Temurin prints
-/// `Command line args: [...]` first). Hashing the banner together with
-/// the certificate produces a digest no signer reports, so the signed
-/// lane would fail closed at the signer check. The certificate is the
-/// DER SEQUENCE (tag `0x30`) that exactly consumes the rest of stdout:
-/// scan for the first offset where a SEQUENCE header's length matches
-/// the remaining bytes. A banner can never satisfy that (its bytes
-/// would have to encode a length equal to the rest of the output), and
-/// a bare DER export matches at offset 0, so both JDK behaviours work.
-/// Returns `None` when stdout holds no such SEQUENCE — the caller fails
-/// closed instead of hashing unparsed output.
-fn extract_der_certificate(stdout: &[u8]) -> Option<&[u8]> {
-    for start in 0..stdout.len() {
-        if stdout[start] != 0x30 {
-            continue;
-        }
-        let Some((header_len, length)) = der_sequence_length(&stdout[start..]) else {
-            continue;
-        };
-        if header_len + length == stdout.len() - start {
-            return Some(&stdout[start..]);
-        }
-    }
-    None
-}
-
-/// Parse a DER SEQUENCE header: `(header length, content length)`.
-/// Only the short form and the 1- and 2-byte long forms are accepted;
-/// DER forbids the indefinite form, and certificates are far below
-/// 64 KiB, so longer forms are refused rather than guessed.
-fn der_sequence_length(bytes: &[u8]) -> Option<(usize, usize)> {
-    if bytes.len() < 2 || bytes[0] != 0x30 {
-        return None;
-    }
-    let first = bytes[1];
-    if first < 0x80 {
-        Some((2, usize::from(first)))
-    } else if first == 0x81 && bytes.len() >= 3 {
-        Some((3, usize::from(bytes[2])))
-    } else if first == 0x82 && bytes.len() >= 4 {
-        Some((4, (usize::from(bytes[2]) << 8) | usize::from(bytes[3])))
-    } else {
-        None
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signing_cert::extract_der_certificate;
 
     /// A minimal DER SEQUENCE: `SEQUENCE { INTEGER 1 }` — 5 bytes.
     fn tiny_der() -> Vec<u8> {
@@ -1065,6 +1235,7 @@ mod tests {
             allow_unsigned: true,
             overwrite: false,
             signing: None,
+            signing_cert: None,
             zipalign: None,
             apksigner: None,
             public_report: None,

@@ -123,6 +123,7 @@ fn context_for(input: &Path, directory: &Path) -> ProductionBuildContext {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: None,
         zipalign: None,
         apksigner: None,
         public_report: None,

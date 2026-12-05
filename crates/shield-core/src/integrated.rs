@@ -113,7 +113,7 @@ pub fn protect_integrated_apk(
         certificate,
         &mut native.versions,
     )?;
-    let checks = verify::final_guard(&signed, plan.image(), certificate, version, rasp)?;
+    let checks = verify::final_guard(&signed, plan.image(), certificate, version, rasp, None)?;
     let output = verify_apk_structure(&signed)?;
     let map_path = write_retrace(
         &config,

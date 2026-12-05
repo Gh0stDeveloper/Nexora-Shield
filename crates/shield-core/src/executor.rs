@@ -563,6 +563,13 @@ pub struct RebuildOutcome {
     /// How the diversity seed was obtained (explicit / ephemeral /
     /// skipped). Never contains seed bytes.
     pub diversity_seed: DiversitySeedEvidence,
+    /// Encrypted-packing schedule (round 10 phase A), when the plan
+    /// packed v2: the content schedule plus the resolved certificate
+    /// binding. `None` is the v1 lane (or the unpacked lane). The
+    /// schedule holds the derived root secret in memory only — this
+    /// struct is never serialized, and the evidence records only the
+    /// public binding facts from it.
+    pub packing: Option<crate::packer::PackingSchedule>,
 }
 
 /// Final verification of the signed APK, against the final signed bytes.
@@ -1661,8 +1668,11 @@ fn verify_rebuild(
                 "packed rebuild must carry exactly the stub DEX".into(),
             ));
         }
-        packed_load_order =
-            crate::integrated::verify_packed_dex_assets(&rebuild.signed_apk, context.dex_count())?;
+        packed_load_order = crate::integrated::verify_packed_dex_assets(
+            &rebuild.signed_apk,
+            context.dex_count(),
+            rebuild.packing.as_ref(),
+        )?;
     } else if rebuild.dex_count < context.dex_count() {
         return Err(CoreError::InvalidRequest("rebuild lost a DEX unit".into()));
     }
@@ -1776,16 +1786,27 @@ fn promote_runtime_stages(
                 "data-protection produced no protected payloads; no protection claimed".into(),
             ));
         }
+        // Round 10 phase A — requested vs applied encryption: the
+        // evidence records the packing schedule's public facts when
+        // the run packed v2, and says so honestly when the run
+        // attached no schedule (test fakes take this lane; a real
+        // run derives one before this point).
+        let encryption = match rebuild.packing.as_ref() {
+            Some(packing) => packing.evidence_line(),
+            None => "data-protection requested=true applied=none (no packing schedule attached)"
+                .to_string(),
+        };
         promote_verified(
             context,
             ProductionStage::DataProtection,
             Some(&runtime.output_sha256),
             &format!(
-                "protected_strings={} protected_constants={} protected_resources={} output_sha256={}",
+                "protected_strings={} protected_constants={} protected_resources={} output_sha256={} {}",
                 runtime.protected_strings,
                 runtime.protected_constants,
                 runtime.protected_resources,
-                runtime.output_sha256
+                runtime.output_sha256,
+                encryption
             ),
             details,
         )?;
@@ -2435,6 +2456,7 @@ mod tests {
             allow_unsigned: true,
             overwrite: false,
             signing: None,
+            signing_cert: None,
             zipalign: None,
             apksigner: None,
             public_report: None,
@@ -2454,6 +2476,7 @@ mod tests {
     /// carries the stub DEX plus the `.dat` assets listed in
     /// `dat_order` (indices into the three DEX units), in that stored
     /// order; `extra_dex` adds a visible `classes2.dex` entry.
+    #[allow(clippy::too_many_lines)]
     fn packed_rebuild(
         context: &ProductionBuildContext,
         work: &Path,
@@ -2559,6 +2582,7 @@ mod tests {
             rasp_mode: PolicyMode::ReportOnly,
             tool_versions: BTreeMap::new(),
             diversity_seed: DiversitySeedEvidence::skipped(),
+            packing: None,
         };
         (transformed, BTreeMap::new(), rebuild)
     }

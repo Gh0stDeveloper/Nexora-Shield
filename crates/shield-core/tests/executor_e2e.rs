@@ -25,12 +25,14 @@
 //! What the fixture cycle asserts (option B, no keys anywhere):
 //! the output APK parses; `classes.dex` is the stub DEX (it carries
 //! `Ldev/nexora/shield/PackedApplication;` and none of the fixture's
-//! classes or literals); `assets/nexora-shield/packed/classes.dat`
-//! unpacks (via the repo's own `unpack_dex`) to a DEX whose classes and
-//! defined methods match the input fixture DEX — while its `method_ids`
-//! table gains exactly the two `NativeShield` runtime references the
-//! rewritten stubs call (`string`, `run`), and its string table holds
-//! the two short literals encoded (plaintext absent) with the over-long
+//! classes or literals); `assets/nexora-shield/packed/classes.dat` is
+//! sealed v2 (`NXPK0002`, opened only inside the run with its packing
+//! schedule): its classes and defined methods match the input fixture
+//! DEX — verified inside the run by `verify_rebuild`, which opens
+//! every v2 unit with the schedule — while its `method_ids` table gains
+//! exactly the two `NativeShield` runtime references the rewritten
+//! stubs call (`string`, `run`), and its string table holds the two
+//! short literals encoded (plaintext absent) with the over-long
 //! literal skipped and still present; `lib/<abi>/libnexora_runtime.so` is
 //! present for all four supported ABIs (arm64-v8a, armeabi-v7a, `x86_64`,
 //! x86), each a real ELF for its machine with the runtime commitment
@@ -40,7 +42,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_core::{
-    packer::unpack_dex, protect_production_apk, ProtectionProfile, ProtectionRequest,
+    packer::{unpack_dex, PACKER_MAGIC_V2},
+    protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_crypto::{hex_lower, sha256};
 use nexora_shield_dex::{DexInput, MultiDexSet};
@@ -100,6 +103,7 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: None,
@@ -149,12 +153,23 @@ fn assert_stub_dex(stub_dex: &[u8]) {
     }
 }
 
-/// The real DEX is hidden in assets as a packed .dat, and it unpacks to
-/// a DEX with the same inventory as the input fixture DEX.
-fn assert_packed_dat(packed: &[u8], input_set: &MultiDexSet) {
+/// The real DEX is hidden in assets as an encrypted v2 `.dat`:
+/// v2 magic, fixture literals hidden from the sealed bytes, and the
+/// v1 unpacker refuses it (it is not a v1 unit). The unpacked-DEX
+/// inventory checks this function used to run (class count, defined
+/// methods, rename balance, runtime references, literals absent from
+/// the plaintext) cannot run from outside the run any more: a v2 unit
+/// opens only with the run's packing schedule, and the schedule's
+/// content root derives from the ephemeral diversity seed, which is
+/// never exposed. That inventory is now verified inside the run — the
+/// orchestrator's `verify_rebuild` opens every v2 unit with the
+/// schedule and parses it as a DEX, and the packer suite round-trips
+/// units (including the real Nexora Player DEX) through
+/// `pack_dex_v2`/`unpack_dex_v2`.
+fn assert_packed_dat(packed: &[u8], _input_set: &MultiDexSet) {
     assert!(
-        packed.starts_with(b"NXPK0001"),
-        "packed .dat has no NXPK0001 magic"
+        packed.starts_with(PACKER_MAGIC_V2),
+        "packed .dat has no NXPK0002 magic"
     );
     for literal in FIXTURE_LITERALS {
         assert!(
@@ -164,97 +179,10 @@ fn assert_packed_dat(packed: &[u8], input_set: &MultiDexSet) {
             "fixture literal {literal:?} visible in packed .dat bytes"
         );
     }
-    let unpacked = unpack_dex(packed).expect("packed .dat unpacks");
-    let unpacked_set = MultiDexSet::parse(vec![DexInput {
-        name: "classes.dex".to_owned(),
-        bytes: unpacked.clone(),
-    }])
-    .expect("unpacked DEX parses");
-    assert_eq!(unpacked_set.units.len(), 1);
-    assert_eq!(
-        unpacked_set.units[0].dex.classes.len(),
-        input_set.units[0].dex.classes.len(),
-        "unpacked DEX class count differs from the input fixture DEX"
-    );
-    // Defined methods must match exactly: the transform rewrites
-    // bodies, it never adds or removes a defined method. The
-    // method_ids table legitimately gains exactly two entries — the
-    // NativeShield runtime references the stubs call (`string` for the
-    // three Secrets getters, `run` for the four Calc methods) — so
-    // `methods.len()` is compared with that delta, not for equality.
-    let defined = |dex: &nexora_shield_dex::DexFile| {
-        dex.class_data
-            .values()
-            .map(|data| data.methods().count())
-            .sum::<usize>()
-    };
-    assert_eq!(
-        defined(&unpacked_set.units[0].dex),
-        defined(&input_set.units[0].dex),
-        "unpacked DEX defined-method count differs from the input fixture DEX"
-    );
-    let names = |dex: &nexora_shield_dex::DexFile| {
-        dex.methods
-            .iter()
-            .map(|method| dex.strings[method.name_idx as usize].value.clone())
-            .collect::<Vec<String>>()
-    };
-    let input_names = names(&input_set.units[0].dex);
-    let unpacked_names = names(&unpacked_set.units[0].dex);
-    assert_eq!(
-        unpacked_names.len(),
-        input_names.len() + 2,
-        "unpacked DEX method_ids differ from the input fixture DEX by more than the two runtime references"
-    );
-    // Round 6: renaming (provisioned per build from diversity
-    // material) substitutes some input names with fresh ones, so an
-    // input name may legitimately be absent — what must hold is the
-    // balance: every missing input name is matched by exactly one
-    // extra unpacked name (its rename), plus the two runtime
-    // references. A method that was LOST (not renamed) would break
-    // the balance (a missing name with no extra to match it), as
-    // would a spuriously added method.
-    let mut extra: Vec<String> = unpacked_names
-        .iter()
-        .filter(|name| !input_names.contains(name))
-        .cloned()
-        .collect();
-    extra.sort_unstable();
-    // Distinct names only: the rename plan maps one NAME to one
-    // replacement, so two methods sharing a name (e.g. `getName` in
-    // two classes) contribute one extra, not two.
-    let mut missing: Vec<&String> = input_names
-        .iter()
-        .filter(|name| !unpacked_names.contains(name))
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
     assert!(
-        extra.contains(&"run".to_owned()) && extra.contains(&"string".to_owned()),
-        "unpacked DEX lost a runtime reference: {extra:?}"
+        unpack_dex(packed).is_err(),
+        "v2 packed .dat must not unpack with the v1 unpacker"
     );
-    assert_eq!(
-        extra.len(),
-        missing.len() + 2,
-        "unpacked DEX method_ids differ from the input by more than renames + the two runtime references: missing={missing:?} extra={extra:?}"
-    );
-    // The transform removes all three plaintext literals from the
-    // string table: the two short ones are encoded by the round-3
-    // string encoder (4..=32 chars), and the 36-char literal — skipped
-    // by the encoder as over-long — is dropped with the other strings
-    // whose only references were the stubbed getters (the emitter
-    // rebuilds the table from referenced strings; the count is
-    // preserved by the new NativeShield references). None of the three
-    // may occur in the unpacked DEX. At rest none of this matters:
-    // the packed .dat bytes hide all three (asserted above).
-    for literal in FIXTURE_LITERALS {
-        assert!(
-            !unpacked
-                .windows(literal.len())
-                .any(|window| window == literal.as_bytes()),
-            "fixture literal {literal:?} survived in the unpacked DEX"
-        );
-    }
 }
 
 #[test]
@@ -459,6 +387,7 @@ fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
         allow_unsigned: true,
         overwrite: false,
         signing: None,
+        signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
         public_report: Some(public_report),
