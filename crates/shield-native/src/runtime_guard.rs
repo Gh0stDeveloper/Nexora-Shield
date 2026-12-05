@@ -1,4 +1,5 @@
 //! APK-byte evidence and real policy execution shared with the Android JNI adapter.
+use crate::content_decrypt::poison_content_derivation;
 use crate::{RuntimeError, RuntimeImage};
 use nexora_shield_integrity::{
     CertificateObservation, IntegrityEvidence, IntegrityVerifier, PackageObservation, Sha256Digest,
@@ -7,8 +8,8 @@ use nexora_shield_integrity::{
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
     CompiledPolicy, DebugEvaluator, DebugObservation, EmulatorEvaluator, EmulatorObservation,
-    HookInjectionEvaluator, HookInjectionObservation, PolicySpec, ResponseDecision, ResponseEngine,
-    RiskEngine,
+    FridaObservation, HookInjectionEvaluator, HookInjectionObservation, PolicySpec, RaspResponse,
+    ResponseDecision, ResponseEngine, RiskAssessment, RiskEngine, SignalSet,
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -118,10 +119,55 @@ impl RuntimeApkGuard {
                 .iter()
                 .cloned(),
         );
-        ResponseEngine::decide(
-            &self.policy,
-            &RiskEngine::new(self.policy.thresholds()).evaluate(&signals),
-        )
+        let assessment = RiskEngine::new(self.policy.thresholds()).evaluate(&signals);
+        ResponseEngine::decide_with_signals(&self.policy, &assessment, &signals)
+    }
+
+    /// Full procfs evaluation: Frida/port/maps observations plus
+    /// the debug, emulator and hook observations, decided with the
+    /// fused corruption gate. This is the production runtime path
+    /// (the JNI adapter feeds it `/proc/self/*` text); the
+    /// `evaluate` above is the host/lab path without procfs text.
+    #[must_use]
+    pub fn evaluate_procfs(
+        &self,
+        debug: &DebugObservation,
+        emulator: &EmulatorObservation,
+        hooks: &HookInjectionObservation,
+        procfs: &FridaObservation,
+    ) -> (SignalSet, RiskAssessment, ResponseDecision) {
+        let mut signals = nexora_shield_rasp::evaluate_frida(procfs);
+        signals.extend(DebugEvaluator::evaluate(debug).signals().iter().cloned());
+        signals.extend(
+            EmulatorEvaluator::evaluate(emulator)
+                .signals()
+                .iter()
+                .cloned(),
+        );
+        signals.extend(
+            HookInjectionEvaluator::evaluate(hooks)
+                .signals()
+                .iter()
+                .cloned(),
+        );
+        let assessment = RiskEngine::new(self.policy.thresholds()).evaluate(&signals);
+        let decision = ResponseEngine::decide_with_signals(&self.policy, &assessment, &signals);
+        (signals, assessment, decision)
+    }
+
+    /// Apply a RASP decision to the native runtime state. The only
+    /// destructive response is `CorruptKey`: it arms the
+    /// process-lifetime poison, so every later content open fails
+    /// closed with the generic error and the key can never be
+    /// re-derived in this process. Every other response changes
+    /// nothing here — the caller enforces denials and
+    /// re-verifications itself. This function never logs, toasts,
+    /// or names the check: from outside, a poisoned process looks
+    /// exactly like an app whose data is corrupt.
+    pub fn apply_response(decision: &ResponseDecision) {
+        if decision.effective_response == RaspResponse::CorruptKey {
+            poison_content_derivation();
+        }
     }
 }
 

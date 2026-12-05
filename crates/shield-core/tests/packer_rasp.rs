@@ -422,7 +422,7 @@ fn rasp_detects_simulated_vectors() {
 }
 
 #[test]
-fn rasp_clean_observation_continues_and_tampered_denies() {
+fn rasp_clean_observation_continues_and_tampered_corrupts() {
     let clean = FridaObservation {
         maps_text: CLEAN_MAPS.to_owned(),
         status_text: "TracerPid:\t0\n".to_owned(),
@@ -440,10 +440,29 @@ fn rasp_clean_observation_continues_and_tampered_denies() {
     };
     let (signals, _, decision) = evaluate_tamper(&enforce_policy(), &tampered);
     assert!(signals.len() >= 3);
+    // Round 10 phase D: fused high-confidence evidence (Frida in
+    // maps + tracer + port + rwx mapping) corrupts the derived
+    // key silently instead of stopping at an explicit denial. A
+    // single signal still only denies (see
+    // `rasp_single_signal_denies_without_corrupting`).
+    assert_eq!(decision.effective_response, RaspResponse::CorruptKey);
+    assert!(decision.corruption_triggered);
+    assert!(!may_continue_sensitive_work(&decision));
+}
+
+#[test]
+fn rasp_single_signal_denies_without_corrupting() {
+    let traced_only = FridaObservation {
+        maps_text: CLEAN_MAPS.to_owned(),
+        status_text: "TracerPid:\t71\n".to_owned(),
+        ..FridaObservation::default()
+    };
+    let (_, _, decision) = evaluate_tamper(&enforce_policy(), &traced_only);
     assert_eq!(
         decision.effective_response,
         RaspResponse::DenySensitiveOperation
     );
+    assert!(!decision.corruption_triggered);
     assert!(!may_continue_sensitive_work(&decision));
 }
 

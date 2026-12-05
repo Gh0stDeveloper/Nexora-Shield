@@ -18,20 +18,36 @@
 //!   (`0x69A2`) in `/proc/net/tcp` or `/proc/net/tcp6`. Strong/High.
 //! * **Writable+executable mapping**: a `rwx` mapping in `/proc/self/maps`
 //!   (inline-hook / code-injection smell). Strong/High.
+//! * **Xposed / Substrate** (round 10 phase D): framework libraries
+//!   mapped into the process (`crate::xposed`). One signal per
+//!   framework. Definitive/Critical.
+//! * **Virtual containers** (round 10 phase D): container host
+//!   libraries or a foreign private data directory in maps
+//!   (`crate::container`). Strong/High.
+//! * **JDWP agent in maps** (round 10 phase D): `libjdwp` mapped into
+//!   the process means a JDWP debugger is attached. Strong/High.
+//! * **Self-ptrace** (round 10 phase D): a failed self-ptrace
+//!   attempt, supplied by the native collector as
+//!   [`FridaObservation::self_ptrace_failed`] — procfs cannot
+//!   provide it. Definitive/Critical; it shares the `tracer`
+//!   evidence family with `TracerPid` in the corruption gate.
 //!
 //! Honest limits: a Frida build renamed to an innocuous library name, a
 //! tracer that hides `TracerPid`, or an agent listening on a non-default
 //! port evades these checks. Detection is evidence, not a guarantee —
 //! under root + Frida, memory can always be observed.
 
+use crate::container::{VirtualContainerEvaluator, VirtualContainerObservation};
 use crate::debug::{DebugEvaluator, DebugObservation};
 use crate::hook::{HookInjectionEvaluator, HookInjectionObservation};
 use crate::policy::CompiledPolicy;
+use crate::ptrace::{SelfPtraceEvaluator, SelfPtraceObservation};
 use crate::response::{RaspResponse, ResponseDecision, ResponseEngine};
 use crate::risk::{RiskAssessment, RiskEngine};
 use crate::signal::{
     EvidenceStrength, RaspSignal, SignalCategory, SignalSet, SignalSeverity, SignalSource,
 };
+use crate::xposed::{XposedEvaluator, XposedObservation};
 
 /// Default Frida server port (27042), as it appears in `/proc/net/tcp`
 /// (hex `69A2`).
@@ -47,6 +63,11 @@ pub const FRIDA_MAP_MARKERS: &[&str] = &[
     "linjector",
 ];
 
+/// Substring (lower-cased) identifying the JDWP agent library
+/// mapped into the process (`libjdwp.so` is only loaded while a
+/// JDWP debugger is attached).
+pub const JDWP_MAP_MARKER: &str = "libjdwp";
+
 /// Raw procfs observations for one evaluation. All fields are plain text so
 /// tests can feed synthetic vectors without a device.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -59,12 +80,22 @@ pub struct FridaObservation {
     pub tcp_text: String,
     /// Contents of `/proc/net/tcp6` (or empty when unavailable).
     pub tcp6_text: String,
+    /// This app's own `application_id`, for the virtual-container
+    /// foreign-directory vector. Empty when unknown; the
+    /// host-library vector still runs.
+    pub application_id: String,
+    /// Whether the native collector attempted a self-ptrace and it
+    /// failed (the process is already traced). Procfs cannot
+    /// provide this; `false` means not attempted or succeeded.
+    pub self_ptrace_failed: bool,
 }
 
 /// Read the current process's procfs observations on a Linux host. Returns
 /// empty strings for files that cannot be read (fail-open at the *collection*
 /// layer only — evaluation treats missing text as "no evidence", never as
 /// "clean proof"; callers must not equate an empty observation with safety).
+/// `application_id` and `self_ptrace_failed` are collector-supplied and
+/// stay at their defaults here.
 #[must_use]
 pub fn read_procfs_observation() -> FridaObservation {
     FridaObservation {
@@ -72,6 +103,7 @@ pub fn read_procfs_observation() -> FridaObservation {
         status_text: std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
         tcp_text: std::fs::read_to_string("/proc/net/tcp").unwrap_or_default(),
         tcp6_text: std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+        ..FridaObservation::default()
     }
 }
 
@@ -139,8 +171,21 @@ pub fn detect_writable_executable_mapping(maps_text: &str) -> bool {
     })
 }
 
+/// The mapping lines from `maps` text that load the JDWP agent
+/// library (`libjdwp.so`). Empty when no JDWP agent is mapped.
+#[must_use]
+pub fn detect_jdwp_agent_in_maps(maps_text: &str) -> Vec<String> {
+    maps_text
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().contains(JDWP_MAP_MARKER))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Evaluate one observation into signals, reusing the existing debug and
-/// hook evaluators and adding Frida-specific signals.
+/// hook evaluators and adding Frida-specific signals, plus the
+/// round-10 phase-D detectors (Xposed/Substrate, virtual
+/// containers, JDWP agent in maps, self-ptrace).
 #[must_use]
 pub fn evaluate_frida(observation: &FridaObservation) -> SignalSet {
     let mut signals = SignalSet::default();
@@ -189,6 +234,48 @@ pub fn evaluate_frida(observation: &FridaObservation) -> SignalSet {
         signals.push(signal.clone());
     }
 
+    // Phase-D coverage: Xposed / Substrate frameworks in maps.
+    let xposed = XposedObservation {
+        maps_text: observation.maps_text.clone(),
+    };
+    for signal in XposedEvaluator::evaluate(&xposed).signals() {
+        signals.push(signal.clone());
+    }
+
+    // Phase-D coverage: virtual containers (host libraries or a
+    // foreign private data directory in maps).
+    let container = VirtualContainerObservation {
+        maps_text: observation.maps_text.clone(),
+        application_id: observation.application_id.clone(),
+    };
+    for signal in VirtualContainerEvaluator::evaluate(&container).signals() {
+        signals.push(signal.clone());
+    }
+
+    // Phase-D coverage: JDWP agent library mapped into the process.
+    for hit in detect_jdwp_agent_in_maps(&observation.maps_text) {
+        signals.push(
+            RaspSignal::new(
+                "debug.jdwp_agent_present",
+                SignalCategory::Debug,
+                SignalSeverity::High,
+                EvidenceStrength::Strong,
+                SignalSource::LinuxProcfs,
+                "the JDWP agent library is mapped into the process",
+            )
+            .with_detail("mapping", hit),
+        );
+    }
+
+    // Phase-D coverage: self-ptrace failed (collector-supplied).
+    let ptrace = SelfPtraceObservation {
+        attempted: observation.self_ptrace_failed,
+        failed: observation.self_ptrace_failed,
+    };
+    for signal in SelfPtraceEvaluator::evaluate(&ptrace).signals() {
+        signals.push(signal.clone());
+    }
+
     signals
 }
 
@@ -196,11 +283,14 @@ pub fn evaluate_frida(observation: &FridaObservation) -> SignalSet {
 /// signals → risk assessment → policy response.
 ///
 /// * Enforce + Critical evidence (Frida present, tracer attached) →
-///   `DenySensitiveOperation`. The native `.so` must then refuse protected
-///   calls (fail closed) and, where the guard policy says so, corrupt the
-///   in-memory runtime state silently (zero the decoded buffers) instead of
-///   returning a usable value — never a dummy plaintext.
-/// * ReportOnly caps the effective response at `Report`.
+///   `DenySensitiveOperation`, unless the fused corruption gate
+///   fires (at least two independent high-confidence families, or
+///   one confirmed injection signal) — then `CorruptKey`, and the
+///   native runtime must corrupt the derived content key silently
+///   instead of returning a usable value. A single signal, however
+///   strong, never corrupts.
+/// * ReportOnly caps the effective response at `Report` — the gate
+///   can never corrupt in `ReportOnly` mode.
 /// * A clean observation → `Continue`.
 #[must_use]
 pub fn evaluate_tamper(
@@ -209,7 +299,7 @@ pub fn evaluate_tamper(
 ) -> (SignalSet, RiskAssessment, ResponseDecision) {
     let signals = evaluate_frida(observation);
     let assessment = RiskEngine::new(policy.thresholds()).evaluate(&signals);
-    let decision = ResponseEngine::decide(policy, &assessment);
+    let decision = ResponseEngine::decide_with_signals(policy, &assessment, &signals);
     (signals, assessment, decision)
 }
 
@@ -247,7 +337,10 @@ mod tests {
     }
 
     #[test]
-    fn frida_map_and_tracer_deny() {
+    fn frida_map_and_tracer_corrupt() {
+        // Fused high-confidence evidence (Frida in maps + tracer +
+        // port + rwx mapping) corrupts the derived key silently;
+        // it no longer stops at an explicit denial.
         let obs = FridaObservation {
             maps_text: "7f100000-7f200000 r-xp 00000000 00:00 0 /data/local/tmp/frida-agent-64.so\n7f200000-7f300000 rwxp 00000000 00:00 0 [anon]\n"
                 .to_owned(),
@@ -261,11 +354,86 @@ mod tests {
         assert!(detect_writable_executable_mapping(&obs.maps_text));
         let (signals, assessment, decision) = evaluate_tamper(&policy(), &obs);
         assert!(signals.len() >= 3);
+        assert_eq!(decision.effective_response, RaspResponse::CorruptKey);
+        assert!(decision.corruption_triggered);
+        assert!(!may_continue_sensitive_work(&decision));
+        assert_eq!(assessment.level, crate::risk::RiskLevel::Critical);
+    }
+
+    #[test]
+    fn tracer_alone_denies_but_does_not_corrupt() {
+        // One signal, however strong, never corrupts: a lone
+        // tracer stays at the explicit denial.
+        let obs = FridaObservation {
+            maps_text: "7f000000-7f001000 r--p 00000000 00:00 0 /system/lib64/libc.so\n".to_owned(),
+            status_text: "TracerPid:\t71\n".to_owned(),
+            ..FridaObservation::default()
+        };
+        let (_, _, decision) = evaluate_tamper(&policy(), &obs);
         assert_eq!(
             decision.effective_response,
             RaspResponse::DenySensitiveOperation
         );
-        assert!(!may_continue_sensitive_work(&decision));
-        assert_eq!(assessment.level, crate::risk::RiskLevel::Critical);
+        assert!(!decision.corruption_triggered);
+    }
+
+    #[test]
+    fn xposed_plus_rwx_mapping_corrupts() {
+        let obs = FridaObservation {
+            maps_text: "7f100000-7f200000 r-xp 00000000 00:00 0 /system/lib64/libxposed_art.so\n7f200000-7f300000 rwxp 00000000 00:00 0 [anon]\n"
+                .to_owned(),
+            status_text: "TracerPid:\t0\n".to_owned(),
+            ..FridaObservation::default()
+        };
+        let (_, _, decision) = evaluate_tamper(&policy(), &obs);
+        assert_eq!(decision.effective_response, RaspResponse::CorruptKey);
+    }
+
+    #[test]
+    fn jdwp_agent_plus_tracer_corrupts() {
+        let obs = FridaObservation {
+            maps_text: "7f100000-7f200000 r-xp 00000000 00:00 0 /system/lib64/libjdwp.so\n"
+                .to_owned(),
+            status_text: "TracerPid:\t71\n".to_owned(),
+            ..FridaObservation::default()
+        };
+        let (_, _, decision) = evaluate_tamper(&policy(), &obs);
+        assert_eq!(decision.effective_response, RaspResponse::CorruptKey);
+    }
+
+    #[test]
+    fn container_alone_does_not_corrupt() {
+        // A virtual container alone only reports/denies; dual-app
+        // use is legitimate, so it needs a second family.
+        let obs = FridaObservation {
+            maps_text:
+                "7f100000-7f200000 r-xp 00000000 00:00 0 /data/app/virtualapp/libvirtualapp.so\n"
+                    .to_owned(),
+            status_text: "TracerPid:\t0\n".to_owned(),
+            application_id: "com.example.app".to_owned(),
+            ..FridaObservation::default()
+        };
+        let (signals, _, decision) = evaluate_tamper(&policy(), &obs);
+        assert!(signals
+            .signals()
+            .iter()
+            .any(|signal| signal.code == "hook.virtual_container_present"));
+        assert_ne!(decision.effective_response, RaspResponse::CorruptKey);
+        assert!(!decision.corruption_triggered);
+    }
+
+    #[test]
+    fn failed_self_ptrace_plus_frida_port_corrupts() {
+        let obs = FridaObservation {
+            maps_text: "7f000000-7f001000 r--p 00000000 00:00 0 /system/lib64/libc.so\n"
+                .to_owned(),
+            status_text: "TracerPid:\t0\n".to_owned(),
+            tcp_text: "  0: 0100007F:69A2 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 0000000000000000 100 0 0 10 0\n"
+                .to_owned(),
+            self_ptrace_failed: true,
+            ..FridaObservation::default()
+        };
+        let (_, _, decision) = evaluate_tamper(&policy(), &obs);
+        assert_eq!(decision.effective_response, RaspResponse::CorruptKey);
     }
 }

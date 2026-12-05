@@ -474,6 +474,7 @@ version = "1.0.0"
 dependencies = [
  "nexora-shield-integrity",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -53,15 +53,27 @@
 //! certificate opens; a certificate outside the lineage does not.
 //! The order is the stub's order; the first success wins.
 //!
-//! # Poison hook (phase D, prepared here, not implemented)
+//! # Poison hook (phase D, implemented here; the decision is phase D's)
 //!
-//! `poison_content_derivation` is the point phase D will call when
+//! `poison_content_derivation` is the point phase D calls when
 //! fused high-confidence RASP signals fire. There is no cached key
 //! to corrupt — keys are derived per call and dropped — so the
 //! poison is a process-lifetime refusal to derive: once set, every
 //! open fails closed and the flag cannot be cleared in the life of
-//! the process. Phase D owns the decision of *when* to call it;
-//! this module owns the *mechanism*.
+//! the process. Phase D owns the decision of *when* to call it
+//! (the fused gate in `nexora-shield-rasp`, applied by
+//! `RuntimeApkGuard::apply_response`); this module owns the
+//! *mechanism*.
+//!
+//! A caller that does hold derived key material in a buffer can
+//! destroy it in place with [`corrupt_key_material`]: the buffer
+//! is zeroed first and then overwritten with deterministic garbage
+//! from a fixed stream, so a later memory dump sees garbage, not
+//! a tell-tale zeroed region and not the key. There is no such
+//! buffer in this module's own opens — the keys live in
+//! `Zeroizing` locals dropped on return — so the poison flag is
+//! the operative mechanism here, and the helper exists for
+//! callers that hold material across the corruption point.
 
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
@@ -128,6 +140,31 @@ static CONTENT_POISONED: AtomicBool = AtomicBool::new(false);
 /// the process may undo it.
 pub fn poison_content_derivation() {
     CONTENT_POISONED.store(true, Ordering::SeqCst);
+}
+
+/// Destroy derived key material held in `buffer`, in place: the
+/// bytes are zeroed first and then overwritten with deterministic
+/// garbage from a fixed xorshift stream, so the key is gone and
+/// the buffer does not betray that it was wiped. The garbage is
+/// deterministic (same input length always yields the same bytes)
+/// so the corruption is reproducible in tests; it carries no
+/// information about the key. An empty buffer is a no-op.
+pub fn corrupt_key_material(buffer: &mut [u8]) {
+    // Zero first so no key byte survives even if the fill below
+    // were ever interrupted; `zeroize` is a volatile write.
+    use zeroize::Zeroize;
+    buffer.zeroize();
+    // Deterministic garbage: xorshift64star from a fixed seed.
+    // The seed is a constant, not a secret — the point is that
+    // the bytes are garbage, not that they are unpredictable.
+    let mut state: u64 = 0x4e58_5052_5f44_5f43;
+    for byte in buffer.iter_mut() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let mixed = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        *byte = (mixed >> 59) as u8;
+    }
 }
 
 /// Whether the phase-D poison is armed.
@@ -414,5 +451,25 @@ mod tests {
         // One-byte input pins the multiply step: the well-known
         // FNV-1a-32 of "a".
         assert_eq!(fnv1a32(b"a"), 0xe40c_292c);
+    }
+
+    #[test]
+    fn corrupt_key_material_zeroes_then_fills_with_deterministic_garbage() {
+        let mut key = [0xabu8; 32];
+        corrupt_key_material(&mut key);
+        assert_ne!(key, [0xabu8; 32], "the key bytes must be gone");
+        assert_ne!(key, [0u8; 32], "the buffer must not be tell-tale zeros");
+        let mut again = [0xabu8; 32];
+        corrupt_key_material(&mut again);
+        assert_eq!(key, again, "the garbage is deterministic");
+        let mut other_len = [0xabu8; 16];
+        corrupt_key_material(&mut other_len);
+        assert_eq!(
+            other_len,
+            key[..16],
+            "the stream is a prefix stream: length changes nothing before it"
+        );
+        let mut empty: [u8; 0] = [];
+        corrupt_key_material(&mut empty);
     }
 }

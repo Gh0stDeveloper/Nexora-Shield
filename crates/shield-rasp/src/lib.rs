@@ -15,6 +15,8 @@
     clippy::struct_excessive_bools
 )]
 
+mod container;
+mod corruption;
 mod debug;
 mod emulator;
 mod frida;
@@ -24,16 +26,23 @@ mod integrity_fusion;
 mod lab;
 mod modified_system;
 mod policy;
+mod ptrace;
 mod response;
 mod risk;
 mod signal;
+mod xposed;
 
+pub use container::{
+    VirtualContainerEvaluator, VirtualContainerObservation, CONTAINER_MAP_MARKERS,
+};
+pub use corruption::{CorruptionGate, CorruptionVerdict, CONFIRMED_INJECTION_CODES};
 pub use debug::{DebugEvaluator, DebugObservation};
 pub use emulator::{EmulatorEvaluator, EmulatorObservation};
 pub use frida::{
-    detect_frida_in_maps, detect_frida_port, detect_writable_executable_mapping, evaluate_frida,
-    evaluate_tamper, may_continue_sensitive_work, parse_tracer_pid, read_procfs_observation,
-    FridaObservation, FRIDA_DEFAULT_PORT, FRIDA_MAP_MARKERS,
+    detect_frida_in_maps, detect_frida_port, detect_jdwp_agent_in_maps,
+    detect_writable_executable_mapping, evaluate_frida, evaluate_tamper,
+    may_continue_sensitive_work, parse_tracer_pid, read_procfs_observation, FridaObservation,
+    FRIDA_DEFAULT_PORT, FRIDA_MAP_MARKERS, JDWP_MAP_MARKER,
 };
 pub use hook::{HookInjectionEvaluator, HookInjectionObservation};
 pub use instrumentation::{InstrumentationEvaluator, InstrumentationObservation};
@@ -42,9 +51,11 @@ pub use lab::{
     FalsePositiveCase, FalsePositiveCaseResult, FalsePositiveLab, FalsePositiveLabReport,
 };
 pub use modified_system::{ModifiedSystemEvaluator, ModifiedSystemObservation};
-pub use policy::{CompiledPolicy, PolicyError, PolicyMode, PolicySpec};
+pub use policy::{CompiledPolicy, CorruptionPolicy, PolicyError, PolicyMode, PolicySpec};
+pub use ptrace::{SelfPtraceEvaluator, SelfPtraceObservation};
 pub use response::{RaspResponse, ResponseDecision, ResponseEngine};
 pub use risk::{RiskAssessment, RiskEngine, RiskLevel, RiskReason, RiskThresholds};
 pub use signal::{
     EvidenceStrength, RaspSignal, SignalCategory, SignalSet, SignalSeverity, SignalSource,
 };
+pub use xposed::{XposedEvaluator, XposedObservation, SUBSTRATE_MAP_MARKERS, XPOSED_MAP_MARKERS};

@@ -7,8 +7,8 @@ use jni::{
 };
 use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
 use nexora_shield_rasp::{
-    DebugObservation, EmulatorObservation, HookInjectionObservation, PolicyMode, RaspResponse,
-    ResponseDecision, RiskLevel,
+    DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation, PolicyMode,
+    RaspResponse, ResponseDecision, RiskLevel,
 };
 use std::{io::Read, path::Path, sync::OnceLock};
 
@@ -16,6 +16,7 @@ struct ActiveGuard {
     guard: RuntimeApkGuard,
     debuggable: bool,
     emulator: EmulatorObservation,
+    application_id: String,
 }
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -31,6 +32,15 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
         .get()
         .ok_or(RuntimeError("APK guard was not initialized"))?;
     let decision = decision(env, guard)?;
+    // Silent corruption (round 10 phase D): a fused CorruptKey
+    // decision arms the poison and lets the protected call
+    // proceed — it then fails at the content decrypt with the
+    // generic error, as if the data were corrupt. No log, no
+    // toast, no error naming the check.
+    if decision.effective_response == RaspResponse::CorruptKey {
+        RuntimeApkGuard::apply_response(&decision);
+        return Ok(());
+    }
     if matches!(
         decision.effective_response,
         RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
@@ -60,7 +70,12 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nStart(
 fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     let active = collect_and_verify(env, context)?;
     let result = decision(env, &active)?;
-    if matches!(
+    // Silent corruption (round 10 phase D): arm the poison and
+    // start normally — the first content open then fails closed
+    // with the generic error, as if the data were corrupt.
+    if result.effective_response == RaspResponse::CorruptKey {
+        RuntimeApkGuard::apply_response(&result);
+    } else if matches!(
         result.effective_response,
         RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
     ) {
@@ -159,6 +174,7 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
                 .to_ne_bytes(),
         ))
     };
+    let application_id = package.clone();
     let package = PackageObservation::new(package, version, None).map_err(|_| failed())?;
     let guard = RuntimeApkGuard::verify(Path::new(&path), image()?, certificate, package)?;
     let fingerprint = build_field(env, "FINGERPRINT")?.to_ascii_lowercase();
@@ -174,6 +190,7 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         guard,
         debuggable: flags & 2 != 0,
         emulator,
+        application_id,
     })
 }
 
@@ -215,7 +232,26 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
         injected_library_count: u16::try_from(count).map_err(|_| failed())?,
         ..HookInjectionObservation::default()
     };
-    Ok(active.guard.evaluate(&debug, &active.emulator, &hooks))
+    // Round 10 phase D: the procfs observation feeds the fused
+    // corruption gate (Frida maps/port, rwx mappings, Xposed /
+    // Substrate, virtual containers, JDWP agent). The TCP tables
+    // are read fail-open at collection — a missing table is no
+    // evidence, never clean proof. Self-ptrace is not attempted
+    // here: it needs a forked child to be safe, and the native
+    // collector does not provide it yet, so the field stays false
+    // (no evidence) until that collector exists.
+    let procfs = FridaObservation {
+        maps_text: maps,
+        status_text: status,
+        tcp_text: std::fs::read_to_string("/proc/net/tcp").unwrap_or_default(),
+        tcp6_text: std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+        application_id: active.application_id.clone(),
+        self_ptrace_failed: false,
+    };
+    let (_, _, decision) = active
+        .guard
+        .evaluate_procfs(&debug, &active.emulator, &hooks, &procfs);
+    Ok(decision)
 }
 fn proc_text(path: &str, limit: u64) -> Result<String> {
     let file = std::fs::File::open(path).map_err(|_| failed())?;
