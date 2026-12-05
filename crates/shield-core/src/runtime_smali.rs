@@ -288,8 +288,8 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method public static exportRevealedImage()[B
     .registers 1
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nExportRevealedImage()[B
-    move-result-object p0
-    return-object p0
+    move-result-object v0
+    return-object v0
 .end method
 
 .method public static importRevealedImage([B)V
@@ -684,8 +684,134 @@ pub(crate) fn ordered_methods(source: &str) -> String {
     prefix
 }
 
+/// Register-fit check for generated Smali (test-only).
+///
+/// Round 11 Paso 0: ART rejected the whole `NativeShield` class at
+/// load because `exportRevealedImage()` used `move-result-object p0`
+/// in a zero-parameter method (`.registers 1`): smali assembles `p0`
+/// as register 1, out of range, and neither the assembler nor any
+/// host-side test caught it — only the device verifier did (Phase O
+/// run 47576384402: `VerifyError: ... register index out of range
+/// (1 >= 1)`). The check therefore validates `pN` references too,
+/// not just `vN`: `pN` is valid only for `N < params` (parameters,
+/// including `this` for instance methods), and `.registers` must
+/// cover the parameters.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn assert_generated_smali_registers_fit(source: &str, what: &str) {
+    let mut current: Option<(usize, usize, usize, String)> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(header) = trimmed.strip_prefix(".method ") {
+            let params = count_smali_parameters(header);
+            // Access flags are the words before the method name
+            // (the token holding `(`); `static` must be matched as
+            // a whole flag — `<clinit>` is declared as `static
+            // constructor`, with no leading space, so a substring
+            // test for `" static "` would misread it as an
+            // instance method and charge it a `this` register.
+            let flags = header.split('(').next().unwrap_or("");
+            let is_static = flags.split_whitespace().any(|flag| flag == "static");
+            let instance = usize::from(!is_static);
+            current = Some((0, params + instance, 0, header.to_string()));
+            continue;
+        }
+        if trimmed == ".end method" {
+            if let Some((declared, params, max_v, header)) = current.take() {
+                // Native declarations have no body and no `.registers`
+                // line: there is nothing to fit.
+                let flags = header.split('(').next().unwrap_or("");
+                if flags.split_whitespace().any(|flag| flag == "native") {
+                    continue;
+                }
+                assert!(
+                    declared >= params,
+                    "{what}: {header} declares {declared} registers but needs {params} parameter registers"
+                );
+                assert!(
+                    max_v <= declared.saturating_sub(params),
+                    "{what}: {header} uses v{} but declares {declared} registers with {params} parameters",
+                    max_v.saturating_sub(1)
+                );
+            }
+            continue;
+        }
+        if let Some((declared, params, max_v, _header)) = &mut current {
+            if let Some(value) = trimmed.strip_prefix(".registers ") {
+                *declared = value.trim().parse().expect("registers value");
+            }
+            for token in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if token.len() < 2 || !token[1..].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                match token.as_bytes()[0] {
+                    b'v' => {
+                        let index: usize = token[1..].parse().expect("register number");
+                        *max_v = (*max_v).max(index + 1);
+                    }
+                    b'p' => {
+                        let index: usize = token[1..].parse().expect("register number");
+                        assert!(
+                            index < *params,
+                            "{what}: {_header} uses p{index} but has only {params} parameter registers"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(current.is_none(), "{what}: unterminated method");
+}
+
+/// Count the parameter registers of a `.method` header: one per
+/// parameter type in the signature (arrays count once, `L...;`
+/// counts once).
+#[cfg(test)]
+fn count_smali_parameters(header: &str) -> usize {
+    let Some(start) = header.find('(') else {
+        return 0;
+    };
+    let Some(end) = header.find(')') else {
+        return 0;
+    };
+    let signature = &header[start + 1..end];
+    let mut count = 0;
+    let mut chars = signature.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            'L' => {
+                for next in chars.by_ref() {
+                    if next == ';' {
+                        break;
+                    }
+                }
+                count += 1;
+            }
+            '[' => {
+                while chars.peek() == Some(&'[') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'L') {
+                    for next in chars.by_ref() {
+                        if next == ';' {
+                            break;
+                        }
+                    }
+                } else {
+                    chars.next();
+                }
+                count += 1;
+            }
+            _ => count += 1,
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -792,6 +918,76 @@ mod tests {
                 source.contains(declaration),
                 "NativeShield must still declare {declaration}"
             );
+        }
+    }
+
+    #[test]
+    fn helper_registers_fit() {
+        // Round 11 Paso 0: ART rejected the whole `NativeShield`
+        // class at load because `exportRevealedImage()` used
+        // `move-result-object p0` in a zero-parameter method
+        // (`.registers 1`) — smali assembled `p0` as register 1,
+        // out of range, and no host-side test caught it. The
+        // register-fit check (which validates `pN` too) must run
+        // over the generated helper, not just the stub/loader.
+        assert_generated_smali_registers_fit(&helper("deadbeef"), "helper");
+    }
+
+    #[test]
+    #[should_panic(expected = "uses p0 but has only 0 parameter registers")]
+    fn register_fit_rejects_parameter_register_without_parameters() {
+        // The exact shape of the Paso 0 bug: a zero-parameter
+        // method that moves its result into `p0`. The checker must
+        // refuse it, so a future regression fails the suite instead
+        // of the device verifier.
+        let broken = ".class public Ltest/A;\n.method public static value()[B\n.registers 1\nmove-result-object p0\nreturn-object p0\n.end method\n";
+        assert_generated_smali_registers_fit(broken, "broken");
+    }
+
+    #[test]
+    fn sealed_stubs_registers_fit() {
+        // The sealed-method stub bodies are spliced into target
+        // methods, so wrap each in a method with the matching
+        // signature and run the same fit check over it.
+        let cases: [(&str, String); 5] = [
+            (
+                "constant",
+                format!(
+                    ".method public static value()I\n{}\n.end method\n",
+                    constant_stub(7, 'I').expect("constant stub")
+                ),
+            ),
+            (
+                "string",
+                format!(
+                    ".method public static value()Ljava/lang/String;\n{}\n.end method\n",
+                    string_stub(7)
+                ),
+            ),
+            (
+                "int-0",
+                format!(
+                    ".method public static value()I\n{}\n.end method\n",
+                    int_stub(7, 0)
+                ),
+            ),
+            (
+                "int-2",
+                format!(
+                    ".method public static value(II)I\n{}\n.end method\n",
+                    int_stub(7, 2)
+                ),
+            ),
+            (
+                "int-3",
+                format!(
+                    ".method public static value(III)I\n{}\n.end method\n",
+                    int_stub(7, 3)
+                ),
+            ),
+        ];
+        for (what, source) in cases {
+            assert_generated_smali_registers_fit(&source, what);
         }
     }
 }

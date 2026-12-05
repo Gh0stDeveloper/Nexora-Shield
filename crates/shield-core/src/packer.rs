@@ -1980,6 +1980,7 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
+    use crate::runtime_smali::assert_generated_smali_registers_fit;
 
     #[test]
     fn round_trip_small_and_large() {
@@ -3007,88 +3008,5 @@ mod tests {
         assert!(marker.contains("\";require_hardware=\""));
         assert!(marker.contains("\"rewrap.complete\""));
         assert_generated_smali_registers_fit(&loader, "loader-rewrap-marker");
-    }
-
-    fn assert_generated_smali_registers_fit(source: &str, what: &str) {
-        let mut current: Option<(usize, usize, usize)> = None;
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if let Some(header) = trimmed.strip_prefix(".method ") {
-                let params = count_smali_parameters(header);
-                let instance = usize::from(!header.contains(" static "));
-                current = Some((0, params + instance, 0));
-                continue;
-            }
-            if trimmed == ".end method" {
-                if let Some((declared, params, max_v)) = current.take() {
-                    assert!(
-                        max_v <= declared.saturating_sub(params),
-                        "{what}: method uses v{} but declares {declared} registers with {params} parameters",
-                        max_v.saturating_sub(1)
-                    );
-                }
-                continue;
-            }
-            if let Some((declared, _params, max_v)) = &mut current {
-                if let Some(value) = trimmed.strip_prefix(".registers ") {
-                    *declared = value.trim().parse().expect("registers value");
-                }
-                for token in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
-                    let Some(number) = token.strip_prefix('v') else {
-                        continue;
-                    };
-                    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-                        continue;
-                    }
-                    let index: usize = number.parse().expect("register number");
-                    *max_v = (*max_v).max(index + 1);
-                }
-            }
-        }
-        assert!(current.is_none(), "{what}: unterminated method");
-    }
-
-    /// Count the parameter registers of a `.method` header: one per
-    /// parameter type in the signature (arrays count once, `L...;`
-    /// counts once).
-    fn count_smali_parameters(header: &str) -> usize {
-        let Some(start) = header.find('(') else {
-            return 0;
-        };
-        let Some(end) = header.find(')') else {
-            return 0;
-        };
-        let signature = &header[start + 1..end];
-        let mut count = 0;
-        let mut chars = signature.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                'L' => {
-                    for next in chars.by_ref() {
-                        if next == ';' {
-                            break;
-                        }
-                    }
-                    count += 1;
-                }
-                '[' => {
-                    while chars.peek() == Some(&'[') {
-                        chars.next();
-                    }
-                    if chars.peek() == Some(&'L') {
-                        for next in chars.by_ref() {
-                            if next == ';' {
-                                break;
-                            }
-                        }
-                    } else {
-                        chars.next();
-                    }
-                    count += 1;
-                }
-                _ => count += 1,
-            }
-        }
-        count
     }
 }
