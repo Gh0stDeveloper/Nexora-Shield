@@ -19,6 +19,22 @@ def adb(*values, check=True):
         raise SystemExit(f'ADB {values[0]} failed: {result.stderr.strip()} {result.stdout.strip()}')
     return result.stdout
 
+def dump_failure_logcat():
+    # Round 11 Paso 0: the poll loop only reported the marker
+    # (UNEXPECTED_FAILURE / wrong outcome / timeout) and never the
+    # device log behind it, so a provider crash was undiagnosable
+    # from the job log. Dump the unfiltered tail: it carries the
+    # AndroidRuntime FATAL block with the exception class, message
+    # and stack. Test-only observability; never production logic.
+    try:
+        full = adb('logcat', '-d', check=False)
+    except Exception:
+        return
+    lines = full.splitlines()
+    print('--- device logcat (last 120 lines) ---', flush=True)
+    for line in lines[-120:]:
+        print(line, flush=True)
+
 root = args.directory
 evidence = json.loads((root/'evidence.json').read_text())
 results = {}
@@ -70,13 +86,16 @@ for name, expected_hash in evidence['artifacts'].items():
     for _ in range(40):
         log = adb('logcat', '-d', '-s', 'NexoraRuntime:I', 'NexoraGuard:I', '*:S')
         if 'UNEXPECTED_FAILURE' in log:
+            dump_failure_logcat()
             raise SystemExit(f'Unrelated Android runtime failure: {name}')
         if expected in log:
             break
         if 'NEXORA_RUNTIME_OK' in log or 'NEXORA_RUNTIME_REJECTED' in log or 'NEXORA_GUARD_REJECTED' in log:
+            dump_failure_logcat()
             raise SystemExit(f'Android returned the wrong security outcome: {name}')
         time.sleep(0.5)
     else:
+        dump_failure_logcat()
         raise SystemExit(f'Android execution evidence timed out: {name}')
     results[name] = {'installed_sha256': expected_hash, 'result': expected}
     if name in ['runtime','diversified'] and guarded:

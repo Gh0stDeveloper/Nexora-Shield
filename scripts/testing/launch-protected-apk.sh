@@ -34,6 +34,17 @@ case "$expectation" in
 esac
 ADB="$SDK_ROOT/platform-tools/adb"
 mkdir -p "$out_dir"
+# Round 11 Paso 0: a bare `tail -n 80` of the log hid the cause —
+# the provider crash sat ~370 lines above the tail, in telephony
+# noise. Print the guard/runtime markers and the runtime crash
+# block first (up to 120 lines), then the tail as a fallback.
+# Test-only observability; never production logic.
+dump_failure_logcat() {
+  grep -E 'NEXORA_GUARD_|NEXORA_RUNTIME_|FATAL EXCEPTION|AndroidRuntime|VerifyError|SecurityException' "$out_dir/logcat.txt" | head -n 120 >&2 || true
+  echo '--- last 40 lines of logcat ---' >&2
+  tail -n 40 "$out_dir/logcat.txt" >&2
+  return 0
+}
 # `protect` already aligned and signed the APK in the previous step
 # (F.19: signing must happen inside protect, before the guard is
 # sealed — a post-hoc sign would bind nothing and the guard would
@@ -76,7 +87,7 @@ for _ in $(seq 1 600); do
     # phase-o.yml comment) instead of weakening the assertion.
     if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
       echo 'Fail-closed leg booted unexpectedly: the emulator Keystore provides hardware backing; flip the leg to boot' >&2
-      tail -n 80 "$out_dir/logcat.txt" >&2
+      dump_failure_logcat
       exit 1
     fi
     if grep -q 'NEXORA_REWRAP_HARDWARE_REQUIRED' "$out_dir/logcat.txt"; then
@@ -103,12 +114,12 @@ for _ in $(seq 1 600); do
   # inside the loop, where they can still fail fast.
   if grep -q 'NEXORA_GUARD_REJECTED' "$out_dir/logcat.txt"; then
     echo 'Protected APK was rejected by its own guard; last logcat:' >&2
-    tail -n 80 "$out_dir/logcat.txt" >&2
+    dump_failure_logcat
     exit 1
   fi
   if grep -q 'NEXORA_GUARD_UNEXPECTED_FAILURE' "$out_dir/logcat.txt"; then
     echo 'Protected APK failed unexpectedly in its guard provider; last logcat:' >&2
-    tail -n 80 "$out_dir/logcat.txt" >&2
+    dump_failure_logcat
     exit 1
   fi
   if grep -q 'NEXORA_RUNTIME_REJECTED' "$out_dir/logcat.txt"; then
@@ -124,7 +135,7 @@ done
 if [ "$expectation" = 'fail-closed' ]; then
   grep -q 'NEXORA_REWRAP_HARDWARE_REQUIRED' "$out_dir/logcat.txt" || {
     echo 'Protected APK never refused the boot with NEXORA_REWRAP_HARDWARE_REQUIRED; last logcat:' >&2
-    tail -n 80 "$out_dir/logcat.txt" >&2
+    dump_failure_logcat
     exit 1
   }
   if grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt"; then
@@ -134,7 +145,7 @@ if [ "$expectation" = 'fail-closed' ]; then
 else
   grep -q 'NEXORA_RUNTIME_OK' "$out_dir/logcat.txt" || {
     echo 'Protected APK never reached its main screen; last logcat:' >&2
-    tail -n 80 "$out_dir/logcat.txt" >&2
+    dump_failure_logcat
     exit 1
   }
   # Round 10 phase B: a fresh install (the script uninstalls first)
@@ -142,7 +153,7 @@ else
   # units under the Keystore key and recorded the backing it got.
   grep -q 'NEXORA_REWRAP_FIRST_BOOT:backing=' "$out_dir/logcat.txt" || {
     echo 'Protected APK booted without the first-boot rewrap marker; last logcat:' >&2
-    tail -n 80 "$out_dir/logcat.txt" >&2
+    dump_failure_logcat
     exit 1
   }
 fi
