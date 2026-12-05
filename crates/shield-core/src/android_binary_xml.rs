@@ -960,6 +960,8 @@ pub(crate) fn binary_xml_class_references(
 /// candidate); any other occurrence — a label, a comment, a resource
 /// id, an attribute name, a namespace URI — fails closed instead of
 /// silently rewriting a string the framework reads as something else.
+/// A renamed string no node references at all is an unreferenced
+/// class alias and fails closed the same way.
 /// Returns the rewritten bytes and the applied changes as
 /// `(field, old, new)` triples, in file order.
 ///
@@ -1007,6 +1009,21 @@ fn rewrite_binary_xml_resolved(
             return Err(reject(
                 "class alias has ambiguous or unsupported XML string references",
             ));
+        }
+    }
+    // A renamed string no XML node references at all is an
+    // unreferenced class alias: relinking it would silently rewrite a
+    // pool name nothing binds (and the post-rewrite guard would only
+    // ever see the new name), so it fails closed like the ARSC
+    // relinker refuses an unreferenced global pool alias. Only a
+    // target with at least one class-value use (a schema slot or a
+    // candidate such as a meta-data value or CDATA text) may rewrite.
+    for target in &targets {
+        if !uses
+            .iter()
+            .any(|use_| use_.index == *target && use_.field.is_some())
+        {
+            return Err(reject("unreferenced class alias cannot be safely linked"));
         }
     }
     let mut changes: Vec<(String, String, String)> = Vec::new();
@@ -1810,6 +1827,64 @@ mod tests {
             super::XmlClassKind::Manifest,
         )
         .is_err());
+    }
+
+    /// Round 4 (CI fix, preflight step 16): a renamed class name that
+    /// sits in the string pool but is referenced by no XML node at all
+    /// — the `binary-valid-class-alias` / `binary-valid-relative-alias`
+    /// fixtures — is an unreferenced class alias and fails closed
+    /// instead of silently rewriting the pool entry with no recorded
+    /// change. A pool string that names no renamed class still passes
+    /// through byte-identical, as the safe-input fixture requires.
+    #[test]
+    fn o13_manifest_refuses_unreferenced_class_alias() {
+        let renames =
+            std::collections::BTreeMap::from([("com.test.A".to_owned(), "com.test.Z".to_owned())]);
+        for utf8 in [true, false] {
+            for alias in ["com.test.A", ".A"] {
+                let original = build_tree(
+                    utf8,
+                    &["manifest", alias],
+                    &[
+                        TestNode::Start {
+                            tag: 0,
+                            attrs: vec![],
+                        },
+                        TestNode::End { tag: 0 },
+                    ],
+                );
+                assert!(
+                    super::rewrite_binary_xml_classes(
+                        &original,
+                        "com.test",
+                        &renames,
+                        super::XmlClassKind::Manifest,
+                    )
+                    .is_err(),
+                    "unreferenced alias {alias} must fail closed (utf8={utf8})"
+                );
+            }
+            let safe = build_tree(
+                utf8,
+                &["manifest", "other_unrelated"],
+                &[
+                    TestNode::Start {
+                        tag: 0,
+                        attrs: vec![],
+                    },
+                    TestNode::End { tag: 0 },
+                ],
+            );
+            let (written, changes) = super::rewrite_binary_xml_classes(
+                &safe,
+                "com.test",
+                &renames,
+                super::XmlClassKind::Manifest,
+            )
+            .expect("an unreferenced non-class string passes through");
+            assert_eq!(written, safe, "safe input is preserved byte-identical");
+            assert_eq!(changes, []);
+        }
     }
 
     #[test]
