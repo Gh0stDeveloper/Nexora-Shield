@@ -688,6 +688,8 @@ mod tests {
             virtualized_methods: 0,
             dex_units: 1,
             packed_dex_units: 0,
+            launcher_exempt_classes: Vec::new(),
+            component_factory: false,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
             diversity: None,

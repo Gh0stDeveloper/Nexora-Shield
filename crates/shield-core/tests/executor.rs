@@ -597,6 +597,8 @@ impl ProductionExecutor for FakeExecutor {
             virtualized_methods: if self.no_protected_payloads { 0 } else { 3 },
             dex_units: 2,
             packed_dex_units: 0,
+            launcher_exempt_classes: Vec::new(),
+            component_factory: false,
             native_sha256: native_libraries,
             foreign_libraries: Vec::new(),
             diversity: if self.diversity_mismatch {

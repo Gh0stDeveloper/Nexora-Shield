@@ -14,12 +14,16 @@ pub use diversity::{
 #[path = "android_guard.rs"]
 mod guard;
 use crate::{
-    android_binary_xml::{runtime_manifest_contract, set_application_name},
+    android_binary_xml::{
+        resolve_xml_class_name, runtime_manifest_contract, runtime_manifest_launcher_activities,
+        set_app_component_factory, set_application_name,
+    },
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
     packer::{
         pack_dex, pack_dex_v2, packed_asset_file_name, unpack_dex, unpack_dex_v2,
         PackedDexDelivery, PackingSchedule, STUB_APPLICATION_BINARY_NAME,
+        STUB_COMPONENT_FACTORY_BINARY_NAME,
     },
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
@@ -43,7 +47,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Discreet file name of the runtime library inside the APK.
@@ -229,6 +233,26 @@ pub struct RuntimeStageEvidence {
     /// files actually in the staged APK; `packed_dex_units` counts the
     /// input units that survive only as assets.
     pub packed_dex_units: usize,
+    /// Classes that shipped UNPACKED in the stub DEX because the
+    /// system must instantiate them with the base loader on API
+    /// 24–27 (round 11 Paso 0, mechanism D): the launcher
+    /// activities plus their transitive app-class closure, as binary
+    /// names, sorted. Empty on API 28+ (the component factory
+    /// covers instantiation there) and on the unpacked lane. A
+    /// non-empty list is an honest record that those classes' code
+    /// is not protected on 24–27 — the closure is required, not
+    /// optional: a base-DEX class cannot resolve a packed class,
+    /// so exempting only the Activity itself would still crash its
+    /// `onCreate` at the first packed reference.
+    pub launcher_exempt_classes: Vec<String>,
+    /// Whether the stub component factory is wired
+    /// (`android:appComponentFactory` names it): true whenever the
+    /// APK packs its DEX (round 11 Paso 0, mechanism A). The
+    /// factory is declared on every packed APK, whatever the
+    /// minSdk: platforms before API 28 ignore an attribute whose
+    /// resource id they do not know, and the same APK uses the
+    /// factory when it runs on API 28+.
+    pub component_factory: bool,
     pub native_sha256: BTreeMap<String, String>,
     /// Third-party native libraries passed through byte-identical
     /// (round 5, analyst 3): every `lib/<abi>/*.so` entry of the input
@@ -892,13 +916,70 @@ impl AndroidRuntimePlan {
         let root = source
             .parent()
             .ok_or_else(|| refuse("invalid runtime workspace"))?;
-        let mut replacements = self.rewrite_units(tools, root)?;
+        // Round 11 Paso 0: the packed lane reads the manifest BEFORE
+        // rewriting the units — the launcher exemption (mechanism D,
+        // API 24–27) partitions the disassembled units by the
+        // launcher activities the manifest declares, and the
+        // component factory (mechanism A) is written into the same
+        // manifest below. The manifest here is the transformed
+        // APK's, so the launcher names are already the renamed
+        // ones, matching the disassembled units exactly.
+        let packed_manifest = if self.packed.is_some() {
+            let manifest_entry = directory
+                .entries
+                .iter()
+                .find(|entry| entry.name == "AndroidManifest.xml")
+                .ok_or_else(|| refuse("missing Android manifest"))?;
+            let manifest_bytes = read_decoded_entry(&source, manifest_entry, 16 * 1024 * 1024)?;
+            let (package, min_sdk) = runtime_manifest_contract(&manifest_bytes)?;
+            let launchers = runtime_manifest_launcher_activities(&manifest_bytes)?;
+            let roots = launchers
+                .iter()
+                .map(|raw| {
+                    let binary = resolve_xml_class_name(&package, raw);
+                    format!("L{};", binary.replace('.', "/"))
+                })
+                .collect::<BTreeSet<String>>();
+            Some((manifest_bytes, min_sdk, roots))
+        } else {
+            None
+        };
+        // Mechanism D applies only below API 28: on 28+ the
+        // component factory instantiates the launcher from the
+        // packed DEX, so nothing ships unpacked. Below 28 the
+        // factory does not exist, and the launcher (+ closure)
+        // must stay in the base DEX or the system cannot start
+        // the app at all.
+        let launcher_roots = match &packed_manifest {
+            Some((_, min_sdk, roots)) if *min_sdk < 28 => roots.clone(),
+            _ => BTreeSet::new(),
+        };
+        let (mut replacements, exempt_smali, exempt_descriptors) =
+            self.rewrite_units(tools, root, &launcher_roots)?;
         let helper = root.join("runtime-helper");
         fs::create_dir_all(helper.join("dev/nexora/shield"))?;
         fs::write(
             helper.join("dev/nexora/shield/NativeShield.smali"),
             runtime_smali::ordered_methods(&runtime_smali::helper(&fingerprint)),
         )?;
+        if self.packed.is_some() {
+            // Mechanism A: the factory lives in the stub DEX, next
+            // to the provider, and the manifest names it below.
+            fs::write(
+                helper.join("dev/nexora/shield/PackedComponentFactory.smali"),
+                runtime_smali::ordered_methods(&runtime_smali::component_factory()),
+            )?;
+            // Mechanism D: the exempted classes assemble into the
+            // stub DEX with the helper, in the clear — their code is
+            // not protected on 24–27, and the evidence says so.
+            for (relative, source) in &exempt_smali {
+                let path = helper.join(relative);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(path, source)?;
+            }
+        }
         if self.guard.is_some() {
             fs::write(
                 helper.join("dev/nexora/shield/NexoraProvider.smali"),
@@ -923,16 +1004,21 @@ impl AndroidRuntimePlan {
         let mut deletions = BTreeSet::new();
         let mut packed_units = 0usize;
         if let Some(delivery) = &self.packed {
-            let manifest_entry = directory
-                .entries
-                .iter()
-                .find(|entry| entry.name == "AndroidManifest.xml")
+            let manifest_bytes = packed_manifest
+                .as_ref()
+                .map(|(bytes, _, _)| bytes)
                 .ok_or_else(|| refuse("missing Android manifest"))?;
-            let manifest_bytes = read_decoded_entry(&source, manifest_entry, 16 * 1024 * 1024)?;
-            replacements.insert(
-                "AndroidManifest.xml".into(),
-                set_application_name(&manifest_bytes, STUB_APPLICATION_BINARY_NAME)?,
-            );
+            let staged_manifest =
+                set_application_name(manifest_bytes, STUB_APPLICATION_BINARY_NAME)?;
+            // Round 11 Paso 0, mechanism A: the manifest names the
+            // stub component factory, so the system instantiates the
+            // manifest's components from the packed DEX on API 28+.
+            // Declaring it on a minSdk 24–27 APK is inert there
+            // (pre-28 platforms ignore an unknown attribute id) and
+            // lets the same APK use the factory when it runs on 28+.
+            let staged_manifest =
+                set_app_component_factory(&staged_manifest, STUB_COMPONENT_FACTORY_BINARY_NAME)?;
+            replacements.insert("AndroidManifest.xml".into(), staged_manifest);
             for asset in &delivery.assets {
                 let bytes = match replacements.remove(&asset.dex_name) {
                     Some(bytes) => bytes,
@@ -1047,6 +1133,11 @@ impl AndroidRuntimePlan {
                     self.units.len() + 1
                 },
                 packed_dex_units: packed_units,
+                launcher_exempt_classes: exempt_descriptors
+                    .iter()
+                    .map(|descriptor| descriptor[1..descriptor.len() - 1].replace('/', "."))
+                    .collect(),
+                component_factory: self.packed.is_some(),
                 native_sha256: native_hashes,
                 foreign_libraries,
                 diversity: self
@@ -1063,11 +1154,44 @@ impl AndroidRuntimePlan {
 }
 
 impl AndroidRuntimePlan {
-    fn rewrite_units(&self, tools: &SmaliTools, root: &Path) -> Result<RuntimePayloads> {
+    /// Disassemble every unit that needs call-site rewriting, apply
+    /// the asset-call and runtime-binding rewrites, and reassemble.
+    ///
+    /// Round 11 Paso 0, mechanism D: when `launcher_roots` is
+    /// non-empty (packed lane, minSdk 24–27 — decided by the caller
+    /// in `stage_inner`), the units are additionally PARTITIONED by
+    /// class: the launcher activities named by `launcher_roots`
+    /// (Smali descriptors, already renamed) plus their transitive
+    /// app-class closure stay OUT of the packed `.dat` assets and
+    /// assemble into the stub DEX instead (returned as
+    /// `exempt_smali`, relative path → Smali source, with the
+    /// exempted descriptors). The closure is computed over the
+    /// disassembled, already-rewritten Smali of ALL units — the
+    /// exact code that ships — so an exempt class never references
+    /// a packed class (a base-DEX class cannot resolve one).
+    ///
+    /// The partition forces every unit to be disassembled, even one
+    /// with no asset calls and no runtime bindings: the exemption
+    /// is per class, and a launcher-reachable class may live in an
+    /// otherwise untouched unit. The skip below is kept for the
+    /// lanes that do not partition. A unit whose classes are ALL
+    /// exempted still ships its `.dat` asset — as a valid, empty
+    /// DEX — because the generated loader opens exactly one asset
+    /// per unit; dropping the asset would break the loader's
+    /// canonical load order.
+    fn rewrite_units(
+        &self,
+        tools: &SmaliTools,
+        root: &Path,
+        launcher_roots: &BTreeSet<String>,
+    ) -> Result<(RuntimePayloads, BTreeMap<PathBuf, String>, BTreeSet<String>)> {
         let mut replacements = BTreeMap::new();
         let mut asset_calls = 0;
+        let exempting = !launcher_roots.is_empty();
+        let mut smali_dirs: Vec<PathBuf> = Vec::new();
         for (index, unit) in self.units.iter().enumerate() {
-            if self.assets.is_empty() && !self.bindings.iter().any(|b| b.dex == index) {
+            if !exempting && self.assets.is_empty() && !self.bindings.iter().any(|b| b.dex == index)
+            {
                 continue;
             }
             let input = root.join(format!("unit-{index}.dex"));
@@ -1115,19 +1239,154 @@ impl AndroidRuntimePlan {
                     runtime_smali::replace_method(&original, &binding.signature, &body)?,
                 )?;
             }
-            let built = assemble_verified(
-                tools,
-                &smali,
-                &root.join(format!("built-{index}.dex")),
-                &root.join(format!("verify-{index}")),
-            )?;
-            replacements.insert(unit.name.clone(), built);
+            smali_dirs.push(smali);
         }
         if asset_calls != self.asset_calls {
             return Err(refuse("asset call rewrite differs from frozen DEX plan"));
         }
-        Ok(replacements)
+        let mut exempt_smali: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut exempt_descriptors: BTreeSet<String> = BTreeSet::new();
+        if exempting {
+            let closure = launcher_exempt_closure(&smali_dirs, launcher_roots)?;
+            for (index, smali) in smali_dirs.iter().enumerate() {
+                let packed_dir = root.join(format!("smali-{index}-packed"));
+                // Created even when every class of the unit is
+                // exempted: the packed remainder is then an empty
+                // directory, which assembles to a valid empty DEX.
+                fs::create_dir_all(&packed_dir)?;
+                for (relative, _) in runtime_smali::source_inventory(smali)? {
+                    let descriptor = smali_class_descriptor(&relative)?;
+                    let path = smali.join(&relative);
+                    if closure.contains(&descriptor) {
+                        exempt_descriptors.insert(descriptor);
+                        let content = String::from_utf8(runtime_smali::read_bounded(
+                            &path,
+                            64 * 1024 * 1024,
+                        )?)
+                        .map_err(|_| refuse("invalid smali text"))?;
+                        exempt_smali.insert(relative, content);
+                    } else {
+                        let target = packed_dir.join(&relative);
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(path, target)?;
+                    }
+                }
+                let built = assemble_verified(
+                    tools,
+                    &packed_dir,
+                    &root.join(format!("built-{index}.dex")),
+                    &root.join(format!("verify-{index}")),
+                )?;
+                replacements.insert(self.units[index].name.clone(), built);
+            }
+        } else {
+            for (index, smali) in smali_dirs.iter().enumerate() {
+                let built = assemble_verified(
+                    tools,
+                    smali,
+                    &root.join(format!("built-{index}.dex")),
+                    &root.join(format!("verify-{index}")),
+                )?;
+                replacements.insert(self.units[index].name.clone(), built);
+            }
+        }
+        Ok((replacements, exempt_smali, exempt_descriptors))
     }
+}
+
+/// Smali descriptor of a class from its disassembled file path
+/// (`dev/nexora/runtime/Probe.smali` →
+/// `Ldev/nexora/runtime/Probe;`).
+fn smali_class_descriptor(relative: &Path) -> Result<String> {
+    let stem = relative
+        .to_str()
+        .ok_or_else(|| refuse("invalid smali path"))?
+        .strip_suffix(".smali")
+        .ok_or_else(|| refuse("invalid smali path"))?;
+    Ok(format!("L{stem};"))
+}
+
+/// Every type descriptor a Smali source references (`L…;` tokens):
+/// superclass, interfaces, field and method types, and every type,
+/// field and method operand in the code. The scan is deliberately
+/// textual and over-inclusive — a descriptor that only appears in a
+/// string constant still pulls its class into the closure, which is
+/// the safe direction: the closure must never MISS a class the
+/// exempt code can resolve at runtime. References to classes
+/// outside the units (framework, stub) never resolve to a defined
+/// class, so they cannot pull anything in.
+fn smali_type_references(source: &str) -> BTreeSet<String> {
+    let mut references = BTreeSet::new();
+    let bytes = source.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'L' {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || bytes[end] == b'/'
+                || bytes[end] == b'_'
+                || bytes[end] == b'$')
+        {
+            end += 1;
+        }
+        if end > index + 1 && end < bytes.len() && bytes[end] == b';' {
+            references.insert(source[index..=end].to_owned());
+            index = end + 1;
+        } else {
+            index += 1;
+        }
+    }
+    references
+}
+
+/// Transitive closure of app classes reachable from `roots` over the
+/// disassembled Smali of the units: a class is in the closure when a
+/// class already in it references it and it is defined in one of the
+/// units. Every root must be defined in the units — a launcher
+/// activity the DEX does not define cannot be exempted, and the run
+/// fails closed with its name instead of shipping an APK that
+/// cannot boot on API 24–27.
+fn launcher_exempt_closure(
+    directories: &[PathBuf],
+    roots: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for directory in directories {
+        for (relative, source) in runtime_smali::source_inventory(directory)? {
+            let descriptor = smali_class_descriptor(&relative)?;
+            defined.insert(descriptor.clone());
+            graph.insert(descriptor, smali_type_references(&source));
+        }
+    }
+    for root in roots {
+        if !defined.contains(root) {
+            return Err(refuse(&format!(
+                "launcher activity {root} is not defined in any DEX unit; it cannot be exempted from packing for minSdk 24-27"
+            )));
+        }
+    }
+    let mut closure: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = roots.iter().cloned().collect();
+    while let Some(current) = queue.pop() {
+        if !closure.insert(current.clone()) {
+            continue;
+        }
+        if let Some(references) = graph.get(&current) {
+            for next in references {
+                if defined.contains(next) && !closure.contains(next) {
+                    queue.push(next.clone());
+                }
+            }
+        }
+    }
+    Ok(closure)
 }
 
 fn append_component(output: &mut Vec<u8>, component: &[u8]) {
@@ -2454,5 +2713,100 @@ mod tests {
             "instance getter must be refused as non-static, got: {error}"
         );
         assert!(binding_identity(&dex, 1).is_err());
+    }
+
+    #[test]
+    fn smali_type_references_finds_supers_interfaces_and_operands() {
+        // Round 11 Paso 0, mechanism D: the closure scan must see
+        // every class the code can resolve — superclass, interfaces,
+        // field/method owners and type operands — and it stays
+        // deliberately over-inclusive (a descriptor inside a string
+        // constant still counts: the safe direction).
+        let source = ".class public Ldev/nexora/runtime/MainActivity;\n.super Landroid/app/Activity;\n.implements Landroid/view/View$OnClickListener;\n.field private probe:Ldev/nexora/runtime/Probe;\n.method protected onCreate(Landroid/os/Bundle;)V\n    .registers 2\n    invoke-static {}, Ldev/nexora/runtime/Probe;->secret()Ljava/lang/String;\n    const-string v0, \"Ldev/nexora/runtime/QA;\"\n    return-void\n.end method\n";
+        let references = smali_type_references(source);
+        for expected in [
+            "Ldev/nexora/runtime/MainActivity;",
+            "Landroid/app/Activity;",
+            "Landroid/view/View$OnClickListener;",
+            "Ldev/nexora/runtime/Probe;",
+            "Landroid/os/Bundle;",
+            "Ljava/lang/String;",
+            "Ldev/nexora/runtime/QA;",
+        ] {
+            assert!(
+                references.contains(expected),
+                "missing reference {expected} in {references:?}"
+            );
+        }
+    }
+
+    fn closure_smali_directory(label: &str, files: &[(&str, &str)]) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "nexora-shield-core-launcher-closure-{}-{label}",
+            std::process::id()
+        ));
+        for (relative, source) in files {
+            let path = directory.join(relative);
+            fs::create_dir_all(path.parent().expect("smali parent")).expect("smali parent");
+            fs::write(path, source).expect("write smali fixture");
+        }
+        directory
+    }
+
+    #[test]
+    fn launcher_exempt_closure_is_transitive_and_stays_inside_units() {
+        // Round 11 Paso 0, mechanism D: from the launcher, the
+        // closure follows references transitively (MainActivity →
+        // Probe → QA) and never pulls in framework classes or
+        // classes no unit defines.
+        let main = ".class public Ldev/nexora/runtime/MainActivity;\n.super Landroid/app/Activity;\n.method protected onCreate(Landroid/os/Bundle;)V\n    .registers 2\n    invoke-static {}, Ldev/nexora/runtime/Probe;->secret()Ljava/lang/String;\n    invoke-static {}, Ldev/nexora/runtime/QA;->check()V\n    return-void\n.end method\n";
+        let probe = ".class public final Ldev/nexora/runtime/Probe;\n.super Ljava/lang/Object;\n.method public static secret()Ljava/lang/String;\n    .registers 1\n    invoke-static {}, Ldev/nexora/runtime/QA;->check()V\n    const-string v0, \"x\"\n    return-object v0\n.end method\n";
+        let qa = ".class public final Ldev/nexora/runtime/QA;\n.super Ljava/lang/Object;\n.method public static check()V\n    .registers 1\n    return-void\n.end method\n";
+        let unrelated = ".class public final Ldev/nexora/runtime/Unrelated;\n.super Ljava/lang/Object;\n.method public static run()V\n    .registers 1\n    return-void\n.end method\n";
+        let directory = closure_smali_directory(
+            "transitive",
+            &[
+                ("dev/nexora/runtime/MainActivity.smali", main),
+                ("dev/nexora/runtime/Probe.smali", probe),
+                ("dev/nexora/runtime/QA.smali", qa),
+                ("dev/nexora/runtime/Unrelated.smali", unrelated),
+            ],
+        );
+        let roots = BTreeSet::from(["Ldev/nexora/runtime/MainActivity;".to_owned()]);
+        let closure = launcher_exempt_closure(std::slice::from_ref(&directory), &roots)
+            .expect("closure over fixture smali");
+        assert_eq!(
+            closure,
+            BTreeSet::from([
+                "Ldev/nexora/runtime/MainActivity;".to_owned(),
+                "Ldev/nexora/runtime/Probe;".to_owned(),
+                "Ldev/nexora/runtime/QA;".to_owned(),
+            ])
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn launcher_exempt_closure_refuses_an_undefined_root() {
+        // A launcher activity the DEX does not define cannot be
+        // exempted: the run must fail closed naming it, never ship
+        // an APK that cannot boot on API 24–27.
+        let directory = closure_smali_directory(
+            "unknown-root",
+            &[(
+                "dev/nexora/runtime/Probe.smali",
+                ".class public final Ldev/nexora/runtime/Probe;\n.super Ljava/lang/Object;\n",
+            )],
+        );
+        let roots = BTreeSet::from(["Ldev/nexora/runtime/MainActivity;".to_owned()]);
+        let error = launcher_exempt_closure(std::slice::from_ref(&directory), &roots)
+            .expect_err("an undefined launcher root must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("Ldev/nexora/runtime/MainActivity;"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 }

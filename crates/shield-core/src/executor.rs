@@ -1810,12 +1810,19 @@ fn promote_runtime_stages(
             ProductionStage::DataProtection,
             Some(&runtime.output_sha256),
             &format!(
-                "protected_strings={} protected_constants={} protected_resources={} output_sha256={} {}",
+                "protected_strings={} protected_constants={} protected_resources={} output_sha256={} {} component_factory={} launcher_exempt_classes={}:[{}]",
                 runtime.protected_strings,
                 runtime.protected_constants,
                 runtime.protected_resources,
                 runtime.output_sha256,
-                encryption
+                encryption,
+                if runtime.component_factory {
+                    "dev.nexora.shield.PackedComponentFactory"
+                } else {
+                    "none"
+                },
+                runtime.launcher_exempt_classes.len(),
+                runtime.launcher_exempt_classes.join(","),
             ),
             details,
         )?;
@@ -2702,6 +2709,8 @@ mod tests {
             virtualized_methods: 0,
             dex_units: 3,
             packed_dex_units: 3,
+            launcher_exempt_classes: Vec::new(),
+            component_factory: false,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
             diversity: None,
