@@ -3,12 +3,20 @@ use super::{
     chunk, inspect_binary_xml, reject, u16_at, u32_at, u8_at, usize32, Result, ELEMENT_END,
     ELEMENT_START, MAX_POOL_STRINGS, RESOURCE_MAP, STRING_POOL, TYPE_STRING,
 };
-use crate::packer::{resolve_delegate_binary_name, STUB_APPLICATION_BINARY_NAME};
+use crate::packer::{
+    resolve_delegate_binary_name, STUB_APPLICATION_BINARY_NAME, STUB_COMPONENT_FACTORY_BINARY_NAME,
+};
 
 const PROVIDER: &str = "dev.nexora.shield.NexoraProvider";
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
 /// Android resource id of `android:name` (`android.R.attr.name`).
 const ATTR_NAME_ID: u32 = 0x0101_0003;
+/// Android resource id of `android:appComponentFactory`
+/// (`android.R.attr.appComponentFactory`, API 28+). Verified against
+/// the platform, not guessed: a manifest compiled with aapt2
+/// (build-tools 35.0.1, android-35) carrying the attribute renders
+/// it as `appComponentFactory(0x0101057a)`.
+const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 
 pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec<u8>> {
     let mut strings = inspect_binary_xml(bytes)?;
@@ -416,6 +424,321 @@ pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec
     Ok(output)
 }
 
+/// Read the `<application>` element's `android:appComponentFactory`
+/// attribute, if any. Returns the raw manifest string (a binary
+/// name, e.g. `dev.nexora.shield.PackedComponentFactory`); `None`
+/// means the app declares no component factory. A manifest with no
+/// (or no exactly-one) `<application>` element, or a non-string
+/// factory value, fails closed.
+///
+/// # Errors
+///
+/// Rejects malformed binary XML, ambiguous `<application>` elements
+/// and non-string factory values.
+pub(crate) fn runtime_manifest_component_factory(bytes: &[u8]) -> Result<Option<String>> {
+    let strings = inspect_binary_xml(bytes)?;
+    let android = strings
+        .iter()
+        .position(|value| value == ANDROID)
+        .ok_or_else(|| reject("missing android namespace"))?;
+    let mut offset = 8usize;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut applications = 0usize;
+    let mut found = None;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            if stack.len() == 1 && tag == "application" {
+                applications += 1;
+                let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+                for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                    let attr = first + n * 20;
+                    let ns = u32_at(bytes, attr)?;
+                    let name = &strings[usize32(bytes, attr + 4)?];
+                    if ns as usize == android && name == "appComponentFactory" {
+                        if u8_at(bytes, attr + 15)? != TYPE_STRING {
+                            return Err(reject("component factory is not a string"));
+                        }
+                        let value = usize32(bytes, attr + 16)?;
+                        found = Some(
+                            strings
+                                .get(value)
+                                .ok_or_else(|| reject("invalid component factory"))?
+                                .clone(),
+                        );
+                    }
+                }
+            }
+            stack.push(tag.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+        }
+        offset += item.size;
+    }
+    if applications != 1 || !stack.is_empty() {
+        return Err(reject("ambiguous application element"));
+    }
+    Ok(found)
+}
+
+/// The launcher activities of a manifest: every `<activity>` (or
+/// `<activity-alias>`, by its `android:targetActivity`) directly
+/// under `<application>` whose `<intent-filter>` holds both
+/// `android.intent.action.MAIN` and
+/// `android.intent.category.LAUNCHER`. Returns the raw manifest
+/// strings (for example `".MainActivity"`); the caller resolves a
+/// relative name against the package, exactly as for the
+/// `Application` delegate. An app with no launcher activity returns
+/// an empty list — that is legitimate for a manifest with no
+/// launchable entry point, not an error.
+///
+/// # Errors
+///
+/// Rejects malformed binary XML, a non-string component name, and a
+/// launcher alias with no `android:targetActivity`.
+pub(crate) fn runtime_manifest_launcher_activities(bytes: &[u8]) -> Result<Vec<String>> {
+    let strings = inspect_binary_xml(bytes)?;
+    let android = strings
+        .iter()
+        .position(|value| value == ANDROID)
+        .ok_or_else(|| reject("missing android namespace"))?;
+    let mut offset = 8usize;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut launchers = Vec::new();
+    // The activity (or alias) currently open, with the two
+    // intent-filter facts its filter still has to show.
+    let mut current: Option<(String, bool, bool)> = None;
+    let mut in_filter = false;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+            let attr_count = usize::from(u16_at(bytes, offset + 28)?);
+            let android_name = |wanted: &str| -> Result<Option<String>> {
+                for n in 0..attr_count {
+                    let attr = first + n * 20;
+                    let ns = u32_at(bytes, attr)?;
+                    let name = &strings[usize32(bytes, attr + 4)?];
+                    if ns as usize == android && name == wanted {
+                        if u8_at(bytes, attr + 15)? != TYPE_STRING {
+                            return Err(reject("component name is not a string"));
+                        }
+                        let value = usize32(bytes, attr + 16)?;
+                        return Ok(Some(
+                            strings
+                                .get(value)
+                                .ok_or_else(|| reject("invalid component name"))?
+                                .clone(),
+                        ));
+                    }
+                }
+                Ok(None)
+            };
+            if stack.len() == 2 && (tag == "activity" || tag == "activity-alias") {
+                let name = if tag == "activity" {
+                    android_name("name")?
+                } else {
+                    android_name("targetActivity")?
+                }
+                .ok_or_else(|| reject("launcher component has no class name"))?;
+                current = Some((name, false, false));
+            } else if stack.len() == 3 && tag == "intent-filter" && current.is_some() {
+                in_filter = true;
+            } else if in_filter && (tag == "action" || tag == "category") {
+                if let Some((_, saw_main, saw_launcher)) = &mut current {
+                    if let Some(value) = android_name("name")? {
+                        if tag == "action" && value == "android.intent.action.MAIN" {
+                            *saw_main = true;
+                        } else if tag == "category" && value == "android.intent.category.LAUNCHER" {
+                            *saw_launcher = true;
+                        }
+                    }
+                }
+            }
+            stack.push(tag.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+            if name == "intent-filter" {
+                in_filter = false;
+            } else if name == "activity" || name == "activity-alias" {
+                if let Some((component, saw_main, saw_launcher)) = current.take() {
+                    if saw_main && saw_launcher {
+                        launchers.push(component);
+                    }
+                }
+            }
+        }
+        offset += item.size;
+    }
+    if !stack.is_empty() {
+        return Err(reject("manifest hierarchy mismatch"));
+    }
+    Ok(launchers)
+}
+
+/// Set the `<application>` element's `android:appComponentFactory`
+/// to the Shield stub factory (round 11 Paso 0, mechanism A), so the
+/// system instantiates the manifest's components from the packed DEX
+/// on API 28+. `factory_class` is the factory's BINARY name
+/// (`dev.nexora.shield.PackedComponentFactory`). The rewrite follows
+/// the same pool-and-chunk rebuild as `set_application_name`: the
+/// string pool gains the factory class, the resource map gains the
+/// `android:appComponentFactory` binding (resource id `0x0101057a`,
+/// verified against aapt2 output — never guessed), and only the
+/// `<application>` start chunk changes.
+///
+/// A manifest that already declares any `appComponentFactory`
+/// (Shield's own or a foreign one) is refused: appending a second
+/// attribute would leave a duplicate, and a foreign factory needs a
+/// delegating factory Shield does not generate (see
+/// `audit_process_contract`). Declaring the factory on an APK whose
+/// minSdk is below 28 is harmless — platforms before API 28 ignore
+/// an attribute whose resource id they do not know — and it is what
+/// lets the same APK use the factory when it runs on API 28+.
+///
+/// # Errors
+///
+/// Refuses a manifest that already declares a component factory,
+/// styled string pools, a conflicting `android:appComponentFactory`
+/// resource binding, and any manifest the rewrite cannot verify
+/// afterwards.
+pub(crate) fn set_app_component_factory(bytes: &[u8], factory_class: &str) -> Result<Vec<u8>> {
+    if runtime_manifest_component_factory(bytes)?.is_some() {
+        return Err(reject(
+            "manifest already declares an appComponentFactory; a foreign factory requires a verified delegating component factory",
+        ));
+    }
+    let mut strings = inspect_binary_xml(bytes)?;
+    let original_count = strings.len();
+    let mut chunks = Vec::new();
+    let mut offset = 8;
+    let mut map = Vec::new();
+    let mut application_at = None;
+    let mut stack: Vec<&str> = Vec::new();
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == RESOURCE_MAP {
+            if !map.is_empty() {
+                return Err(reject("multiple resource maps"));
+            }
+            map = (offset + 8..offset + item.size)
+                .step_by(4)
+                .map(|at| u32_at(bytes, at))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        if item.kind == STRING_POOL && (u32_at(bytes, offset + 12)? != 0 || item.header != 28) {
+            return Err(reject("styled/extended manifest pool unsupported"));
+        }
+        if item.kind == ELEMENT_START {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if name == "application" && stack.len() == 1 {
+                if application_at.is_some() {
+                    return Err(reject("ambiguous application element"));
+                }
+                application_at = Some(offset);
+            }
+            stack.push(name.as_str());
+        } else if item.kind == ELEMENT_END {
+            let name = &strings[usize32(bytes, offset + 20)?];
+            if stack.pop() != Some(name.as_str()) {
+                return Err(reject("manifest hierarchy mismatch"));
+            }
+        }
+        chunks.push((offset, item));
+        offset += item.size;
+    }
+    if !stack.is_empty() {
+        return Err(reject("manifest hierarchy mismatch"));
+    }
+    let application_at = application_at.ok_or_else(|| reject("missing application element"))?;
+    if map.len() > original_count {
+        return Err(reject("oversized resource map"));
+    }
+    map.resize(original_count, 0);
+    let namespace = match strings.iter().position(|value| value == ANDROID) {
+        Some(index) => u32::try_from(index).map_err(|_| reject("namespace index overflow"))?,
+        None => append(&mut strings, ANDROID)?,
+    };
+    let factory_attr_index = if let Some(index) = strings
+        .iter()
+        .position(|value| value == "appComponentFactory")
+    {
+        let existing = map.get(index).copied().unwrap_or(0);
+        if existing != 0 && existing != ATTR_APP_COMPONENT_FACTORY_ID {
+            return Err(reject(
+                "android:appComponentFactory resource binding conflict",
+            ));
+        }
+        map[index] = ATTR_APP_COMPONENT_FACTORY_ID;
+        u32::try_from(index).map_err(|_| reject("string index overflow"))?
+    } else {
+        let index = append(&mut strings, "appComponentFactory")?;
+        map.resize(strings.len(), 0);
+        map[index as usize] = ATTR_APP_COMPONENT_FACTORY_ID;
+        index
+    };
+    let factory_index = append(&mut strings, factory_class)?;
+    let application_size = chunks
+        .iter()
+        .find(|(at, _)| *at == application_at)
+        .map(|(_, item)| item.size)
+        .ok_or_else(|| reject("missing application chunk"))?;
+    let application = &bytes[application_at..application_at + application_size];
+    let attr_start = usize::from(u16_at(application, 24)?);
+    let attr_count = usize::from(u16_at(application, 28)?);
+    let mut rewritten = application.to_vec();
+    let new_size =
+        u32::try_from(application.len() + 20).map_err(|_| reject("manifest size overflow"))?;
+    rewritten[4..8].copy_from_slice(&new_size.to_le_bytes());
+    let new_count =
+        u16::try_from(attr_count + 1).map_err(|_| reject("attribute count overflow"))?;
+    rewritten[28..30].copy_from_slice(&new_count.to_le_bytes());
+    let attr_at = 16 + attr_start + attr_count * 20;
+    debug_assert_eq!(attr_at, application.len());
+    let mut attribute = Vec::with_capacity(20);
+    for value in [namespace, factory_attr_index, factory_index] {
+        attribute.extend(value.to_le_bytes());
+    }
+    attribute.extend(8u16.to_le_bytes());
+    attribute.push(0);
+    attribute.push(TYPE_STRING);
+    attribute.extend(factory_index.to_le_bytes());
+    rewritten.extend(attribute);
+    let mut output = bytes[..8].to_vec();
+    output.extend(encode_pool(&strings)?);
+    output.extend(encode_map(&map)?);
+    for (at, item) in chunks {
+        if matches!(item.kind, STRING_POOL | RESOURCE_MAP) {
+            continue;
+        }
+        if at == application_at {
+            output.extend_from_slice(&rewritten);
+        } else {
+            output.extend_from_slice(&bytes[at..at + item.size]);
+        }
+    }
+    let size = u32::try_from(output.len()).map_err(|_| reject("manifest size overflow"))?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    let result = inspect_binary_xml(&output)?;
+    if result[..original_count] != strings[..original_count] {
+        return Err(reject("manifest string identity changed"));
+    }
+    if runtime_manifest_component_factory(&output)? != Some(factory_class.to_owned()) {
+        return Err(reject(
+            "stub component factory was not written to the manifest",
+        ));
+    }
+    Ok(output)
+}
+
 /// The string value of one attribute (`attr` is the offset of the
 /// attribute inside `bytes`), or a placeholder when the attribute is
 /// not a string or its index does not resolve — used only to name the
@@ -468,16 +791,27 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
         }
         // `appComponentFactory` and `backupAgent` are rejected
         // separately, never in one block: each field names its own
-        // value and its own reason. Delegating either one would need a
-        // dedicated generated class — a Shield component factory that
-        // instantiates the original factory (the framework creates the
-        // factory before any Application exists, so the stub cannot
-        // stand in for it) and a Shield backup agent (backup/restore
-        // runs outside the stub Application's lifecycle) — and neither
-        // class is generated in this round.
+        // value and its own reason. A foreign factory would need a
+        // dedicated delegating class — one that instantiates the
+        // original factory (the framework creates the factory before
+        // any Application exists, so the stub cannot stand in for
+        // it) — and Shield generates no such delegating factory.
+        // The Shield stub factory itself (round 11 Paso 0,
+        // mechanism A) IS allowed: it is Shield's own code, it
+        // instantiates the manifest's components from the packed
+        // DEX, and the guard vouches for it exactly like it vouches
+        // for the stub Application above.
         if tag == "application" && name == "appComponentFactory" {
+            if u8_at(bytes, attr + 15)? == TYPE_STRING {
+                let value = usize32(bytes, attr + 16)?;
+                if strings.get(value).map(String::as_str)
+                    == Some(STUB_COMPONENT_FACTORY_BINARY_NAME)
+                {
+                    continue;
+                }
+            }
             return Err(reject(&format!(
-                "custom appComponentFactory '{}' requires a verified early-entry binder; Shield generates no delegating component factory in this round",
+                "custom appComponentFactory '{}' requires a verified delegating component factory; Shield generates only its own component factory, which cannot stand in for a foreign one",
                 attribute_string_value(bytes, attr, strings)
             )));
         }
@@ -771,6 +1105,55 @@ mod tests {
     }
 
     #[test]
+    fn stub_component_factory_round_trips_and_refuses_twice() {
+        // Round 11 Paso 0, mechanism A: the manifest names the stub
+        // factory, and a second write refuses (a duplicate attribute
+        // would leave the manifest ambiguous, and a foreign factory
+        // needs a delegating factory Shield does not generate).
+        let manifest = fixture_manifest();
+        assert_eq!(
+            runtime_manifest_component_factory(&manifest).expect("read factory"),
+            None
+        );
+        let rewritten = set_app_component_factory(&manifest, STUB_COMPONENT_FACTORY_BINARY_NAME)
+            .expect("set stub component factory");
+        assert_eq!(
+            runtime_manifest_component_factory(&rewritten).expect("read rewritten factory"),
+            Some(STUB_COMPONENT_FACTORY_BINARY_NAME.to_owned())
+        );
+        // The pool still parses and the original strings are intact.
+        let strings = inspect_binary_xml(&rewritten).expect("rewritten pool parses");
+        assert!(strings
+            .iter()
+            .any(|value| value == STUB_COMPONENT_FACTORY_BINARY_NAME));
+        assert!(set_app_component_factory(&rewritten, STUB_COMPONENT_FACTORY_BINARY_NAME).is_err());
+        // The rewritten manifest (stub factory + stub Application)
+        // passes the guard provider audit: the audit allows exactly
+        // the stub factory value.
+        let stubbed = set_application_name(&rewritten, STUB_APPLICATION_BINARY_NAME)
+            .expect("set stub application name");
+        inject_guard_provider(&stubbed, "dev.nexora.shield.fixture.nexora.guard")
+            .expect("guard provider accepts the stub component factory");
+    }
+
+    #[test]
+    fn launcher_activities_read_from_fixture() {
+        // Round 11 Paso 0, mechanism D: the exemption starts from
+        // the manifest's launcher activities, raw as written.
+        let manifest = fixture_manifest();
+        assert_eq!(
+            runtime_manifest_launcher_activities(&manifest).expect("read launchers"),
+            vec![".MainActivity".to_owned()]
+        );
+        // The minSdk 24 fixture declares the same launcher.
+        let plain = fixture_manifest_at("minsdk24_fixture/executor_fixture_minsdk24.apk");
+        assert_eq!(
+            runtime_manifest_launcher_activities(&plain).expect("read launchers"),
+            vec![".MainActivity".to_owned()]
+        );
+    }
+
+    #[test]
     fn set_application_name_keeps_custom_application_as_delegate() {
         let manifest = fixture_manifest();
         let foreign =
@@ -904,6 +1287,27 @@ mod tests {
             bytes.extend(value.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn audit_accepts_shield_component_factory() {
+        // Round 11 Paso 0, mechanism A: the guard audit allows
+        // exactly the Shield stub factory — it is Shield's own
+        // code, vouched for like the stub Application — while a
+        // foreign factory is still refused (see
+        // audit_rejects_factory_and_backup_agent_separately).
+        let strings = vec![
+            ANDROID.to_owned(),
+            "application".to_owned(),
+            "name".to_owned(),
+            STUB_APPLICATION_BINARY_NAME.to_owned(),
+            "appComponentFactory".to_owned(),
+            STUB_COMPONENT_FACTORY_BINARY_NAME.to_owned(),
+        ];
+        let android = 0u32;
+        let application = 1u32;
+        let stub = audit_start_chunk(application, &[(android, 4, TYPE_STRING, 5)]);
+        assert!(audit_process_contract(&stub, 0, &strings).is_ok());
     }
 
     #[test]
