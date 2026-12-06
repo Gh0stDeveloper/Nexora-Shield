@@ -1399,6 +1399,11 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 
 .method private static installDexOnDisk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
     .registers 8
+    # v0 is the temporary DEX file the handler deletes on failure;
+    # it must start null: if writeTempDex throws, the handler runs
+    # with v0 never assigned, and ART rejects `if-eqz v0` on an
+    # undefined register (VerifyError, round 11 Paso 0 attempt 2).
+    const/4 v0, 0x0
     :try_install
     invoke-static {p0, p2}, Ldev/nexora/shield/PackedDexLoader;->writeTempDex([BLandroid/content/Context;)Ljava/io/File;
     move-result-object v0
@@ -1794,7 +1799,14 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     :write_failed
     move-exception v4
     invoke-virtual {v5}, Ljava/io/File;->delete()Z
-    move-result v4
+    # The delete result must NOT land in v4: v4 holds the caught
+    # exception, and throwing after the delete result overwrote it
+    # throws the boolean result instead (ART: "thrown value of
+    # non-reference type Boolean", round 11 Paso 0 attempt 2).
+    # v3 held the ciphertext (dead in the handler) and the result
+    # is discarded; the method declares 9 registers with 3
+    # parameters, so only v0-v5 are locals.
+    move-result v3
     throw v4
     :no_key
     new-instance v0, Ljava/lang/SecurityException;
@@ -2737,6 +2749,42 @@ mod tests {
         assert!(
             on_disk.contains("sput-object"),
             "the disk loader must be retained like the memory loader"
+        );
+        // Round 11 Paso 0 attempt 2 (Phase O run 47593869827): ART
+        // rejected the class at provider install — `installDexOnDisk`
+        // used v0 in its failure handler before it was assigned on
+        // every path (writeTempDex may throw first), so the handler
+        // must start with v0 definitely assigned (null).
+        let try_install = on_disk
+            .find(":try_install")
+            .expect("installDexOnDisk must define :try_install");
+        let v0_null = on_disk
+            .find("const/4 v0, 0x0")
+            .expect("installDexOnDisk must null v0 before the try block");
+        assert!(
+            v0_null < try_install,
+            "v0 must be nulled before :try_install, or ART rejects \
+             `if-eqz v0` in the handler (Undefined register)"
+        );
+        // Same run: `writeRewrappedBytes` overwrote the caught
+        // exception with the boolean result of File.delete() and
+        // then threw the boolean (ART: "thrown value of
+        // non-reference type Boolean"). The delete result must land
+        // in a free register, never in the exception register.
+        let rewrap = generated_method_body(&loader, "writeRewrappedBytes")
+            .expect("loader must define writeRewrappedBytes");
+        let handler = rewrap
+            .find(":write_failed")
+            .expect("writeRewrappedBytes must define :write_failed");
+        let handler_body = &rewrap[handler..];
+        assert!(
+            !handler_body.contains("move-result v4"),
+            "the failure handler must not overwrite the caught \
+             exception (v4) with the delete() result"
+        );
+        assert!(
+            handler_body.contains("throw v4"),
+            "the failure handler must rethrow the caught exception"
         );
         let write = generated_method_body(&loader, "writeTempDex")
             .expect("loader must define writeTempDex");
