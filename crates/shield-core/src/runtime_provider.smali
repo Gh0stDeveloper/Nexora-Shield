@@ -65,8 +65,44 @@
     # the guard. A load failure here is caught below like any
     # other guard failure (NEXORA_GUARD_REJECTED / UNEXPECTED
     # FAILURE) and rethrown: fail-closed, never silent.
+    #
+    # Round 11 Paso 0, attempt 5: gate the load on
+    # hasPackedDex. A guard-only APK (the JNI runtime
+    # qualification APK) has NexoraProvider but no packed asset,
+    # and the unconditional load threw FileNotFoundException
+    # there — the provider logged UNEXPECTED_FAILURE and the
+    # runtime device case failed (run 47609242049). Only a
+    # missing asset skips the load; a present but corrupt asset
+    # still throws out of loadPackedDex (fail-closed). After the
+    # load, log NEXORA_PROVIDER:loader-null if the retained
+    # loader is still null — run 47609242049 showed
+    # loadPackedDex returning via the rewrapped path
+    # (NEXORA_LOAD:rewrapped, no REWRAP_LOADED line, no
+    # NEXORA_LOAD:installed) while the factory still saw a null
+    # loader at the Activity, and this line says whether the
+    # loader was already null right here, in the provider.
+    # Each label below is the target of exactly one branch kind
+    # (conditional or goto, never both): baksmali renders one
+    # label per (offset, branch kind), so a shared label comes
+    # back doubled and the staging round-trip fails.
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->hasPackedDex(Landroid/content/Context;)Z
+    move-result v1
+    if-nez v1, :have_packed
+    const-string v1, "NexoraGuard"
+    const-string v2, "NEXORA_PROVIDER:no-packed-dex"
+    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    goto :install
+    :have_packed
     invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
-
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v1
+    if-eqz v1, :loader_null
+    goto :install
+    :loader_null
+    const-string v1, "NexoraGuard"
+    const-string v2, "NEXORA_PROVIDER:loader-null"
+    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    :install
     invoke-static {v0}, Ldev/nexora/shield/NativeShield;->install(Landroid/content/Context;)V
 
     const/4 v0, 0x1

@@ -1155,6 +1155,34 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     return-object v0
 .end method
 
+# Round 11 Paso 0, attempt 5: whether this APK carries a packed
+# DEX at all. The guard provider gates its loadPackedDex call on
+# this: a guard-only APK (the JNI runtime qualification APK) has
+# NexoraProvider but no packed asset, and an unconditional load
+# throws FileNotFoundException there — the provider logs
+# UNEXPECTED_FAILURE and the runtime case fails. A present but
+# corrupt asset still throws out of loadPackedDex (fail-closed);
+# only a missing asset is "nothing to load". The probe opens and
+# closes the first unit's asset (classes.dat is always unit 1)
+# and swallows any failure as false.
+.method public static hasPackedDex(Landroid/content/Context;)Z
+    .registers 4
+    :try_start_0
+    invoke-virtual {p0}, Landroid/content/Context;->getAssets()Landroid/content/res/AssetManager;
+    move-result-object v0
+    const-string v1, "nexora-shield/packed/classes.dat"
+    invoke-virtual {v0, v1}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/io/InputStream;->close()V
+    const/4 v0, 0x1
+    return v0
+    :try_end_0
+    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+    :catch_0
+    const/4 v0, 0x0
+    return v0
+.end method
+
 .method private static readAll(Ljava/io/InputStream;)[B
     .registers 5
     new-instance v0, Ljava/io/ByteArrayOutputStream;
@@ -2474,6 +2502,29 @@ mod tests {
             "the inverted guard must not appear anywhere in the loader"
         );
         assert_generated_smali_registers_fit(&loader, "loader-guard");
+    }
+
+    #[test]
+    fn loader_reports_whether_a_packed_dex_exists() {
+        // Round 11 Paso 0, attempt 5: the guard provider gates
+        // its loadPackedDex call on this — a guard-only APK (the
+        // JNI runtime qualification APK) has NexoraProvider but no
+        // packed asset, and an unconditional load throws
+        // FileNotFoundException there. The probe opens and closes
+        // the first unit's asset and swallows any failure as
+        // false; it never throws, so the provider can call it
+        // before deciding to load.
+        let loader = packed_dex_loader_smali(3, false);
+        let probe = generated_method_body(&loader, "hasPackedDex")
+            .expect("loader must define hasPackedDex");
+        assert!(probe.contains("\"nexora-shield/packed/classes.dat\""));
+        assert!(probe.contains(
+            "Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;"
+        ));
+        assert!(probe.contains(".catch Ljava/lang/Exception;"));
+        assert!(probe.contains("const/4 v0, 0x1"));
+        assert!(probe.contains("const/4 v0, 0x0"));
+        assert_generated_smali_registers_fit(&loader, "loader-has-packed-dex");
     }
 
     #[test]

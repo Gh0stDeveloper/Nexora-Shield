@@ -1014,8 +1014,20 @@ mod tests {
         // no-op at the guard. A load failure is caught by the
         // existing handler (NEXORA_GUARD_REJECTED / UNEXPECTED
         // FAILURE) and rethrown: fail-closed, never silent.
+        // Attempt 5: the load is gated on hasPackedDex — a
+        // guard-only APK (the JNI runtime qualification APK) has
+        // NexoraProvider but no packed asset, and the
+        // unconditional load threw FileNotFoundException there
+        // (run 47609242049). After the load the provider logs
+        // NEXORA_PROVIDER:loader-null if the retained loader is
+        // still null (that run: loadPackedDex returned via the
+        // rewrapped path while the factory still saw a null
+        // loader at the Activity).
         let source = provider();
         assert_generated_smali_registers_fit(&source, "provider");
+        let gate = source
+            .find("PackedDexLoader;->hasPackedDex")
+            .expect("the provider must gate the load on hasPackedDex");
         let load = source
             .find("PackedDexLoader;->loadPackedDex")
             .expect("the provider must install the packed DEX");
@@ -1023,8 +1035,20 @@ mod tests {
             .find("NativeShield;->install(Landroid/content/Context;)V")
             .expect("the provider must run the guard");
         assert!(
-            load < install,
-            "the packed DEX must load before the guard runs"
+            gate < load && load < install,
+            "hasPackedDex must run before the load, and the packed DEX must load before the guard runs"
+        );
+        assert!(
+            source.contains("PackedDexLoader;->packedClassLoader()"),
+            "the provider must read the retained loader after the load"
+        );
+        assert!(
+            source.contains("NEXORA_PROVIDER:no-packed-dex"),
+            "the provider must log when the APK has no packed DEX"
+        );
+        assert!(
+            source.contains("NEXORA_PROVIDER:loader-null"),
+            "the provider must log when the loader is still null after the load"
         );
     }
 
