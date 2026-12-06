@@ -800,15 +800,22 @@ jobs:
               exit 1
             fi
 
+            # Round 11 Fase C tarea 2: the `.so` exports no static
+            # `Java_*` symbols — `JNI_OnLoad` registers the natives
+            # with `RegisterNatives`. The only dynamic symbol the
+            # surface may carry is `JNI_OnLoad` itself.
             symbols="$(nm -D --defined-only "$so" | awk '{print $3}')"
             printf '%s\n' "$symbols"
-            printf '%s\n' "$symbols" | grep -qx "Java_dev_nexora_shield_NativeShield_nativeRuntimeApiVersion"
-            printf '%s\n' "$symbols" | grep -qx "Java_dev_nexora_shield_NativeShield_nativeAbiCode"
+            printf '%s\n' "$symbols" | grep -qx "JNI_OnLoad"
 
-            unexpected="$(printf '%s\n' "$symbols" | grep -Ev '^(Java_dev_nexora_shield_NativeShield_nativeRuntimeApiVersion|Java_dev_nexora_shield_NativeShield_nativeAbiCode)$' || true)"
+            unexpected="$(printf '%s\n' "$symbols" | grep -Ev '^JNI_OnLoad$' || true)"
             if [[ -n "$unexpected" ]]; then
               echo "unexpected exported symbols in $so:" >&2
               printf '%s\n' "$unexpected" >&2
+              exit 1
+            fi
+            if printf '%s\n' "$symbols" | grep -q '^Java_'; then
+              echo "static Java_* export in $so: RegisterNatives surface must be gone" >&2
               exit 1
             fi
           done

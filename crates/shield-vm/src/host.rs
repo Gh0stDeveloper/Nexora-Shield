@@ -79,9 +79,28 @@ impl VmHost for NullHost {
     }
 }
 
+/// `Ldev/nexora/shield/VmHostException;`, XOR-obfuscated (round
+/// 11 Fase C tarea 2, key 0x5A — the same key as the class names
+/// in `shield-native::jni_onload`): this type name is embedded in
+/// the runtime `.so` (the VM compares it in `exception_matches`),
+/// and the package name must not appear in the library. Decoded
+/// only at the call site, below. (shield-vm does not depend on
+/// shield-native, so the tiny decode is duplicated here instead
+/// of imported.)
+const VM_HOST_EXCEPTION_OBFUSCATED: &[u8] = &[
+    0x16, 0x3e, 0x3f, 0x2c, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x75, 0x29, 0x32, 0x33, 0x3f,
+    0x36, 0x3e, 0x75, 0x0c, 0x37, 0x12, 0x35, 0x29, 0x2e, 0x1f, 0x22, 0x39, 0x3f, 0x2a, 0x2e, 0x33,
+    0x35, 0x34, 0x61,
+];
+
 fn host_exception() -> VmException {
     VmException {
-        type_name: Some("Ldev/nexora/shield/VmHostException;".to_owned()),
+        type_name: Some(
+            VM_HOST_EXCEPTION_OBFUSCATED
+                .iter()
+                .map(|byte| char::from(byte ^ 0x5A))
+                .collect(),
+        ),
         value: VmValue::Null,
     }
 }

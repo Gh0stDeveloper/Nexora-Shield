@@ -1,7 +1,7 @@
 use nexora_shield_native::{
     Abi, AbiDecision, AbiPolicy, ExportPolicy, GeneratedNativeData, HardeningFeature,
     HardeningProfile, NativeError, NativeRegion, NativeRuntimeDescriptor,
-    NATIVE_RUNTIME_API_VERSION, PRIMARY_ANDROID_ABIS, REQUIRED_JNI_EXPORTS,
+    NATIVE_RUNTIME_API_VERSION, PRIMARY_ANDROID_ABIS,
 };
 use std::str::FromStr;
 
@@ -122,11 +122,18 @@ fn production_hardening_profile_is_complete() {
 }
 
 #[test]
-fn export_policy_contains_only_required_jni_surface() {
-    assert_eq!(ExportPolicy::required(), &REQUIRED_JNI_EXPORTS);
-    assert_eq!(ExportPolicy::required().len(), 2);
-    for symbol in REQUIRED_JNI_EXPORTS {
-        assert!(ExportPolicy::is_required(symbol));
-    }
-    assert!(!ExportPolicy::is_required("internal_secret_helper"));
+fn export_policy_contains_only_registered_jni_surface() {
+    // Round 11 Fase C tarea 2: the `.so` exports no static
+    // `Java_*` symbols — `JNI_OnLoad` registers the natives with
+    // `RegisterNatives`. The policy is satisfied by an empty
+    // static export list plus a present `JNI_OnLoad`, and rejects
+    // any static `Java_*` export or a missing `JNI_OnLoad`.
+    let policy = ExportPolicy::default();
+    assert_eq!(policy.registered.len(), 12);
+    assert!(policy.is_satisfied_by(&[], true));
+    assert!(!policy.is_satisfied_by(
+        &["Java_dev_nexora_shield_NativeShield_nBind".to_string()],
+        true
+    ));
+    assert!(!policy.is_satisfied_by(&[], false));
 }

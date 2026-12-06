@@ -287,6 +287,15 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nStart(Landroid/content/Context;)I
 .end method
 
+.method private static native nativeRuntimeApiVersion()I
+.end method
+
+.method private static native nativeAbiCode()I
+.end method
+
+.method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I
+.end method
+
 .method public static constant(I)Ljava/lang/Object;
     .registers 1
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nConstant(I)Ljava/lang/Object;
@@ -932,6 +941,15 @@ mod tests {
             "nOpenPackedDex must be public: PackedDexLoader calls it from another class"
         );
         // Every other native entry the `.so` exports stays declared.
+        // Round 11 Fase C tarea 2: `JNI_OnLoad` registers all
+        // twelve natives with `RegisterNatives`, and registration
+        // fails the whole call if any table entry has no matching
+        // declaration — so the three entries that were never
+        // declared (`nativeRuntimeApiVersion`, `nativeAbiCode`,
+        // `nInstallPlayIntegrity`) are declared here too, even
+        // though the stub never calls them: without the
+        // declaration `JNI_OnLoad` would fail and the library
+        // would never load.
         for declaration in [
             ".method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;",
             ".method private static native nBind(Ljava/lang/String;)V",
@@ -939,6 +957,9 @@ mod tests {
             ".method private static native nInt(I[I)I",
             ".method private static native nString(I)Ljava/lang/String;",
             ".method private static native nStart(Landroid/content/Context;)I",
+            ".method private static native nativeRuntimeApiVersion()I",
+            ".method private static native nativeAbiCode()I",
+            ".method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I",
         ] {
             assert!(
                 source.contains(declaration),

@@ -21,6 +21,7 @@ mod generated;
 mod hardening;
 mod integrity;
 mod jni_bridge;
+mod jni_onload;
 #[cfg(feature = "android-runtime")]
 mod play_integrity;
 mod runtime;
@@ -55,4 +56,7 @@ pub use runtime_image::{
 };
 #[cfg(feature = "android-runtime")]
 pub use runtime_jni::{export_revealed_image, import_revealed_image};
-pub use symbols::{ExportPolicy, REQUIRED_JNI_EXPORTS, RUNTIME_JNI_EXPORTS};
+pub use symbols::{
+    registered_jni_methods, ExportPolicy, RegisteredJniMethod, BRIDGE_JNI_METHODS,
+    NATIVE_SHIELD_JNI_CLASS, RUNTIME_JNI_METHODS,
+};

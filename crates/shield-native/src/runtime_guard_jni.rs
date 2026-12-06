@@ -51,8 +51,7 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nStart(
+pub(crate) extern "system" fn nx_start(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     context: JObject<'_>,

@@ -1690,9 +1690,14 @@ type RuntimePayloads = BTreeMap<String, Vec<u8>>;
 
 /// Load and fingerprint-check the native runtime libraries for `abis`
 /// (`None` = the integrated lane's fixed four-ABI set). Each library
-/// must carry the frozen runtime commitment marker exactly once, export
-/// exactly the required JNI entry points, and must not be a host-linked
-/// library (`libc.so.6`): a host x86-64 `.so` is refused here, never
+/// must carry the frozen runtime commitment marker exactly once,
+/// carry no static JNI exports and expose `JNI_OnLoad` (round 11
+/// Fase C tarea 2: the natives are registered with
+/// `RegisterNatives`, so there is no static `Java_*` surface left
+/// to check — the registered table is asserted by the
+/// `shield-native` unit tests and proven at runtime by the Phase O
+/// boot/JNI jobs), and must not be a host-linked library
+/// (`libc.so.6`): a host x86-64 `.so` is refused here, never
 /// packaged as an Android runtime.
 fn native_inputs_for(
     native_directory: &Path,
@@ -1717,17 +1722,15 @@ fn native_inputs_for(
         }
         let bytes = runtime_smali::read_bounded(&path, 64 * 1024 * 1024)?;
         let exports = crate::android_jni::inspect_native_elf(&bytes, &name)?;
-        let required = nexora_shield_native::REQUIRED_JNI_EXPORTS
-            .iter()
-            .chain(nexora_shield_native::RUNTIME_JNI_EXPORTS.iter())
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let actual = exports
-            .static_jni
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-        if actual != required || exports.has_jni_onload {
+        // Round 11 Fase C tarea 2: the runtime `.so` exports no
+        // static `Java_*` symbols — `JNI_OnLoad` registers the
+        // natives with `RegisterNatives`. The static check is
+        // therefore the absence of static JNI exports plus the
+        // presence of `JNI_OnLoad`; the registered table itself
+        // is asserted by the `shield-native` unit tests and
+        // proven at runtime by the Phase O boot/JNI jobs.
+        let policy = nexora_shield_native::ExportPolicy::default();
+        if !policy.is_satisfied_by(&exports.static_jni, exports.has_jni_onload) {
             return Err(refuse("native runtime JNI contract mismatch"));
         }
         if !bytes.windows(marker.len()).any(|w| w == marker.as_bytes())

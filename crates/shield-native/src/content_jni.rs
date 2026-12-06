@@ -30,8 +30,7 @@ fn fail(env: &mut JNIEnv<'_>) {
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nOpenPackedDex(
+pub(crate) extern "system" fn nx_open_packed(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     certificates: JObjectArray<'_>,

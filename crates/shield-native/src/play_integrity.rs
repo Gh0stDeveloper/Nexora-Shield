@@ -58,10 +58,10 @@
 //! # `.so` naming
 //!
 //! Nothing here renames the runtime library or exposes where the
-//! security lives: the new JNI export follows the existing
-//! `Java_dev_nexora_shield_NativeShield_*` convention and is
-//! registered in `RUNTIME_JNI_EXPORTS` like the other runtime
-//! exports.
+//! security lives: the Play Integrity installer is registered by
+//! `JNI_OnLoad` (see `jni_onload`) like the other runtime
+//! natives — no static `Java_*` export, no package name in the
+//! `.so` (round 11 Fase C tarea 2).
 
 use jni::objects::{GlobalRef, JObject, JString, JValue, JValueOwned};
 use jni::sys::{jint, jlong};
@@ -416,8 +416,7 @@ fn reject(env: &mut JNIEnv<'_>) {
 /// treats any failure as "attestation unavailable", never as a boot
 /// failure — the profile decides whether that blocks the run.
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nInstallPlayIntegrity(
+pub(crate) extern "system" fn nx_install_play_integrity(
     mut env: JNIEnv<'_>,
     _class: jni::objects::JClass<'_>,
     context: JObject<'_>,

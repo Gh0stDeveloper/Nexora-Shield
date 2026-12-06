@@ -1,0 +1,199 @@
+//! `JNI_OnLoad` and the `RegisterNatives` table for the runtime `.so`.
+//!
+//! Round 11 Fase C tarea 2: the runtime `.so` exports no static
+//! `Java_*` symbols. The JVM finds the natives because `JNI_OnLoad`
+//! registers them explicitly with `RegisterNatives`, under short
+//! internal names (`nx_bind`, ...) that never reach the binary —
+//! the functions carry no `#[no_mangle]`, so the linker strips
+//! them with the rest of the symbols (task 1). What a reader of
+//! the binary sees is `JNI_OnLoad` plus the Java method names and
+//! signatures the table registers; the package name appears
+//! nowhere, because even the class name is stored XOR-obfuscated
+//! and decoded only at runtime (task 3 owns string encryption in
+//! general — these literals are obfuscated now because the
+//! package name must not appear in the `.so` at all after task 2).
+//!
+//! The table is built at runtime from Rust `&str` fat pointers
+//! via the `jni` crate's conversion, so there is no static
+//! `JNINativeMethod` array in the binary for a static checker to
+//! read back. That is why the executor's static check is only
+//! "no `Java_*` in `.dynsym` and `JNI_OnLoad` present" (see
+//! `ExportPolicy`), while the table itself is asserted by the
+//! unit tests below — `registrations()` against the `symbols`
+//! contract — and proven at runtime by the Phase O boot/JNI jobs,
+//! which exercise the natives through the JVM.
+//!
+//! Registration is lenient about WHICH methods the loaded class
+//! declares, and strict about failing closed when none match:
+//! `JNI_OnLoad` probes each table entry with
+//! `GetStaticMethodID` and registers only the methods the class
+//! actually declares. The real stub declares all twelve; the
+//! Phase O JNI fixture declares four (`nBind`, `nString`, `nInt`,
+//! `nConstant`) and must still load — a strict all-or-nothing
+//! registration would break that job. If no entry matches, the
+//! load fails (`JNI_ERR`): a library that registers nothing is
+//! useless, and a missing native in the real stub still fails
+//! closed at first use (`UnsatisfiedLinkError`, thrown from the
+//! stub's `<clinit>` for `nBind`).
+
+use std::ffi::c_void;
+
+use jni::sys::{jint, JNI_ERR, JNI_VERSION_1_6};
+use jni::{JavaVM, NativeMethod};
+
+use crate::jni_bridge::bridge_registrations;
+#[cfg(feature = "android-runtime")]
+use crate::runtime_jni::android_registrations;
+use crate::symbols::NATIVE_SHIELD_JNI_CLASS;
+
+/// XOR key for the obfuscated class-name literals. Task 3 owns
+/// string encryption in general; these literals use a plain XOR
+/// now because the package name must not appear in the `.so`
+/// after task 2, and a key derivation here would be theater —
+/// the key would sit next to the ciphertext either way.
+const OBFUSCATION_KEY: u8 = 0x5A;
+
+/// The `NativeShield` class name, XOR-obfuscated so the package
+/// name does not appear in the `.so`. Decoded only at runtime,
+/// inside `JNI_OnLoad`.
+const NATIVE_SHIELD_JNI_CLASS_OBFUSCATED: &[u8] = &[
+    0x3e, 0x3f, 0x2c, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x75, 0x29, 0x32, 0x33, 0x3f, 0x36,
+    0x3e, 0x75, 0x14, 0x3b, 0x2e, 0x33, 0x2c, 0x3f, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e,
+];
+
+/// One entry of the `RegisterNatives` table: the Java method name
+/// and JNI signature `JNI_OnLoad` registers, plus the native
+/// function pointer behind it. The pointer is an opaque address —
+/// the short internal names (`nx_bind`, ...) never reach the
+/// binary, so the table carries no trace of the Rust function
+/// behind each entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Registration {
+    /// Java method name as declared on `NativeShield`.
+    pub(crate) name: &'static str,
+    /// JNI signature, e.g. `(Ljava/lang/String;)V`.
+    pub(crate) signature: &'static str,
+    /// Native function pointer.
+    pub(crate) func: *mut c_void,
+}
+
+/// Decode an XOR-obfuscated class-name literal. The input is
+/// ASCII, so every decoded byte is a valid `char`.
+pub(crate) fn decode_obfuscated(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| char::from(byte ^ OBFUSCATION_KEY))
+        .collect()
+}
+
+/// The full `RegisterNatives` table, in registration order:
+/// bridge first, then — in the Android build — the runtime
+/// surface. The (name, signature) pairs must match the `symbols`
+/// contract exactly; the unit test below enforces it.
+#[must_use]
+pub(crate) fn registrations() -> Vec<Registration> {
+    #[cfg(feature = "android-runtime")]
+    {
+        let mut table = bridge_registrations();
+        table.extend(android_registrations());
+        table
+    }
+    #[cfg(not(feature = "android-runtime"))]
+    {
+        bridge_registrations()
+    }
+}
+
+/// The JVM entry point of the runtime `.so`: registers the
+/// natives and reports the JNI version. A failure returns
+/// `JNI_ERR`, which makes `System.loadLibrary` throw
+/// `UnsatisfiedLinkError` — the library never loads half-bound.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+    match load(vm) {
+        Ok(()) => JNI_VERSION_1_6,
+        Err(()) => JNI_ERR,
+    }
+}
+
+#[allow(unsafe_code)]
+fn load(vm: *mut jni::sys::JavaVM) -> Result<(), ()> {
+    // SAFETY: the VM passes a valid `JavaVM` pointer to `JNI_OnLoad`.
+    let vm = unsafe { JavaVM::from_raw(vm) }.map_err(|_| ())?;
+    let mut env = vm.get_env().map_err(|_| ())?;
+    let class_name = decode_obfuscated(NATIVE_SHIELD_JNI_CLASS_OBFUSCATED);
+    debug_assert_eq!(class_name, NATIVE_SHIELD_JNI_CLASS);
+    let class = env.find_class(class_name).map_err(|_| ())?;
+    let table = registrations();
+    let mut methods = Vec::with_capacity(table.len());
+    for registration in &table {
+        match env.get_static_method_id(&class, registration.name, registration.signature) {
+            Ok(_) => methods.push(NativeMethod {
+                name: registration.name.into(),
+                sig: registration.signature.into(),
+                fn_ptr: registration.func,
+            }),
+            Err(_) => {
+                // `GetStaticMethodID` leaves a pending
+                // `NoSuchMethodError` for a method the class does
+                // not declare; clear it before the next lookup,
+                // or the remaining JNI calls are no-ops.
+                let _ = env.exception_clear();
+            }
+        }
+    }
+    if methods.is_empty() {
+        return Err(());
+    }
+    env.register_native_methods(&class, &methods)
+        .map_err(|_| ())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbols::registered_jni_methods;
+
+    #[test]
+    fn table_matches_the_symbol_contract() {
+        let table = registrations();
+        let contract = registered_jni_methods();
+        // In the Android build the table is the whole contract
+        // (twelve entries); without `android-runtime` it is only
+        // the two bridge entries — the runtime surface is not
+        // compiled in.
+        #[cfg(feature = "android-runtime")]
+        assert_eq!(table.len(), contract.len());
+        #[cfg(not(feature = "android-runtime"))]
+        assert_eq!(table.len(), 2);
+        for (entry, expected) in table.iter().zip(contract.iter()) {
+            assert_eq!(entry.name, expected.name);
+            assert_eq!(entry.signature, expected.signature);
+        }
+    }
+
+    #[test]
+    fn obfuscated_class_name_decodes_to_the_contract() {
+        assert_eq!(
+            decode_obfuscated(NATIVE_SHIELD_JNI_CLASS_OBFUSCATED),
+            NATIVE_SHIELD_JNI_CLASS
+        );
+        // The obfuscated bytes must not contain the package name
+        // in clear: `strings` on the built `.so` must not find it.
+        assert!(!NATIVE_SHIELD_JNI_CLASS_OBFUSCATED
+            .windows(6)
+            .any(|window| window == b"nexora"));
+        assert!(!NATIVE_SHIELD_JNI_CLASS_OBFUSCATED
+            .windows(6)
+            .any(|window| window == b"shield"));
+    }
+
+    #[test]
+    fn table_has_no_static_java_symbol_names() {
+        for entry in registrations() {
+            assert!(!entry.name.starts_with("Java_"));
+        }
+    }
+}

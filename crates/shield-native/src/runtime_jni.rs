@@ -1,5 +1,6 @@
 //! JNI owns Android references; all cryptography and VM execution stay in safe Rust.
 use crate::content_decrypt;
+use crate::jni_onload::Registration;
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
@@ -13,9 +14,73 @@ use jni::{
     JNIEnv,
 };
 use std::{
+    ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::OnceLock,
 };
+
+/// The Android entries of the `RegisterNatives` table (round 11
+/// Fase C tarea 2): the six natives defined here, one each from
+/// the `assets`, `content` and `guard` submodules, and the Play
+/// Integrity installer. The order matches the `symbols` contract
+/// (bridge first, then this list in order); the table test in
+/// `jni_onload` fails if a (name, signature) pair drifts.
+#[must_use]
+pub(crate) fn android_registrations() -> Vec<Registration> {
+    vec![
+        Registration {
+            name: "nBind",
+            signature: "(Ljava/lang/String;)V",
+            func: nx_bind as *mut c_void,
+        },
+        Registration {
+            name: "nOpenAsset",
+            signature:
+                "(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;",
+            func: assets::nx_open_asset as *mut c_void,
+        },
+        Registration {
+            name: "nStart",
+            signature: "(Landroid/content/Context;)I",
+            func: guard::nx_start as *mut c_void,
+        },
+        Registration {
+            name: "nOpenPackedDex",
+            signature: "([[B[BLjava/lang/String;)[B",
+            func: content::nx_open_packed as *mut c_void,
+        },
+        Registration {
+            name: "nExportRevealedImage",
+            signature: "()[B",
+            func: nx_export_image as *mut c_void,
+        },
+        Registration {
+            name: "nImportRevealedImage",
+            signature: "([B)V",
+            func: nx_import_image as *mut c_void,
+        },
+        Registration {
+            name: "nString",
+            signature: "(I)Ljava/lang/String;",
+            func: nx_string as *mut c_void,
+        },
+        Registration {
+            name: "nInt",
+            signature: "(I[I)I",
+            func: nx_int as *mut c_void,
+        },
+        Registration {
+            name: "nConstant",
+            signature: "(I)Ljava/lang/Object;",
+            func: nx_constant as *mut c_void,
+        },
+        Registration {
+            name: "nInstallPlayIntegrity",
+            signature: "(Landroid/content/Context;J)I",
+            func: crate::play_integrity::nx_install_play_integrity as *mut c_void,
+        },
+    ]
+}
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/runtime_image.rs"));
@@ -124,8 +189,7 @@ fn reject(env: &mut JNIEnv<'_>) {
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nBind(
+pub(crate) extern "system" fn nx_bind(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     expected: JString<'_>,
@@ -146,8 +210,7 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nBind(
 /// exact reason (the stub treats any failure as "skip the rewrap",
 /// never as a boot failure).
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nExportRevealedImage(
+pub(crate) extern "system" fn nx_export_image(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jbyteArray {
@@ -179,8 +242,7 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nExportRevealedImage(
 /// failure as "discard the rewrapped copies and recover from the
 /// boot copies").
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nImportRevealedImage(
+pub(crate) extern "system" fn nx_import_image(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     image: JByteArray<'_>,
@@ -201,8 +263,7 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nImportRevealedImage(
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nString(
+pub(crate) extern "system" fn nx_string(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     slot: jint,
@@ -222,8 +283,7 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nString(
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nInt(
+pub(crate) extern "system" fn nx_int(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     slot: jint,
@@ -254,8 +314,7 @@ pub extern "system" fn Java_dev_nexora_shield_NativeShield_nInt(
 }
 
 #[allow(unsafe_code)]
-#[no_mangle]
-pub extern "system" fn Java_dev_nexora_shield_NativeShield_nConstant(
+pub(crate) extern "system" fn nx_constant(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     slot: jint,
