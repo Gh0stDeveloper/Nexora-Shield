@@ -3,6 +3,15 @@ use nexora_shield_package::sha256_file;
 pub(crate) fn provider() -> String {
     include_str!("runtime_provider.smali").to_owned()
 }
+
+/// Round 11 Paso 0, mechanism A: the `PackedComponentFactory`
+/// Smali (see `runtime_component_factory.smali` for why it exists).
+/// It is assembled into the stub DEX next to the provider, and the
+/// manifest names it as `android:appComponentFactory` when the APK
+/// packs its DEX.
+pub(crate) fn component_factory() -> String {
+    include_str!("runtime_component_factory.smali").to_owned()
+}
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
@@ -919,6 +928,50 @@ mod tests {
                 "NativeShield must still declare {declaration}"
             );
         }
+    }
+
+    #[test]
+    fn component_factory_registers_fit() {
+        // Round 11 Paso 0, mechanism A: the generated factory is
+        // assembled into the stub DEX and loaded by the framework
+        // itself — a register miscount here is a boot-time
+        // VerifyError, not a host-side failure, so the same fit
+        // check that caught the NativeShield bug must run over it.
+        // The factory must also name the packed loader it delegates
+        // to, delegate all four instantiable component kinds, and
+        // leave instantiateApplication on the default implementation
+        // (the stub Application lives in the base DEX and is created
+        // before the packed loader exists).
+        let source = component_factory();
+        assert_generated_smali_registers_fit(&source, "component factory");
+        assert!(
+            source.contains(
+                "Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;"
+            ),
+            "the factory must delegate to the packed class loader"
+        );
+        for method in [
+            "instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;",
+            "instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;",
+            "instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;",
+            "instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;",
+            "instantiateApplication(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;",
+        ] {
+            assert!(
+                source.contains(&format!(".method public {method}")),
+                "the factory must implement {method}"
+            );
+        }
+        // Only ClassNotFoundException falls back to the framework
+        // default; any other load failure must propagate.
+        assert!(
+            source.contains(".catch Ljava/lang/ClassNotFoundException;"),
+            "the factory must fall back only on ClassNotFoundException"
+        );
+        assert!(
+            !source.contains("dexElements") && !source.contains("pathList"),
+            "the factory must never touch the base loader's internals"
+        );
     }
 
     #[test]

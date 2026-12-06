@@ -1,0 +1,145 @@
+# Round 11 Paso 0, mechanism A (Pedro's choice, 2026-12-05):
+# AppComponentFactory (API 28+) that instantiates the manifest's
+# components from the PACKED dex instead of the base DEX.
+#
+# Why this class exists: the system instantiates Activities (and
+# services, receivers, providers) with the APK's base
+# PathClassLoader, which only sees the stub DEX — the renamed
+# launcher Activity lives only in the packed classes.dat, so the
+# launch died with ClassNotFoundException (Phase O run
+# 47582863573). The factory is declared in the manifest
+# (android:appComponentFactory) and lives in the stub DEX, so the
+# system CAN load it; its instantiate* methods then load the
+# component class from PackedDexLoader.packedClassLoader() — the
+# loader the stub Application installed in attachBaseContext,
+# before any component is instantiated (the framework creates the
+# Application first, then launches components).
+#
+# No reflection over hidden APIs: the delegation is exactly what
+# AppComponentFactory's own default implementation does —
+# ClassLoader.loadClass(name) + Class.newInstance() — only with
+# the packed loader instead of the base loader the framework
+# passes in. Nothing here touches the base loader's internals or
+# any hidden field/method. A class the packed loader does not know
+# (a stub-DEX class such as NexoraProvider, reached through the
+# packed loader's parent chain, or any class on a device where the
+# packed DEX is not installed yet) falls back to the framework's
+# default implementation via super — the fallback only covers
+# ClassNotFoundException; a real load failure (VerifyError, a
+# constructor that throws) propagates and fails closed, never
+# silently downgrades to the base loader.
+#
+# instantiateApplication is NOT delegated: the manifest's
+# android:name is the stub PackedApplication itself (base DEX),
+# and the framework calls instantiateApplication BEFORE
+# attachBaseContext — the packed loader does not exist yet at
+# that point — so the default implementation (load from the base
+# loader) is the correct one.
+#
+# Each delegating method spells the shared fallback offset with
+# TWO labels — `:cond` for the null-loader branch and `:catch`
+# for the handler, both defined at the fallback block — because
+# that is how baksmali renders it, and the staging round-trip
+# check compares label order: a single shared name normalizes
+# differently on the two sides (its first appearance is the
+# branch in the source but the catch directive in the
+# disassembly), and the run fails closed on the mismatch.
+.class public Ldev/nexora/shield/PackedComponentFactory;
+.super Landroid/app/AppComponentFactory;
+
+.method public constructor <init>()V
+    .registers 1
+    invoke-direct {p0}, Landroid/app/AppComponentFactory;-><init>()V
+    return-void
+.end method
+
+.method public instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
+    .registers 5
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cond
+    :try_start
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/app/Activity;
+    return-object v0
+    :try_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
+    :catch
+    :cond
+    invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public instantiateApplication(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;
+    .registers 4
+    invoke-super {p0, p1, p2}, Landroid/app/AppComponentFactory;->instantiateApplication(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;
+    .registers 4
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cond
+    :try_start
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/content/ContentProvider;
+    return-object v0
+    :try_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
+    :catch
+    :cond
+    invoke-super {p0, p1, p2}, Landroid/app/AppComponentFactory;->instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
+    .registers 5
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cond
+    :try_start
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/content/BroadcastReceiver;
+    return-object v0
+    :try_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
+    :catch
+    :cond
+    invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
+    .registers 5
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cond
+    :try_start
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/app/Service;
+    return-object v0
+    :try_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
+    :catch
+    :cond
+    invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
+    move-result-object v0
+    return-object v0
+.end method

@@ -125,6 +125,17 @@ pub const STUB_APPLICATION_CLASS: &str = "Ldev/nexora/shield/PackedApplication;"
 pub const STUB_APPLICATION_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 /// Fully qualified Smali class of the generated in-memory loader helper.
 pub const PACKED_DEX_LOADER_CLASS: &str = "Ldev/nexora/shield/PackedDexLoader;";
+/// Fully qualified Smali class of the generated component factory
+/// (round 11 Paso 0, mechanism A): the `AppComponentFactory` the
+/// manifest names when the APK packs its DEX, so the system
+/// instantiates the manifest's components from the packed DEX
+/// instead of the base DEX (which only holds the stub classes).
+pub const STUB_COMPONENT_FACTORY_CLASS: &str = "Ldev/nexora/shield/PackedComponentFactory;";
+/// The same component factory as a binary class name (`Class.forName`
+/// form). The manifest's `android:appComponentFactory` MUST carry
+/// this form, for the same reason as the stub Application's
+/// `android:name` above.
+pub const STUB_COMPONENT_FACTORY_BINARY_NAME: &str = "dev.nexora.shield.PackedComponentFactory";
 
 /// Which packed-DEX loader the generated stub uses on the device
 /// (round 10 phase E, PLAN §7.1): chosen at runtime from
