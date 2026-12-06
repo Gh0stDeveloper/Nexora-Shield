@@ -1447,12 +1447,27 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 .end method
 
 .method private static installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;
-    .registers 5
+    .registers 6
+    # Round 11 Paso 0, attempt 9: the constructor this called
+    # never existed. InMemoryDexClassLoader has no
+    # (ByteBuffer, String, ClassLoader) constructor on any API
+    # level — its constructors take a ByteBuffer ARRAY as the
+    # first argument (API 26+): (ByteBuffer[], ClassLoader) and
+    # (ByteBuffer[], String, ClassLoader). Phase O run
+    # 47623163579 proved it on the device: the first-boot path
+    # (attempts 6+7 unmasked it) died in installDex with
+    # NoSuchMethodError for the single-ByteBuffer signature.
+    # The single buffer is therefore wrapped in a 1-element
+    # array before the constructor call.
     invoke-static {p0}, Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;
     move-result-object v0
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/nio/ByteBuffer;
+    const/4 v3, 0x0
+    aput-object v0, v2, v3
     new-instance v1, Ldalvik/system/InMemoryDexClassLoader;
-    const-string v2, ""
-    invoke-direct {v1, v0, v2, p1}, Ldalvik/system/InMemoryDexClassLoader;-><init>(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V
+    const-string v3, ""
+    invoke-direct {v1, v2, v3, p1}, Ldalvik/system/InMemoryDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V
     sput-object v1, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     return-object v1
 .end method
@@ -3000,6 +3015,26 @@ mod tests {
             );
         }
         assert!(memory.contains("InMemoryDexClassLoader"));
+        // Round 11 Paso 0, attempt 9: InMemoryDexClassLoader
+        // has no (ByteBuffer, String, ClassLoader) constructor
+        // on any API level — its constructors take a ByteBuffer
+        // ARRAY first (API 26+). Phase O run 47623163579 died
+        // in installDex with NoSuchMethodError for the
+        // single-ByteBuffer signature; the buffer must be
+        // wrapped in a 1-element array.
+        assert!(
+            memory.contains(
+                "InMemoryDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V"
+            ),
+            "installDex must call the ByteBuffer-array InMemoryDexClassLoader constructor"
+        );
+        assert!(
+            !memory.contains(
+                "InMemoryDexClassLoader;-><init>(Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V"
+            ),
+            "installDex must not call the nonexistent single-ByteBuffer constructor"
+        );
+        assert!(memory.contains("new-array"));
         assert_generated_smali_registers_fit(&loader, "loader-disk-path");
     }
 

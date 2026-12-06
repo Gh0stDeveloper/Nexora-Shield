@@ -81,28 +81,39 @@
     # NEXORA_LOAD:installed) while the factory still saw a null
     # loader at the Activity, and this line says whether the
     # loader was already null right here, in the provider.
-    # Each label below is the target of exactly one branch kind
-    # (conditional or goto, never both): baksmali renders one
-    # label per (offset, branch kind), so a shared label comes
-    # back doubled and the staging round-trip fails.
-    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->hasPackedDex(Landroid/content/Context;)Z
-    move-result v1
-    if-nez v1, :have_packed
-    const-string v1, "NexoraGuard"
-    const-string v2, "NEXORA_PROVIDER:no-packed-dex"
-    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    goto :install
-    :have_packed
-    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
-    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
-    move-result-object v1
-    if-eqz v1, :loader_null
-    goto :install
-    :loader_null
-    const-string v1, "NexoraGuard"
-    const-string v2, "NEXORA_PROVIDER:loader-null"
-    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    :install
+    #
+    # Round 11 Paso 0, attempt 8: the attempt-5 gate was
+    # necessary but NOT sufficient, and its diagnosis was
+    # wrong in one respect. A guard-only APK does not merely
+    # lack the packed asset — it lacks the PackedDexLoader
+    # CLASS entirely: the stage writes PackedDexLoader.smali
+    # and PackedApplication.smali (and declares the factory)
+    # only inside `if let Some(delivery) = &self.packed`
+    # (android_runtime.rs), while the provider is written
+    # whenever a guard exists. So the very first reference to
+    # PackedDexLoader — the hasPackedDex call itself — throws
+    # NoClassDefFoundError at resolution, the outer catch logs
+    # UNEXPECTED_FAILURE, and the JNI runtime case fails
+    # (runs 47609242049, 47614712432, 47619627413; baseline
+    # passes, runtime fails; JNI was SUCCESS before attempt 4,
+    # when onCreate only called NativeShield.install, which
+    # exists in every staged APK). The load therefore lives in
+    # its own method, loadPackedDexIfPresent, whose single
+    # try region catches exactly NoClassDefFoundError and logs
+    # NEXORA_PROVIDER:no-packed-loader before returning: in a
+    # guard-only APK there is no packed DEX to load, so
+    # skipping is correct — and in a packed APK the class
+    # always exists, so the catch can never trigger there.
+    # Every other failure (a present but corrupt asset, a
+    # cert mismatch, the IllegalAccessError of run
+    # 47619627413) propagates out of the helper to the outer
+    # catch and fails closed. The first version of this
+    # attempt nested the NoClassDefFoundError try region
+    # inside onCreate's Throwable region; baksmali splits
+    # nested regions into sequential ones and the staging
+    # round-trip refused it, so the helper method is the
+    # shape that round-trips.
+    invoke-direct {p0, v0}, Ldev/nexora/shield/NexoraProvider;->loadPackedDexIfPresent(Landroid/content/Context;)V
     invoke-static {v0}, Ldev/nexora/shield/NativeShield;->install(Landroid/content/Context;)V
 
     const/4 v0, 0x1
@@ -144,6 +155,70 @@
     invoke-static {v2, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
 
     throw v0
+.end method
+
+# Round 11 Paso 0, attempt 8: the packed-DEX load lives in its own
+# method so that the NoClassDefFoundError catch is a single, flat
+# try region (a nested region inside onCreate's Throwable region
+# does not round-trip: baksmali splits nested regions into
+# sequential ones). The method returns void; the caller always
+# proceeds to the guard install. Only NoClassDefFoundError is
+# caught here — a guard-only APK has no PackedDexLoader class at
+# all, so the first reference to it throws at resolution and the
+# handler logs NEXORA_PROVIDER:no-packed-loader. Any other load
+# failure (missing asset is handled by hasPackedDex; a corrupt
+# asset, a cert mismatch, a native error) propagates to onCreate's
+# outer catch and fails closed. hasPackedDex is true only when
+# the first unit's asset opens; loadPackedDex then installs the
+# retained loader, and a still-null loader is logged.
+.method private loadPackedDexIfPresent(Landroid/content/Context;)V
+    .registers 4
+
+    :try_start_0
+    invoke-static {p1}, Ldev/nexora/shield/PackedDexLoader;->hasPackedDex(Landroid/content/Context;)Z
+
+    move-result v0
+
+    if-nez v0, :have_packed
+
+    const-string v0, "NexoraGuard"
+
+    const-string v1, "NEXORA_PROVIDER:no-packed-dex"
+
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    return-void
+
+    :have_packed
+    invoke-static {p1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+
+    move-result-object v0
+
+    if-nez v0, :done
+
+    const-string v0, "NexoraGuard"
+
+    const-string v1, "NEXORA_PROVIDER:loader-null"
+
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    :done
+    return-void
+    :try_end_0
+    .catch Ljava/lang/NoClassDefFoundError; {:try_start_0 .. :try_end_0} :catch_0
+
+    :catch_0
+    move-exception v0
+
+    const-string v0, "NexoraGuard"
+
+    const-string v1, "NEXORA_PROVIDER:no-packed-loader"
+
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    return-void
 .end method
 
 .method public query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;
