@@ -972,6 +972,31 @@ mod tests {
             !source.contains("dexElements") && !source.contains("pathList"),
             "the factory must never touch the base loader's internals"
         );
+        // Round 11 Paso 0, attempt 3: each delegating method logs
+        // WHY it fell back — `null-loader` when the packed loader
+        // was never installed, `<kind>-cnfe` when the packed loader
+        // did not know the class — through logFactory, so a boot
+        // that still fails with ClassNotFoundException says which
+        // side of the load failed instead of staying silent.
+        assert!(
+            source.contains(".method private static logFactory(Ljava/lang/String;)V"),
+            "the factory must define its log helper"
+        );
+        for marker in [
+            "NEXORA_FACTORY:activity-cnfe",
+            "NEXORA_FACTORY:activity-null-loader",
+            "NEXORA_FACTORY:provider-cnfe",
+            "NEXORA_FACTORY:provider-null-loader",
+            "NEXORA_FACTORY:receiver-cnfe",
+            "NEXORA_FACTORY:receiver-null-loader",
+            "NEXORA_FACTORY:service-cnfe",
+            "NEXORA_FACTORY:service-null-loader",
+        ] {
+            assert!(
+                source.contains(marker),
+                "the factory must log the fallback reason {marker}"
+            );
+        }
     }
 
     #[test]

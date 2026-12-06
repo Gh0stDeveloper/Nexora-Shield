@@ -44,6 +44,15 @@
 # differently on the two sides (its first appearance is the
 # branch in the source but the catch directive in the
 # disassembly), and the run fails closed on the mismatch.
+#
+# Fallback diagnostics (Round 11 Paso 0, attempt 3): each method
+# logs WHY it fell back to the framework default — `null-loader`
+# when PackedDexLoader.packedClassLoader() returned null (the
+# packed DEX was never installed in this process) or `<kind>-cnfe`
+# when the packed loader did not know the class — through
+# logFactory (tag NexoraGuard). The two reasons land on different
+# labels (`:catch` logs then `goto :fallback`; `:cond` logs then
+# falls through) so the log tells them apart in logcat.
 .class public Ldev/nexora/shield/PackedComponentFactory;
 .super Landroid/app/AppComponentFactory;
 
@@ -53,8 +62,15 @@
     return-void
 .end method
 
+.method private static logFactory(Ljava/lang/String;)V
+    .registers 3
+    const-string v0, "NexoraGuard"
+    invoke-static {v0, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    return-void
+.end method
+
 .method public instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
-    .registers 5
+    .registers 6
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -68,7 +84,13 @@
     :try_end
     .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
     :catch
+    const-string v1, "NEXORA_FACTORY:activity-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
     :cond
+    const-string v1, "NEXORA_FACTORY:activity-null-loader"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
     move-result-object v0
     return-object v0
@@ -82,7 +104,7 @@
 .end method
 
 .method public instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;
-    .registers 4
+    .registers 5
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -96,14 +118,20 @@
     :try_end
     .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
     :catch
+    const-string v1, "NEXORA_FACTORY:provider-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
     :cond
+    const-string v1, "NEXORA_FACTORY:provider-null-loader"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    :fallback
     invoke-super {p0, p1, p2}, Landroid/app/AppComponentFactory;->instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;
     move-result-object v0
     return-object v0
 .end method
 
 .method public instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
-    .registers 5
+    .registers 6
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -117,14 +145,20 @@
     :try_end
     .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
     :catch
+    const-string v1, "NEXORA_FACTORY:receiver-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
     :cond
+    const-string v1, "NEXORA_FACTORY:receiver-null-loader"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
     move-result-object v0
     return-object v0
 .end method
 
 .method public instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
-    .registers 5
+    .registers 6
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -138,7 +172,13 @@
     :try_end
     .catch Ljava/lang/ClassNotFoundException; {:try_start .. :try_end} :catch
     :catch
+    const-string v1, "NEXORA_FACTORY:service-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
     :cond
+    const-string v1, "NEXORA_FACTORY:service-null-loader"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
     move-result-object v0
     return-object v0

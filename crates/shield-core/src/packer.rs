@@ -989,6 +989,16 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// (the guard returns when the retained loader is already set —
 /// `if-nez`, never `if-eqz`: returning on a *null* loader would make
 /// the first call a no-op and the packed DEXes would never load).
+/// Boot progress is observable in logcat through `NEXORA_LOAD:*`
+/// markers (Round 11 Paso 0, attempt 3): `enter` on every call,
+/// `loading` once the guard passes, `rewrapped` when the re-sealed
+/// copies load, `first-boot` when the asset flow starts, and
+/// `installed` after the installs return — reaching `installed`
+/// means the retained loader is set, because the installs throw
+/// instead of returning on failure. A call that logs `enter` but
+/// no `loading` returned at the guard (the loader was already set);
+/// a call that logs neither was never made (the stub Application
+/// did not run `loadPackedDex`).
 /// Before loading, `loadPackedDex` sweeps stale temporary `.dex`
 /// files from earlier boots (`sweepStaleDexFiles`): a crash between
 /// writing a temporary DEX and deleting it leaves exactly one such
@@ -1081,15 +1091,19 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     // by the `if-nez` fast path; the rewrapped path falls through to
     // its own `return-void`.
     let mut out = String::from(
-        r".class public final Ldev/nexora/shield/PackedDexLoader;
+        r#".class public final Ldev/nexora/shield/PackedDexLoader;
 .super Ljava/lang/Object;
 
 .field private static loader:Ljava/lang/ClassLoader;
 
 .method public static loadPackedDex(Landroid/content/Context;)V
     .registers 12
+    const-string v2, "NEXORA_LOAD:enter"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     if-nez v7, :done
+    const-string v2, "NEXORA_LOAD:loading"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->sweepStaleDexFiles(Landroid/content/Context;)V
     invoke-virtual {p0}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
     move-result-object v7
@@ -1100,9 +1114,13 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
     move-result v10
     if-nez v10, :first_boot
+    const-string v2, "NEXORA_LOAD:rewrapped"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     return-void
     :first_boot
-",
+    const-string v2, "NEXORA_LOAD:first-boot"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+"#,
     );
     let _ = write!(
         &mut out,
@@ -1113,6 +1131,14 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
         "    invoke-static {p0, v9}, Ldev/nexora/shield/PackedDexLoader;->rewrapFirstBoot(Landroid/content/Context;[[B)V\n",
     );
     out.push_str(&installs);
+    // Round 11 Paso 0, attempt 3: boot-progress marker. The
+    // installs either set the retained loader (installDex has no
+    // catch: a failure throws out of loadPackedDex instead of
+    // returning) or throw, so reaching this line means the packed
+    // loader is installed and the factory will see it.
+    out.push_str(
+        "    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n",
+    );
     out.push_str(r#"    :done
     return-void
 .end method
@@ -2416,6 +2442,43 @@ mod tests {
             "the inverted guard must not appear anywhere in the loader"
         );
         assert_generated_smali_registers_fit(&loader, "loader-guard");
+    }
+
+    #[test]
+    fn loader_logs_load_progress_for_boot_diagnosis() {
+        // Round 11 Paso 0, attempt 3: the API 35 Standard boot
+        // failed with the packed loader apparently never installed
+        // and no rewrap line in logcat, and the stub had no marker
+        // that could tell "never called" from "returned at the
+        // guard" from "installed". loadPackedDex now logs its
+        // progress through logRewrap, in this order: enter on every
+        // call, loading once the guard passes, rewrapped when the
+        // re-sealed copies load, first-boot when the asset flow
+        // starts, installed after the installs return (reaching it
+        // means the retained loader is set: the installs throw
+        // instead of returning on failure).
+        let loader = packed_dex_loader_smali(3, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let mut previous = 0_usize;
+        for marker in [
+            "NEXORA_LOAD:enter",
+            "NEXORA_LOAD:loading",
+            "NEXORA_LOAD:rewrapped",
+            "NEXORA_LOAD:first-boot",
+            "NEXORA_LOAD:installed",
+        ] {
+            let at = load[previous..]
+                .find(marker)
+                .unwrap_or_else(|| panic!("loadPackedDex must log {marker}"));
+            previous += at + marker.len();
+        }
+        assert!(
+            load.contains(
+                "invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V"
+            ),
+            "the progress markers must go through logRewrap"
+        );
     }
 
     #[test]
