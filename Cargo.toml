@@ -16,6 +16,24 @@ members = [
     "crates/shield-cli",
 ]
 
+# Round 11 phase C (task 1): the runtime `.so` is the bootstrap
+# that decrypts everything and cannot itself be encrypted, so the
+# binary must not hand a reverser its map. `panic = "abort"` keeps
+# file paths and module names out of the binary (a panic aborts
+# the process instead of unwinding with a verbose message) and
+# fails closed; `debug = false` ships no debug info; `strip =
+# "symbols"` removes the static symbol table (`.symtab`) while
+# keeping `.dynsym`, which the linker needs. The Android targets
+# also carry `-C strip=symbols` in `.cargo/config.toml` (belt and
+# braces: the profile covers the host `.so` the JNI test uses).
+# `verify_library` (integrated_native.rs) enforces the strip: a
+# library carrying `.symtab` is refused, so a stale or cached
+# un-stripped build cannot ship.
+[profile.release]
+panic = "abort"
+debug = false
+strip = "symbols"
+
 [workspace.package]
 version = "1.0.0"
 edition = "2021"

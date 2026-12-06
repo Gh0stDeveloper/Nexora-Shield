@@ -607,6 +607,7 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
         || bytes[5] != 1
         || u16::from_le_bytes([bytes[18], bytes[19]]) != machine
         || occurrences(bytes, marker.as_bytes()) != 1
+        || has_static_symbol_table(bytes)
         || image
             .entries
             .iter()
@@ -660,6 +661,86 @@ fn occurrences(bytes: &[u8], needle: &[u8]) -> usize {
     } else {
         bytes.windows(needle.len()).filter(|b| *b == needle).count()
     }
+}
+
+/// Round 11 phase C (task 1): true when the library carries a
+/// static symbol table (`.symtab`, `SHT_SYMTAB`). A stripped
+/// library has no section-header table at all (or one without a
+/// `SHT_SYMTAB` entry); `.dynsym` is a different section type
+/// (`SHT_DYNSYM`) and is unaffected. Only a positively identified
+/// `SHT_SYMTAB` section rejects: a missing or unreadable section
+/// table cannot carry a usable `.symtab` (nm/readelf cannot read
+/// it either), so it is not a rejection — the other
+/// `verify_library` checks (ELF magic, machine, commitment
+/// marker, entry bytes) still apply. Extended section numbering
+/// (`e_shnum == 0`, real count in section 0's `sh_size`) is
+/// honoured so a table cannot hide behind it.
+fn has_static_symbol_table(bytes: &[u8]) -> bool {
+    // ELF64 header: e_shoff @ 32 (u64), e_shentsize @ 58 (u16),
+    // e_shnum @ 60 (u16); section header 64 bytes, sh_type @ +4.
+    // ELF32 header: e_shoff @ 32 (u32), e_shentsize @ 46 (u16),
+    // e_shnum @ 48 (u16); section header 40 bytes, sh_type @ +4.
+    const SHT_SYMTAB: u32 = 2;
+    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
+        return false;
+    }
+    let is_64 = bytes[4] == 2;
+    let (shoff, shentsize, shnum) = if is_64 {
+        (
+            u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8])) as usize,
+            u16::from_le_bytes(bytes[58..60].try_into().unwrap_or([0; 2])) as usize,
+            u16::from_le_bytes(bytes[60..62].try_into().unwrap_or([0; 2])) as usize,
+        )
+    } else if bytes[4] == 1 {
+        (
+            u32::from_le_bytes(bytes[32..36].try_into().unwrap_or([0; 4])) as usize,
+            u16::from_le_bytes(bytes[46..48].try_into().unwrap_or([0; 2])) as usize,
+            u16::from_le_bytes(bytes[48..50].try_into().unwrap_or([0; 2])) as usize,
+        )
+    } else {
+        return false;
+    };
+    if shoff == 0 {
+        return false;
+    }
+    let shdr_size = if is_64 { 64 } else { 40 };
+    if shentsize < shdr_size {
+        return false;
+    }
+    // Extended numbering: the real count lives in section 0's sh_size
+    // (ELF64 @ +32 u64, ELF32 @ +20 u32).
+    let mut count = shnum;
+    if count == 0 {
+        let size_off = shoff + if is_64 { 32 } else { 20 };
+        let size_len = if is_64 { 8 } else { 4 };
+        let Some(size_bytes) = bytes.get(size_off..size_off + size_len) else {
+            return false;
+        };
+        count = if is_64 {
+            u64::from_le_bytes(size_bytes.try_into().unwrap_or([0; 8])) as usize
+        } else {
+            u32::from_le_bytes(size_bytes.try_into().unwrap_or([0; 4])) as usize
+        };
+        if count == 0 {
+            return false;
+        }
+    }
+    if count > 10_000 {
+        return false;
+    }
+    for index in 0..count {
+        let Some(header) = bytes.get(shoff + index * shentsize..shoff + (index + 1) * shentsize)
+        else {
+            return false;
+        };
+        let Some(type_bytes) = header.get(4..8) else {
+            return false;
+        };
+        if u32::from_le_bytes(type_bytes.try_into().unwrap_or([0; 4])) == SHT_SYMTAB {
+            return true;
+        }
+    }
+    false
 }
 fn private_cache(path: &Path) -> Result<()> {
     let mut b = fs::DirBuilder::new();
@@ -793,6 +874,32 @@ mod tests {
         let root = derive_content_root(&[0x42_u8; 32], b"test constants", &identity)
             .map_err(|_| refuse("content root"))?;
         KeySchedule::new(root.as_ref(), identity).map_err(|_| refuse("content schedule"))
+    }
+
+    /// Round 11 phase C (task 1): a 64-bit ELF blob carrying the
+    /// commitment marker and the shipped entry bytes, plus a
+    /// section-header table with one entry per `section_types`
+    /// (each a 64-byte ELF64 section header whose `sh_type` is the
+    /// given value). An empty list means a table with no sections
+    /// (`e_shnum == 0`), the fully stripped shape.
+    fn library_blob_with_sections(marker: &str, shipped: &[u8], section_types: &[u32]) -> Vec<u8> {
+        let mut blob = vec![0xAAu8; 64];
+        blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        blob.extend_from_slice(&[0xBBu8; 16]);
+        blob.extend_from_slice(shipped);
+        blob.extend_from_slice(&[0xCCu8; 16]);
+        let shoff = blob.len() as u64;
+        for section_type in section_types {
+            let mut header = vec![0u8; 64];
+            header[4..8].copy_from_slice(&section_type.to_le_bytes());
+            blob.extend_from_slice(&header);
+        }
+        blob[32..40].copy_from_slice(&shoff.to_le_bytes());
+        blob[58..60].copy_from_slice(&64u16.to_le_bytes());
+        blob[60..62].copy_from_slice(&(section_types.len() as u16).to_le_bytes());
+        blob
     }
 
     fn ndk_dir_with(revision: &str) -> Result<(Workspace, PathBuf)> {
@@ -997,6 +1104,54 @@ mod tests {
             b"api.fixture.nexora.dev".iter().copied(),
         );
         assert!(verify_library(&plaintext_blob, "arm64-v8a", &image).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_rejects_a_library_with_a_static_symbol_table() -> Result<()> {
+        // Round 11 phase C (task 1): the runtime library must be
+        // stripped. A blob identical to the accepted one except for
+        // a section-header table carrying one SHT_SYMTAB section
+        // must be refused, even though the marker and the shipped
+        // entry bytes are all present and correct.
+        let mut image = test_image()?;
+        image
+            .protect_string(0, "api.fixture.nexora.dev")
+            .map_err(|_| refuse("protect string"))?;
+        let entry = image.entries.first().ok_or_else(|| refuse("no entry"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let shipped = obscure_entry_bytes(&entry.digest, &entry.plaintext);
+        let blob = library_blob_with_sections(&marker, &shipped, &[2]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_accepts_a_stripped_library_with_sections() -> Result<()> {
+        // Round 11 phase C (task 1): a stripped library may still
+        // carry a section-header table (for example a SHT_DYNSYM
+        // entry, which the linker needs) — only SHT_SYMTAB
+        // rejects. The same blob with a SHT_DYNSYM section (type
+        // 11) instead of SHT_SYMTAB must be accepted.
+        let mut image = test_image()?;
+        image
+            .protect_string(0, "api.fixture.nexora.dev")
+            .map_err(|_| refuse("protect string"))?;
+        let entry = image.entries.first().ok_or_else(|| refuse("no entry"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let shipped = obscure_entry_bytes(&entry.digest, &entry.plaintext);
+        let blob = library_blob_with_sections(&marker, &shipped, &[11]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_ok());
+        // And a table with no sections at all (e_shnum == 0) is the
+        // fully stripped shape: also accepted.
+        let blob = library_blob_with_sections(&marker, &shipped, &[]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_ok());
         Ok(())
     }
 
