@@ -347,6 +347,12 @@ jobs:
           # first boot re-seals under whatever backing the device
           # provides and records the decision in the evidence.
           assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
+          # Round 11 Paso 0, mechanism A: on minSdk 28 the system
+          # instantiates the renamed launcher from the packed DEX
+          # through the stub component factory, so nothing ships
+          # unpacked (mechanism D is the API 24–27 fallback only).
+          assert "component_factory=dev.nexora.shield.PackedComponentFactory" in dp["detail"], dp["detail"]
+          assert "launcher_exempt_classes=0:[]" in dp["detail"], dp["detail"]
           print(f'PROTECTED_OK: output_sha256={public["output_sha256"]}')
           PY
           # Round 10 phase E: the other legs of the loader matrix.
@@ -415,6 +421,10 @@ jobs:
           # device, so the emulator leg expects that refusal (see the
           # job header comment for when to flip it).
           assert "require_hardware_keystore=true" in dp["detail"], dp["detail"]
+          # Round 11 Paso 0, mechanism A: Hardened on minSdk 28 also
+          # wires the component factory and exempts nothing.
+          assert "component_factory=dev.nexora.shield.PackedComponentFactory" in dp["detail"], dp["detail"]
+          assert "launcher_exempt_classes=0:[]" in dp["detail"], dp["detail"]
           # Standard on minSdk 24: on-disk loader, recorded in evidence.
           api24 = json.loads(Path("build/o1-protected-24/evidence-public.json").read_text())
           assert api24["production_protected"] is True
@@ -423,6 +433,15 @@ jobs:
           assert "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)" in dp24["detail"], dp24["detail"]
           assert "min_sdk=24" in dp24["detail"] and "profile=standard" in dp24["detail"]
           assert "require_hardware_keystore=false" in dp24["detail"], dp24["detail"]
+          # Round 11 Paso 0, mechanism D: below API 28 there is no
+          # component factory, so the launcher Activity ships
+          # unpacked in the stub DEX — and its transitive closure
+          # with it, because a base-DEX class cannot resolve a packed
+          # class (the fixture's MainActivity calls Probe and QA in
+          # onCreate, so the closure is exactly those 3 classes; the
+          # names are renamed per run, so only the count is pinned).
+          assert "component_factory=dev.nexora.shield.PackedComponentFactory" in dp24["detail"], dp24["detail"]
+          assert "launcher_exempt_classes=3:[" in dp24["detail"], dp24["detail"]
           print('PROTECTED_OK_HARDENED_AND_API24')
           PY
       - name: Boot representative Android device
