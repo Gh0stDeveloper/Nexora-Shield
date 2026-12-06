@@ -22,6 +22,7 @@ mod hardening;
 mod integrity;
 mod jni_bridge;
 mod jni_onload;
+mod load_guard;
 // The message table is consumed by the Android-gated JNI surface
 // (`runtime_jni` and its `#[path]` submodules) as well as by the
 // portable modules; in host builds without `android-runtime` the

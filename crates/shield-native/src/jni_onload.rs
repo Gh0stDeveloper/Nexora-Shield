@@ -142,6 +142,13 @@ fn load(vm: *mut jni::sys::JavaVM) -> Result<(), ()> {
     }
     env.register_native_methods(&class, &methods)
         .map_err(|_| ())?;
+    // Round 11 Fase C tarea 4: the natives are registered — now
+    // record the load-time debug observation, before any app code
+    // runs. Fail-open by construction (`record` never errors):
+    // a debugger present at load and gone before `nStart` must
+    // still reach the fused decision, and a failed collection
+    // must never fail the load.
+    crate::load_guard::record(&mut env);
     Ok(())
 }
 

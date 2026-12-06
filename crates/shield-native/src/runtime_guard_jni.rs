@@ -227,7 +227,21 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
         tracer_pid: Some(tracer),
         ..DebugObservation::default()
     };
-    let maps = proc_text("/proc/self/maps", 4 * 1024 * 1024)?.to_ascii_lowercase();
+    // Round 11 Fase C tarea 4: fuse the load-time observation
+    // recorded by `JNI_OnLoad` into the start-time observation
+    // before deciding. A debugger present at load and gone
+    // before `nStart` still contributes its family; the same
+    // fact seen at both moments still counts once (the
+    // corruption gate deduplicates by family). The policy
+    // applied here is unchanged — it is the guard's own.
+    let debug = match crate::load_guard::get() {
+        Some(load) => load.merge_debug(&debug),
+        None => debug,
+    };
+    let mut maps = proc_text("/proc/self/maps", 4 * 1024 * 1024)?.to_ascii_lowercase();
+    if let Some(load) = crate::load_guard::get() {
+        maps = load.merged_maps(maps);
+    }
     let count = [
         "frida-agent",
         "libfrida-gadget",
