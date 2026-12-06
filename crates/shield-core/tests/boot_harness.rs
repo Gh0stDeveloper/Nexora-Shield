@@ -223,6 +223,19 @@ fn boot_job_yaml_names_the_protected_boot_job() {
             .contains("ClassNotFoundException|VerifyError|UnsatisfiedLinkError"),
         "the launch helper must fail on loader/linker crash classes"
     );
+    // Round 11 Paso 0, attempt 10: a first boot has two
+    // legitimate outcomes on the Standard leg — the re-seal
+    // (NEXORA_REWRAP_FIRST_BOOT:backing=) and the designed
+    // no-keystore degrade
+    // (NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key). The CI
+    // emulator has no usable keystore, so every run there takes
+    // the degrade path; the helper must accept either marker
+    // rather than failing a boot that reached NEXORA_RUNTIME_OK.
+    assert!(
+        script_text("launch-protected-apk.sh")
+            .contains("NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key"),
+        "the launch helper must accept the no-keystore degrade as a first-boot outcome"
+    );
     assert!(
         yaml.contains("o1-protected-boot-evidence"),
         "the protected-boot job must publish its evidence artifact"

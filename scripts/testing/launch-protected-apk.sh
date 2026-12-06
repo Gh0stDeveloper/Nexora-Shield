@@ -151,8 +151,24 @@ else
   # Round 10 phase B: a fresh install (the script uninstalls first)
   # is a first boot, so the loader must have re-sealed the packed
   # units under the Keystore key and recorded the backing it got.
-  grep -q 'NEXORA_REWRAP_FIRST_BOOT:backing=' "$out_dir/logcat.txt" || {
-    echo 'Protected APK booted without the first-boot rewrap marker; last logcat:' >&2
+  # Round 11 Paso 0, attempt 10: a first boot has a second
+  # legitimate outcome. When the device has no usable keystore,
+  # ensureRewrapKey returns null and the Standard profile (which
+  # does not require hardware) degrades to loading with the boot
+  # key — NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key — and
+  # deliberately does NOT re-seal (there is no key to seal with)
+  # and does NOT write the rewrap marker. That is the designed
+  # degrade (pinned by the packer unit test), not a missing
+  # rewrap: the CI emulator (aosp_atd) has no usable keystore,
+  # so every run there takes the degrade path — runs
+  # 47619627413, 47623163579 and 47627541220 all logged
+  # NO_KEYSTORE, and 47627541220 booted to NEXORA_RUNTIME_OK
+  # with the renamed Activity instantiated by the factory.
+  # Forcing a FIRST_BOOT marker on the degrade path would fake a
+  # re-seal that never happened. The script therefore accepts
+  # either first-boot outcome on the Standard leg.
+  grep -q 'NEXORA_REWRAP_FIRST_BOOT:backing=' "$out_dir/logcat.txt" || grep -q 'NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key' "$out_dir/logcat.txt" || {
+    echo 'Protected APK booted without a first-boot rewrap marker; last logcat:' >&2
     dump_failure_logcat
     exit 1
   }

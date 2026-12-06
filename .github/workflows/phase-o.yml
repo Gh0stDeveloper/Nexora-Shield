@@ -140,13 +140,23 @@ jobs:
   # rewrap. The Standard legs (API 35 in-memory, API 24 on-disk)
   # degrade with evidence — the emulator Keystore is software-backed
   # (or an emulated TEE), so they must log NEXORA_REWRAP_FIRST_BOOT
-  # with the backing they got and still reach NEXORA_RUNTIME_OK. The
-  # Hardened leg requires hardware (`require_hardware_keystore=true`),
-  # so on the emulator it must refuse the boot fail-closed with
-  # NEXORA_REWRAP_HARDWARE_REQUIRED and never reach NEXORA_RUNTIME_OK.
-  # That expectation rests on the emulator's Keystore being
-  # software-backed: if a future emulator image reports a hardware
-  # (TEE) backing, the Hardened leg will boot instead — flip it to
+  # with the backing they got and still reach NEXORA_RUNTIME_OK.
+  # Round 11 Paso 0, attempt 10: that premise does not hold on
+  # this emulator image — ensureRewrapKey returns null (no usable
+  # keystore at all, not even software-backed), so the Standard
+  # legs take the designed no-keystore degrade and log
+  # NEXORA_REWRAP_NO_KEYSTORE:loaded-with-boot-key instead of
+  # re-sealing (runs 47619627413, 47623163579, 47627541220 all
+  # logged NO_KEYSTORE; 47627541220 booted to NEXORA_RUNTIME_OK).
+  # The launch script therefore accepts either first-boot outcome
+  # on the Standard legs. The Hardened leg requires hardware
+  # (`require_hardware_keystore=true`), so on the emulator it must
+  # refuse the boot fail-closed with NEXORA_REWRAP_HARDWARE_REQUIRED
+  # and never reach NEXORA_RUNTIME_OK. That expectation rests on
+  # the emulator having no usable keystore: if a future emulator
+  # image reports a software or hardware (TEE) backing, the
+  # Standard legs will log NEXORA_REWRAP_FIRST_BOOT instead (still
+  # accepted) and the Hardened leg will boot instead — flip it to
   # the `boot` expectation and assert NEXORA_REWRAP_FIRST_BOOT there
   # rather than weakening the fail-closed assertion.
   #
