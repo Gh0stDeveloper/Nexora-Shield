@@ -1517,8 +1517,19 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # library search path is the empty string.
     const-string v4, ""
     invoke-direct {v3, v1, v2, v4, p1}, Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V
-    invoke-virtual {v0}, Ljava/io/File;->delete()Z
-    move-result v1
+    # Round 11 Paso 0, attempt 12: the temporary DEX must NOT be
+    # deleted here. The round-10 design deleted it right after
+    # creating the loader, assuming DexClassLoader loads the DEX
+    # eagerly — on API 24 it does not: DexPathList defers the
+    # load and dex2oat runs asynchronously, so Phase O run
+    # 47631949209 proved the delete breaks the load (dex2oat
+    # "Failed to read magic number", DexFile "Unable to open ...
+    # No such file or directory", the loader installed empty and
+    # the API 24 leg failed at startup). The file must live as
+    # long as the loader does; stale files from earlier boots
+    # are swept by sweepStaleDexFiles at the next loadPackedDex,
+    # before any unit loads. Only the failure handler below
+    # deletes it.
     sput-object v3, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     return-object v3
     :try_install_end
@@ -2946,7 +2957,30 @@ mod tests {
         );
         assert!(
             on_disk.contains("Ljava/io/File;->delete()Z"),
-            "the temporary DEX must be deleted after the loader is created"
+            "a failed install must delete the temporary DEX"
+        );
+        // Round 11 Paso 0, attempt 12 (Phase O run 47631949209):
+        // the temporary DEX must NOT be deleted on the success
+        // path. DexClassLoader on API 24 loads lazily (DexPathList
+        // defers, dex2oat runs asynchronously), so deleting the
+        // file right after creating the loader broke the load
+        // (dex2oat could not read it, DexFile could not open it,
+        // the loader installed empty). The file must live as long
+        // as the loader does; stale files are swept at the next
+        // boot. Only the failure handler deletes it.
+        let ctor = on_disk
+            .find("Ldalvik/system/DexClassLoader;-><init>")
+            .expect("installDexOnDisk must create a DexClassLoader");
+        let retained = on_disk
+            .find("sput-object")
+            .expect("the disk loader must be retained like the memory loader");
+        assert!(
+            ctor < retained,
+            "the loader must be created before it is retained"
+        );
+        assert!(
+            !on_disk[ctor..retained].contains("Ljava/io/File;->delete()Z"),
+            "the temporary DEX must not be deleted between creating the loader and retaining it"
         );
         assert!(
             on_disk.contains("move-exception"),
