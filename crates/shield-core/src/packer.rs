@@ -1548,6 +1548,28 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-virtual {p1}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
     move-result-object v0
     if-eqz v0, :no_code_cache
+    # Round 11 Paso 0, attempt 13: the temporary DEX lives in a
+    # subdirectory of the code cache dir, NOT directly in it.
+    # The optimized directory passed to DexClassLoader is the
+    # code cache dir itself, and ART computes the oat path as
+    # <optimizedDirectory>/<basename of the dex> — so with the
+    # dex directly in the code cache dir, the oat location IS
+    # the dex path, and the runtime truncates the dex file when
+    # it opens the oat output before dex2oat reads it. Phase O
+    # run 47637224387 proved it: dex2oat "Failed to read magic
+    # number" and DexFile "No such file or directory" on a file
+    # the loader never deleted (attempt 12 removed that
+    # delete). With the dex in the "nexora-shield-dex"
+    # subdirectory, the oat lands at
+    # <codeCache>/nxshield-*.dex while the dex stays at
+    # <codeCache>/nexora-shield-dex/nxshield-*.dex — no
+    # collision, and the dex survives for the loader's life.
+    new-instance v2, Ljava/io/File;
+    const-string v3, "nexora-shield-dex"
+    invoke-direct {v2, v0, v3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {v2}, Ljava/io/File;->mkdirs()Z
+    move-result v3
+    move-object v0, v2
     invoke-static {}, Ljava/util/UUID;->randomUUID()Ljava/util/UUID;
     move-result-object v1
     invoke-virtual {v1}, Ljava/util/UUID;->toString()Ljava/lang/String;
@@ -1587,12 +1609,35 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 .end method
 
 .method private static sweepStaleDexFiles(Landroid/content/Context;)V
-    .registers 7
+    .registers 4
+    # Round 11 Paso 0, attempt 13: the temporary DEX lives in
+    # the "nexora-shield-dex" subdirectory of the code cache dir
+    # (see writeTempDex), so the sweep covers that subdirectory
+    # and, for files left by older builds that wrote directly
+    # into the code cache dir, the top level too. Both sweeps go
+    # through sweepDexDir, which never throws.
     :try_sweep
     invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
     move-result-object v0
     if-eqz v0, :sweep_done
-    invoke-virtual {v0}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-dex"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepDexDir(Ljava/io/File;)V
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->sweepDexDir(Ljava/io/File;)V
+    :sweep_done
+    return-void
+    :try_sweep_end
+    .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
+    :sweep_swallow
+    return-void
+.end method
+
+.method private static sweepDexDir(Ljava/io/File;)V
+    .registers 7
+    :try_sweep
+    if-eqz p0, :sweep_done
+    invoke-virtual {p0}, Ljava/io/File;->listFiles()[Ljava/io/File;
     move-result-object v1
     if-eqz v1, :sweep_done
     array-length v2, v1
@@ -3033,6 +3078,22 @@ mod tests {
         assert!(write.contains("\".dex\""), "temp name suffix");
         assert!(write.contains("FileOutputStream"));
         assert!(write.contains("getCodeCacheDir"));
+        // Round 11 Paso 0, attempt 13 (Phase O run 47637224387):
+        // the temporary DEX must live in a subdirectory of the
+        // code cache dir, not directly in it: the optimized
+        // directory is the code cache dir itself, and ART
+        // computes the oat path as <optimizedDirectory>/<basename
+        // of the dex> — with the dex directly in the code cache
+        // dir the oat location IS the dex path, and the runtime
+        // truncates the dex before dex2oat reads it.
+        assert!(
+            write.contains("\"nexora-shield-dex\""),
+            "the temporary DEX must live in its own subdirectory of the code cache dir"
+        );
+        assert!(
+            write.contains("mkdirs"),
+            "the temporary DEX subdirectory must be created"
+        );
         assert!(
             write.contains("move-exception"),
             "a failed write must delete the partial temporary file"
@@ -3054,15 +3115,33 @@ mod tests {
         let sweep = generated_method_body(&loader, "sweepStaleDexFiles")
             .expect("loader must define sweepStaleDexFiles");
         assert!(sweep.contains("getCodeCacheDir"));
-        assert!(sweep.contains("listFiles"));
-        assert!(sweep.contains("\"nxshield-\""));
-        assert!(sweep.contains("\".dex\""));
-        assert!(sweep.contains("startsWith"));
-        assert!(sweep.contains("endsWith"));
-        assert!(sweep.contains("Ljava/io/File;->delete()Z"));
+        // Round 11 Paso 0, attempt 13: the per-directory loop
+        // lives in sweepDexDir; sweepStaleDexFiles sweeps the
+        // subdirectory (where the temporary DEX now lives) and
+        // the top level (files left by older builds).
+        assert!(
+            sweep.contains("\"nexora-shield-dex\""),
+            "the sweep must cover the temporary DEX subdirectory"
+        );
+        assert!(
+            sweep.contains("sweepDexDir"),
+            "the sweep must delegate the per-directory loop to sweepDexDir"
+        );
         assert!(
             sweep.contains("return-void"),
             "the sweep must never throw: a failed sweep is swallowed, never fatal"
+        );
+        let sweep_dir =
+            generated_method_body(&loader, "sweepDexDir").expect("loader must define sweepDexDir");
+        assert!(sweep_dir.contains("listFiles"));
+        assert!(sweep_dir.contains("\"nxshield-\""));
+        assert!(sweep_dir.contains("\".dex\""));
+        assert!(sweep_dir.contains("startsWith"));
+        assert!(sweep_dir.contains("endsWith"));
+        assert!(sweep_dir.contains("Ljava/io/File;->delete()Z"));
+        assert!(
+            sweep_dir.contains("return-void"),
+            "the per-directory sweep must never throw"
         );
         // The memory path writes nothing to disk, by method, not by
         // whole-loader assertion (the disk path legitimately writes).
