@@ -819,6 +819,20 @@ jobs:
               exit 1
             fi
 
+            # Round 11 Fase C tarea 5: the `.so` ships stripped —
+            # no static symbol table (`.symtab`, SHT_SYMTAB) and
+            # no static symbols at all. `verify_library` rejects a
+            # library that carries one (host side); this asserts the
+            # built artifact itself, the mirror of that check.
+            if readelf -S "$so" 2>/dev/null | grep -q "SYMTAB"; then
+              echo "static symbol table (.symtab) in $so" >&2
+              exit 1
+            fi
+            if nm --defined-only "$so" 2>/dev/null | grep -q .; then
+              echo "static symbols in $so: the library must ship stripped" >&2
+              exit 1
+            fi
+
             # Round 11 Fase C tarea 3: no HKDF label, asset path or
             # `nexora-shield` domain may survive in the `.so` as a
             # plaintext literal — they live XOR-obfuscated and decode
@@ -831,6 +845,20 @@ jobs:
             fi
             if strings "$so" | grep -q "nexora-shield"; then
               echo "plaintext nexora-shield literal in $so" >&2
+              exit 1
+            fi
+            # Round 11 Fase C tarea 5: no `dev.nexora` literal either
+            # (the plain build carries no `nexora` string at all —
+            # measured 0, both ABIs: no commitment marker here,
+            # only the lane embeds the frozen image, and the generic
+            # error texts compile in only with android-runtime).
+            if strings "$so" | grep -q "dev.nexora"; then
+              echo "plaintext dev.nexora literal in $so" >&2
+              exit 1
+            fi
+            nexora_count="$(strings "$so" | grep -ci "nexora" || true)"
+            if [[ "$nexora_count" -ne 0 ]]; then
+              echo "unexpected nexora strings in $so (want 0, got $nexora_count)" >&2
               exit 1
             fi
           done
@@ -851,6 +879,17 @@ jobs:
           cargo build --locked --release -p nexora-shield-native --features android-runtime --target aarch64-linux-android --target x86_64-linux-android
           for so in target/aarch64-linux-android/release/libnexora_shield_native.so target/x86_64-linux-android/release/libnexora_shield_native.so; do
             test -s "$so"
+            # Round 11 Fase C tarea 5: no static symbol table here
+            # either — same mirror of the `verify_library` check as
+            # in the plain build above.
+            if readelf -S "$so" 2>/dev/null | grep -q "SYMTAB"; then
+              echo "static symbol table (.symtab) in android-runtime $so" >&2
+              exit 1
+            fi
+            if nm --defined-only "$so" 2>/dev/null | grep -q .; then
+              echo "static symbols in android-runtime $so: the library must ship stripped" >&2
+              exit 1
+            fi
             if strings "$so" | grep -q "NexoraShield:"; then
               echo "plaintext HKDF label in android-runtime $so" >&2
               exit 1
@@ -861,6 +900,21 @@ jobs:
             fi
             if strings "$so" | grep -q "dev.nexora"; then
               echo "plaintext dev.nexora literal in android-runtime $so" >&2
+              exit 1
+            fi
+            # Round 11 Fase C tarea 5: pin the documented by-design
+            # remainder — exactly 2 `nexora` strings, the generic
+            # error text ("Nexora runtime rejected the operation",
+            # two call sites, play_integrity.rs + runtime_jni.rs).
+            # No commitment marker here: only the lane embeds the
+            # frozen image, so the e2e `.so` carries 3 (marker + 2
+            # error texts) while this imageless build carries 2.
+            # Anything else (a label, a domain, a package name)
+            # would already have failed the checks above; a count
+            # other than 2 means the remainder itself drifted.
+            nexora_count="$(strings "$so" | grep -ci "nexora" || true)"
+            if [[ "$nexora_count" -ne 2 ]]; then
+              echo "unexpected nexora strings in android-runtime $so (want 2, got $nexora_count)" >&2
               exit 1
             fi
           done
