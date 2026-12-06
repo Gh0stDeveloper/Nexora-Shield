@@ -1503,7 +1503,20 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-virtual {v2}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
     move-result-object v2
     new-instance v3, Ldalvik/system/DexClassLoader;
-    invoke-direct {v3, v1, v2, p1}, Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V
+    # Round 11 Paso 0, attempt 11: the constructor this called
+    # never existed either — same class of bug as installDex
+    # (attempt 9). DexClassLoader has no (String, String,
+    # ClassLoader) constructor on any API level; its constructor
+    # takes the library search path as well: (String dexPath,
+    # String optimizedDirectory, String librarySearchPath,
+    # ClassLoader parent). Phase O run 47628863423 proved it
+    # on the API 24 leg (the first run to reach it: Standard 28
+    # booted and Hardened refused as required): the on-disk
+    # install died with NoSuchMethodError for the 3-arg
+    # signature. The packed DEX has no native libraries, so the
+    # library search path is the empty string.
+    const-string v4, ""
+    invoke-direct {v3, v1, v2, v4, p1}, Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V
     invoke-virtual {v0}, Ljava/io/File;->delete()Z
     move-result v1
     sput-object v3, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
@@ -2913,6 +2926,24 @@ mod tests {
             .expect("loader must define installDexOnDisk");
         assert!(on_disk.contains("getCodeCacheDir"));
         assert!(on_disk.contains("DexClassLoader"));
+        // Round 11 Paso 0, attempt 11: DexClassLoader has no
+        // (String, String, ClassLoader) constructor on any API
+        // level — its constructor takes the library search path
+        // as well. Phase O run 47628863423 died on the API 24
+        // leg with NoSuchMethodError for the 3-arg signature;
+        // the on-disk install must call the 4-arg constructor.
+        assert!(
+            on_disk.contains(
+                "Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V"
+            ),
+            "installDexOnDisk must call the 4-arg DexClassLoader constructor"
+        );
+        assert!(
+            !on_disk.contains(
+                "Ldalvik/system/DexClassLoader;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V"
+            ),
+            "installDexOnDisk must not call the nonexistent 3-arg DexClassLoader constructor"
+        );
         assert!(
             on_disk.contains("Ljava/io/File;->delete()Z"),
             "the temporary DEX must be deleted after the loader is created"
