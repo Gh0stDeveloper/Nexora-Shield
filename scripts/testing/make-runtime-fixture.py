@@ -126,6 +126,23 @@ digest = base64.b64encode(hashlib.sha256(probe.encode()).digest()).decode()
     move-result-object v1
     const-string v2, "NexoraRuntime"
     invoke-static {{v2, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    # Round 11 Paso 0, attempt 14: toString() alone does not name
+    # the throw site (Phase O run 47640954837: "NullPointerException:
+    # asset" on API 24 with the on-disk loader now working and
+    # dex2oat green). Log the full stack trace too —
+    # printStackTrace(PrintWriter) needs no reflection and no
+    # getClass(), so inspect_access still passes. Test-only
+    # fixture code.
+    new-instance v3, Ljava/io/StringWriter;
+    invoke-direct {{v3}}, Ljava/io/StringWriter;-><init>()V
+    new-instance v4, Ljava/io/PrintWriter;
+    invoke-direct {{v4, v3}}, Ljava/io/PrintWriter;-><init>(Ljava/io/Writer;)V
+    invoke-virtual {{v0, v4}}, Ljava/lang/Throwable;->printStackTrace(Ljava/io/PrintWriter;)V
+    invoke-virtual {{v4}}, Ljava/io/PrintWriter;->flush()V
+    invoke-virtual {{v3}}, Ljava/io/StringWriter;->toString()Ljava/lang/String;
+    move-result-object v1
+    const-string v2, "NexoraRuntime"
+    invoke-static {{v2, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     instance-of v1, v0, Ljava/lang/SecurityException;
     if-nez v1, :rejected
     instance-of v1, v0, Ljava/lang/ExceptionInInitializerError;
