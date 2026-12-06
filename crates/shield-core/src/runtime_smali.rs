@@ -263,7 +263,7 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;
 .end method
 
-.method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B
+.method public static native nOpenPackedDex([[B[BLjava/lang/String;)[B
 .end method
 
 .method private static native nExportRevealedImage()[B
@@ -911,9 +911,26 @@ mod tests {
         // already linked. The declaration takes the signing lineage
         // (`[[B`), the encrypted `.dat` (`[B`) and the unit name,
         // and returns the decrypted DEX bytes (`[B`).
+        // Round 11 Paso 0, attempt 7: the declaration must be
+        // PUBLIC. It was `private` since round 10, and the loader
+        // (`PackedDexLoader.openPackedDexV2`, a different class)
+        // calls it directly — ART throws `IllegalAccessError` at
+        // the call site (Phase O run 47619627413: the first-boot
+        // path, unmasked by the attempt-6 branch fix, died in
+        // `openPackedDexV2` -> `loadPackedDex` ->
+        // `NexoraProvider.onCreate`). The other native entries
+        // stay private because only `NativeShield` itself calls
+        // them (via its public wrappers); `nOpenPackedDex` has
+        // no wrapper — the loader is its only caller.
         let source = helper("deadbeef");
         assert!(source
-            .contains(".method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B"));
+            .contains(".method public static native nOpenPackedDex([[B[BLjava/lang/String;)[B"));
+        assert!(
+            !source.contains(
+                ".method private static native nOpenPackedDex([[B[BLjava/lang/String;)[B"
+            ),
+            "nOpenPackedDex must be public: PackedDexLoader calls it from another class"
+        );
         // Every other native entry the `.so` exports stays declared.
         for declaration in [
             ".method private static native nOpenAsset(Landroid/content/res/AssetManager;Ljava/lang/String;I)Ljava/io/InputStream;",
