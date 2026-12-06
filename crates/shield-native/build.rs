@@ -61,6 +61,32 @@ use std::{env, fs, path::PathBuf};
 /// `src/runtime_image.rs` byte for byte.
 const ENTRY_DIGEST_DOMAIN: &[u8] = b"nexora-shield/runtime-entry/v2";
 
+/// XOR key for the obfuscated application/build ids emitted into the
+/// generated image source. Must match
+/// `nexora_shield_crypto::OBFUSCATION_KEY` (round 11 Fase C tarea 3):
+/// the ids decode at runtime, inside `image()`, so the shipped `.so`
+/// never carries the app's package name (or its diversified build id)
+/// in clear. The fingerprint above is computed from the plaintext ids
+/// in the image document, so the commitment is unchanged — only the
+/// stored form moved.
+const OBFUSCATION_KEY: u8 = 0x5A;
+
+fn obfuscate(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|byte| byte ^ OBFUSCATION_KEY).collect()
+}
+
+fn rust_byte_array(bytes: &[u8]) -> String {
+    let mut out = String::from("&[");
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "0x{byte:02x}");
+    }
+    out.push(']');
+    out
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=NEXORA_RUNTIME_IMAGE");
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing build output")?)
@@ -134,7 +160,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut seen_slots = std::collections::BTreeSet::new();
     let schema = value["schema"].as_u64().unwrap_or(2);
-    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: {schema}, application_id: {app:?}.into(), build_id: {build:?}.into(), entries: vec![");
+    // The image identity is emitted XOR-obfuscated (task 3): the
+    // generated `image()` decodes it at runtime, so `strings` on the
+    // `.so` finds neither the package name nor the diversified build
+    // id. The fingerprint above still binds the plaintext ids.
+    let app_obfuscated = rust_byte_array(&obfuscate(app.as_bytes()));
+    let build_obfuscated = rust_byte_array(&obfuscate(build.as_bytes()));
+    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: {schema}, application_id: nexora_shield_crypto::deobfuscate_str({app_obfuscated}).into(), build_id: nexora_shield_crypto::deobfuscate_str({build_obfuscated}).into(), entries: vec![");
     for entry in entries {
         append_entry(
             &mut source,

@@ -818,6 +818,51 @@ jobs:
               echo "static Java_* export in $so: RegisterNatives surface must be gone" >&2
               exit 1
             fi
+
+            # Round 11 Fase C tarea 3: no HKDF label, asset path or
+            # `nexora-shield` domain may survive in the `.so` as a
+            # plaintext literal — they live XOR-obfuscated and decode
+            # only at runtime. (The `NEXORA_RUNTIME_V1:` commitment
+            # marker stays by design: it is a public fingerprint the
+            # executor test asserts, not a label.)
+            if strings "$so" | grep -q "NexoraShield:"; then
+              echo "plaintext HKDF label in $so" >&2
+              exit 1
+            fi
+            if strings "$so" | grep -q "nexora-shield"; then
+              echo "plaintext nexora-shield literal in $so" >&2
+              exit 1
+            fi
+          done
+
+      - name: Strings-check the android-runtime build too
+        run: |
+          # Round 11 Fase C tarea 3 (follow-up): the plain build above
+          # does NOT exercise the folding that leaks the labels — the
+          # plaintext fragments only appear in the android-runtime
+          # build, where the HKDF/SHA-256 callers are compiled in and
+          # LLVM folds the constant XOR into `.rodata.cst16` vector
+          # constants. A strings check on the plain `.so` alone would
+          # pass while the real runtime `.so` still leaked, so build
+          # the android-runtime feature here and check it the same way.
+          TOOLCHAIN="$(find "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/bin/aarch64-linux-android${NEXORA_ANDROID_API_LEVEL}-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/bin/x86_64-linux-android${NEXORA_ANDROID_API_LEVEL}-clang"
+          cargo build --locked --release -p nexora-shield-native --features android-runtime --target aarch64-linux-android --target x86_64-linux-android
+          for so in target/aarch64-linux-android/release/libnexora_shield_native.so target/x86_64-linux-android/release/libnexora_shield_native.so; do
+            test -s "$so"
+            if strings "$so" | grep -q "NexoraShield:"; then
+              echo "plaintext HKDF label in android-runtime $so" >&2
+              exit 1
+            fi
+            if strings "$so" | grep -q "nexora-shield"; then
+              echo "plaintext nexora-shield literal in android-runtime $so" >&2
+              exit 1
+            fi
+            if strings "$so" | grep -q "dev.nexora"; then
+              echo "plaintext dev.nexora literal in android-runtime $so" >&2
+              exit 1
+            fi
           done
 
       - name: Verify byte-for-byte reproducibility

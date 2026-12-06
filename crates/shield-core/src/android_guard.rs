@@ -4,9 +4,9 @@ use ed25519_dalek::SigningKey;
 use nexora_shield_crypto::hex_lower;
 use nexora_shield_dex::canonical_dex_index;
 use nexora_shield_integrity::{
-    ApkGuardPayload, ArtifactIntegrity, ArtifactKind, CertificateBinding, CertificatePolicy,
-    DexIntegrity, DistributionConfig, IntegrityManifest, IntegrityManifestInput, PackageBinding,
-    ResponsePolicy, Sha256Digest, SignedApkGuard, APK_GUARD_PATH, DEFAULT_DEX_CHUNK_BYTES,
+    apk_guard_path, ApkGuardPayload, ArtifactIntegrity, ArtifactKind, CertificateBinding,
+    CertificatePolicy, DexIntegrity, DistributionConfig, IntegrityManifest, IntegrityManifestInput,
+    PackageBinding, ResponsePolicy, Sha256Digest, SignedApkGuard, DEFAULT_DEX_CHUNK_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{CompiledPolicy, PolicyMode, PolicySpec};
@@ -231,7 +231,8 @@ impl AndroidRuntimePlan {
         };
         let source = self.snapshot.path();
         let directory = read_zip_directory(&source)?;
-        if directory.entries.iter().any(|e| e.name == APK_GUARD_PATH) {
+        let guard_path = apk_guard_path();
+        if directory.entries.iter().any(|e| e.name == guard_path) {
             return Err(refuse("APK guard entry already exists"));
         }
         let entry = directory
@@ -317,7 +318,7 @@ impl AndroidRuntimePlan {
             .map_err(|_| refuse("APK graph signing failed"))?;
         SignedApkGuard::verify(&signed, &guard.key.verifying_key().to_bytes())
             .map_err(|_| refuse("APK graph signature verification failed"))?;
-        additions.insert(APK_GUARD_PATH.into(), signed);
+        additions.insert(apk_guard_path(), signed);
         Ok(())
     }
 }

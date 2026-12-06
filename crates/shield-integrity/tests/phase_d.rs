@@ -433,7 +433,7 @@ fn put_u32(output: &mut [u8], offset: usize, value: u32) {
 #[test]
 fn detached_apk_guard_authenticates_graph_and_policy_with_independent_public_key() {
     use ed25519_dalek::SigningKey;
-    use nexora_shield_integrity::{ApkGuardPayload, SignedApkGuard, APK_GUARD_PATH};
+    use nexora_shield_integrity::{apk_guard_path, ApkGuardPayload, SignedApkGuard};
     let (manifest, _) = manifest_and_evidence();
     let payload = ApkGuardPayload {
         schema: 1,
@@ -457,7 +457,7 @@ fn detached_apk_guard_authenticates_graph_and_policy_with_independent_public_key
     )
     .is_err());
     let mut circular = payload;
-    circular.manifest.artifacts[0].path = APK_GUARD_PATH.into();
+    circular.manifest.artifacts[0].path = apk_guard_path();
     assert!(SignedApkGuard::sign(&circular, &key).is_err());
     assert!(SignedApkGuard::verify(
         &vec![0; 4 * 1024 * 1024 + 1],

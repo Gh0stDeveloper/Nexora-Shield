@@ -428,6 +428,7 @@ name = "nexora-shield-integrity"
 version = "1.0.0"
 dependencies = [
  "ed25519-dalek",
+ "nexora-shield-crypto",
  "nexora-shield-dex",
  "serde",
  "serde_json",

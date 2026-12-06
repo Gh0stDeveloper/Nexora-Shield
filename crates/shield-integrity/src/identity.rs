@@ -1,7 +1,27 @@
 use crate::error::{IntegrityError, Result};
 use crate::hash::{hash_components, Sha256Digest};
+use nexora_shield_crypto::deobfuscate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const CERTIFICATE_BINDING_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x39,
+    0x3f, 0x28, 0x2e, 0x33, 0x3c, 0x33, 0x39, 0x3b, 0x2e, 0x3f, 0x77, 0x38, 0x33, 0x34, 0x3e, 0x33,
+    0x34, 0x3d, 0x60, 0x2c, 0x6b,
+];
+/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x39,
+    0x3f, 0x28, 0x2e, 0x33, 0x3c, 0x33, 0x39, 0x3b, 0x2e, 0x3f, 0x77, 0x35, 0x38, 0x29, 0x3f, 0x28,
+    0x2c, 0x3b, 0x2e, 0x33, 0x35, 0x34, 0x60, 0x2c, 0x6b,
+];
+/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const PACKAGE_BINDING_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x2a,
+    0x3b, 0x39, 0x31, 0x3b, 0x3d, 0x3f, 0x77, 0x38, 0x33, 0x34, 0x3e, 0x33, 0x34, 0x3d, 0x60, 0x2c,
+    0x6b,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +88,7 @@ impl CertificateBinding {
             components.push(digest.as_bytes().to_vec());
         }
         hash_components(
-            b"NexoraShield:D:certificate-binding:v1",
+            &deobfuscate(CERTIFICATE_BINDING_LABEL_OBFUSCATED),
             components.iter().map(Vec::as_slice),
         )
     }
@@ -124,7 +144,7 @@ impl CertificateObservation {
             components.push(digest.as_bytes().to_vec());
         }
         hash_components(
-            b"NexoraShield:D:certificate-observation:v1",
+            &deobfuscate(CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED),
             components.iter().map(Vec::as_slice),
         )
     }
@@ -250,11 +270,33 @@ fn package_fingerprint(
 ) -> Sha256Digest {
     let version = version_code.to_le_bytes();
     hash_components(
-        b"NexoraShield:D:package-binding:v1",
+        &deobfuscate(PACKAGE_BINDING_LABEL_OBFUSCATED),
         [
             application_id.as_bytes(),
             version.as_slice(),
             split_name.unwrap_or("").as_bytes(),
         ],
     )
+}
+
+#[cfg(test)]
+mod obfuscated_labels_tests {
+    use super::*;
+    use nexora_shield_crypto::deobfuscate;
+
+    #[test]
+    fn obfuscated_labels_decode_to_the_literals() {
+        assert_eq!(
+            deobfuscate(CERTIFICATE_BINDING_LABEL_OBFUSCATED),
+            b"NexoraShield:D:certificate-binding:v1"
+        );
+        assert_eq!(
+            deobfuscate(CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED),
+            b"NexoraShield:D:certificate-observation:v1"
+        );
+        assert_eq!(
+            deobfuscate(PACKAGE_BINDING_LABEL_OBFUSCATED),
+            b"NexoraShield:D:package-binding:v1"
+        );
+    }
 }

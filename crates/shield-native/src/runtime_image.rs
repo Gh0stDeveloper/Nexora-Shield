@@ -74,9 +74,38 @@
 //!   sealed, fails `validate()` closed: the schema names the
 //!   contract, it does not merely suggest it.
 
+use crate::obfuscated_messages::{
+    MSG_AMBIGUOUS_RESOURCE_BINDING, MSG_DUPLICATE_PROTECTED_RESOURCE, MSG_INVALID_RESOURCE_BINDING,
+    MSG_INVALID_RUNTIME_CONSTANT, MSG_INVALID_RUNTIME_ENTRY_OR_DUPLICATE_SLOT,
+    MSG_INVALID_RUNTIME_IMAGE_SCHEMA_OR_INVENTORY, MSG_INVALID_RUNTIME_STRING,
+    MSG_INVALID_VM_BYTECODE, MSG_INVALID_VM_METHOD, MSG_INVALID_VM_PROGRAM,
+    MSG_RESOURCE_ARTIFACT_BINDING_FAILED, MSG_RESOURCE_BINDING_ENCODING_FAILED,
+    MSG_RESOURCE_IS_OUTSIDE_THE_BOUNDED_ASSET_CONTRACT, MSG_RUNTIME_CONSTANT_DECODING_FAILED,
+    MSG_RUNTIME_CONSTANT_SLOT_UNAVAILABLE, MSG_RUNTIME_ENCODING_FAILED,
+    MSG_RUNTIME_ENTRY_CARRIES_A_NONCE_WITHOUT_A_SEAL, MSG_RUNTIME_ENTRY_INTEGRITY_DIGEST_MISMATCH,
+    MSG_RUNTIME_ENTRY_IS_ALREADY_SEALED, MSG_RUNTIME_ENTRY_TOO_LARGE_OR_DUPLICATE_SLOT,
+    MSG_RUNTIME_IMAGE_ENTRY_IS_SEALED, MSG_RUNTIME_IMAGE_REVEAL_KEY_DERIVATION_FAILED,
+    MSG_RUNTIME_IMAGE_REVEAL_NONCE_DERIVATION_FAILED, MSG_RUNTIME_IMAGE_SEALING_FAILED,
+    MSG_RUNTIME_IMAGE_SEALING_REQUIRES_A_SCHEMA_2_IMAGE,
+    MSG_RUNTIME_IMAGE_SEAL_KEY_DERIVATION_FAILED, MSG_RUNTIME_IMAGE_SEAL_NONCE_DERIVATION_FAILED,
+    MSG_RUNTIME_IMAGE_TOO_LARGE, MSG_RUNTIME_SLOT_OR_TYPE_UNAVAILABLE,
+    MSG_SEALED_RUNTIME_ENTRY_IN_AN_UNSEALED_IMAGE, MSG_SEALED_RUNTIME_ENTRY_IS_MALFORMED,
+    MSG_SEALED_RUNTIME_ENTRY_IS_MISSING_ITS_NONCE,
+    MSG_SEALED_RUNTIME_ENTRY_OF_A_KIND_THAT_STAYS_IN_CLEAR,
+    MSG_SEALED_RUNTIME_IMAGE_ENTRY_AUTHENTICATION_FAILED,
+    MSG_SEALED_RUNTIME_IMAGE_ENTRY_INTEGRITY_DIGEST_MISMATCH,
+    MSG_SEALED_RUNTIME_IMAGE_ENTRY_NONCE_MISMATCH,
+    MSG_UNSEALED_VM_PROGRAM_OR_STRING_IN_A_SEALED_RUNTIME_IMAGE,
+    MSG_UNSUPPORTED_INTEGER_VM_OPERATION, MSG_UNSUPPORTED_OR_DUPLICATE_RUNTIME_CONSTANT,
+    MSG_UNSUPPORTED_RUNTIME_CONSTANT_TYPE, MSG_VM_ALLOCATION_BELONGS_TO_ANOTHER_BUILD,
+    MSG_VM_ARGUMENT_LIMIT_EXCEEDED, MSG_VM_ENCODING_FAILED, MSG_VM_EXECUTION_REJECTED,
+    MSG_VM_MAP_CHANGED_INSTRUCTION_SEMANTICS, MSG_VM_MAP_FAILED_ROUND_TRIP_VERIFICATION,
+    MSG_VM_METHOD_OUTSIDE_SUPPORTED_INTEGER_RUNTIME_CONTRACT, MSG_VM_OPCODE_ALLOCATION_FAILED,
+    MSG_VM_RESULT_IS_NOT_AN_INTEGER,
+};
 use nexora_shield_crypto::{
-    hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain, KeySchedule,
-    SensitiveBytes,
+    deobfuscate, hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain,
+    KeySchedule, SensitiveBytes,
 };
 use nexora_shield_vm::{
     ConstantPool, ExecutionConfig, Interpreter, NullHost, OpcodeAllocation, OpcodeStream,
@@ -104,11 +133,19 @@ pub const RUNTIME_IMAGE_SCHEMA_SEALED: u32 = 3;
 /// Seal and reveal both live in this module, so there is no
 /// second copy to keep in sync — unlike `ENTRY_DIGEST_DOMAIN`,
 /// which `build.rs` mirrors.
-const SEALED_ENTRY_AAD_DOMAIN: &[u8] = b"nexora-shield/runtime-entry/v3";
+/// Domain separator, XOR-obfuscated (round 11 Fase C tarea 3).
+const SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED: &[u8] = &[
+    0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x75, 0x28, 0x2f,
+    0x34, 0x2e, 0x33, 0x37, 0x3f, 0x77, 0x3f, 0x34, 0x2e, 0x28, 0x23, 0x75, 0x2c, 0x69,
+];
 
 /// Domain separator for per-entry integrity digests. It must match the
 /// copy in `build.rs` byte for byte.
-const ENTRY_DIGEST_DOMAIN: &[u8] = b"nexora-shield/runtime-entry/v2";
+/// Domain separator, XOR-obfuscated (round 11 Fase C tarea 3).
+const ENTRY_DIGEST_DOMAIN_OBFUSCATED: &[u8] = &[
+    0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x75, 0x28, 0x2f,
+    0x34, 0x2e, 0x33, 0x37, 0x3f, 0x77, 0x3f, 0x34, 0x2e, 0x28, 0x23, 0x75, 0x2c, 0x68,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeEntryKind {
@@ -205,11 +242,33 @@ impl fmt::Debug for RuntimeEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeError(pub &'static str);
+/// The runtime's own error type (round 11 Fase C tarea 3): the message is
+/// an owned `Cow`, not a `&'static str`, so it can be decoded from the
+/// XOR-obfuscated table (`obfuscated_messages`) at construction time
+/// instead of living as a plaintext literal in the `.so`. The decoded
+/// string is byte-identical to the literal it replaces — the existing
+/// tests assert the exact messages (`error.0 == "..."`), and the JNI
+/// layer still throws the same `SecurityException` text — so the
+/// observable behavior is unchanged; only the stored form moved.
+/// Construction is always through [`RuntimeError::obfuscated`]; there is
+/// no constructor taking a plaintext literal anymore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeError(pub std::borrow::Cow<'static, str>);
+
+impl RuntimeError {
+    /// Build the error from an obfuscated message-table entry. Decodes
+    /// once, into the owned `Cow`; the stored bytes stay obfuscated.
+    #[must_use]
+    pub(crate) fn obfuscated(message: &[u8]) -> Self {
+        Self(std::borrow::Cow::Owned(
+            nexora_shield_crypto::deobfuscate_str(message),
+        ))
+    }
+}
+
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for RuntimeError {}
@@ -243,7 +302,7 @@ fn entry_digest(
     plaintext: &[u8],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(ENTRY_DIGEST_DOMAIN);
+    hasher.update(deobfuscate(ENTRY_DIGEST_DOMAIN_OBFUSCATED));
     hasher.update(
         u64::try_from(application_id.len())
             .unwrap_or(u64::MAX)
@@ -302,9 +361,9 @@ fn sealed_entry_aad(
     digest: &[u8; 32],
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(
-        SEALED_ENTRY_AAD_DOMAIN.len() + application_id.len() + build_id.len() + 41 + 32,
+        SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED.len() + application_id.len() + build_id.len() + 41 + 32,
     );
-    aad.extend_from_slice(SEALED_ENTRY_AAD_DOMAIN);
+    aad.extend_from_slice(&deobfuscate(SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED));
     append_component(&mut aad, application_id.as_bytes());
     append_component(&mut aad, build_id.as_bytes());
     aad.push(kind_byte(kind));
@@ -340,12 +399,12 @@ impl RuntimeImage {
                 .split('/')
                 .any(|segment| segment.is_empty() || segment == "." || segment == "..")
         {
-            return Err(RuntimeError(
-                "resource is outside the bounded asset contract",
+            return Err(RuntimeError::obfuscated(
+                MSG_RESOURCE_IS_OUTSIDE_THE_BOUNDED_ASSET_CONTRACT,
             ));
         }
         if self.resource_slot(path)?.is_some() {
-            return Err(RuntimeError("duplicate protected resource"));
+            return Err(RuntimeError::obfuscated(MSG_DUPLICATE_PROTECTED_RESOURCE));
         }
         let metadata = ResourceMetadata {
             path: path.into(),
@@ -357,7 +416,7 @@ impl RuntimeImage {
             build_id: self.build_id.clone(),
         };
         let encoded = serde_json::to_vec(&metadata)
-            .map_err(|_| RuntimeError("resource binding encoding failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_RESOURCE_BINDING_ENCODING_FAILED))?;
         self.insert(slot, RuntimeEntryKind::Resource, &encoded)?;
         // Option B: the asset itself is stored in the clear. The returned
         // bytes are the asset bytes unchanged — there is no encrypted
@@ -369,7 +428,7 @@ impl RuntimeImage {
     fn resource_metadata(&self, slot: u32) -> Result<ResourceMetadata> {
         let bytes = self.read(slot, RuntimeEntryKind::Resource)?;
         serde_json::from_slice(bytes.as_slice())
-            .map_err(|_| RuntimeError("invalid resource binding"))
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RESOURCE_BINDING))
     }
 
     pub fn resource_slot(&self, path: &str) -> Result<Option<u32>> {
@@ -383,7 +442,7 @@ impl RuntimeImage {
             if self.resource_metadata(entry.slot)?.path == path
                 && found.replace(entry.slot).is_some()
             {
-                return Err(RuntimeError("ambiguous resource binding"));
+                return Err(RuntimeError::obfuscated(MSG_AMBIGUOUS_RESOURCE_BINDING));
             }
         }
         Ok(found)
@@ -399,7 +458,9 @@ impl RuntimeImage {
             || bytes.len() > 1024 * 1024 + 4096
             || resource_digest(&metadata.path, bytes) != metadata.digest
         {
-            return Err(RuntimeError("resource artifact binding failed"));
+            return Err(RuntimeError::obfuscated(
+                MSG_RESOURCE_ARTIFACT_BINDING_FAILED,
+            ));
         }
         Ok(SensitiveBytes::new(bytes.to_vec()))
     }
@@ -410,13 +471,17 @@ impl RuntimeImage {
             || self.entries.len() > MAX_ENTRIES
             || self.guard_key.is_some() != self.guard_binding.is_some()
         {
-            return Err(RuntimeError("invalid runtime image schema or inventory"));
+            return Err(RuntimeError::obfuscated(
+                MSG_INVALID_RUNTIME_IMAGE_SCHEMA_OR_INVENTORY,
+            ));
         }
         let mut slots = std::collections::BTreeSet::new();
         let mut total = 0usize;
         for entry in &self.entries {
             if !slots.insert(entry.slot) || entry.plaintext.len() > MAX_ENTRY_BYTES {
-                return Err(RuntimeError("invalid runtime entry or duplicate slot"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_INVALID_RUNTIME_ENTRY_OR_DUPLICATE_SLOT,
+                ));
             }
             if entry.is_sealed() {
                 // Schema 3, structural checks only: the digest covers
@@ -425,33 +490,41 @@ impl RuntimeImage {
                 // A seal on a schema-2 image, or on a kind that stays
                 // in clear, is a malformed image, not a legacy one.
                 if self.schema != RUNTIME_IMAGE_SCHEMA_SEALED {
-                    return Err(RuntimeError("sealed runtime entry in an unsealed image"));
+                    return Err(RuntimeError::obfuscated(
+                        MSG_SEALED_RUNTIME_ENTRY_IN_AN_UNSEALED_IMAGE,
+                    ));
                 }
                 if !matches!(
                     entry.kind,
                     RuntimeEntryKind::String | RuntimeEntryKind::IntVm
                 ) {
-                    return Err(RuntimeError(
-                        "sealed runtime entry of a kind that stays in clear",
+                    return Err(RuntimeError::obfuscated(
+                        MSG_SEALED_RUNTIME_ENTRY_OF_A_KIND_THAT_STAYS_IN_CLEAR,
                     ));
                 }
                 let Some(ciphertext) = entry.ciphertext.as_ref() else {
-                    return Err(RuntimeError("sealed runtime entry is malformed"));
+                    return Err(RuntimeError::obfuscated(
+                        MSG_SEALED_RUNTIME_ENTRY_IS_MALFORMED,
+                    ));
                 };
                 if !entry.plaintext.is_empty()
                     || entry.nonce.is_none()
                     || ciphertext.len() < 16
                     || ciphertext.len() > MAX_ENTRY_BYTES + 16
                 {
-                    return Err(RuntimeError("sealed runtime entry is malformed"));
+                    return Err(RuntimeError::obfuscated(
+                        MSG_SEALED_RUNTIME_ENTRY_IS_MALFORMED,
+                    ));
                 }
                 total = total
                     .checked_add(ciphertext.len())
-                    .ok_or(RuntimeError("runtime image too large"))?;
+                    .ok_or(RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_TOO_LARGE))?;
                 continue;
             }
             if entry.nonce.is_some() {
-                return Err(RuntimeError("runtime entry carries a nonce without a seal"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_RUNTIME_ENTRY_CARRIES_A_NONCE_WITHOUT_A_SEAL,
+                ));
             }
             if self.schema == RUNTIME_IMAGE_SCHEMA_SEALED
                 && matches!(
@@ -459,8 +532,8 @@ impl RuntimeImage {
                     RuntimeEntryKind::String | RuntimeEntryKind::IntVm
                 )
             {
-                return Err(RuntimeError(
-                    "unsealed VM program or string in a sealed runtime image",
+                return Err(RuntimeError::obfuscated(
+                    MSG_UNSEALED_VM_PROGRAM_OR_STRING_IN_A_SEALED_RUNTIME_IMAGE,
                 ));
             }
             if entry.digest
@@ -472,14 +545,16 @@ impl RuntimeImage {
                     &entry.plaintext,
                 )
             {
-                return Err(RuntimeError("runtime entry integrity digest mismatch"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_RUNTIME_ENTRY_INTEGRITY_DIGEST_MISMATCH,
+                ));
             }
             total = total
                 .checked_add(entry.plaintext.len())
-                .ok_or(RuntimeError("runtime image too large"))?;
+                .ok_or(RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_TOO_LARGE))?;
         }
         if total > MAX_IMAGE_BYTES {
-            return Err(RuntimeError("runtime image too large"));
+            return Err(RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_TOO_LARGE));
         }
         Ok(())
     }
@@ -494,9 +569,9 @@ impl RuntimeImage {
             &self.guard_key,
             &self.guard_binding,
         ))
-        .map_err(|_| RuntimeError("runtime encoding failed"))?;
-        let encoded =
-            serde_json::to_vec(&canonical).map_err(|_| RuntimeError("runtime encoding failed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_RUNTIME_ENCODING_FAILED))?;
+        let encoded = serde_json::to_vec(&canonical)
+            .map_err(|_| RuntimeError::obfuscated(MSG_RUNTIME_ENCODING_FAILED))?;
         Ok(hex_lower(&sha256(&encoded)))
     }
 
@@ -508,7 +583,9 @@ impl RuntimeImage {
         if matches!(value, ConstantValue::Bytes(_))
             || self.entries.iter().any(|entry| entry.slot == slot)
         {
-            return Err(RuntimeError("unsupported or duplicate runtime constant"));
+            return Err(RuntimeError::obfuscated(
+                MSG_UNSUPPORTED_OR_DUPLICATE_RUNTIME_CONSTANT,
+            ));
         }
         let encoded = encode_constant(value)?;
         self.insert(slot, RuntimeEntryKind::Constant, &encoded)
@@ -522,7 +599,9 @@ impl RuntimeImage {
             ConstantValue::I64(v) => Ok(u64::from_le_bytes(v.to_le_bytes())),
             ConstantValue::F32(v) => Ok(u64::from(v.to_bits())),
             ConstantValue::F64(v) => Ok(v.to_bits()),
-            ConstantValue::Bytes(_) => Err(RuntimeError("unsupported runtime constant type")),
+            ConstantValue::Bytes(_) => Err(RuntimeError::obfuscated(
+                MSG_UNSUPPORTED_RUNTIME_CONSTANT_TYPE,
+            )),
         }
     }
 
@@ -532,11 +611,15 @@ impl RuntimeImage {
             .entries
             .iter()
             .find(|entry| entry.slot == slot && entry.kind == RuntimeEntryKind::Constant)
-            .ok_or(RuntimeError("runtime constant slot unavailable"))?;
+            .ok_or(RuntimeError::obfuscated(
+                MSG_RUNTIME_CONSTANT_SLOT_UNAVAILABLE,
+            ))?;
         let value = decode_constant(&entry.plaintext)
-            .map_err(|_| RuntimeError("runtime constant decoding failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_RUNTIME_CONSTANT_DECODING_FAILED))?;
         if matches!(value, ConstantValue::Bytes(_)) {
-            return Err(RuntimeError("unsupported runtime constant type"));
+            return Err(RuntimeError::obfuscated(
+                MSG_UNSUPPORTED_RUNTIME_CONSTANT_TYPE,
+            ));
         }
         Ok(value)
     }
@@ -546,7 +629,7 @@ impl RuntimeImage {
         // Option B: the opcode allocation derives from the build id
         // alone. No seed, no key schedule, no secret input.
         let allocation = OpcodeAllocation::derive_public(&self.build_id)
-            .map_err(|_| RuntimeError("VM opcode allocation failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_VM_OPCODE_ALLOCATION_FAILED))?;
         self.protect_int_vm_with_allocation(slot, method, allocation)
     }
 
@@ -558,16 +641,20 @@ impl RuntimeImage {
     ) -> Result<()> {
         validate_int_method(method)?;
         if allocation.build_id() != self.build_id {
-            return Err(RuntimeError("VM allocation belongs to another build"));
+            return Err(RuntimeError::obfuscated(
+                MSG_VM_ALLOCATION_BELONGS_TO_ANOTHER_BUILD,
+            ));
         }
         let stream = OpcodeStream::encode(&method.instructions, &allocation)
-            .map_err(|_| RuntimeError("VM encoding failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_VM_ENCODING_FAILED))?;
         if stream
             .decode(&allocation)
-            .map_err(|_| RuntimeError("VM map failed round-trip verification"))?
+            .map_err(|_| RuntimeError::obfuscated(MSG_VM_MAP_FAILED_ROUND_TRIP_VERIFICATION))?
             != method.instructions
         {
-            return Err(RuntimeError("VM map changed instruction semantics"));
+            return Err(RuntimeError::obfuscated(
+                MSG_VM_MAP_CHANGED_INSTRUCTION_SEMANTICS,
+            ));
         }
         let program = IntProgram {
             method_idx: method.method_idx,
@@ -578,8 +665,8 @@ impl RuntimeImage {
             stream,
             handlers: method.handlers.clone(),
         };
-        let encoded =
-            serde_json::to_vec(&program).map_err(|_| RuntimeError("VM encoding failed"))?;
+        let encoded = serde_json::to_vec(&program)
+            .map_err(|_| RuntimeError::obfuscated(MSG_VM_ENCODING_FAILED))?;
         self.insert(slot, RuntimeEntryKind::IntVm, &encoded)
     }
 
@@ -608,8 +695,8 @@ impl RuntimeImage {
     /// no-op), or when any key/nonce derivation or seal fails.
     pub fn seal_entries(&mut self, schedule: &KeySchedule) -> Result<usize> {
         if self.schema != RUNTIME_IMAGE_SCHEMA {
-            return Err(RuntimeError(
-                "runtime image sealing requires a schema 2 image",
+            return Err(RuntimeError::obfuscated(
+                MSG_RUNTIME_IMAGE_SEALING_REQUIRES_A_SCHEMA_2_IMAGE,
             ));
         }
         let mut sealed = 0_usize;
@@ -621,19 +708,25 @@ impl RuntimeImage {
                 continue;
             }
             if entry.is_sealed() {
-                return Err(RuntimeError("runtime entry is already sealed"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_RUNTIME_ENTRY_IS_ALREADY_SEALED,
+                ));
             }
             let logical_id = sealed_entry_logical_id(entry.slot);
             let key = schedule
                 .content_key_for(KeyDomain::RuntimeImage, &logical_id)
-                .map_err(|_| RuntimeError("runtime image seal key derivation failed"))?;
+                .map_err(|_| {
+                    RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_SEAL_KEY_DERIVATION_FAILED)
+                })?;
             let nonce = schedule
                 .nonce_for(
                     KeyDomain::RuntimeImage,
                     &logical_id,
                     &sha256(&entry.plaintext),
                 )
-                .map_err(|_| RuntimeError("runtime image seal nonce derivation failed"))?;
+                .map_err(|_| {
+                    RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_SEAL_NONCE_DERIVATION_FAILED)
+                })?;
             let aad = sealed_entry_aad(
                 &self.application_id,
                 &self.build_id,
@@ -642,7 +735,7 @@ impl RuntimeImage {
                 &entry.digest,
             );
             let ciphertext = seal_aead(&key, &nonce, &aad, &entry.plaintext)
-                .map_err(|_| RuntimeError("runtime image sealing failed"))?;
+                .map_err(|_| RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_SEALING_FAILED))?;
             entry.plaintext.clear();
             entry.ciphertext = Some(ciphertext);
             entry.nonce = Some(nonce);
@@ -684,12 +777,16 @@ impl RuntimeImage {
                 continue;
             };
             let Some(nonce) = entry.nonce.as_ref() else {
-                return Err(RuntimeError("sealed runtime entry is missing its nonce"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_SEALED_RUNTIME_ENTRY_IS_MISSING_ITS_NONCE,
+                ));
             };
             let logical_id = sealed_entry_logical_id(entry.slot);
             let key = schedule
                 .content_key_for(KeyDomain::RuntimeImage, &logical_id)
-                .map_err(|_| RuntimeError("runtime image reveal key derivation failed"))?;
+                .map_err(|_| {
+                    RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_REVEAL_KEY_DERIVATION_FAILED)
+                })?;
             let aad = sealed_entry_aad(
                 &self.application_id,
                 &self.build_id,
@@ -697,8 +794,9 @@ impl RuntimeImage {
                 entry.slot,
                 &entry.digest,
             );
-            let plaintext = open_aead(&key, nonce, &aad, ciphertext)
-                .map_err(|_| RuntimeError("sealed runtime image entry authentication failed"))?;
+            let plaintext = open_aead(&key, nonce, &aad, ciphertext).map_err(|_| {
+                RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_ENTRY_AUTHENTICATION_FAILED)
+            })?;
             if entry.digest
                 != entry_digest(
                     &self.application_id,
@@ -708,15 +806,19 @@ impl RuntimeImage {
                     &plaintext,
                 )
             {
-                return Err(RuntimeError(
-                    "sealed runtime image entry integrity digest mismatch",
+                return Err(RuntimeError::obfuscated(
+                    MSG_SEALED_RUNTIME_IMAGE_ENTRY_INTEGRITY_DIGEST_MISMATCH,
                 ));
             }
             let expected_nonce = schedule
                 .nonce_for(KeyDomain::RuntimeImage, &logical_id, &sha256(&plaintext))
-                .map_err(|_| RuntimeError("runtime image reveal nonce derivation failed"))?;
+                .map_err(|_| {
+                    RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_REVEAL_NONCE_DERIVATION_FAILED)
+                })?;
             if nonce != &expected_nonce {
-                return Err(RuntimeError("sealed runtime image entry nonce mismatch"));
+                return Err(RuntimeError::obfuscated(
+                    MSG_SEALED_RUNTIME_IMAGE_ENTRY_NONCE_MISMATCH,
+                ));
             }
             opened.push((index, plaintext));
         }
@@ -741,7 +843,9 @@ impl RuntimeImage {
         if plaintext.len() > MAX_ENTRY_BYTES / 2
             || self.entries.iter().any(|entry| entry.slot == slot)
         {
-            return Err(RuntimeError("runtime entry too large or duplicate slot"));
+            return Err(RuntimeError::obfuscated(
+                MSG_RUNTIME_ENTRY_TOO_LARGE_OR_DUPLICATE_SLOT,
+            ));
         }
         let digest = entry_digest(&self.application_id, &self.build_id, kind, slot, plaintext);
         self.entries.push(RuntimeEntry {
@@ -772,9 +876,11 @@ impl RuntimeImage {
             .entries
             .iter()
             .find(|entry| entry.slot == slot && entry.kind == kind)
-            .ok_or(RuntimeError("runtime slot or type unavailable"))?;
+            .ok_or(RuntimeError::obfuscated(
+                MSG_RUNTIME_SLOT_OR_TYPE_UNAVAILABLE,
+            ))?;
         if entry.is_sealed() {
-            return Err(RuntimeError("runtime image entry is sealed"));
+            return Err(RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_ENTRY_IS_SEALED));
         }
         Ok(SensitiveBytes::new(entry.plaintext.clone()))
     }
@@ -783,7 +889,7 @@ impl RuntimeImage {
     pub fn decrypt_string(&self, slot: u32) -> Result<Zeroizing<String>> {
         let plaintext = self.read(slot, RuntimeEntryKind::String)?;
         let value = std::str::from_utf8(plaintext.as_slice())
-            .map_err(|_| RuntimeError("invalid runtime string"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RUNTIME_STRING))?;
         Ok(Zeroizing::new(value.to_owned()))
     }
 
@@ -804,15 +910,15 @@ impl RuntimeImage {
 
     pub fn execute_int_vm(&self, slot: u32, arguments: &[i32]) -> Result<i32> {
         if arguments.len() > 16 {
-            return Err(RuntimeError("VM argument limit exceeded"));
+            return Err(RuntimeError::obfuscated(MSG_VM_ARGUMENT_LIMIT_EXCEEDED));
         }
         let bytes = self.read(slot, RuntimeEntryKind::IntVm)?;
         let program: IntProgram = serde_json::from_slice(bytes.as_slice())
-            .map_err(|_| RuntimeError("invalid VM program"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_PROGRAM))?;
         let instructions = program
             .stream
             .decode(&program.allocation)
-            .map_err(|_| RuntimeError("invalid VM bytecode"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_BYTECODE))?;
         let method = VmMethod {
             method_idx: program.method_idx,
             register_count: program.register_count,
@@ -833,10 +939,10 @@ impl RuntimeImage {
             &mut NullHost,
             ExecutionConfig { step_limit: 4097 },
         )
-        .map_err(|_| RuntimeError("VM execution rejected"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_VM_EXECUTION_REJECTED))?;
         match result.value {
             VmValue::Int(value) => Ok(value),
-            _ => Err(RuntimeError("VM result is not an integer")),
+            _ => Err(RuntimeError::obfuscated(MSG_VM_RESULT_IS_NOT_AN_INTEGER)),
         }
     }
 }
@@ -868,7 +974,9 @@ fn encode_constant(value: &ConstantValue) -> Result<Vec<u8>> {
             encoded.extend_from_slice(&v.to_bits().to_le_bytes());
         }
         ConstantValue::Bytes(_) => {
-            return Err(RuntimeError("unsupported runtime constant type"));
+            return Err(RuntimeError::obfuscated(
+                MSG_UNSUPPORTED_RUNTIME_CONSTANT_TYPE,
+            ));
         }
     }
     Ok(encoded)
@@ -877,10 +985,10 @@ fn encode_constant(value: &ConstantValue) -> Result<Vec<u8>> {
 fn decode_constant(bytes: &[u8]) -> Result<ConstantValue> {
     let (tag, payload) = bytes
         .split_first()
-        .ok_or(RuntimeError("invalid runtime constant"))?;
+        .ok_or(RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT))?;
     let take = |len: usize| -> Result<[u8; 8]> {
         if payload.len() != len {
-            return Err(RuntimeError("invalid runtime constant"));
+            return Err(RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT));
         }
         let mut out = [0_u8; 8];
         out[..len].copy_from_slice(payload);
@@ -889,23 +997,23 @@ fn decode_constant(bytes: &[u8]) -> Result<ConstantValue> {
     Ok(match tag {
         1 => {
             if payload.len() != 1 || payload[0] > 1 {
-                return Err(RuntimeError("invalid runtime constant"));
+                return Err(RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT));
             }
             ConstantValue::Bool(payload[0] == 1)
         }
         2 => ConstantValue::I32(i32::from_le_bytes(
             take(4)?[..4]
                 .try_into()
-                .map_err(|_| RuntimeError("invalid runtime constant"))?,
+                .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT))?,
         )),
         3 => ConstantValue::I64(i64::from_le_bytes(take(8)?)),
         4 => ConstantValue::F32(f32::from_bits(u32::from_le_bytes(
             take(4)?[..4]
                 .try_into()
-                .map_err(|_| RuntimeError("invalid runtime constant"))?,
+                .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT))?,
         ))),
         5 => ConstantValue::F64(f64::from_bits(u64::from_le_bytes(take(8)?))),
-        _ => return Err(RuntimeError("invalid runtime constant")),
+        _ => return Err(RuntimeError::obfuscated(MSG_INVALID_RUNTIME_CONSTANT)),
     })
 }
 
@@ -948,13 +1056,13 @@ fn validate_int_method(method: &VmMethod) -> Result<()> {
         || method.instructions.is_empty()
         || method.instructions.len() > 4096
     {
-        return Err(RuntimeError(
-            "VM method outside supported integer runtime contract",
+        return Err(RuntimeError::obfuscated(
+            MSG_VM_METHOD_OUTSIDE_SUPPORTED_INTEGER_RUNTIME_CONTRACT,
         ));
     }
     method
         .validate()
-        .map_err(|_| RuntimeError("invalid VM method"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_METHOD))?;
     for instruction in &method.instructions {
         match instruction {
             VmInstruction::Nop
@@ -974,7 +1082,11 @@ fn validate_int_method(method: &VmMethod) -> Result<()> {
             | VmInstruction::Return { .. } => {}
             VmInstruction::LoadConst { constant, .. }
                 if matches!(method.constants.get(*constant), Ok(VmConstant::Int(_))) => {}
-            _ => return Err(RuntimeError("unsupported integer VM operation")),
+            _ => {
+                return Err(RuntimeError::obfuscated(
+                    MSG_UNSUPPORTED_INTEGER_VM_OPERATION,
+                ))
+            }
         }
     }
     Ok(())

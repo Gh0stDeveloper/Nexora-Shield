@@ -34,7 +34,7 @@ use nexora_shield_dex::{
     canonical_dex_index, canonical_dex_name, DexInput, MultiDexSet, ReferenceKind, Selection,
     Selector, SelectorKind,
 };
-use nexora_shield_integrity::APK_GUARD_PATH;
+use nexora_shield_integrity::apk_guard_path;
 use nexora_shield_native::{RuntimeEntryKind, RuntimeImage};
 use nexora_shield_package::{
     is_legacy_signature_entry, read_decoded_entry, read_zip_directory,
@@ -2081,7 +2081,8 @@ fn validate_hook_site_names(
     abis: &BTreeSet<AndroidAbi>,
     helper_dex: Option<&str>,
 ) -> Result<()> {
-    if guard_bound && names.contains(APK_GUARD_PATH) {
+    let guard_path = apk_guard_path();
+    if guard_bound && names.contains(guard_path.as_str()) {
         return Err(refuse(
             "input APK already contains the integrity guard entry; the executor guard cannot be bound",
         ));
@@ -2392,7 +2393,8 @@ mod tests {
         let abis = BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64]);
         let clean: BTreeSet<&str> = ["AndroidManifest.xml", "classes.dex"].into_iter().collect();
         assert!(validate_hook_site_names(&clean, true, &abis, Some("classes2.dex")).is_ok());
-        let guard: BTreeSet<&str> = [APK_GUARD_PATH, "classes.dex"].into_iter().collect();
+        let guard_path = apk_guard_path();
+        let guard: BTreeSet<&str> = [&guard_path, "classes.dex"].into_iter().collect();
         let error = validate_hook_site_names(&guard, true, &abis, Some("classes2.dex"))
             .err()
             .map(|e| e.to_string())

@@ -1,9 +1,12 @@
 //! APK-byte evidence and real policy execution shared with the Android JNI adapter.
 use crate::content_decrypt::poison_content_derivation;
+use crate::obfuscated_messages::{
+    MSG_APK_GUARD_IS_NOT_CONFIGURED, MSG_APK_INTEGRITY_VERIFICATION_FAILED,
+};
 use crate::{RuntimeError, RuntimeImage};
 use nexora_shield_integrity::{
-    CertificateObservation, IntegrityEvidence, IntegrityVerifier, PackageObservation, Sha256Digest,
-    SignedApkGuard, APK_GUARD_PATH, MAX_APK_GUARD_BYTES,
+    apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier,
+    PackageObservation, Sha256Digest, SignedApkGuard, MAX_APK_GUARD_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
@@ -29,12 +32,13 @@ impl RuntimeApkGuard {
         let public = image
             .guard_key
             .as_ref()
-            .ok_or(RuntimeError("APK guard is not configured"))?;
+            .ok_or(RuntimeError::obfuscated(MSG_APK_GUARD_IS_NOT_CONFIGURED))?;
+        let guard_path = apk_guard_path();
         let directory = read_zip_directory(path).map_err(|_| failed())?;
         let entry = directory
             .entries
             .iter()
-            .find(|e| e.name == APK_GUARD_PATH)
+            .find(|e| e.name == guard_path)
             .ok_or_else(failed)?;
         let bytes = read_decoded_entry(path, entry, MAX_APK_GUARD_BYTES).map_err(|_| failed())?;
         let payload = SignedApkGuard::verify(&bytes, public).map_err(|_| failed())?;
@@ -67,7 +71,7 @@ impl RuntimeApkGuard {
             artifacts: BTreeMap::new(),
         };
         for entry in &directory.entries {
-            if entry.name == APK_GUARD_PATH || is_legacy_signature_entry(&entry.name) {
+            if entry.name == guard_path || is_legacy_signature_entry(&entry.name) {
                 continue;
             }
             if !expected.contains(entry.name.as_str()) || !observed.insert(entry.name.as_str()) {
@@ -172,5 +176,5 @@ impl RuntimeApkGuard {
 }
 
 fn failed() -> RuntimeError {
-    RuntimeError("APK integrity verification failed")
+    RuntimeError::obfuscated(MSG_APK_INTEGRITY_VERIFICATION_FAILED)
 }

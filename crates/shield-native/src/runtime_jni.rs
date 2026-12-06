@@ -1,6 +1,13 @@
 //! JNI owns Android references; all cryptography and VM execution stay in safe Rust.
 use crate::content_decrypt;
 use crate::jni_onload::Registration;
+use crate::obfuscated_messages::{
+    MSG_INVALID_CONSTANT_SLOT, MSG_INVALID_RUNTIME_SLOT, MSG_INVALID_VM_ARGUMENTS,
+    MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE, MSG_REWRAPPED_RUNTIME_IMAGE_IS_MALFORMED,
+    MSG_REWRAPPED_RUNTIME_IMAGE_IS_UNREADABLE, MSG_RUNTIME_IMAGE_HAS_NOT_BEEN_REVEALED,
+    MSG_RUNTIME_IMAGE_IS_ALREADY_INSTALLED, MSG_RUNTIME_IMAGE_IS_NOT_CONFIGURED,
+    MSG_TOO_MANY_VM_ARGUMENTS, MSG_VM_EXECUTION_BOUNDARY_REJECTED,
+};
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
@@ -101,7 +108,9 @@ fn base_image() -> Result<&'static RuntimeImage, RuntimeError> {
     IMAGE
         .get_or_init(embedded::image)
         .as_ref()
-        .ok_or(RuntimeError("runtime image is not configured"))
+        .ok_or(RuntimeError::obfuscated(
+            MSG_RUNTIME_IMAGE_IS_NOT_CONFIGURED,
+        ))
 }
 
 /// The runtime image as the callers see it: the revealed image
@@ -149,11 +158,11 @@ fn reveal_image(certificates: &[[u8; 32]]) -> Result<(), RuntimeError> {
 /// Fails closed when no revealed image is installed or the
 /// serialization fails.
 pub fn export_revealed_image() -> Result<Vec<u8>, RuntimeError> {
-    let revealed = REVEALED
-        .get()
-        .ok_or(RuntimeError("runtime image has not been revealed"))?;
+    let revealed = REVEALED.get().ok_or(RuntimeError::obfuscated(
+        MSG_RUNTIME_IMAGE_HAS_NOT_BEEN_REVEALED,
+    ))?;
     serde_json::to_vec(revealed)
-        .map_err(|_| RuntimeError("revealed runtime image failed to serialize"))
+        .map_err(|_| RuntimeError::obfuscated(MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE))
 }
 
 /// Install a previously exported revealed image (round 10 phase
@@ -169,10 +178,12 @@ pub fn export_revealed_image() -> Result<Vec<u8>, RuntimeError> {
 /// not deserialize, or the image does not validate.
 pub fn import_revealed_image(bytes: &[u8]) -> Result<(), RuntimeError> {
     if REVEALED.get().is_some() {
-        return Err(RuntimeError("runtime image is already installed"));
+        return Err(RuntimeError::obfuscated(
+            MSG_RUNTIME_IMAGE_IS_ALREADY_INSTALLED,
+        ));
     }
     let image: RuntimeImage = serde_json::from_slice(bytes)
-        .map_err(|_| RuntimeError("rewrapped runtime image is malformed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_REWRAPPED_RUNTIME_IMAGE_IS_MALFORMED))?;
     image.validate()?;
     let _ = REVEALED.set(image);
     Ok(())
@@ -225,7 +236,7 @@ pub(crate) extern "system" fn nx_export_image(
             }
         }
         Ok(Err(error)) => {
-            let _ = env.throw_new("java/lang/SecurityException", error.0);
+            let _ = env.throw_new("java/lang/SecurityException", &error.0);
             std::ptr::null_mut()
         }
         Err(_) => {
@@ -250,13 +261,13 @@ pub(crate) extern "system" fn nx_import_image(
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), RuntimeError> {
         let bytes = env
             .convert_byte_array(image)
-            .map_err(|_| RuntimeError("rewrapped runtime image is unreadable"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_REWRAPPED_RUNTIME_IMAGE_IS_UNREADABLE))?;
         import_revealed_image(&bytes)
     }));
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            let _ = env.throw_new("java/lang/SecurityException", error.0);
+            let _ = env.throw_new("java/lang/SecurityException", &error.0);
         }
         Err(_) => reject(&mut env),
     }
@@ -270,7 +281,8 @@ pub(crate) extern "system" fn nx_string(
 ) -> jstring {
     let result = catch_unwind(AssertUnwindSafe(|| {
         guard::check(&mut env)?;
-        let slot = u32::try_from(slot).map_err(|_| RuntimeError("invalid runtime slot"))?;
+        let slot =
+            u32::try_from(slot).map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RUNTIME_SLOT))?;
         image()?.decrypt_string(slot)
     }));
     if let Ok(Ok(plaintext)) = result {
@@ -291,19 +303,21 @@ pub(crate) extern "system" fn nx_int(
 ) -> jint {
     let result = (|| {
         guard::check(&mut env)?;
-        let slot = u32::try_from(slot).map_err(|_| RuntimeError("invalid runtime slot"))?;
+        let slot =
+            u32::try_from(slot).map_err(|_| RuntimeError::obfuscated(MSG_INVALID_RUNTIME_SLOT))?;
         let length = env
             .get_array_length(&arguments)
-            .map_err(|_| RuntimeError("invalid VM arguments"))?;
-        let length = usize::try_from(length).map_err(|_| RuntimeError("invalid VM arguments"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_ARGUMENTS))?;
+        let length = usize::try_from(length)
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_ARGUMENTS))?;
         if length > 16 {
-            return Err(RuntimeError("too many VM arguments"));
+            return Err(RuntimeError::obfuscated(MSG_TOO_MANY_VM_ARGUMENTS));
         }
         let mut args = vec![0; length];
         env.get_int_array_region(&arguments, 0, &mut args)
-            .map_err(|_| RuntimeError("invalid VM arguments"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_ARGUMENTS))?;
         catch_unwind(AssertUnwindSafe(|| image()?.execute_int_vm(slot, &args)))
-            .map_err(|_| RuntimeError("VM execution boundary rejected"))?
+            .map_err(|_| RuntimeError::obfuscated(MSG_VM_EXECUTION_BOUNDARY_REJECTED))?
     })();
     if let Ok(value) = result {
         value
@@ -321,7 +335,8 @@ pub(crate) extern "system" fn nx_constant(
 ) -> jobject {
     let result = catch_unwind(AssertUnwindSafe(|| {
         guard::check(&mut env)?;
-        let slot = u32::try_from(slot).map_err(|_| RuntimeError("invalid constant slot"))?;
+        let slot =
+            u32::try_from(slot).map_err(|_| RuntimeError::obfuscated(MSG_INVALID_CONSTANT_SLOT))?;
         image()?.constant_value(slot)
     }));
     if let Ok(Ok(value)) = result {

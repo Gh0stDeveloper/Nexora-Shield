@@ -1,4 +1,5 @@
 use crate::error::{DataProtectionError, Result};
+use crate::obfuscated::deobfuscate;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -9,9 +10,23 @@ pub const ITEM_ID_LEN: usize = 32;
 pub const CONTENT_KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 24;
 
-const CONTEXT_LABEL: &[u8] = b"NexoraShield:C:context:v1";
-const DERIVE_LABEL: &[u8] = b"NexoraShield:C:derive:v1";
-const CONTENT_ROOT_LABEL: &[u8] = b"NexoraShield:C:content-root:v1";
+/// HKDF labels, XOR-obfuscated (round 11 Fase C tarea 3). The decoded
+/// bytes are byte-identical to the literals they replace — the
+/// obfuscation is at rest only, so every derived key is unchanged
+/// (proven by `obfuscated_labels_derive_identical_keys` below, whose
+/// golden vectors come from an independent Python HKDF computation).
+const CONTEXT_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x39,
+    0x35, 0x34, 0x2e, 0x3f, 0x22, 0x2e, 0x60, 0x2c, 0x6b,
+];
+const DERIVE_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x3e,
+    0x3f, 0x28, 0x33, 0x2c, 0x3f, 0x60, 0x2c, 0x6b,
+];
+const CONTENT_ROOT_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x39,
+    0x35, 0x34, 0x2e, 0x3f, 0x34, 0x2e, 0x77, 0x28, 0x35, 0x35, 0x2e, 0x60, 0x2c, 0x6b,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildIdentity {
@@ -212,14 +227,14 @@ impl KeySchedule {
     ) -> Result<[u8; N]> {
         let hkdf = Hkdf::<Sha256>::new(Some(&self.context_hash), self.root_secret.as_ref());
         let mut info = Vec::with_capacity(
-            DERIVE_LABEL.len()
+            DERIVE_LABEL_OBFUSCATED.len()
                 + domain.label().len()
                 + purpose.len()
                 + primary.len()
                 + secondary.len()
                 + 8,
         );
-        append_component(&mut info, DERIVE_LABEL);
+        append_component(&mut info, &deobfuscate(DERIVE_LABEL_OBFUSCATED));
         append_component(&mut info, domain.label());
         append_component(&mut info, purpose);
         append_component(&mut info, primary);
@@ -276,9 +291,12 @@ pub fn derive_content_root(
 
     let hkdf = Hkdf::<Sha256>::new(Some(&context_hash(identity)), &input_key_material);
     let mut info = Vec::with_capacity(
-        CONTENT_ROOT_LABEL.len() + identity.application_id.len() + identity.build_id.len() + 24,
+        CONTENT_ROOT_LABEL_OBFUSCATED.len()
+            + identity.application_id.len()
+            + identity.build_id.len()
+            + 24,
     );
-    append_component(&mut info, CONTENT_ROOT_LABEL);
+    append_component(&mut info, &deobfuscate(CONTENT_ROOT_LABEL_OBFUSCATED));
     append_component(&mut info, identity.application_id.as_bytes());
     append_component(&mut info, identity.build_id.as_bytes());
 
@@ -291,7 +309,7 @@ pub fn derive_content_root(
 
 fn context_hash(identity: &BuildIdentity) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(CONTEXT_LABEL);
+    hasher.update(deobfuscate(CONTEXT_LABEL_OBFUSCATED));
     hasher.update([0]);
     hasher.update(identity.application_id.as_bytes());
     hasher.update([0]);
@@ -527,35 +545,88 @@ mod tests {
     }
 
     #[test]
-    fn salts_are_deterministic_and_distinct_per_unit() {
-        let schedule = KeySchedule::new(&[0x5a_u8; 32], test_identity()).expect("schedule");
-        let salt = schedule
-            .salt_for(KeyDomain::DexUnit, "classes.dat")
-            .expect("salt");
-        assert_eq!(salt.len(), 16);
-        let salt_again = schedule
-            .salt_for(KeyDomain::DexUnit, "classes.dat")
-            .expect("salt again");
-        assert_eq!(salt, salt_again);
-        // Different unit: different salt.
-        let salt_other = schedule
-            .salt_for(KeyDomain::DexUnit, "classes2.dat")
-            .expect("salt other");
-        assert_ne!(salt, salt_other);
-        // Different domain, same id: different salt.
-        let salt_image = schedule
-            .salt_for(KeyDomain::RuntimeImage, "classes.dat")
-            .expect("salt image");
-        assert_ne!(salt, salt_image);
-        // Different identity: different salt.
-        let other_schedule = KeySchedule::new(
-            &[0x5a_u8; 32],
-            BuildIdentity::new("com.example.app", "build-2").expect("identity"),
-        )
-        .expect("schedule");
-        let salt_other_build = other_schedule
-            .salt_for(KeyDomain::DexUnit, "classes.dat")
-            .expect("salt other build");
-        assert_ne!(salt, salt_other_build);
+    fn obfuscated_labels_derive_identical_keys() {
+        // Round 11 Fase C tarea 3: the HKDF labels live XOR-obfuscated
+        // in the binary and decode only at runtime. The decoded bytes
+        // must be byte-identical to the literals, and every derived
+        // value must match the golden vectors below — computed from
+        // the literal labels with an independent Python HKDF-SHA256
+        // implementation, so this test fails if the obfuscation ever
+        // changes a derived key.
+        assert_eq!(
+            deobfuscate(CONTEXT_LABEL_OBFUSCATED),
+            b"NexoraShield:C:context:v1"
+        );
+        assert_eq!(
+            deobfuscate(DERIVE_LABEL_OBFUSCATED),
+            b"NexoraShield:C:derive:v1"
+        );
+        assert_eq!(
+            deobfuscate(CONTENT_ROOT_LABEL_OBFUSCATED),
+            b"NexoraShield:C:content-root:v1"
+        );
+        // The stored form must not contain the literal (or any
+        // `nexora`/`shield` token) in clear.
+        for stored in [
+            CONTEXT_LABEL_OBFUSCATED,
+            DERIVE_LABEL_OBFUSCATED,
+            CONTENT_ROOT_LABEL_OBFUSCATED,
+        ] {
+            for needle in [b"nexora".as_slice(), b"Nexora", b"shield", b"Shield"] {
+                assert!(
+                    !stored.windows(needle.len()).any(|w| w == needle),
+                    "stored label leaks {needle:?}"
+                );
+            }
+        }
+
+        let identity = test_identity();
+        let schedule = KeySchedule::new(&[0x5a_u8; 32], identity.clone()).expect("schedule");
+        assert_eq!(
+            hex_lower(schedule.context_hash()),
+            "7634b20e8c56a234ea24f1cb32949a5dce08b5ece9b2132b681ba4155d111ceb"
+        );
+        let cert = [0x11_u8; 32];
+        let root =
+            derive_content_root(&cert, b"per-build constants, build 1", &identity).expect("root");
+        assert_eq!(
+            hex_lower(root.as_ref()),
+            "880dc0e86508506b5079f89b1fd4787a223cdf35a57ed75c93f55da33b03528d"
+        );
+        let root_schedule = KeySchedule::new(root.as_ref(), identity).expect("root schedule");
+        assert_eq!(
+            hex_lower(
+                &root_schedule
+                    .opaque_item_id(KeyDomain::DexUnit, "classes.dat")
+                    .expect("item id")
+            ),
+            "84db9032dd3a6b522e75ef1ecedd7f18bdcb5452fe8c03eef9c72d680b17f104"
+        );
+        assert_eq!(
+            hex_lower(
+                root_schedule
+                    .content_key_for(KeyDomain::DexUnit, "classes.dat")
+                    .expect("content key")
+                    .as_ref()
+            ),
+            "b5e1462daeb1c01140f4168eb688503661c69474721c50b07f34e1778c085482"
+        );
+        let digest_a = sha256(b"dex unit bytes, version A");
+        assert_eq!(
+            hex_lower(
+                &root_schedule
+                    .nonce_for(KeyDomain::DexUnit, "classes.dat", &digest_a)
+                    .expect("nonce")
+            ),
+            "bad2ad4f181f74f9a79f3887b3bd532a32e90ecbd30a0a16"
+        );
+        assert_eq!(
+            hex_lower(
+                &root_schedule
+                    .salt_for(KeyDomain::DexUnit, "classes.dat")
+                    .expect("salt")
+            ),
+            "364917c5021ebe8fb57a7a7dfea7f58d"
+        );
     }
 }

@@ -12,7 +12,8 @@ use crate::content_decrypt::{
     self, MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, PACKED_DEX_V2_HEADER_LEN,
     PACKED_DEX_V2_TAG_LEN,
 };
-use crate::{RuntimeError, OPEN_FAILURE};
+use crate::obfuscated_messages::MSG_PACKED_DEX_FAILED_TO_OPEN;
+use crate::RuntimeError;
 use jni::{
     objects::{JByteArray, JClass, JObjectArray, JString},
     sys::jbyteArray,
@@ -26,7 +27,8 @@ fn fail(env: &mut JNIEnv<'_>) {
     if env.exception_check().unwrap_or(true) {
         return;
     }
-    let _ = env.throw_new("java/lang/SecurityException", OPEN_FAILURE);
+    let failure = RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN);
+    let _ = env.throw_new("java/lang/SecurityException", &failure.0);
 }
 
 #[allow(unsafe_code)]
@@ -55,30 +57,32 @@ fn open_packed(
 ) -> Result<jbyteArray, RuntimeError> {
     let unit_name: String = env
         .get_string(unit)
-        .map_err(|_| RuntimeError(OPEN_FAILURE))?
+        .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?
         .into();
     let packed_bytes = env
         .convert_byte_array(packed)
-        .map_err(|_| RuntimeError(OPEN_FAILURE))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
     if packed_bytes.len() > MAX_PACKED_DEX_BYTES + PACKED_DEX_V2_HEADER_LEN + PACKED_DEX_V2_TAG_LEN
     {
-        return Err(RuntimeError(OPEN_FAILURE));
+        return Err(RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN));
     }
     let count = env
         .get_array_length(certificates)
-        .map_err(|_| RuntimeError(OPEN_FAILURE))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
     if count <= 0 || count > i32::try_from(MAX_LINEAGE_CERTIFICATES).unwrap_or(i32::MAX) {
-        return Err(RuntimeError(OPEN_FAILURE));
+        return Err(RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN));
     }
     let mut lineage = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for index in 0..count {
         let element = env
             .get_object_array_element(certificates, index)
-            .map_err(|_| RuntimeError(OPEN_FAILURE))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
         let bytes = env
             .convert_byte_array(JByteArray::from(element))
-            .map_err(|_| RuntimeError(OPEN_FAILURE))?;
-        let hash: [u8; 32] = bytes.try_into().map_err(|_| RuntimeError(OPEN_FAILURE))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
+        let hash: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
         lineage.push(hash);
     }
     // Reveal the sealed runtime-image entries with the same lineage
@@ -90,13 +94,13 @@ fn open_packed(
     // DEX-open failure below — the pending exception makes `fail()`
     // stand down.
     if let Err(error) = super::reveal_image(&lineage) {
-        let _ = env.throw_new("java/lang/SecurityException", error.0);
+        let _ = env.throw_new("java/lang/SecurityException", &error.0);
         return Err(error);
     }
     let plain =
         content_decrypt::open_packed_dex_v2(super::image()?, &lineage, &packed_bytes, &unit_name)?;
     let array = env
         .byte_array_from_slice(&plain)
-        .map_err(|_| RuntimeError(OPEN_FAILURE))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;
     Ok(array.into_raw())
 }

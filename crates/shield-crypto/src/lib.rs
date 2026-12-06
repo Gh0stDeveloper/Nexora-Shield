@@ -27,6 +27,7 @@ mod entry_obfuscation;
 mod error;
 mod key;
 mod metadata;
+mod obfuscated;
 mod resource;
 mod retrace;
 mod runtime;
@@ -51,6 +52,7 @@ pub use key::{
 pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,
 };
+pub use obfuscated::{deobfuscate, deobfuscate_str, OBFUSCATION_KEY};
 pub use resource::{
     build_resource_bundle, normalize_resource_path, ProtectedResourceRecord, ResourceBundle,
     ResourceBundleBuild, ResourceDecision, ResourceInput, ResourceSelector,

@@ -1,12 +1,37 @@
 //! Detached, signed APK graph: never hash the envelope into itself.
 use crate::{hash::Sha256Digest, IntegrityError, IntegrityManifest, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use nexora_shield_crypto::{deobfuscate, deobfuscate_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const APK_GUARD_PATH: &str = "assets/nexora-shield/guard.v1";
+/// Path of the signed guard entry inside a protected APK, XOR-obfuscated
+/// (round 11 Fase C tarea 3): the literal `assets/nexora-shield/guard.v1`
+/// must not be recoverable with `strings` from the runtime `.so`.
+/// Decoded only at runtime, at the point of use.
+const APK_GUARD_PATH_OBFUSCATED: &[u8] = &[
+    0x3b, 0x29, 0x29, 0x3f, 0x2e, 0x29, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32,
+    0x33, 0x3f, 0x36, 0x3e, 0x75, 0x3d, 0x2f, 0x3b, 0x28, 0x3e, 0x74, 0x2c, 0x6b,
+];
 pub const MAX_APK_GUARD_BYTES: usize = 4 * 1024 * 1024;
-const DOMAIN: &[u8] = b"NexoraShield:O1:APK-guard:v1\0";
+
+/// The signed guard entry path, decoded at runtime. This replaces the
+/// former `APK_GUARD_PATH: &str` constant (task 3): a `&str` constant
+/// would keep the literal in the `.so` `.rodata`, and the guard path
+/// is also used by host-side code, so every use site decodes the same
+/// bytes instead of sharing one literal.
+#[must_use]
+pub fn apk_guard_path() -> String {
+    deobfuscate_str(APK_GUARD_PATH_OBFUSCATED)
+}
+
+/// Domain separator of the guard message (`DOMAIN` below), XOR-obfuscated
+/// (task 3). The decoded bytes keep the trailing NUL byte the original
+/// literal carried.
+const DOMAIN_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x15, 0x6b, 0x60,
+    0x1b, 0x0a, 0x11, 0x77, 0x3d, 0x2f, 0x3b, 0x28, 0x3e, 0x60, 0x2c, 0x6b, 0x5a,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,8 +58,9 @@ impl ApkGuardPayload {
         }
         self.manifest.validate()?;
         let names = self.inventory();
+        let guard_path = apk_guard_path();
         if names.len() != self.manifest.dex_files.len() + self.manifest.artifacts.len()
-            || names.contains(APK_GUARD_PATH)
+            || names.contains(guard_path.as_str())
             || self.manifest.dex_files.is_empty()
             || self.manifest.certificate.allowed_current.len() != 1
             || !self.manifest.certificate.allowed_lineage.is_empty()
@@ -112,7 +138,7 @@ fn message(payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_APK_GUARD_BYTES {
         return Err(invalid());
     }
-    let mut message = DOMAIN.to_vec();
+    let mut message = deobfuscate(DOMAIN_OBFUSCATED);
     message.extend_from_slice(payload);
     Ok(message)
 }
@@ -192,4 +218,26 @@ pub fn verify_certificate_hash(cert_der: &[u8], expected_hex: &str) -> Result<()
 
 fn invalid() -> IntegrityError {
     IntegrityError::InvalidManifest("APK guard authentication or contract failed".into())
+}
+
+#[cfg(test)]
+mod obfuscated_labels_tests {
+    use super::*;
+
+    #[test]
+    fn obfuscated_guard_strings_decode_to_the_literals() {
+        assert_eq!(
+            deobfuscate(DOMAIN_OBFUSCATED),
+            b"NexoraShield:O1:APK-guard:v1\0"
+        );
+        assert_eq!(apk_guard_path(), "assets/nexora-shield/guard.v1");
+        for stored in [APK_GUARD_PATH_OBFUSCATED, DOMAIN_OBFUSCATED] {
+            for needle in [b"nexora".as_slice(), b"Nexora", b"shield", b"Shield"] {
+                assert!(
+                    !stored.windows(needle.len()).any(|w| w == needle),
+                    "stored guard string leaks {needle:?}"
+                );
+            }
+        }
+    }
 }

@@ -15,7 +15,7 @@ use nexora_shield_crypto::{
 };
 use nexora_shield_native::{
     build_constants, content_derivation_poisoned, open_packed_dex_v2, poison_content_derivation,
-    reveal_runtime_image, RuntimeImage, IMAGE_REVEAL_FAILURE, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    reveal_runtime_image, RuntimeImage, NATIVE_CONSTANT_SLOTS,
 };
 
 fn sealed_fixture() -> (RuntimeImage, Vec<u8>) {
@@ -91,7 +91,7 @@ fn poison_blocks_a_valid_open_and_cannot_be_cleared() {
     assert!(content_derivation_poisoned());
     let error = open_packed_dex_v2(&image, &[[0x42_u8; 32]], &sealed, "classes.dat")
         .expect_err("a poisoned derivation must fail closed");
-    assert_eq!(error.to_string(), OPEN_FAILURE);
+    assert_eq!(error.to_string(), "packed DEX failed to open");
     // Arming twice changes nothing, and there is no un-poison:
     // the flag stays set for the life of the process.
     poison_content_derivation();
@@ -126,5 +126,5 @@ fn poison_blocks_image_reveal() {
     poison_content_derivation();
     let error = reveal_runtime_image(&image, &[[0x42_u8; 32]])
         .expect_err("a poisoned derivation must fail the image reveal closed");
-    assert_eq!(error.to_string(), IMAGE_REVEAL_FAILURE);
+    assert_eq!(error.to_string(), "sealed runtime image failed to open");
 }

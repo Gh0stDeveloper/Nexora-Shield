@@ -15,7 +15,7 @@ use nexora_shield_crypto::{
     derive_content_root, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain, KeySchedule,
 };
 use nexora_shield_native::{
-    build_constants, open_packed_dex_v2, RuntimeImage, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    build_constants, open_packed_dex_v2, RuntimeImage, NATIVE_CONSTANT_SLOTS,
     PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 
@@ -178,7 +178,7 @@ fn open_v2_wrong_certificate_fails_closed_with_the_generic_error() {
     let sealed = seal_v2(plain, "classes.dat", &schedule);
     let error = open_packed_dex_v2(&image, &[CERT_B], &sealed, "classes.dat")
         .expect_err("another certificate must fail");
-    assert_eq!(error.to_string(), OPEN_FAILURE);
+    assert_eq!(error.to_string(), "packed DEX failed to open");
     // The failure never yields plaintext, and the error names no
     // internal cause.
     assert!(!error.to_string().contains("AEAD"));

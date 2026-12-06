@@ -1,8 +1,22 @@
 use crate::error::{IntegrityError, Result};
 use crate::graph::IntegrityGraph;
 use crate::hash::{hash_components, Sha256Digest};
+use nexora_shield_crypto::deobfuscate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const DISTRIBUTION_SEED_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x3e,
+    0x33, 0x29, 0x2e, 0x28, 0x33, 0x38, 0x2f, 0x2e, 0x33, 0x35, 0x34, 0x77, 0x29, 0x3f, 0x3f, 0x3e,
+    0x60, 0x2c, 0x6b,
+];
+/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const DISTRIBUTED_CHECK_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x3e,
+    0x33, 0x29, 0x2e, 0x28, 0x33, 0x38, 0x2f, 0x2e, 0x3f, 0x3e, 0x77, 0x39, 0x32, 0x3f, 0x39, 0x31,
+    0x60, 0x2c, 0x6b,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckAssignment {
@@ -41,7 +55,8 @@ impl DistributionPlan {
             ));
         }
 
-        let seed_fingerprint = hash_components(b"NexoraShield:D:distribution-seed:v1", [seed]);
+        let seed_fingerprint =
+            hash_components(&deobfuscate(DISTRIBUTION_SEED_LABEL_OBFUSCATED), [seed]);
         let mut assignments = (0..check_count)
             .map(|check_id| CheckAssignment {
                 check_id,
@@ -57,7 +72,7 @@ impl DistributionPlan {
                     let replica_bytes = [replica];
                     let probe_bytes = probe.to_le_bytes();
                     let digest = hash_components(
-                        b"NexoraShield:D:distributed-check:v1",
+                        &deobfuscate(DISTRIBUTED_CHECK_LABEL_OBFUSCATED),
                         [
                             seed,
                             node.id.as_bytes().as_slice(),
@@ -153,5 +168,23 @@ impl DistributionPlan {
             .iter()
             .find(|check| check.check_id == check_id)
             .map(|check| check.node_ids.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod obfuscated_labels_tests {
+    use super::*;
+    use nexora_shield_crypto::deobfuscate;
+
+    #[test]
+    fn obfuscated_labels_decode_to_the_literals() {
+        assert_eq!(
+            deobfuscate(DISTRIBUTION_SEED_LABEL_OBFUSCATED),
+            b"NexoraShield:D:distribution-seed:v1"
+        );
+        assert_eq!(
+            deobfuscate(DISTRIBUTED_CHECK_LABEL_OBFUSCATED),
+            b"NexoraShield:D:distributed-check:v1"
+        );
     }
 }

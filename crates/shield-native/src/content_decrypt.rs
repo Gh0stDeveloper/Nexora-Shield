@@ -75,9 +75,12 @@
 //! the operative mechanism here, and the helper exists for
 //! callers that hold material across the corruption point.
 
+use crate::obfuscated_messages::{
+    MSG_PACKED_DEX_FAILED_TO_OPEN, MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
+};
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
-    derive_content_root, open_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
+    deobfuscate, derive_content_root, open_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
@@ -108,24 +111,25 @@ pub const NATIVE_CONSTANT_SLOTS: [u32; 4] = [4096, 4097, 4098, 4099];
 /// unboundedly over stub-supplied input.
 pub const MAX_LINEAGE_CERTIFICATES: usize = 8;
 
-/// The one generic failure every v2 open reports, whatever went
-/// wrong inside. It names no internal cause: a wrong certificate,
-/// a tampered seal, a corrupt header and a poisoned derivation all
-/// look the same from outside.
-pub const OPEN_FAILURE: &str = "packed DEX failed to open";
+// The two generic failures every v2 open / sealed-image reveal reports
+// (`"packed DEX failed to open"`, `"sealed runtime image failed to
+// open"`) name no internal cause: a wrong certificate, a tampered seal,
+// a corrupt header and a poisoned derivation all look the same from
+// outside. They live XOR-obfuscated in the message table
+// (`obfuscated_messages::MSG_PACKED_DEX_FAILED_TO_OPEN`,
+// `MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN`) and are decoded only when
+// the error is constructed — they must never exist as plaintext
+// literals in the `.so` (round 11 Fase C tarea 3).
 
-/// The failure reported when a sealed runtime image cannot be
-/// opened at all: poisoned derivation, an unreadable image, or a
-/// lineage none of whose certificates opens it. Per-entry failures
-/// keep their own exact reason (authentication / digest / nonce
-/// mismatch); this one covers the cases where no entry could even
-/// be attempted — it names the artifact, not the cause inside it.
-pub const IMAGE_REVEAL_FAILURE: &str = "sealed runtime image failed to open";
-
-/// Domain label of the identity-fallback constants. Must match the
-/// host side (`AndroidRuntimePlan::derivation_build_constants`)
-/// byte for byte.
-const FALLBACK_LABEL: &[u8] = b"NexoraShield:C:build-constants-fallback:v1";
+/// Domain label of the identity-fallback constants, XOR-obfuscated
+/// (round 11 Fase C tarea 3). Must match the host side
+/// (`AndroidRuntimePlan::derivation_build_constants`) byte for byte
+/// once decoded — the obfuscation is at rest only.
+const FALLBACK_LABEL_OBFUSCATED: &[u8] = &[
+    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x38,
+    0x2f, 0x33, 0x36, 0x3e, 0x77, 0x39, 0x35, 0x34, 0x29, 0x2e, 0x3b, 0x34, 0x2e, 0x29, 0x77, 0x3c,
+    0x3b, 0x36, 0x36, 0x38, 0x3b, 0x39, 0x31, 0x60, 0x2c, 0x6b,
+];
 
 /// Phase-D poison flag: once set, no content key is derived for
 /// the life of the process. Set only by
@@ -174,7 +178,7 @@ pub fn content_derivation_poisoned() -> bool {
 }
 
 fn generic() -> RuntimeError {
-    RuntimeError(OPEN_FAILURE)
+    RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN)
 }
 
 /// Per-build derivation constants for `derive_content_root`,
@@ -218,9 +222,10 @@ pub fn build_constants(image: &RuntimeImage) -> Result<Zeroizing<Vec<u8>>, Runti
 /// encoding must match the host side byte for byte (label bytes,
 /// then `len u64 LE || bytes` per component).
 fn identity_fallback_constants(application_id: &str, build_id: &str) -> [u8; 32] {
-    let mut input =
-        Vec::with_capacity(FALLBACK_LABEL.len() + application_id.len() + build_id.len() + 16);
-    input.extend_from_slice(FALLBACK_LABEL);
+    let mut input = Vec::with_capacity(
+        FALLBACK_LABEL_OBFUSCATED.len() + application_id.len() + build_id.len() + 16,
+    );
+    input.extend_from_slice(&deobfuscate(FALLBACK_LABEL_OBFUSCATED));
     append_component(&mut input, application_id.as_bytes());
     append_component(&mut input, build_id.as_bytes());
     sha256(&input)
@@ -388,7 +393,7 @@ fn try_open_once(
 /// not to this point. The per-entry reason
 /// (`"sealed runtime image entry authentication failed"`, digest
 /// or nonce mismatch) is the reason the last lineage attempt
-/// reported; the generic `IMAGE_REVEAL_FAILURE` covers only the
+/// reported; the generic `"sealed runtime image failed to open"` covers only the
 /// cases where no entry could be attempted at all.
 /// # Errors
 /// Fails closed (exact reason) when the derivation is poisoned,
@@ -399,18 +404,23 @@ pub fn reveal_runtime_image(
     certificate_sha256s: &[[u8; 32]],
 ) -> Result<RuntimeImage, RuntimeError> {
     if content_derivation_poisoned() {
-        return Err(RuntimeError(IMAGE_REVEAL_FAILURE));
+        return Err(RuntimeError::obfuscated(
+            MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
+        ));
     }
     if !image.entries.iter().any(RuntimeEntry::is_sealed) {
         return Ok(image.clone());
     }
     if certificate_sha256s.is_empty() || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES {
-        return Err(RuntimeError(IMAGE_REVEAL_FAILURE));
+        return Err(RuntimeError::obfuscated(
+            MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
+        ));
     }
-    let constants = build_constants(image).map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+    let constants = build_constants(image)
+        .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let identity = BuildIdentity::new(&image.application_id, &image.build_id)
-        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
-    let mut last_error = RuntimeError(IMAGE_REVEAL_FAILURE);
+        .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
+    let mut last_error = RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN);
     for certificate_sha256 in certificate_sha256s {
         match try_reveal_once(&constants, &identity, certificate_sha256, image) {
             Ok(revealed) => return Ok(revealed),
@@ -432,9 +442,9 @@ fn try_reveal_once(
     image: &RuntimeImage,
 ) -> Result<RuntimeImage, RuntimeError> {
     let root = derive_content_root(certificate_sha256, constants, identity)
-        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let schedule = KeySchedule::new(root.as_ref(), identity.clone())
-        .map_err(|_| RuntimeError(IMAGE_REVEAL_FAILURE))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let mut revealed = image.clone();
     revealed.reveal_sealed_entries(&schedule)?;
     Ok(revealed)

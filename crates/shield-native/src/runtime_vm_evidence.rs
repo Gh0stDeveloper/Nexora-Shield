@@ -4,6 +4,11 @@
 use super::{
     validate_int_method, IntProgram, Result, RuntimeEntryKind, RuntimeError, RuntimeImage,
 };
+use crate::obfuscated_messages::{
+    MSG_ALIASED_VM_OPCODE_MAP, MSG_INCOMPLETE_VM_OPCODE_MAP, MSG_INVALID_VM_EVIDENCE_BYTECODE,
+    MSG_INVALID_VM_EVIDENCE_PROGRAM, MSG_INVALID_VM_OPCODE_MAP, MSG_NON_BIJECTIVE_VM_OPCODE_MAP,
+    MSG_VM_EVIDENCE_BELONGS_TO_ANOTHER_BUILD, MSG_VM_EVIDENCE_ENCODING_FAILED,
+};
 use nexora_shield_crypto::{hex_lower, sha256};
 use nexora_shield_vm::{VmMethod, ALL_SEMANTIC_OPCODES};
 use std::collections::BTreeSet;
@@ -20,37 +25,39 @@ impl RuntimeImage {
     pub fn int_vm_evidence(&self, slot: u32) -> Result<RuntimeVmEvidence> {
         let bytes = self.read(slot, RuntimeEntryKind::IntVm)?;
         let program: IntProgram = serde_json::from_slice(bytes.as_slice())
-            .map_err(|_| RuntimeError("invalid VM evidence program"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_EVIDENCE_PROGRAM))?;
         if program.allocation.build_id() != self.build_id {
-            return Err(RuntimeError("VM evidence belongs to another build"));
+            return Err(RuntimeError::obfuscated(
+                MSG_VM_EVIDENCE_BELONGS_TO_ANOTHER_BUILD,
+            ));
         }
         let mut assignments = Vec::new();
         for semantic in ALL_SEMANTIC_OPCODES {
             let opcode = program
                 .allocation
                 .encode(semantic)
-                .map_err(|_| RuntimeError("incomplete VM opcode map"))?;
+                .map_err(|_| RuntimeError::obfuscated(MSG_INCOMPLETE_VM_OPCODE_MAP))?;
             if opcode == 0
                 || program
                     .allocation
                     .decode(opcode)
-                    .map_err(|_| RuntimeError("invalid VM opcode map"))?
+                    .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_OPCODE_MAP))?
                     != semantic
             {
-                return Err(RuntimeError("non-bijective VM opcode map"));
+                return Err(RuntimeError::obfuscated(MSG_NON_BIJECTIVE_VM_OPCODE_MAP));
             }
             assignments.push(opcode);
         }
         if assignments.iter().collect::<BTreeSet<_>>().len() != assignments.len() {
-            return Err(RuntimeError("aliased VM opcode map"));
+            return Err(RuntimeError::obfuscated(MSG_ALIASED_VM_OPCODE_MAP));
         }
         let instructions = program
             .stream
             .decode(&program.allocation)
-            .map_err(|_| RuntimeError("invalid VM evidence bytecode"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_VM_EVIDENCE_BYTECODE))?;
         let cfg = Zeroizing::new(
             serde_json::to_vec(&instructions)
-                .map_err(|_| RuntimeError("VM evidence encoding failed"))?,
+                .map_err(|_| RuntimeError::obfuscated(MSG_VM_EVIDENCE_ENCODING_FAILED))?,
         );
         let method = VmMethod {
             method_idx: program.method_idx,

@@ -1,4 +1,10 @@
 use super::{image, reject};
+use crate::obfuscated_messages::{
+    MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED, MSG_APK_GUARD_ALREADY_INITIALIZED,
+    MSG_APK_GUARD_WAS_NOT_INITIALIZED, MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+    MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
+    MSG_SPLIT_APK_GUARD_REQUIRES_SPLIT_AWARE_PROTECTION,
+};
 use crate::{RuntimeApkGuard, RuntimeError};
 use jni::{
     objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue},
@@ -21,7 +27,7 @@ struct ActiveGuard {
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
 type Result<T> = std::result::Result<T, RuntimeError>;
 fn failed() -> RuntimeError {
-    RuntimeError("Android guard observation or verification failed")
+    RuntimeError::obfuscated(MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED)
 }
 
 pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
@@ -30,7 +36,7 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
     }
     let guard = GUARD
         .get()
-        .ok_or(RuntimeError("APK guard was not initialized"))?;
+        .ok_or(RuntimeError::obfuscated(MSG_APK_GUARD_WAS_NOT_INITIALIZED))?;
     let decision = decision(env, guard)?;
     // Silent corruption (round 10 phase D): a fused CorruptKey
     // decision arms the poison and lets the protected call
@@ -45,7 +51,9 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
         decision.effective_response,
         RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
     ) {
-        return Err(RuntimeError("RASP denied the protected operation"));
+        return Err(RuntimeError::obfuscated(
+            MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+        ));
     }
     Ok(())
 }
@@ -78,11 +86,13 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
         result.effective_response,
         RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
     ) {
-        return Err(RuntimeError("RASP requires reverification or denial"));
+        return Err(RuntimeError::obfuscated(
+            MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
+        ));
     }
     GUARD
         .set(active)
-        .map_err(|_| RuntimeError("APK guard already initialized"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_APK_GUARD_ALREADY_INITIALIZED))?;
     let level = match result.risk_level {
         RiskLevel::Clean => 0,
         RiskLevel::Observed => 1,
@@ -123,8 +133,8 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
             .map_err(|_| failed())?
             != 0
     {
-        return Err(RuntimeError(
-            "split APK guard requires split-aware protection",
+        return Err(RuntimeError::obfuscated(
+            MSG_SPLIT_APK_GUARD_REQUIRES_SPLIT_AWARE_PROTECTION,
         ));
     }
     let flags = env

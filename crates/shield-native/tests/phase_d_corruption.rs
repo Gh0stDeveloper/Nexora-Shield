@@ -23,8 +23,7 @@ use nexora_shield_crypto::{
 };
 use nexora_shield_native::{
     build_constants, content_derivation_poisoned, corrupt_key_material, open_packed_dex_v2,
-    reveal_runtime_image, RuntimeApkGuard, RuntimeImage, IMAGE_REVEAL_FAILURE,
-    NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
+    reveal_runtime_image, RuntimeApkGuard, RuntimeImage, NATIVE_CONSTANT_SLOTS,
 };
 use nexora_shield_rasp::{
     evaluate_tamper, CompiledPolicy, ModifiedSystemEvaluator, ModifiedSystemObservation,
@@ -161,11 +160,11 @@ fn fused_decision_corrupts_and_root_only_decision_does_not() {
     // app fails as if its data were corrupt, naming no check.
     let error = open_packed_dex_v2(&image, &[certificate], &sealed, "classes.dat")
         .expect_err("a poisoned derivation must fail closed");
-    assert_eq!(error.to_string(), OPEN_FAILURE);
+    assert_eq!(error.to_string(), "packed DEX failed to open");
     // And again: the key is never re-derived in this process.
     let error = open_packed_dex_v2(&image, &[certificate], &sealed, "classes.dat")
         .expect_err("a poisoned derivation must keep failing");
-    assert_eq!(error.to_string(), OPEN_FAILURE);
+    assert_eq!(error.to_string(), "packed DEX failed to open");
 
     // The sealed runtime image is poisoned too.
     let mut sealed_image =
@@ -176,5 +175,5 @@ fn fused_decision_corrupts_and_root_only_decision_does_not() {
         .expect("protect string");
     let error = reveal_runtime_image(&sealed_image, &[certificate])
         .expect_err("a poisoned derivation must fail the image reveal");
-    assert_eq!(error.to_string(), IMAGE_REVEAL_FAILURE);
+    assert_eq!(error.to_string(), "sealed runtime image failed to open");
 }

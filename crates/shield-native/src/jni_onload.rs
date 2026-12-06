@@ -46,12 +46,15 @@ use crate::jni_bridge::bridge_registrations;
 use crate::runtime_jni::android_registrations;
 use crate::symbols::NATIVE_SHIELD_JNI_CLASS;
 
-/// XOR key for the obfuscated class-name literals. Task 3 owns
-/// string encryption in general; these literals use a plain XOR
-/// now because the package name must not appear in the `.so`
-/// after task 2, and a key derivation here would be theater —
-/// the key would sit next to the ciphertext either way.
-const OBFUSCATION_KEY: u8 = 0x5A;
+/// The obfuscated class-name literals decode through the shared
+/// mechanism (`nexora_shield_crypto::deobfuscate_str`, XOR 0x5A —
+/// round 11 Fase C tarea 3 centralized the task-2 helper here so every
+/// crate linked into the `.so` uses the same key). A key derivation
+/// would be theater — the key would sit next to the ciphertext either
+/// way — so the key stays a plain constant; the guarantee is the one
+/// documented in `shield-crypto::obfuscated` (no plaintext window can
+/// appear in the ciphertext).
+pub(crate) use nexora_shield_crypto::deobfuscate_str as decode_obfuscated;
 
 /// The `NativeShield` class name, XOR-obfuscated so the package
 /// name does not appear in the `.so`. Decoded only at runtime,
@@ -75,15 +78,6 @@ pub(crate) struct Registration {
     pub(crate) signature: &'static str,
     /// Native function pointer.
     pub(crate) func: *mut c_void,
-}
-
-/// Decode an XOR-obfuscated class-name literal. The input is
-/// ASCII, so every decoded byte is a valid `char`.
-pub(crate) fn decode_obfuscated(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| char::from(byte ^ OBFUSCATION_KEY))
-        .collect()
 }
 
 /// The full `RegisterNatives` table, in registration order:

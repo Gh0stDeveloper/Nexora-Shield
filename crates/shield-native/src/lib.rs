@@ -22,6 +22,14 @@ mod hardening;
 mod integrity;
 mod jni_bridge;
 mod jni_onload;
+// The message table is consumed by the Android-gated JNI surface
+// (`runtime_jni` and its `#[path]` submodules) as well as by the
+// portable modules; in host builds without `android-runtime` the
+// Android-only entries look unused. The table is one unit — every
+// entry is live in Android builds — so the lint is silenced here
+// rather than on each entry (round 11 Fase C tarea 3).
+#[allow(dead_code)]
+mod obfuscated_messages;
 #[cfg(feature = "android-runtime")]
 mod play_integrity;
 mod runtime;
@@ -34,10 +42,9 @@ mod symbols;
 pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
 pub use content_decrypt::{
     build_constants, content_derivation_poisoned, corrupt_key_material, open_packed_dex_v2,
-    poison_content_derivation, reveal_runtime_image, IMAGE_REVEAL_FAILURE,
-    MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, OPEN_FAILURE,
-    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN,
-    PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    poison_content_derivation, reveal_runtime_image, MAX_LINEAGE_CERTIFICATES,
+    MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC,
+    PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};

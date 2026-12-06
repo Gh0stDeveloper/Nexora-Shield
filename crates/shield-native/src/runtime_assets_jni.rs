@@ -1,6 +1,14 @@
 //! Bounded access to the actual encrypted asset supplied by Android AssetManager.
 use super::{guard, image, reject};
 use crate::jni_onload::decode_obfuscated;
+use crate::obfuscated_messages::{
+    MSG_ANDROID_ASSET_CLOSE_FAILED, MSG_ANDROID_ASSET_OPEN_FAILED, MSG_ANDROID_ASSET_READ_FAILED,
+    MSG_ASSET_BUFFER_ALLOCATION_FAILED, MSG_ASSET_BYTE_COPY_FAILED,
+    MSG_ASSET_EXCEPTION_CLEAR_FAILED, MSG_ASSET_EXCEPTION_UNAVAILABLE,
+    MSG_ASSET_READ_BUDGET_EXCEEDED, MSG_ASSET_RESULT_ALLOCATION_FAILED,
+    MSG_ASSET_STREAM_ALLOCATION_FAILED, MSG_INVALID_ASSET_NAME, MSG_INVALID_ASSET_READ_RESULT,
+    MSG_NULL_ASSET_ARGUMENT,
+};
 use crate::RuntimeError;
 use jni::{
     objects::{JClass, JObject, JString, JValue},
@@ -50,11 +58,11 @@ fn open_asset(
             "java/lang/NullPointerException",
             "asset manager and name are required",
         );
-        return Err(RuntimeError("null asset argument"));
+        return Err(RuntimeError::obfuscated(MSG_NULL_ASSET_ARGUMENT));
     }
     let filename: String = env
         .get_string(name)
-        .map_err(|_| RuntimeError("invalid asset name"))?
+        .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_ASSET_NAME))?
         .into();
     let path = format!("assets/{filename}");
     let slot = image()?.resource_slot(&path)?;
@@ -66,7 +74,7 @@ fn open_asset(
             &[JValue::Object(name), JValue::Int(mode)],
         )
         .and_then(jni::objects::JValueGen::l)
-        .map_err(|_| RuntimeError("Android asset open failed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_ANDROID_ASSET_OPEN_FAILED))?;
     let Some(slot) = slot else {
         return Ok(stream.into_raw());
     };
@@ -75,9 +83,9 @@ fn open_asset(
     let pending = if env.exception_check().unwrap_or(true) {
         let exception = env
             .exception_occurred()
-            .map_err(|_| RuntimeError("asset exception unavailable"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_EXCEPTION_UNAVAILABLE))?;
         env.exception_clear()
-            .map_err(|_| RuntimeError("asset exception clear failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_EXCEPTION_CLEAR_FAILED))?;
         Some(exception)
     } else {
         None
@@ -90,18 +98,18 @@ fn open_asset(
         let _ = env.throw(exception);
     }
     let encoded = result?;
-    close.map_err(|_| RuntimeError("Android asset close failed"))?;
+    close.map_err(|_| RuntimeError::obfuscated(MSG_ANDROID_ASSET_CLOSE_FAILED))?;
     let plaintext = image()?.decrypt_resource(slot, &encoded)?;
     let array = env
         .byte_array_from_slice(plaintext.as_slice())
-        .map_err(|_| RuntimeError("asset result allocation failed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_RESULT_ALLOCATION_FAILED))?;
     let object = env
         .new_object(
             decode_obfuscated(RESOURCE_INPUT_STREAM_OBFUSCATED).as_str(),
             "([B)V",
             &[JValue::Object(&array)],
         )
-        .map_err(|_| RuntimeError("asset stream allocation failed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_STREAM_ALLOCATION_FAILED))?;
     Ok(object.into_raw())
 }
 fn read_stream(
@@ -110,24 +118,24 @@ fn read_stream(
 ) -> Result<Zeroizing<Vec<u8>>, RuntimeError> {
     let buffer = env
         .new_byte_array(4096)
-        .map_err(|_| RuntimeError("asset buffer allocation failed"))?;
+        .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_BUFFER_ALLOCATION_FAILED))?;
     let mut encoded = Zeroizing::new(Vec::new());
     loop {
         let count = env
             .call_method(stream, "read", "([B)I", &[JValue::Object(&buffer)])
             .and_then(jni::objects::JValueGen::i)
-            .map_err(|_| RuntimeError("Android asset read failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_ANDROID_ASSET_READ_FAILED))?;
         if count == -1 {
             break;
         }
-        let count =
-            usize::try_from(count).map_err(|_| RuntimeError("invalid asset read result"))?;
+        let count = usize::try_from(count)
+            .map_err(|_| RuntimeError::obfuscated(MSG_INVALID_ASSET_READ_RESULT))?;
         if count == 0 || count > 4096 || encoded.len() + count > 1024 * 1024 + 4096 {
-            return Err(RuntimeError("asset read budget exceeded"));
+            return Err(RuntimeError::obfuscated(MSG_ASSET_READ_BUDGET_EXCEEDED));
         }
         let chunk = env
             .convert_byte_array(&buffer)
-            .map_err(|_| RuntimeError("asset byte copy failed"))?;
+            .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_BYTE_COPY_FAILED))?;
         encoded.extend_from_slice(&chunk[..count]);
     }
     Ok(encoded)
