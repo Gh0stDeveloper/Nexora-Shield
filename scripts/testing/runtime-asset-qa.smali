@@ -73,6 +73,19 @@
     :closed_end
     goto :failed
     .catch Ljava/lang/IllegalStateException; {:closed_start .. :closed_end} :closed
+    # Round 11 Paso 0, attempt 15: on API 24 a read() after
+    # close() throws NullPointerException("asset") instead of
+    # IllegalStateException — AssetInputStream.read() has no
+    # Java-level closed check there, so the native readAssetChar
+    # throws NPE when the asset handle is 0 (Phase O run
+    # 47644983791 stack trace: AssetManager.readAssetChar
+    # (Native Method) <- AssetInputStream.read
+    # (AssetManager.java:589) <- QA.assertAsset <-
+    # MainActivity.onCreate). On API 28+ the same read throws
+    # IllegalStateException, which is what this check was
+    # written against. Both mean "closed", so both are
+    # accepted. Test-only fixture code.
+    .catch Ljava/lang/NullPointerException; {:closed_start .. :closed_end} :closed
     :closed
     move-exception v0
     return-void
