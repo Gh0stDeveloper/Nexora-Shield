@@ -1119,7 +1119,21 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     move-result-object v8
     invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
     move-result v10
-    if-nez v10, :first_boot
+    # Round 11 Paso 0, attempt 6: this branch was INVERTED since
+    # round 10 and is the root cause of every Phase O boot
+    # failure. The old opcode branched when the value was
+    # NON-zero, so it jumped to the first-boot flow exactly
+    # when tryLoadRewrapped SUCCEEDED, and fell through to
+    # "NEXORA_LOAD:rewrapped" + return — without loading
+    # anything — exactly when it returned FALSE (fresh install,
+    # marker missing). The loader stayed null, the factory fell
+    # back to super, and the Activity CNFE'd, while the marker
+    # lied. The opcode below branches when the value is ZERO:
+    # false (no rewrapped copies) -> first-boot flow; true
+    # (copies loaded, loader set) -> log "rewrapped" and
+    # return. The guard above is the opposite polarity on
+    # purpose: there, non-zero means "loader already set".
+    if-eqz v10, :first_boot
     const-string v2, "NEXORA_LOAD:rewrapped"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     return-void
@@ -3045,6 +3059,28 @@ mod tests {
         let loader = packed_dex_loader_smali(2, false);
         let load = generated_method_body(&loader, "loadPackedDex")
             .expect("loader must define loadPackedDex");
+        // Round 11 Paso 0, attempt 6: the branch after
+        // tryLoadRewrapped was INVERTED since round 10 and is the
+        // root cause of every Phase O boot failure. `if-nez`
+        // branches when the value is NON-zero, so `if-nez v10,
+        // :first_boot` jumped to the first-boot flow exactly when
+        // tryLoadRewrapped SUCCEEDED, and fell through to the
+        // "rewrapped" marker + return — without loading anything
+        // — exactly when it returned FALSE (fresh install, marker
+        // missing). The loader stayed null and the Activity CNFE'd
+        // while the marker lied. The branch must be `if-eqz`
+        // (branch when ZERO): false -> first-boot flow, true ->
+        // "rewrapped" and return. The guard above (`if-nez v7,
+        // :done`) is the opposite polarity on purpose: there,
+        // non-zero means "loader already set".
+        assert!(
+            load.contains("if-eqz v10, :first_boot"),
+            "a false tryLoadRewrapped (no rewrapped copies) must branch to the first-boot flow"
+        );
+        assert!(
+            !load.contains("if-nez v10, :first_boot"),
+            "the inverted branch must never come back: if-nez v10 would run the first-boot flow only when the rewrapped load succeeded"
+        );
         // Rewrapped first: the attempt runs before the first boot
         // asset is opened, and a success returns at once.
         let attempt = load
