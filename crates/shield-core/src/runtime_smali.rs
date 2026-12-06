@@ -1000,6 +1000,35 @@ mod tests {
     }
 
     #[test]
+    fn provider_loads_packed_dex_before_the_guard() {
+        // Round 11 Paso 0, attempt 4: the guard provider is the
+        // guaranteed second hook for installing the packed DEX —
+        // the framework creates every provider after
+        // makeApplication and before any Activity, in every
+        // protected APK — and the Application hook was observed
+        // not to fire in the CI boot (run 47604372723: the
+        // factory fell back with a null loader while logcat had
+        // zero NEXORA_LOAD lines). onCreate loads the packed DEX
+        // before running the guard; loadPackedDex is idempotent,
+        // so when the Application hook does run this call is a
+        // no-op at the guard. A load failure is caught by the
+        // existing handler (NEXORA_GUARD_REJECTED / UNEXPECTED
+        // FAILURE) and rethrown: fail-closed, never silent.
+        let source = provider();
+        assert_generated_smali_registers_fit(&source, "provider");
+        let load = source
+            .find("PackedDexLoader;->loadPackedDex")
+            .expect("the provider must install the packed DEX");
+        let install = source
+            .find("NativeShield;->install(Landroid/content/Context;)V")
+            .expect("the provider must run the guard");
+        assert!(
+            load < install,
+            "the packed DEX must load before the guard runs"
+        );
+    }
+
+    #[test]
     fn helper_registers_fit() {
         // Round 11 Paso 0: ART rejected the whole `NativeShield`
         // class at load because `exportRevealedImage()` used

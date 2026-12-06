@@ -821,6 +821,9 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
         Some(class) => format!(
             r#".method protected attachBaseContext(Landroid/content/Context;)V
     .registers 8
+    const-string v0, "NexoraGuard"
+    const-string v1, "NEXORA_APP:attach"
+    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     invoke-super {{p0, p1}}, Landroid/app/Application;->attachBaseContext(Landroid/content/Context;)V
     invoke-static {{p1}}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     invoke-static {{}}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
@@ -854,13 +857,16 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 .end method
 "#
         ),
-        None => r".method protected attachBaseContext(Landroid/content/Context;)V
-    .registers 3
+        None => r#".method protected attachBaseContext(Landroid/content/Context;)V
+    .registers 4
+    const-string v0, "NexoraGuard"
+    const-string v1, "NEXORA_APP:attach"
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     invoke-super {p0, p1}, Landroid/app/Application;->attachBaseContext(Landroid/content/Context;)V
     invoke-static {p1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     return-void
 .end method
-"
+"#
         .to_owned(),
     };
     // `getApplicationContext` returns the delegate when one exists, so
@@ -2293,6 +2299,32 @@ mod tests {
             "stub-with-delegate",
         );
         assert_generated_smali_registers_fit(&packed_dex_loader_smali(3, false), "loader");
+    }
+
+    #[test]
+    fn stub_application_logs_attach_before_loading_the_packed_dex() {
+        // Round 11 Paso 0, attempt 4: Phase O run 47604372723
+        // showed loadPackedDex never ran (zero NEXORA_LOAD lines)
+        // while the factory fell back with a null loader — the
+        // Application hook is silent in the CI boot and the reason
+        // is still unknown. attachBaseContext logs NEXORA_APP:attach
+        // first, so the next boot says whether the stub Application
+        // ran at all.
+        for stub in [
+            stub_application_smali(None),
+            stub_application_smali(Some("Lcom/example/App;")),
+        ] {
+            let attach = stub
+                .find("NEXORA_APP:attach")
+                .expect("the stub must log attachBaseContext");
+            let load = stub
+                .find("PackedDexLoader;->loadPackedDex")
+                .expect("the stub must load the packed DEX");
+            assert!(
+                attach < load,
+                "the attach marker must come before the load call"
+            );
+        }
     }
 
     #[test]
