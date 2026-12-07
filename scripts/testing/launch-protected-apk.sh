@@ -96,7 +96,22 @@ for _ in $(seq 1 20); do
   [ -n "$APP_PID" ] && break
   sleep 0.5
 done
-[ -n "$APP_PID" ] || { echo 'protected app has no process after launch' >&2; exit 1; }
+[ -n "$APP_PID" ] || {
+  if [ "$expectation" = 'fail-closed' ]; then
+    # The Hardened leg refuses the boot before any packed class
+    # loads, so the process is legitimately gone by the time the
+    # polls run (Phase O run 47893183876: no process in 20 polls
+    # over 10 s, while the Standard leg on the same run booted and
+    # was captured fine). A missing PID only means the final
+    # loader-error grep has nothing to scope to — with an empty
+    # PID it matches nothing — and the refusal marker below is
+    # this leg's real assertion.
+    echo 'protected app has no process after launch (fail-closed leg: expected, the boot was refused)'
+  else
+    echo 'protected app has no process after launch' >&2
+    exit 1
+  fi
+}
 for _ in $(seq 1 600); do
   "$ADB" logcat -d > "$out_dir/logcat.txt" || true
   if [ "$expectation" = 'fail-closed' ]; then
