@@ -61,6 +61,52 @@
 //! tag) fails closed with an authentication error, never silently
 //! corrupted plaintext.
 //!
+//! # Format v2 with a white-box-wrapped key (round 11 Fase A, tarea 2)
+//!
+//! Same magic `NXPK0002`, same format version `2`, same field offsets
+//! for salt / nonce / length / FNV — the header only gains a trailing
+//! 32-byte field, so nothing already in the header moves:
+//!
+//! Header (89 bytes): magic `NXPK0002` (8 B) + version `2` (1 B) +
+//! per-build salt (16 B) + nonce (24 B) + plaintext length (u32 LE) +
+//! FNV-1a-32 of the plaintext (u32 LE) + **wrapped content key
+//! (32 B)**. Body: `ciphertext || tag`, exactly as in plain v2.
+//!
+//! The wrapped-key field holds the per-unit content key wrapped with
+//! the white-box tables (`shield-crypto`: `KeySchedule::
+//! wrapped_content_key_for`, tables from `KeySchedule::white_box_tables`
+//! — the white-box key is HKDF-derived from the run's content root
+//! with `KeyDomain::WhiteBoxWrap`, and the tables are diversified per
+//! build from the build identity + the protector's per-build
+//! constants). The AEAD key is still the derived per-unit content key:
+//! the derivation output feeds the wrapper, and the AEAD receives the
+//! key only after the loader unwraps it, per unit, at open time
+//! (`unpack_dex_v2_whitebox` / the native `open_packed_dex_v2`).
+//! The wrapped key is also bound into the AEAD associated data, so a
+//! transplanted wrapped key fails authentication even before the
+//! unwrap is consulted.
+//!
+//! What the wrapped field does NOT do: it does not change the AEAD
+//! (still XChaCha20-Poly1305), it does not white-box the HKDF itself
+//! (`derive_content_root` is unchanged — its output feeds the wrapper,
+//! it is not replaced by it), and it does not make the content key
+//! underivable from the root: the white-box key is itself derived
+//! from the root, so the wrapping raises the cost of static
+//! extraction (no flat key material anywhere; the wrapping key lives
+//! only as 221,184 B of tables) rather than removing the derivation
+//! path. Phase D (hardware gating) is what later binds the unwrap to
+//! a real device.
+//!
+//! Layout detection is by total length, because the version byte is
+//! deliberately unchanged: `57 + len + 16` is a legacy v2 unit (no
+//! wrapped key; the content key is derived directly, as in round 10),
+//! `89 + len + 16` is a wrapped v2 unit. The executor emits wrapped
+//! units whenever it built white-box tables; legacy units already
+//! protected keep opening — re-protection is NOT required, and the
+//! old path is kept working by `unpack_dex_v2` / `unpack_dex_v2_whitebox`
+//! (the legacy opener refuses a wrapped unit with a closed failure
+//! that names the missing tables, never by guessing).
+//!
 //! The executor emits v2 whenever the profile asks for data-protection
 //! encryption; v1 is still unpackable (host-side tests and the
 //! no-regression check) but the executor never emits it when
@@ -87,9 +133,13 @@
 //! Limits mirror the O1 preflight: one DEX unit at most 64 MiB.
 
 use crate::ProtectionProfile;
-use nexora_shield_crypto::{open_aead, seal_aead, sha256, KeyDomain, KeySchedule};
+use nexora_shield_crypto::{
+    open_aead, seal_aead, sha256, unwrap_wrapped_content_key, KeyDomain, KeySchedule,
+    WhiteBoxTables,
+};
 use std::fmt;
 use std::fmt::Write as _;
+use zeroize::Zeroizing;
 
 /// Magic at the start of every packed `.dat` asset.
 pub const PACKER_MAGIC: &[u8; 8] = b"NXPK0001";
@@ -102,6 +152,15 @@ pub const PACKER_VERSION_V2: u8 = 2;
 /// v2 header size: magic (8) + version (1) + salt (16) + nonce (24) +
 /// plaintext length (4) + FNV-1a-32 of the plaintext (4).
 pub const PACKER_HEADER_LEN_V2: usize = 57;
+/// Length of the white-box-wrapped content key appended to a v2
+/// header by the round-11 Fase A wrapping layer (32 B, at header
+/// bytes 57..89). The field is trailing on purpose: every field
+/// before it keeps its round-10 offset, so a legacy reader parses
+/// the same header and only the total length tells the layouts apart.
+pub const PACKER_WRAPPED_KEY_LEN_V2: usize = 32;
+/// v2 header size with the white-box-wrapped key field:
+/// [`PACKER_HEADER_LEN_V2`] + [`PACKER_WRAPPED_KEY_LEN_V2`].
+pub const PACKER_HEADER_LEN_V2_WB: usize = 89;
 /// Length of the Poly1305 tag appended to a v2 body.
 pub const PACKER_TAG_LEN_V2: usize = 16;
 /// Length of the per-build salt in the v2 header (public by design).
@@ -357,9 +416,17 @@ pub fn unpack_dex(packed: &[u8]) -> Result<Vec<u8>, PackerError> {
 /// and plaintext length (u32 LE). Every field the tag binds is either
 /// in the header or the unit name the caller passes; a `.dat` moved
 /// to another unit, re-salted, or re-versioned fails authentication.
-fn v2_aad(salt: &[u8; PACKER_SALT_LEN_V2], unit_name: &str, plaintext_len: u32) -> Vec<u8> {
+/// A wrapped unit additionally binds its wrapped key (length-prefixed):
+/// a wrapped key transplanted from another seal fails authentication
+/// even if the unwrap itself would have produced a key.
+fn v2_aad(
+    salt: &[u8; PACKER_SALT_LEN_V2],
+    unit_name: &str,
+    plaintext_len: u32,
+    wrapped_key: Option<&[u8; PACKER_WRAPPED_KEY_LEN_V2]>,
+) -> Vec<u8> {
     let mut aad = Vec::with_capacity(
-        PACKER_MAGIC_V2.len() + 1 + PACKER_SALT_LEN_V2 + 8 + unit_name.len() + 4,
+        PACKER_MAGIC_V2.len() + 1 + PACKER_SALT_LEN_V2 + 8 + unit_name.len() + 4 + 8 + 32,
     );
     aad.extend_from_slice(PACKER_MAGIC_V2);
     aad.push(PACKER_VERSION_V2);
@@ -367,6 +434,10 @@ fn v2_aad(salt: &[u8; PACKER_SALT_LEN_V2], unit_name: &str, plaintext_len: u32) 
     aad.extend_from_slice(&(unit_name.len() as u64).to_le_bytes());
     aad.extend_from_slice(unit_name.as_bytes());
     aad.extend_from_slice(&plaintext_len.to_le_bytes());
+    if let Some(wrapped) = wrapped_key {
+        aad.extend_from_slice(&(wrapped.len() as u64).to_le_bytes());
+        aad.extend_from_slice(wrapped);
+    }
     aad
 }
 
@@ -413,7 +484,7 @@ pub fn pack_dex_v2(
         .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(dex_bytes))
         .map_err(|_| PackerError::Corrupt("nonce derivation failed"))?;
     let len = u32::try_from(dex_bytes.len()).map_err(|_| PackerError::TooLarge)?;
-    let aad = v2_aad(&salt, unit_name, len);
+    let aad = v2_aad(&salt, unit_name, len, None);
     let body = seal_aead(&key, &nonce, &aad, dex_bytes)
         .map_err(|_| PackerError::Corrupt("AEAD sealing failed"))?;
     let mut out = Vec::with_capacity(PACKER_HEADER_LEN_V2 + body.len());
@@ -423,6 +494,62 @@ pub fn pack_dex_v2(
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&fnv1a32(dex_bytes).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Pack one DEX unit into a v2 `.dat` with a white-box-wrapped
+/// content key (round 11 Fase A, tarea 2): the same 89-byte header
+/// layout the loader's white-box open expects — magic, version,
+/// salt, nonce, length, FNV, then the wrapped key at bytes 57..89 —
+/// and the same AEAD body as [`pack_dex_v2`], sealed under the
+/// derived per-unit content key.
+///
+/// The derivation output feeds the wrapper: the content key is
+/// derived (in a `Zeroizing` buffer, dropped before this returns),
+/// wrapped with `tables`, and only the wrapped bytes are stored.
+/// The AEAD itself is sealed with the derived key — the white-box
+/// layer wraps the key, it does not replace the AEAD key or the
+/// HKDF derivation. The wrapped key is bound into the AAD, so a
+/// transplanted wrapped key fails authentication.
+/// # Errors
+/// Rejects inputs larger than [`MAX_PACKED_DEX_BYTES`], an empty or
+/// NUL-bearing unit name, and any key/nonce/salt derivation failure.
+pub fn pack_dex_v2_whitebox(
+    dex_bytes: &[u8],
+    unit_name: &str,
+    schedule: &KeySchedule,
+    tables: &WhiteBoxTables,
+) -> Result<Vec<u8>, PackerError> {
+    if dex_bytes.len() > MAX_PACKED_DEX_BYTES {
+        return Err(PackerError::TooLarge);
+    }
+    let key = v2_content_key(schedule, unit_name)?;
+    let wrapped = schedule
+        .wrapped_content_key_for(KeyDomain::DexUnit, unit_name, tables)
+        .map_err(|_| PackerError::Corrupt("content key wrapping failed"))?;
+    let salt = schedule
+        .salt_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| PackerError::Corrupt("salt derivation failed"))?;
+    let nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(dex_bytes))
+        .map_err(|_| PackerError::Corrupt("nonce derivation failed"))?;
+    let len = u32::try_from(dex_bytes.len()).map_err(|_| PackerError::TooLarge)?;
+    let aad = v2_aad(&salt, unit_name, len, Some(&wrapped));
+    let body = seal_aead(&key, &nonce, &aad, dex_bytes)
+        .map_err(|_| PackerError::Corrupt("AEAD sealing failed"))?;
+    // `key` (the derived content key) is dropped — zeroed — here,
+    // before the output is assembled: the only key material that
+    // leaves this function is the wrapped bytes in the header.
+    drop(key);
+    let mut out = Vec::with_capacity(PACKER_HEADER_LEN_V2_WB + body.len());
+    out.extend_from_slice(PACKER_MAGIC_V2);
+    out.push(PACKER_VERSION_V2);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&fnv1a32(dex_bytes).to_le_bytes());
+    out.extend_from_slice(&wrapped);
     out.extend_from_slice(&body);
     Ok(out)
 }
@@ -474,6 +601,16 @@ pub fn unpack_dex_v2(
     );
     if len > MAX_PACKED_DEX_BYTES || packed.len() != PACKER_HEADER_LEN_V2 + len + PACKER_TAG_LEN_V2
     {
+        // The wrapped layout (89-byte header) has the same magic and
+        // version: a wrapped unit fed to the legacy opener is a
+        // length mismatch here, and it must fail closed naming the
+        // missing tables — never by falling through to the legacy
+        // key and producing a confusing AEAD failure.
+        if packed.len() == PACKER_HEADER_LEN_V2_WB + len + PACKER_TAG_LEN_V2 {
+            return Err(PackerError::Corrupt(
+                "white-box-wrapped v2 unit requires white-box tables (use unpack_dex_v2_whitebox)",
+            ));
+        }
         return Err(PackerError::Corrupt("v2 length mismatch"));
     }
     let expected_salt = schedule
@@ -486,9 +623,119 @@ pub fn unpack_dex_v2(
     }
     let key = v2_content_key(schedule, unit_name)?;
     let len_u32 = u32::try_from(len).map_err(|_| PackerError::Corrupt("v2 length mismatch"))?;
-    let aad = v2_aad(&salt, unit_name, len_u32);
+    let aad = v2_aad(&salt, unit_name, len_u32, None);
     let plain = open_aead(&key, &nonce, &aad, &packed[PACKER_HEADER_LEN_V2..])
         .map_err(|_| PackerError::Corrupt("v2 AEAD authentication failed"))?;
+    if plain.len() != len || fnv1a32(&plain) != expected_fnv {
+        return Err(PackerError::Corrupt("v2 checksum mismatch"));
+    }
+    let expected_nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit_name, &sha256(&plain))
+        .map_err(|_| PackerError::Corrupt("nonce derivation failed"))?;
+    if nonce != expected_nonce {
+        return Err(PackerError::Corrupt(
+            "v2 nonce does not match the sealed plaintext",
+        ));
+    }
+    Ok(plain)
+}
+
+/// Unpack a v2 `.dat` that may carry a white-box-wrapped content key
+/// (round 11 Fase A, tarea 2): the host-side counterpart of the
+/// native `open_packed_dex_v2`.
+///
+/// Layout dispatch is by total length (same magic, same version):
+/// a legacy 57-byte-header unit opens exactly as
+/// [`unpack_dex_v2`] does — the derivation path is untouched, so
+/// already-protected artifacts keep opening without re-protection.
+/// A wrapped 89-byte-header unit opens through the wrapper: the
+/// wrapped key at bytes 57..89 is unwrapped with `tables`, the
+/// unwrapped key opens the AEAD, and the unwrapped key is zeroed
+/// immediately after the open — it lives only inside the block that
+/// calls `open_aead`, never past it, and there is no master key
+/// unwrapped for the whole process lifetime.
+///
+/// Checks, in the packer's order: header length, magic, version,
+/// plaintext length against the 64 MiB limit and the total size
+/// (which also selects the layout), the header salt against
+/// `salt_for`, the AEAD tag against the AAD (which binds the wrapped
+/// key on the wrapped layout), the FNV-1a-32 of the recovered
+/// plaintext, and the header nonce against `nonce_for`.
+/// # Errors
+/// Fails closed on any mismatch — a tampered wrapped key, a tampered
+/// table, or a wrong build's tables all surface as the same generic
+/// `Corrupt("v2 AEAD authentication failed")`, which names no key
+/// material and yields no plaintext. A wrong certificate is the one
+/// exception: it fails EARLIER, at the salt check, with
+/// `Corrupt("v2 salt does not match this build (another certificate
+/// or build)")` — host-side only, since the packer runs on the
+/// protector host and its errors go to the operator; the on-device
+/// opener maps every failure to the one generic string
+/// ("packed DEX failed to open").
+pub fn unpack_dex_v2_whitebox(
+    packed: &[u8],
+    unit_name: &str,
+    schedule: &KeySchedule,
+    tables: &WhiteBoxTables,
+) -> Result<Vec<u8>, PackerError> {
+    if packed.len() < PACKER_HEADER_LEN_V2 {
+        return Err(PackerError::Corrupt("truncated v2 header"));
+    }
+    if &packed[..8] != PACKER_MAGIC_V2 {
+        return Err(PackerError::Corrupt("bad v2 magic"));
+    }
+    if packed[8] != PACKER_VERSION_V2 {
+        return Err(PackerError::Corrupt("unsupported v2 version"));
+    }
+    let len = u32::from_le_bytes(
+        packed[49..53]
+            .try_into()
+            .map_err(|_| PackerError::Corrupt("bad v2 length"))?,
+    ) as usize;
+    // Legacy layout first: the old path, unchanged, so already-
+    // protected artifacts open without re-protection.
+    if packed.len() == PACKER_HEADER_LEN_V2 + len + PACKER_TAG_LEN_V2 {
+        return unpack_dex_v2(packed, unit_name, schedule);
+    }
+    if len > MAX_PACKED_DEX_BYTES
+        || packed.len() != PACKER_HEADER_LEN_V2_WB + len + PACKER_TAG_LEN_V2
+    {
+        return Err(PackerError::Corrupt("v2 length mismatch"));
+    }
+    let salt: [u8; PACKER_SALT_LEN_V2] = packed[9..25]
+        .try_into()
+        .map_err(|_| PackerError::Corrupt("bad v2 salt"))?;
+    let nonce: [u8; PACKER_NONCE_LEN_V2] = packed[25..49]
+        .try_into()
+        .map_err(|_| PackerError::Corrupt("bad v2 nonce"))?;
+    let expected_fnv = u32::from_le_bytes(
+        packed[53..57]
+            .try_into()
+            .map_err(|_| PackerError::Corrupt("bad v2 checksum"))?,
+    );
+    let expected_salt = schedule
+        .salt_for(KeyDomain::DexUnit, unit_name)
+        .map_err(|_| PackerError::Corrupt("salt derivation failed"))?;
+    if salt != expected_salt {
+        return Err(PackerError::Corrupt(
+            "v2 salt does not match this build (another certificate or build)",
+        ));
+    }
+    let wrapped: [u8; PACKER_WRAPPED_KEY_LEN_V2] = packed
+        [PACKER_HEADER_LEN_V2..PACKER_HEADER_LEN_V2_WB]
+        .try_into()
+        .map_err(|_| PackerError::Corrupt("bad v2 wrapped key"))?;
+    let len_u32 = u32::try_from(len).map_err(|_| PackerError::Corrupt("v2 length mismatch"))?;
+    let aad = v2_aad(&salt, unit_name, len_u32, Some(&wrapped));
+    // The unwrapped key exists only inside this block: it is
+    // zeroed the moment `open_aead` returns, before the checksum
+    // and nonce checks run. A failed open never leaves the key
+    // behind either — the `Zeroizing` buffer drops on the error path.
+    let plain = {
+        let key: Zeroizing<[u8; 32]> = unwrap_wrapped_content_key(&wrapped, tables);
+        open_aead(&key, &nonce, &aad, &packed[PACKER_HEADER_LEN_V2_WB..])
+            .map_err(|_| PackerError::Corrupt("v2 AEAD authentication failed"))?
+    };
     if plain.len() != len || fnv1a32(&plain) != expected_fnv {
         return Err(PackerError::Corrupt("v2 checksum mismatch"));
     }
@@ -521,6 +768,18 @@ pub struct PackingSchedule {
     /// The run's content schedule (root derived from the bound
     /// certificate + per-build constants + build identity).
     pub schedule: KeySchedule,
+    /// The run's white-box tables (round 11 Fase A, tarea 2):
+    /// generated from this schedule's root with
+    /// `KeySchedule::white_box_tables` (build identity + the
+    /// protector's per-build constants), 221,184 B, no flat key
+    /// material. `Some` means the executor emits `.dat` v2 units
+    /// with the wrapped-key field and the loader unwraps per unit;
+    /// `None` means the legacy v2 layout (content key derived
+    /// directly, as in round 10) — the old path, kept for
+    /// already-protected artifacts and for lanes that do not build
+    /// tables. The tables are never serialized, never logged, and
+    /// never leave this process; they are zeroized on drop.
+    pub white_box_tables: Option<WhiteBoxTables>,
     /// The resolved certificate binding this schedule derives from.
     pub binding: crate::signing_cert::ResolvedSigningCert,
     /// Format version emitted (`2`).
@@ -565,12 +824,55 @@ impl PartialEq for PackingSchedule {
             && self.loader_min_sdk == other.loader_min_sdk
             && self.loader_profile == other.loader_profile
             && self.require_hardware_keystore == other.require_hardware_keystore
+            // Tables are compared by presence only: the tables are a
+            // deterministic function of the binding above (same root,
+            // identity and constants reproduce identical tables), so
+            // comparing 221,184 B of table bytes would prove nothing
+            // the binding does not already prove.
+            && self.white_box_tables.is_some() == other.white_box_tables.is_some()
     }
 }
 
 impl Eq for PackingSchedule {}
 
 impl PackingSchedule {
+    /// Pack one DEX unit with this schedule (round 11 Fase A, tarea 2):
+    /// with white-box tables, the v2 wrapped-key layout
+    /// ([`pack_dex_v2_whitebox`]); without them, the legacy v2 layout
+    /// ([`pack_dex_v2`]). This is the single dispatch the executor
+    /// uses, so the emitted layout always matches the tables the run
+    /// built — a wrapped unit is never emitted without tables, and a
+    /// legacy unit is never emitted when tables exist.
+    /// # Errors
+    /// Rejects inputs larger than [`MAX_PACKED_DEX_BYTES`], an empty
+    /// or NUL-bearing unit name, and any derivation failure.
+    pub fn pack_unit(&self, dex_bytes: &[u8], unit_name: &str) -> Result<Vec<u8>, PackerError> {
+        match &self.white_box_tables {
+            Some(tables) => pack_dex_v2_whitebox(dex_bytes, unit_name, &self.schedule, tables),
+            None => pack_dex_v2(dex_bytes, unit_name, &self.schedule),
+        }
+    }
+
+    /// Unpack one `.dat` unit with this schedule: with white-box
+    /// tables, [`unpack_dex_v2_whitebox`] (wrapped or legacy layout);
+    /// without them, [`unpack_dex_v2`] (legacy layout only — a wrapped
+    /// unit fails closed naming the missing tables).
+    /// # Errors
+    /// Fails closed on any mismatch; a failure never yields plaintext.
+    pub fn unpack_unit(&self, packed: &[u8], unit_name: &str) -> Result<Vec<u8>, PackerError> {
+        match &self.white_box_tables {
+            Some(tables) => unpack_dex_v2_whitebox(packed, unit_name, &self.schedule, tables),
+            None => unpack_dex_v2(packed, unit_name, &self.schedule),
+        }
+    }
+
+    /// Whether this schedule emits `.dat` v2 units with the
+    /// white-box-wrapped key field.
+    #[must_use]
+    pub const fn white_box_wrapped(&self) -> bool {
+        self.white_box_tables.is_some()
+    }
+
     /// Evidence line for the `DataProtection` stage detail: encryption
     /// requested (data-protection on) frente a aplicado (v2, source,
     /// constants recipe, binding evidence, sealed image entries) plus
@@ -584,7 +886,7 @@ impl PackingSchedule {
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} rewrap_alias={} rewrap_version={}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} rewrap_alias={} rewrap_version={} whitebox={}",
             self.format,
             self.constants_source,
             self.sealed_image_entries,
@@ -594,7 +896,12 @@ impl PackingSchedule {
             self.loader_profile.as_str(),
             self.require_hardware_keystore,
             crate::keystore_rewrap::REWRAP_KEY_ALIAS,
-            crate::keystore_rewrap::REWRAP_KEY_VERSION
+            crate::keystore_rewrap::REWRAP_KEY_VERSION,
+            if self.white_box_wrapped() {
+                "wrapped"
+            } else {
+                "legacy"
+            }
         )
     }
 }
@@ -2328,6 +2635,391 @@ mod tests {
         assert!(unpack_dex_v2(&v1, "classes.dat", &schedule).is_err());
     }
 
+    /// Round 11 Fase A, tarea 2: the white-box-wrapped v2 layout —
+    /// same magic, same version, 89-byte header with the wrapped key
+    /// at bytes 57..89 — round-trips per unit, and the wrapped field
+    /// holds the wrapped key (never the flat content key).
+    #[test]
+    fn v2_whitebox_round_trip_per_unit() {
+        use nexora_shield_crypto::{derive_content_root, hex_lower, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let tables = schedule.white_box_tables(constants).expect("tables");
+        assert_eq!(tables.table_size_bytes(), 221_184);
+        for (unit, len) in [
+            ("classes.dat", 0_usize),
+            ("classes.dat", 1),
+            ("classes.dat", 4096),
+            ("classes.dat", 5000),
+            ("classes2.dat", 65536),
+        ] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i.wrapping_mul(31) % 251).expect("test byte in range"))
+                .collect();
+            let packed =
+                pack_dex_v2_whitebox(&plain, unit, &schedule, &tables).expect("pack v2 wb");
+            // Same magic and version as legacy v2; only the header
+            // is 32 bytes longer, and every pre-existing field keeps
+            // its offset (salt 9..25, nonce 25..49, length 49..53).
+            assert_eq!(&packed[..8], PACKER_MAGIC_V2);
+            assert_eq!(packed[8], PACKER_VERSION_V2);
+            assert_eq!(
+                packed.len(),
+                PACKER_HEADER_LEN_V2_WB + len + PACKER_TAG_LEN_V2
+            );
+            let wrapped: [u8; 32] = packed[PACKER_HEADER_LEN_V2..PACKER_HEADER_LEN_V2_WB]
+                .try_into()
+                .expect("wrapped key field");
+            let expected_wrapped = schedule
+                .wrapped_content_key_for(KeyDomain::DexUnit, unit, &tables)
+                .expect("wrapped key");
+            assert_eq!(wrapped, expected_wrapped);
+            // The flat content key never appears in the packed bytes.
+            let content_key = schedule
+                .content_key_for(KeyDomain::DexUnit, unit)
+                .expect("content key");
+            assert!(
+                !packed
+                    .windows(32)
+                    .any(|window| window == content_key.as_ref()),
+                "wrapped v2 bytes must not contain the flat content key"
+            );
+            // The plaintext never appears either.
+            if len >= 32 {
+                assert!(
+                    !packed.windows(32).any(|window| window == &plain[..32]),
+                    "wrapped v2 bytes must not contain DEX plaintext"
+                );
+            }
+            assert_eq!(
+                unpack_dex_v2_whitebox(&packed, unit, &schedule, &tables).expect("unpack v2 wb"),
+                plain
+            );
+            // Deterministic: sealing the same unit twice gives the
+            // same bytes.
+            assert_eq!(
+                pack_dex_v2_whitebox(&plain, unit, &schedule, &tables).expect("pack again"),
+                packed
+            );
+            // The error messages name no key material: even a
+            // failing open must not leak the wrapped or derived key.
+            let mut tampered = packed.clone();
+            tampered[PACKER_HEADER_LEN_V2_WB] ^= 0xff;
+            let error = unpack_dex_v2_whitebox(&tampered, unit, &schedule, &tables)
+                .expect_err("tampered wrapped unit must fail");
+            let rendered = error.to_string();
+            assert!(!rendered.contains(&hex_lower(content_key.as_ref())));
+            assert!(!rendered.contains(&hex_lower(&wrapped)));
+        }
+    }
+
+    /// Round 11 Fase A, tarea 2: one changed byte in the wrapped key,
+    /// the ciphertext, or the tag fails closed — and so do tables
+    /// from another build. A wrapped unit fed to the legacy opener
+    /// fails closed naming the missing tables.
+    #[test]
+    fn v2_whitebox_tampered_wrapped_key_or_tables_fails_closed() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity.clone()).expect("schedule");
+        let tables = schedule.white_box_tables(constants).expect("tables");
+        let plain = b"dex\n035\0fake dex content for white-box tamper testing";
+        let packed =
+            pack_dex_v2_whitebox(plain, "classes.dat", &schedule, &tables).expect("pack v2 wb");
+        // One byte in the wrapped-key field (bytes 57..89).
+        let mut tampered_wrapped = packed.clone();
+        tampered_wrapped[57] ^= 0xff;
+        assert!(
+            unpack_dex_v2_whitebox(&tampered_wrapped, "classes.dat", &schedule, &tables).is_err()
+        );
+        // One byte in the ciphertext body.
+        let mut tampered_body = packed.clone();
+        tampered_body[PACKER_HEADER_LEN_V2_WB] ^= 0xff;
+        assert!(unpack_dex_v2_whitebox(&tampered_body, "classes.dat", &schedule, &tables).is_err());
+        // One byte in the tag (last byte).
+        let mut tampered_tag = packed.clone();
+        let last = tampered_tag.len() - 1;
+        tampered_tag[last] ^= 0x01;
+        assert!(unpack_dex_v2_whitebox(&tampered_tag, "classes.dat", &schedule, &tables).is_err());
+        // Tables from another build (different build id) unwrap to
+        // a wrong key: the AEAD fails, never silently decrypts.
+        let other_identity = BuildIdentity::new("com.example.app", "build-2").expect("identity");
+        let other_root =
+            derive_content_root(&[0x42_u8; 32], constants, &other_identity).expect("root");
+        let other_schedule =
+            KeySchedule::new(other_root.as_ref(), other_identity).expect("schedule");
+        let other_tables = other_schedule
+            .white_box_tables(constants)
+            .expect("other tables");
+        assert_ne!(tables.tables_digest(), other_tables.tables_digest());
+        assert!(unpack_dex_v2_whitebox(&packed, "classes.dat", &schedule, &other_tables).is_err());
+        // A wrapped unit fed to the legacy opener fails closed and
+        // names the missing tables instead of failing as a generic
+        // AEAD error.
+        let legacy_error =
+            unpack_dex_v2(&packed, "classes.dat", &schedule).expect_err("legacy open must fail");
+        assert!(
+            legacy_error.to_string().contains("white-box"),
+            "legacy opener must name the missing tables: {legacy_error}"
+        );
+        // The key of another unit never opens this one either.
+        assert!(unpack_dex_v2_whitebox(&packed, "classes2.dat", &schedule, &tables).is_err());
+    }
+
+    /// Round 11 Fase A, tarea 3 (red-team A3): oracle check at the
+    /// packer layer. A tampered wrapped key and tables from another
+    /// build must fail with the IDENTICAL error — neither may
+    /// distinguish "wrong table" from "wrong wrapped key". A wrong
+    /// certificate is the documented exception: it fails EARLIER,
+    /// at the salt check, with a different message — which also
+    /// contradicts the doc comment on `unpack_dex_v2_whitebox`
+    /// ("a wrong certificate ... surface[s] as the same generic
+    /// `Corrupt(\"v2 AEAD authentication failed\")`"). That comment
+    /// is wrong; the code is what it is, and the distinction is
+    /// host-side only (the packer runs on the protector host, its
+    /// errors go to the operator) — the on-device oracle is the
+    /// native `open_packed_dex_v2`, which maps every failure to
+    /// the one generic string. Recorded here so the comment gets
+    /// fixed, not the code.
+    #[test]
+    fn a3_whitebox_oracle_tampered_table_and_wrapped_key_indistinguishable() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity.clone()).expect("schedule");
+        let tables = schedule.white_box_tables(constants).expect("tables");
+        let plain = b"dex\n035\0oracle test unit";
+        let packed =
+            pack_dex_v2_whitebox(plain, "classes.dat", &schedule, &tables).expect("pack v2 wb");
+
+        let mut tampered_wrapped = packed.clone();
+        tampered_wrapped[57] ^= 0xff;
+        let err_wrapped =
+            unpack_dex_v2_whitebox(&tampered_wrapped, "classes.dat", &schedule, &tables)
+                .expect_err("tampered wrapped key must fail");
+        let other_identity = BuildIdentity::new("com.example.app", "build-2").expect("identity");
+        let other_root =
+            derive_content_root(&[0x42_u8; 32], constants, &other_identity).expect("root");
+        let other_schedule =
+            KeySchedule::new(other_root.as_ref(), other_identity).expect("schedule");
+        let other_tables = other_schedule
+            .white_box_tables(constants)
+            .expect("other tables");
+        let err_tables = unpack_dex_v2_whitebox(&packed, "classes.dat", &schedule, &other_tables)
+            .expect_err("other build tables must fail");
+        assert_eq!(
+            err_wrapped.to_string(),
+            err_tables.to_string(),
+            "wrong table and wrong wrapped key must be indistinguishable"
+        );
+        assert_eq!(
+            err_wrapped.to_string(),
+            "packed DEX is corrupt: v2 AEAD authentication failed",
+            "both must be the generic AEAD error"
+        );
+
+        // Wrong certificate: different error (salt check, before
+        // any unwrap) — the doc comment on `unpack_dex_v2_whitebox`
+        // claims otherwise. Pinned here so the discrepancy stays
+        // visible until the comment is fixed.
+        let wrong_cert_root =
+            derive_content_root(&[0x43_u8; 32], constants, &identity).expect("root");
+        let wrong_cert_schedule =
+            KeySchedule::new(wrong_cert_root.as_ref(), identity).expect("schedule");
+        let err_cert =
+            unpack_dex_v2_whitebox(&packed, "classes.dat", &wrong_cert_schedule, &tables)
+                .expect_err("wrong certificate must fail");
+        assert_ne!(err_cert.to_string(), err_wrapped.to_string());
+        assert!(
+            err_cert.to_string().contains("salt"),
+            "wrong certificate must fail at the salt check: {err_cert}"
+        );
+    }
+
+    /// Round 11 Fase A, tarea 2: legacy v2 units (57-byte header, no
+    /// wrapped key) keep opening — through the legacy opener, through
+    /// the white-box opener, and through a `PackingSchedule` that
+    /// built tables. Already-protected artifacts need no
+    /// re-protection.
+    #[test]
+    fn v2_legacy_units_still_open_with_whitebox_tables() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let tables = schedule.white_box_tables(constants).expect("tables");
+        let plain = b"dex\n035\0legacy v2 unit, packed before white-box";
+        let legacy = pack_dex_v2(plain, "classes.dat", &schedule).expect("pack legacy v2");
+        assert_eq!(
+            legacy.len(),
+            PACKER_HEADER_LEN_V2 + plain.len() + PACKER_TAG_LEN_V2
+        );
+        // Legacy opener: unchanged.
+        assert_eq!(
+            unpack_dex_v2(&legacy, "classes.dat", &schedule).expect("legacy open"),
+            plain
+        );
+        // White-box opener: dispatches to the legacy path.
+        assert_eq!(
+            unpack_dex_v2_whitebox(&legacy, "classes.dat", &schedule, &tables)
+                .expect("wb open of legacy"),
+            plain
+        );
+        // A schedule WITH tables packs wrapped and opens both layouts;
+        // a schedule WITHOUT tables packs legacy and opens legacy.
+        let binding = crate::signing_cert::ResolvedSigningCert {
+            certificate_sha256: [0x42_u8; 32],
+            source_label: "test",
+            warnings: Vec::new(),
+            generated_keystore: None,
+        };
+        let with_tables = PackingSchedule {
+            schedule: schedule.clone(),
+            white_box_tables: Some(tables.clone()),
+            binding: binding.clone(),
+            format: 2,
+            sealed_image_entries: 0,
+            constants_source: "test",
+            loader: PackedDexLoaderKind::InMemory,
+            loader_min_sdk: 26,
+            loader_profile: crate::ProtectionProfile::Standard,
+            require_hardware_keystore: false,
+        };
+        assert!(with_tables.white_box_wrapped());
+        assert!(
+            with_tables.evidence_line().contains("whitebox=wrapped"),
+            "evidence must record the wrapped layout"
+        );
+        let wrapped = with_tables
+            .pack_unit(plain, "classes.dat")
+            .expect("schedule packs wrapped");
+        assert_eq!(
+            wrapped.len(),
+            PACKER_HEADER_LEN_V2_WB + plain.len() + PACKER_TAG_LEN_V2
+        );
+        assert_eq!(
+            with_tables
+                .unpack_unit(&wrapped, "classes.dat")
+                .expect("schedule opens wrapped"),
+            plain
+        );
+        assert_eq!(
+            with_tables
+                .unpack_unit(&legacy, "classes.dat")
+                .expect("schedule with tables opens legacy"),
+            plain
+        );
+        let without_tables = PackingSchedule {
+            schedule,
+            white_box_tables: None,
+            binding,
+            format: 2,
+            sealed_image_entries: 0,
+            constants_source: "test",
+            loader: PackedDexLoaderKind::InMemory,
+            loader_min_sdk: 26,
+            loader_profile: crate::ProtectionProfile::Standard,
+            require_hardware_keystore: false,
+        };
+        assert!(!without_tables.white_box_wrapped());
+        assert!(
+            without_tables.evidence_line().contains("whitebox=legacy"),
+            "evidence must record the legacy layout"
+        );
+        let legacy_again = without_tables
+            .pack_unit(plain, "classes.dat")
+            .expect("schedule packs legacy");
+        assert_eq!(legacy_again, legacy);
+        assert_eq!(
+            without_tables
+                .unpack_unit(&legacy, "classes.dat")
+                .expect("schedule opens legacy"),
+            plain
+        );
+        assert!(
+            without_tables.unpack_unit(&wrapped, "classes.dat").is_err(),
+            "a schedule without tables must refuse a wrapped unit"
+        );
+    }
+
+    /// Round 11 Fase A, tarea 2: the real Nexora Player 3.0.7 DEX
+    /// (6.806.608 B) packs to the wrapped v2 layout and round-trips
+    /// byte for byte. Gated on `NEXORA_SHIELD_REAL_DEX`, same as the
+    /// legacy real-DEX test. Timings are printed for the report
+    /// (host build, not a gate).
+    #[test]
+    fn v2_whitebox_round_trip_real_nexora_player_dex() {
+        use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+        use nexora_shield_package::{read_decoded_entry, read_zip_directory};
+        let Some(apk) = std::env::var_os("NEXORA_SHIELD_REAL_DEX").map(std::path::PathBuf::from)
+        else {
+            println!("skipped: NEXORA_SHIELD_REAL_DEX is not set");
+            return;
+        };
+        let directory = read_zip_directory(&apk).expect("read Player APK directory");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "classes.dex")
+            .expect("Player APK must carry classes.dex");
+        let dex = read_decoded_entry(&apk, entry, 64 * 1024 * 1024).expect("read classes.dex");
+        assert_eq!(dex.len(), 6_806_608, "Player 3.0.7 DEX size");
+        assert_eq!(&dex[..4], b"dex\n", "Player DEX magic");
+        let identity =
+            BuildIdentity::new("com.nexora.player", "player-3.0.7-test").expect("identity");
+        let constants = b"per-build constants, player test";
+        let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let start = std::time::Instant::now();
+        let tables = schedule.white_box_tables(constants).expect("tables");
+        let table_generation = start.elapsed();
+        let start = std::time::Instant::now();
+        let packed = pack_dex_v2_whitebox(&dex, "classes.dat", &schedule, &tables)
+            .expect("pack Player DEX v2 wb");
+        let pack_elapsed = start.elapsed();
+        assert_eq!(&packed[..8], PACKER_MAGIC_V2);
+        assert_eq!(packed[8], PACKER_VERSION_V2);
+        assert_eq!(
+            packed.len(),
+            PACKER_HEADER_LEN_V2_WB + dex.len() + PACKER_TAG_LEN_V2
+        );
+        // The flat content key never appears in the packed bytes.
+        let content_key = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("content key");
+        assert!(
+            !packed
+                .windows(32)
+                .any(|window| window == content_key.as_ref()),
+            "wrapped Player .dat must not contain the flat content key"
+        );
+        // No 64-byte window of the real DEX survives in the packed
+        // bytes: the plaintext is not recoverable from the `.dat`.
+        for probe in [0_usize, dex.len() / 2, dex.len() - 64] {
+            let window = &dex[probe..probe + 64];
+            assert!(
+                !packed.windows(64).any(|candidate| candidate == window),
+                "DEX plaintext window at offset {probe} survives in the packed bytes"
+            );
+        }
+        let start = std::time::Instant::now();
+        let opened = unpack_dex_v2_whitebox(&packed, "classes.dat", &schedule, &tables)
+            .expect("unpack Player DEX v2 wb");
+        let unpack_elapsed = start.elapsed();
+        assert_eq!(opened, dex);
+        // The legacy opener refuses the wrapped unit.
+        assert!(unpack_dex_v2(&packed, "classes.dat", &schedule).is_err());
+        eprintln!(
+            "whitebox player DEX (6,806,608 B): table generation={table_generation:?}, pack={pack_elapsed:?}, unwrap+open={unpack_elapsed:?} (host build)"
+        );
+    }
+
     /// Round 10 phase A, no-regression: the v1 format still
     /// unpacks (host-side tests and the old lane), even though the
     /// executor never emits it when encryption is requested.
@@ -2879,6 +3571,7 @@ mod tests {
         };
         let on_disk = PackingSchedule {
             schedule: schedule.clone(),
+            white_box_tables: None,
             binding: binding.clone(),
             format: 2,
             sealed_image_entries: 0,
@@ -2903,6 +3596,7 @@ mod tests {
         );
         let in_memory = PackingSchedule {
             schedule,
+            white_box_tables: None,
             binding,
             format: 2,
             sealed_image_entries: 0,

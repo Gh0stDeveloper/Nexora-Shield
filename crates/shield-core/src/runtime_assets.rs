@@ -1,13 +1,12 @@
 use super::AndroidRuntimePlan;
 use crate::{
     packer::{
-        pack_dex, pack_dex_v2, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali,
-        stub_application_smali, PackedDexAsset, PackedDexDelivery, PackerError,
+        pack_dex, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali,
+        stub_application_smali, PackedDexAsset, PackedDexDelivery, PackerError, PackingSchedule,
     },
     runtime_smali::refuse,
     CoreError, Result,
 };
-use nexora_shield_crypto::KeySchedule;
 use nexora_shield_dex::{DexParser, DexValidator};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,22 +27,26 @@ use std::collections::{BTreeMap, BTreeSet};
 /// content key. `None` keeps the v1 encoding (the integrated lane,
 /// which has no content schedule).
 ///
+/// Round 11 Fase A: the packing schedule carries the run's white-box
+/// tables when the executor built them, so a `Some` packing packs
+/// the wrapped-key v2 layout (`PackingSchedule::pack_unit`); a
+/// schedule without tables packs the legacy v2 layout.
 /// # Errors
 /// Rejects non-canonical DEX names and units over the 64 MiB packer limit.
 pub fn pack_dex_asset(
     dex_name: &str,
     dex_bytes: &[u8],
-    schedule: Option<&KeySchedule>,
+    packing: Option<&PackingSchedule>,
 ) -> Result<(String, Vec<u8>)> {
     let asset = packed_asset_name(dex_name).map_err(|error| match error {
         PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
             CoreError::InvalidRequest(error.to_string())
         }
     })?;
-    let packed = match schedule {
-        Some(schedule) => {
+    let packed = match packing {
+        Some(packing) => {
             let unit_name = packed_asset_file_name(&asset);
-            pack_dex_v2(dex_bytes, unit_name, schedule)
+            packing.pack_unit(dex_bytes, unit_name)
         }
         None => pack_dex(dex_bytes),
     }
@@ -107,7 +110,7 @@ impl AndroidRuntimePlan {
     pub fn pack_transformed_dex(
         units: &BTreeMap<String, Vec<u8>>,
         original_application: Option<&str>,
-        schedule: Option<&KeySchedule>,
+        packing: Option<&PackingSchedule>,
         require_hardware_keystore: bool,
     ) -> Result<PackedDexDelivery> {
         if units.is_empty() {
@@ -127,7 +130,7 @@ impl AndroidRuntimePlan {
                     "transformed DEX unit '{dex_name}' does not validate: {error}"
                 ))
             })?;
-            let (asset_name, packed_bytes) = pack_dex_asset(dex_name, dex_bytes, schedule)?;
+            let (asset_name, packed_bytes) = pack_dex_asset(dex_name, dex_bytes, packing)?;
             assets.push(PackedDexAsset {
                 dex_name: dex_name.clone(),
                 asset_name,

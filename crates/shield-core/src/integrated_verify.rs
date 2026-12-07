@@ -2,8 +2,8 @@ use super::native::{run, verify_library};
 use crate::{
     android_runtime::AndroidAbi,
     packer::{
-        packed_asset_name, unpack_dex, unpack_dex_v2, PackingSchedule, PACKED_DEX_ASSET_DIR,
-        PACKER_MAGIC, PACKER_MAGIC_V2,
+        packed_asset_name, unpack_dex, PackingSchedule, PACKED_DEX_ASSET_DIR, PACKER_MAGIC,
+        PACKER_MAGIC_V2,
     },
     runtime_smali::refuse,
     ProtectionRequest, Result,
@@ -308,9 +308,13 @@ fn unpack_packed_asset(
         })?;
         // Logical unit id = the `.dat` asset file name (e.g.
         // `classes.dat`) — the name the runtime stub opens the asset
-        // by, and the id the packer sealed under.
+        // by, and the id the packer sealed under. Round 11 Fase A:
+        // the schedule dispatches to the white-box-wrapped open when
+        // it built tables, so final-verify opens the wrapped units
+        // the executor now emits — and still opens legacy units.
         let unit_name = asset.rsplit('/').next().unwrap_or(asset);
-        return unpack_dex_v2(packed, unit_name, &packing.schedule)
+        return packing
+            .unpack_unit(packed, unit_name)
             .map_err(|error| refuse(&format!("v2 unpack failed: {error}")));
     }
     Err(refuse(&format!(
@@ -1040,6 +1044,7 @@ mod packed_tests {
         let schedule = KeySchedule::new(root.as_ref(), identity).expect("test content schedule");
         PackingSchedule {
             schedule,
+            white_box_tables: None,
             binding: ResolvedSigningCert {
                 certificate_sha256: certificate,
                 source_label: "test",

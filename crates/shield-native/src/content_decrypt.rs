@@ -4,9 +4,31 @@
 //! (`shield-core::packer::pack_dex_v2`) seals each DEX unit with a
 //! per-unit content key, and this module re-derives that key in the
 //! `.so` at boot and opens the seal. It is the exact mirror of the
-//! packer — same header layout (57 B), same associated data, same
-//! checks in the same order — so a `.dat` the protector emits opens
-//! here, and nothing else does.
+//! packer — same header layout (57 B legacy, 89 B wrapped), same
+//! associated data, same checks in the same order — so a `.dat` the
+//! protector emits opens here, and nothing else does.
+//!
+//! # The white-box-wrapped key (round 11 Fase A, tarea 2)
+//!
+//! The executor now emits v2 units with the per-unit content key
+//! wrapped in the header (bytes 57..89, same magic `NXPK0002`,
+//! same version `2`): the wrapped key is unwrapped here, per unit,
+//! at open time, with tables rebuilt from the run's schedule and
+//! per-build constants (`KeySchedule::white_box_tables`), and the
+//! unwrapped key opens the AEAD and is zeroed immediately after —
+//! it lives only inside the block that calls `open_aead`, never
+//! past it. Legacy 57-byte-header units (already-protected
+//! artifacts, no wrapped key) still open through the direct
+//! derivation path, so re-protection is not required. Layout
+//! detection is by total length; a wrapped unit and a legacy unit
+//! are indistinguishable in magic and version by design.
+//!
+//! The white-box key itself is HKDF-derived from the content root
+//! (`KeyDomain::WhiteBoxWrap`), so the wrapping raises the cost of
+//! static extraction — the wrapping key lives only as 221,184 B of
+//! tables, never as a flat value — rather than removing the
+//! derivation path. The tables are rebuilt per open (per unit, per
+//! lineage attempt); they are never cached and never written out.
 //!
 //! # The key never leaves native memory
 //!
@@ -80,7 +102,8 @@ use crate::obfuscated_messages::{
 };
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
-    deobfuscate, derive_content_root, open_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
+    deobfuscate, derive_content_root, open_aead, sha256, unwrap_wrapped_content_key, BuildIdentity,
+    KeyDomain, KeySchedule,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
@@ -93,6 +116,14 @@ pub const PACKED_DEX_V2_VERSION: u8 = 2;
 /// v2 header size: magic (8) + version (1) + salt (16) + nonce (24)
 /// + plaintext length (4) + FNV-1a-32 of the plaintext (4).
 pub const PACKED_DEX_V2_HEADER_LEN: usize = 57;
+/// Length of the white-box-wrapped content key appended to a v2
+/// header by the round-11 Fase A wrapping layer (32 B, at header
+/// bytes 57..89). Must match the packer
+/// (`shield-core::packer::PACKER_WRAPPED_KEY_LEN_V2`).
+pub const PACKED_DEX_V2_WRAPPED_KEY_LEN: usize = 32;
+/// v2 header size with the white-box-wrapped key field:
+/// [`PACKED_DEX_V2_HEADER_LEN`] + [`PACKED_DEX_V2_WRAPPED_KEY_LEN`].
+pub const PACKED_DEX_V2_HEADER_LEN_WB: usize = 89;
 /// Length of the Poly1305 tag appended to a v2 body.
 pub const PACKED_DEX_V2_TAG_LEN: usize = 16;
 /// Length of the per-build salt in the v2 header.
@@ -249,11 +280,19 @@ fn fnv1a32(bytes: &[u8]) -> u32 {
 }
 
 /// Associated data for a v2 seal/open. Must match the packer byte
-/// for byte: magic + version + salt + unit name (length-prefixed)
-/// + plaintext length (u32 LE).
-fn v2_aad(salt: &[u8; PACKED_DEX_V2_SALT_LEN], unit_name: &str, plaintext_len: u32) -> Vec<u8> {
+/// for byte: magic, version, salt, unit name (length-prefixed) and
+/// plaintext length (u32 LE). On the wrapped layout the wrapped key
+/// is additionally bound in, length-prefixed after the plaintext
+/// length, so a wrapped key transplanted from another seal fails
+/// authentication even if the unwrap itself would have produced a key.
+fn v2_aad(
+    salt: &[u8; PACKED_DEX_V2_SALT_LEN],
+    unit_name: &str,
+    plaintext_len: u32,
+    wrapped_key: Option<&[u8; PACKED_DEX_V2_WRAPPED_KEY_LEN]>,
+) -> Vec<u8> {
     let mut aad = Vec::with_capacity(
-        PACKED_DEX_V2_MAGIC.len() + 1 + PACKED_DEX_V2_SALT_LEN + 8 + unit_name.len() + 4,
+        PACKED_DEX_V2_MAGIC.len() + 1 + PACKED_DEX_V2_SALT_LEN + 8 + unit_name.len() + 4 + 8 + 32,
     );
     aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
     aad.push(PACKED_DEX_V2_VERSION);
@@ -261,6 +300,10 @@ fn v2_aad(salt: &[u8; PACKED_DEX_V2_SALT_LEN], unit_name: &str, plaintext_len: u
     aad.extend_from_slice(&(unit_name.len() as u64).to_le_bytes());
     aad.extend_from_slice(unit_name.as_bytes());
     aad.extend_from_slice(&plaintext_len.to_le_bytes());
+    if let Some(wrapped) = wrapped_key {
+        aad.extend_from_slice(&(wrapped.len() as u64).to_le_bytes());
+        aad.extend_from_slice(wrapped);
+    }
     aad
 }
 
@@ -278,9 +321,14 @@ fn v2_aad(salt: &[u8; PACKED_DEX_V2_SALT_LEN], unit_name: &str, plaintext_len: u
 ///
 /// The content root and the per-unit key are derived fresh for
 /// this call and live only in `Zeroizing` buffers dropped on
-/// return; nothing is cached. Every failure — poisoned derivation,
-/// bad lineage, corrupt header, salt mismatch, AEAD failure,
-/// checksum or nonce mismatch — reports the one generic error.
+/// return; nothing is cached. On the wrapped layout (round 11 Fase
+/// A) the per-unit key comes from the white-box unwrap instead of
+/// the direct derivation, and the unwrapped key is zeroed
+/// immediately after the AEAD open — before the checksum and nonce
+/// checks — so no unwrapped key survives the call either way.
+/// Every failure — poisoned derivation, bad lineage, corrupt header,
+/// salt mismatch, AEAD failure, checksum or nonce mismatch — reports
+/// the one generic error.
 /// # Errors
 /// Fails closed (generic error) on any mismatch; a failure never
 /// yields plaintext.
@@ -324,6 +372,15 @@ pub fn open_packed_dex_v2(
 /// packer's order (header length, salt, AEAD tag, FNV checksum,
 /// deterministic nonce). Any failure is a plain miss — the
 /// caller tries the next certificate in the lineage.
+///
+/// Layout dispatch is by total length (same magic, same version):
+/// a legacy 57-byte-header unit opens through the direct
+/// derivation path, as in round 10; a wrapped 89-byte-header unit
+/// opens through the white-box wrapper — the wrapped key at bytes
+/// 57..89 is unwrapped with tables rebuilt from this schedule and
+/// the per-build constants, the unwrapped key opens the AEAD, and
+/// the unwrapped key is zeroed immediately after the open (it
+/// lives only inside the block that calls `open_aead`).
 fn try_open_once(
     constants: &[u8],
     identity: &BuildIdentity,
@@ -338,9 +395,9 @@ fn try_open_once(
     let nonce: [u8; PACKED_DEX_V2_NONCE_LEN] = packed[25..49].try_into().map_err(|_| generic())?;
     let len = u32::from_le_bytes(packed[49..53].try_into().map_err(|_| generic())?) as usize;
     let expected_fnv = u32::from_le_bytes(packed[53..57].try_into().map_err(|_| generic())?);
-    if len > MAX_PACKED_DEX_BYTES
-        || packed.len() != PACKED_DEX_V2_HEADER_LEN + len + PACKED_DEX_V2_TAG_LEN
-    {
+    let wrapped_layout = packed.len() == PACKED_DEX_V2_HEADER_LEN_WB + len + PACKED_DEX_V2_TAG_LEN;
+    let legacy_layout = packed.len() == PACKED_DEX_V2_HEADER_LEN + len + PACKED_DEX_V2_TAG_LEN;
+    if len > MAX_PACKED_DEX_BYTES || (!wrapped_layout && !legacy_layout) {
         return Err(generic());
     }
     let expected_salt = schedule
@@ -349,13 +406,33 @@ fn try_open_once(
     if salt != expected_salt {
         return Err(generic());
     }
-    let key = schedule
-        .content_key_for(KeyDomain::DexUnit, unit_name)
-        .map_err(|_| generic())?;
     let len_u32 = u32::try_from(len).map_err(|_| generic())?;
-    let aad = v2_aad(&salt, unit_name, len_u32);
-    let plain = open_aead(&key, &nonce, &aad, &packed[PACKED_DEX_V2_HEADER_LEN..])
-        .map_err(|_| generic())?;
+    let plain = if wrapped_layout {
+        let wrapped: [u8; PACKED_DEX_V2_WRAPPED_KEY_LEN] = packed
+            [PACKED_DEX_V2_HEADER_LEN..PACKED_DEX_V2_HEADER_LEN_WB]
+            .try_into()
+            .map_err(|_| generic())?;
+        let aad = v2_aad(&salt, unit_name, len_u32, Some(&wrapped));
+        // The tables are rebuilt from this schedule and the
+        // per-build constants for this open only; the unwrapped key
+        // exists only inside this block and is zeroed the moment
+        // `open_aead` returns — before the checksum and nonce
+        // checks run, and on the error path too.
+        let tables = schedule
+            .white_box_tables(constants)
+            .map_err(|_| generic())?;
+        {
+            let key: Zeroizing<[u8; 32]> = unwrap_wrapped_content_key(&wrapped, &tables);
+            open_aead(&key, &nonce, &aad, &packed[PACKED_DEX_V2_HEADER_LEN_WB..])
+                .map_err(|_| generic())?
+        }
+    } else {
+        let key = schedule
+            .content_key_for(KeyDomain::DexUnit, unit_name)
+            .map_err(|_| generic())?;
+        let aad = v2_aad(&salt, unit_name, len_u32, None);
+        open_aead(&key, &nonce, &aad, &packed[PACKED_DEX_V2_HEADER_LEN..]).map_err(|_| generic())?
+    };
     if plain.len() != len || fnv1a32(&plain) != expected_fnv {
         return Err(generic());
     }

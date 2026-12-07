@@ -21,9 +21,8 @@ use crate::{
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
     packer::{
-        pack_dex, pack_dex_v2, packed_asset_file_name, unpack_dex, unpack_dex_v2,
-        PackedDexDelivery, PackingSchedule, STUB_APPLICATION_BINARY_NAME,
-        STUB_COMPONENT_FACTORY_BINARY_NAME,
+        pack_dex, packed_asset_file_name, unpack_dex, PackedDexDelivery, PackingSchedule,
+        STUB_APPLICATION_BINARY_NAME, STUB_COMPONENT_FACTORY_BINARY_NAME,
     },
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
@@ -1036,8 +1035,13 @@ impl AndroidRuntimePlan {
                         // content schedule. The logical unit id is the
                         // `.dat` asset file name (`classes.dat`), the
                         // name the runtime stub opens the asset by.
+                        // Round 11 Fase A: the schedule dispatches to
+                        // the white-box-wrapped layout when it built
+                        // tables, so the shipped bytes always match
+                        // the tables the run built.
                         let unit_name = packed_asset_file_name(&asset.asset_name);
-                        pack_dex_v2(&bytes, unit_name, &packing.schedule)
+                        packing
+                            .pack_unit(&bytes, unit_name)
                             .map_err(|error| refuse(&error.to_string()))?
                     }
                     None => pack_dex(&bytes).map_err(|error| refuse(&error.to_string()))?,
@@ -1046,7 +1050,8 @@ impl AndroidRuntimePlan {
                 let unpacked = match &self.packing {
                     Some(packing) => {
                         let unit_name = packed_asset_file_name(&asset.asset_name);
-                        unpack_dex_v2(&packed_bytes, unit_name, &packing.schedule)
+                        packing
+                            .unpack_unit(&packed_bytes, unit_name)
                             .map_err(|error| refuse(&error.to_string()))?
                     }
                     None => {

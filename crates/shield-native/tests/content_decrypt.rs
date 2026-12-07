@@ -16,7 +16,8 @@ use nexora_shield_crypto::{
 };
 use nexora_shield_native::{
     build_constants, open_packed_dex_v2, RuntimeImage, NATIVE_CONSTANT_SLOTS,
-    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC,
+    PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 
 const CERT_A: [u8; 32] = [0x42; 32];
@@ -99,6 +100,57 @@ fn seal_v2(plain: &[u8], unit: &str, schedule: &KeySchedule) -> Vec<u8> {
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&fnv1a32(plain).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Independent replica of the host-side `pack_dex_v2_whitebox` wire
+/// format (round 11 Fase A, tarea 2): 89-byte header — the legacy
+/// 57 bytes plus the wrapped content key at bytes 57..89 — and the
+/// AAD additionally binds the wrapped key (length-prefixed, after
+/// the plaintext length). The wrapped key comes from
+/// `schedule.wrapped_content_key_for` under tables built from this
+/// schedule and the image's build constants, exactly as the
+/// executor builds them.
+fn seal_v2_whitebox(
+    plain: &[u8],
+    unit: &str,
+    schedule: &KeySchedule,
+    image: &RuntimeImage,
+) -> Vec<u8> {
+    let constants = build_constants(image).expect("build constants");
+    let tables = schedule
+        .white_box_tables(&constants)
+        .expect("white-box tables");
+    let key = schedule
+        .content_key_for(KeyDomain::DexUnit, unit)
+        .expect("content key");
+    let wrapped = schedule
+        .wrapped_content_key_for(KeyDomain::DexUnit, unit, &tables)
+        .expect("wrapped key");
+    let salt = schedule.salt_for(KeyDomain::DexUnit, unit).expect("salt");
+    let nonce = schedule
+        .nonce_for(KeyDomain::DexUnit, unit, &sha256(plain))
+        .expect("nonce");
+    let len = u32::try_from(plain.len()).expect("DEX fits in u32");
+    let mut aad = Vec::new();
+    aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    aad.push(PACKED_DEX_V2_VERSION);
+    aad.extend_from_slice(&salt);
+    aad.extend_from_slice(&(unit.len() as u64).to_le_bytes());
+    aad.extend_from_slice(unit.as_bytes());
+    aad.extend_from_slice(&len.to_le_bytes());
+    aad.extend_from_slice(&(wrapped.len() as u64).to_le_bytes());
+    aad.extend_from_slice(&wrapped);
+    let body = seal_aead(&key, &nonce, &aad, plain).expect("seal");
+    let mut out = Vec::with_capacity(PACKED_DEX_V2_HEADER_LEN_WB + body.len());
+    out.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    out.push(PACKED_DEX_V2_VERSION);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&fnv1a32(plain).to_le_bytes());
+    out.extend_from_slice(&wrapped);
     out.extend_from_slice(&body);
     out
 }
@@ -223,6 +275,128 @@ fn open_v2_tampered_seal_fails_closed() {
     let mut bad_version = sealed.clone();
     bad_version[8] = 3;
     assert!(open_packed_dex_v2(&image, &[CERT_A], &bad_version, "classes.dat").is_err());
+}
+
+/// Round 11 Fase A, tarea 2: the native open handles the wrapped
+/// layout — same entry point, same generic error — and the legacy
+/// layout still opens through it. The wrapped seal is built by the
+/// independent `seal_v2_whitebox` replica above, so this pins the
+/// wire format from the runtime side.
+#[test]
+fn open_v2_whitebox_round_trip_and_legacy_still_opens() {
+    let image = test_image(true);
+    let schedule = schedule_for(&image, &CERT_A);
+    for (unit, plain) in [
+        (
+            "classes.dat",
+            b"dex\n035\0first wrapped dex unit bytes".as_slice(),
+        ),
+        (
+            "classes2.dat",
+            b"dex\n035\0second wrapped dex unit bytes".as_slice(),
+        ),
+    ] {
+        let sealed = seal_v2_whitebox(plain, unit, &schedule, &image);
+        assert_eq!(&sealed[..8], PACKED_DEX_V2_MAGIC);
+        assert_eq!(sealed[8], PACKED_DEX_V2_VERSION);
+        assert_eq!(
+            sealed.len(),
+            PACKED_DEX_V2_HEADER_LEN_WB + plain.len() + PACKED_DEX_V2_TAG_LEN
+        );
+        // The flat content key never appears in the sealed bytes.
+        let content_key = schedule
+            .content_key_for(KeyDomain::DexUnit, unit)
+            .expect("content key");
+        assert!(
+            !sealed
+                .windows(32)
+                .any(|window| window == content_key.as_ref()),
+            "wrapped seal must not contain the flat content key"
+        );
+        let opened = open_packed_dex_v2(&image, &[CERT_A], &sealed, unit).expect("open wrapped");
+        assert_eq!(opened, plain);
+        // The key of another unit never opens this one.
+        let other_unit = if unit == "classes.dat" {
+            "classes2.dat"
+        } else {
+            "classes.dat"
+        };
+        assert!(open_packed_dex_v2(&image, &[CERT_A], &sealed, other_unit).is_err());
+    }
+    // Legacy seals (no wrapped key) still open through the same
+    // entry point: already-protected artifacts need no re-protection.
+    let legacy_plain = b"dex\n035\0legacy unit still opens";
+    let legacy = seal_v2(legacy_plain, "classes.dat", &schedule);
+    assert_eq!(
+        legacy.len(),
+        PACKED_DEX_V2_HEADER_LEN + legacy_plain.len() + PACKED_DEX_V2_TAG_LEN
+    );
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_A], &legacy, "classes.dat").expect("open legacy"),
+        legacy_plain
+    );
+}
+
+/// Round 11 Fase A, tarea 2: one changed byte in the wrapped key,
+/// the ciphertext, or the tag fails closed with the one generic
+/// error — never the internal cause, never plaintext. A seal under
+/// another certificate, and a seal under the fallback-constants
+/// image opened with bound constants, fail the same way.
+#[test]
+fn open_v2_whitebox_tampered_wrapped_key_fails_closed() {
+    let image = test_image(true);
+    let schedule = schedule_for(&image, &CERT_A);
+    let plain = b"dex\n035\0fake dex content for white-box tamper testing";
+    let sealed = seal_v2_whitebox(plain, "classes.dat", &schedule, &image);
+    // One byte in the wrapped-key field (bytes 57..89).
+    let mut tampered_wrapped = sealed.clone();
+    tampered_wrapped[57] ^= 0xff;
+    let error = open_packed_dex_v2(&image, &[CERT_A], &tampered_wrapped, "classes.dat")
+        .expect_err("tampered wrapped key must fail");
+    assert_eq!(error.to_string(), "packed DEX failed to open");
+    // One byte in the ciphertext body.
+    let mut tampered_body = sealed.clone();
+    tampered_body[PACKED_DEX_V2_HEADER_LEN_WB] ^= 0xff;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered_body, "classes.dat").is_err());
+    // One byte in the tag (last byte).
+    let mut tampered_tag = sealed.clone();
+    let last = tampered_tag.len() - 1;
+    tampered_tag[last] ^= 0x01;
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &tampered_tag, "classes.dat").is_err());
+    // Sealed under another certificate: the lineage never derives
+    // the sealing root, so the wrapped key never unwraps right.
+    let error = open_packed_dex_v2(&image, &[CERT_B], &sealed, "classes.dat")
+        .expect_err("another certificate must fail");
+    assert_eq!(error.to_string(), "packed DEX failed to open");
+    assert!(!error.to_string().contains("AEAD"));
+    assert!(!error.to_string().contains("white-box"));
+}
+
+/// Round 11 Fase A, tarea 2: the white-box open works with the
+/// identity-fallback constants too (diversity off — the weaker
+/// recipe), and a wrapped seal built under one constants recipe
+/// does not open under the other.
+#[test]
+fn open_v2_whitebox_with_fallback_constants() {
+    let image = test_image(false);
+    let schedule = schedule_for(&image, &CERT_A);
+    let plain = b"dex\n035\0wrapped unit, fallback constants";
+    let sealed = seal_v2_whitebox(plain, "classes.dat", &schedule, &image);
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_A], &sealed, "classes.dat").expect("open fallback"),
+        plain
+    );
+    // The same plaintext sealed under the bound-constants image
+    // does not open under the fallback image: the tables differ.
+    let bound_image = test_image(true);
+    let bound_schedule = schedule_for(&bound_image, &CERT_A);
+    let bound_sealed = seal_v2_whitebox(plain, "classes.dat", &bound_schedule, &bound_image);
+    assert!(open_packed_dex_v2(&image, &[CERT_A], &bound_sealed, "classes.dat").is_err());
+    assert_eq!(
+        open_packed_dex_v2(&bound_image, &[CERT_A], &bound_sealed, "classes.dat")
+            .expect("open bound"),
+        plain
+    );
 }
 
 #[test]

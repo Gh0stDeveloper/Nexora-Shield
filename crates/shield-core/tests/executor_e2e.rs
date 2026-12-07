@@ -126,9 +126,53 @@ fn assert_no_key_material(path: &Path) {
     }
 }
 
+/// Launcher classes the run's own evidence records as exempt from
+/// packing (Round 11 Paso 0, mechanism D): below API 28 there is no
+/// component factory, so the launcher Activity and its transitive
+/// closure ship unpacked in the stub DEX. The names come from the
+/// data-protection evidence (`launcher_exempt_classes=N:[...]`,
+/// dotted class names), converted to DEX descriptors. The caller
+/// passes exactly what the protector recorded — never an open-ended
+/// allowlist — so a silently growing exemption still fails the test.
+fn launcher_exempt_classes(report: &Path) -> Vec<String> {
+    let text = fs::read_to_string(report).expect("read evidence report");
+    let token = "launcher_exempt_classes=";
+    let start = text
+        .find(token)
+        .expect("evidence records no launcher_exempt_classes");
+    let rest = &text[start + token.len()..];
+    let (count, list) = rest
+        .split_once(":[")
+        .expect("launcher_exempt_classes has no count:list");
+    let count: usize = count
+        .parse()
+        .expect("launcher_exempt_classes count is not a number");
+    let list = list
+        .split_once(']')
+        .expect("launcher_exempt_classes list is not closed")
+        .0;
+    let classes: Vec<String> = if list.trim().is_empty() {
+        Vec::new()
+    } else {
+        list.split(',')
+            .map(|name| format!("L{};", name.trim().replace('.', "/")))
+            .collect()
+    };
+    assert_eq!(
+        classes.len(),
+        count,
+        "launcher_exempt_classes count {count} does not match the recorded list"
+    );
+    classes
+}
+
 /// The output classes.dex is the stub DEX: stub present, original
-/// classes and literals absent (they live only in the packed .dat).
-fn assert_stub_dex(stub_dex: &[u8]) {
+/// classes and literals absent (they live only in the packed .dat),
+/// except the classes the run's evidence records as launcher-exempt
+/// (mechanism D, see `launcher_exempt_classes`): those ship unpacked
+/// in the stub DEX by design on minSdk < 28, and only exactly those
+/// are permitted.
+fn assert_stub_dex(stub_dex: &[u8], exempt_classes: &[String]) {
     assert!(
         stub_dex
             .windows(STUB_CLASS.len())
@@ -136,6 +180,9 @@ fn assert_stub_dex(stub_dex: &[u8]) {
         "stub PackedApplication missing from output classes.dex"
     );
     for class in FIXTURE_CLASSES {
+        if exempt_classes.iter().any(|exempt| exempt == class) {
+            continue;
+        }
         assert!(
             !stub_dex
                 .windows(class.len())
@@ -236,7 +283,7 @@ fn executor_e2e_fixture_full_cycle() {
     // 1. The output classes.dex is the stub DEX.
     let stub_dex = read_decoded_entry(&output, entry("classes.dex"), MAX_DECODED_ENTRY_BYTES)
         .expect("decode stub DEX");
-    assert_stub_dex(&stub_dex);
+    assert_stub_dex(&stub_dex, &[]);
 
     // 2. The real DEX is hidden in assets as a packed .dat.
     let packed = read_decoded_entry(
@@ -427,9 +474,19 @@ fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
     );
 
     // 3. The stub DEX still protects the fixture (same assertions as
-    // the plain cycle) and no key material leaks anywhere.
+    // the plain cycle) and no key material leaks anywhere. The
+    // foreign .so has no section-header table, so the O.1.3 guard
+    // refuses the rename (renamed=0) and mechanism D exempts the
+    // launcher to the stub DEX in clear — the evidence records
+    // exactly that one class, and only it is permitted here.
+    let exempt = launcher_exempt_classes(&private_report);
+    assert_eq!(
+        exempt,
+        ["Ldev/nexora/shield/fixture/MainActivity;".to_owned()],
+        "launcher exemption is not the known minimal closure for this fixture"
+    );
     let stub_dex = read_entry_bytes(&output, "classes.dex");
-    assert_stub_dex(&stub_dex);
+    assert_stub_dex(&stub_dex, &exempt);
     assert_no_key_material(&output);
 
     // 4. The rich evidence records both foreign libraries with their

@@ -44,8 +44,10 @@ pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
 pub use content_decrypt::{
     build_constants, content_derivation_poisoned, corrupt_key_material, open_packed_dex_v2,
     poison_content_derivation, reveal_runtime_image, MAX_LINEAGE_CERTIFICATES,
-    MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_MAGIC,
-    PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, PACKED_DEX_V2_HEADER_LEN,
+    PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_NONCE_LEN,
+    PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    PACKED_DEX_V2_WRAPPED_KEY_LEN,
 };
 pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};

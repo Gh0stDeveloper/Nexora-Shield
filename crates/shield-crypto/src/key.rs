@@ -1,5 +1,6 @@
 use crate::error::{DataProtectionError, Result};
 use crate::obfuscated::deobfuscate;
+use crate::whitebox::WhiteBoxTables;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -78,6 +79,15 @@ pub enum KeyDomain {
     /// sealed image entry, derived with this domain and the entry slot
     /// as the logical id.
     RuntimeImage = 6,
+    /// The white-box wrapping key (round 11 Fase A, tarea 2): the
+    /// 32-byte key the [`WhiteBoxTables`] are generated from, derived
+    /// from this schedule's root with purpose `"whitebox-key"`. It is
+    /// never stored and never leaves a `Zeroizing` buffer: it exists
+    /// only long enough to generate the tables, and the tables — not
+    /// the key — are what the wrapper keeps. A different root, domain
+    /// or purpose derives a different wrapping key, so the tables of
+    /// one schedule never unwrap another schedule's wrapped keys.
+    WhiteBoxWrap = 7,
     Generic = 255,
 }
 
@@ -91,6 +101,7 @@ impl KeyDomain {
             Self::Metadata => b"metadata",
             Self::DexUnit => b"dex-unit",
             Self::RuntimeImage => b"runtime-image",
+            Self::WhiteBoxWrap => b"whitebox-wrap",
             Self::Generic => b"generic",
         }
     }
@@ -179,6 +190,52 @@ impl KeySchedule {
     ) -> Result<Zeroizing<[u8; CONTENT_KEY_LEN]>> {
         let item_id = self.opaque_item_id(domain, logical_id)?;
         self.content_key(domain, &item_id)
+    }
+
+    /// Build the per-build white-box tables (round 11 Fase A, tarea 2):
+    /// the white-box key is derived from this schedule's root with
+    /// `KeyDomain::WhiteBoxWrap` and purpose `"whitebox-key"`, and the
+    /// tables are diversified per build with
+    /// [`WhiteBoxTables::generate_for_build`] from the build identity
+    /// and `build_constants` — the protector's per-build constants,
+    /// the same ingredients that feed [`derive_content_root`]. The
+    /// derived white-box key lives in a `Zeroizing` buffer dropped
+    /// before this returns; only the tables (221,184 B, no flat key
+    /// material) survive. Two schedules that differ in root, identity
+    /// or constants get different tables; the same three ingredients
+    /// reproduce identical tables, so protector and runtime agree
+    /// without ever exchanging a key.
+    /// # Errors
+    /// Fails only if the HKDF expansion for the white-box key fails
+    /// (never for a 32-byte output).
+    pub fn white_box_tables(&self, build_constants: &[u8]) -> Result<WhiteBoxTables> {
+        let key: Zeroizing<[u8; 32]> =
+            Zeroizing::new(self.expand(KeyDomain::WhiteBoxWrap, b"whitebox-key", &[], &[])?);
+        Ok(WhiteBoxTables::generate_for_build(
+            &key,
+            &self.identity,
+            build_constants,
+        ))
+    }
+
+    /// Derive the content key for one logical item and wrap it with
+    /// the white-box tables (round 11 Fase A, tarea 2): the derivation
+    /// output feeds the wrapper, and what is stored (the `.dat` v2
+    /// wrapped-key field) is the wrapped bytes, never the key. The
+    /// derived key lives in a `Zeroizing` buffer dropped before this
+    /// returns; the caller owns the wrapped bytes, which are not
+    /// secret on their own — they open only under tables generated
+    /// from this schedule's root, identity and build constants.
+    /// # Errors
+    /// Rejects an empty logical id or an id containing NUL.
+    pub fn wrapped_content_key_for(
+        &self,
+        domain: KeyDomain,
+        logical_id: &str,
+        tables: &WhiteBoxTables,
+    ) -> Result<[u8; 32]> {
+        let key = self.content_key_for(domain, logical_id)?;
+        Ok(tables.wrap_content_key(&key))
     }
 
     pub(crate) fn nonce(
@@ -305,6 +362,22 @@ pub fn derive_content_root(
         DataProtectionError::KeyDerivation("HKDF output length was rejected".into())
     })?;
     Ok(Zeroizing::new(root))
+}
+
+/// Unwrap a white-box-wrapped content key (round 11 Fase A, tarea 2):
+/// the counterpart of [`KeySchedule::wrapped_content_key_for`].
+/// The unwrapped key is returned in a `Zeroizing` buffer: the caller
+/// must use it for exactly one AEAD open and drop it immediately
+/// after — never cache it, never log it, never hand it to Java, and
+/// never keep it alive past the unit it opens. There is no master key
+/// unwrapped for the whole process lifetime: one unwrap per unit,
+/// zeroed right after that unit's open.
+#[must_use]
+pub fn unwrap_wrapped_content_key(
+    wrapped: &[u8; 32],
+    tables: &WhiteBoxTables,
+) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(tables.unwrap_content_key(wrapped))
 }
 
 fn context_hash(identity: &BuildIdentity) -> [u8; 32] {
@@ -542,6 +615,113 @@ mod tests {
             .nonce_for(KeyDomain::RuntimeImage, "classes.dat", &digest_a)
             .expect("nonce image");
         assert_ne!(nonce_a, nonce_image);
+    }
+
+    #[test]
+    fn white_box_tables_are_bound_to_root_identity_and_constants() {
+        use crate::whitebox::WhiteBoxTables;
+
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&cert, constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity.clone()).expect("schedule");
+        let start = std::time::Instant::now();
+        let tables = schedule
+            .white_box_tables(constants)
+            .expect("white-box tables");
+        let generation_elapsed = start.elapsed();
+        assert_eq!(tables.table_size_bytes(), 221_184);
+        eprintln!(
+            "whitebox key.rs: table generation={generation_elapsed:?} for one schedule (host build)"
+        );
+        // Same ingredients reproduce identical tables.
+        let again = schedule.white_box_tables(constants).expect("tables again");
+        assert_eq!(tables.table_size_bytes(), again.table_size_bytes());
+        assert_eq!(tables.tables_digest(), again.tables_digest());
+        // A different root (another certificate) gives different tables.
+        let other_root =
+            derive_content_root(&[0x12_u8; 32], constants, &identity).expect("other root");
+        let other_schedule =
+            KeySchedule::new(other_root.as_ref(), identity.clone()).expect("other schedule");
+        let other_tables = other_schedule
+            .white_box_tables(constants)
+            .expect("other tables");
+        assert_ne!(tables.tables_digest(), other_tables.tables_digest());
+        // Different build constants give different tables.
+        let other_constants = schedule
+            .white_box_tables(b"per-build constants, build 2")
+            .expect("other constants tables");
+        assert_ne!(tables.tables_digest(), other_constants.tables_digest());
+        // A different build identity gives different tables.
+        let other_identity = BuildIdentity::new("com.example.app", "build-2").expect("identity");
+        let other_root = derive_content_root(&cert, constants, &other_identity).expect("root");
+        let other_schedule =
+            KeySchedule::new(other_root.as_ref(), other_identity).expect("schedule");
+        let other_tables = other_schedule.white_box_tables(constants).expect("tables");
+        assert_ne!(tables.tables_digest(), other_tables.tables_digest());
+        // The tables are the white-box of the derived wrapping key,
+        // not of the content key: the cipher differs from a direct
+        // AES under the content key.
+        let content_key = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("content key");
+        let direct = WhiteBoxTables::generate(&content_key, b"direct");
+        let plaintext = [0xabu8; 16];
+        assert_ne!(
+            tables.encrypt_block(&plaintext),
+            direct.encrypt_block(&plaintext)
+        );
+    }
+
+    #[test]
+    fn wrapped_content_key_round_trips_and_hides_the_key() {
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&cert, constants, &identity).expect("root");
+        let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+        let tables = schedule
+            .white_box_tables(constants)
+            .expect("white-box tables");
+        let key = schedule
+            .content_key_for(KeyDomain::DexUnit, "classes.dat")
+            .expect("content key");
+        let wrapped = schedule
+            .wrapped_content_key_for(KeyDomain::DexUnit, "classes.dat", &tables)
+            .expect("wrapped key");
+        // The wrapped bytes are not the key, in either order.
+        assert_ne!(wrapped, *key);
+        let reversed: Vec<u8> = key.iter().rev().copied().collect();
+        assert_ne!(wrapped.as_slice(), reversed.as_slice());
+        // Unwrap returns exactly the derived key, in a Zeroizing buffer.
+        let unwrapped = unwrap_wrapped_content_key(&wrapped, &tables);
+        assert_eq!(unwrapped.as_ref(), key.as_ref());
+        // Golden vector: the wrapped bytes for these fixed inputs are
+        // deterministic (HKDF derivation + deterministic table
+        // generation), so this pins the whole wrap path against any
+        // silent change in derivation, diversification or tables.
+        assert_eq!(
+            hex_lower(&wrapped),
+            "5a0496ec056f5e9ee0f33e44f7efa0e6c7b1bad9d083ec5f249db6de19f2518d"
+        );
+        // Tables from another build unwrap to a different key: the
+        // wrapped bytes open only under this build's tables.
+        let other_identity = BuildIdentity::new("com.example.app", "build-2").expect("identity");
+        let other_root = derive_content_root(&cert, constants, &other_identity).expect("root");
+        let other_schedule =
+            KeySchedule::new(other_root.as_ref(), other_identity).expect("schedule");
+        let other_tables = other_schedule
+            .white_box_tables(constants)
+            .expect("other tables");
+        let wrong = unwrap_wrapped_content_key(&wrapped, &other_tables);
+        assert_ne!(wrong.as_ref(), key.as_ref());
+        // A tampered wrapped key unwraps to a wrong key (never the
+        // right one, never an error that names the key).
+        let mut tampered = wrapped;
+        tampered[0] ^= 0xff;
+        let tampered_key = unwrap_wrapped_content_key(&tampered, &tables);
+        assert_ne!(tampered_key.as_ref(), key.as_ref());
     }
 
     #[test]

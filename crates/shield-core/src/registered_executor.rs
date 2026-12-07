@@ -504,9 +504,21 @@ impl OrdinaryProductionExecutor {
         let schedule = KeySchedule::new(root.as_ref(), identity).map_err(|error| {
             CoreError::InvalidRequest(format!("content schedule failed: {error}"))
         })?;
+        // Round 11 Fase A, tarea 2: the white-box tables are built
+        // here, from this schedule and the same per-build constants
+        // that fed the root — the protector's constants plus the
+        // build identity, exactly the ingredients
+        // `WhiteBoxTables::generate_for_build` requires. The tables
+        // ride in the `PackingSchedule` so every `.dat` this run
+        // emits carries the wrapped key; the constants are zeroed
+        // right after, as before.
+        let white_box_tables = schedule.white_box_tables(&constants).map_err(|error| {
+            CoreError::InvalidRequest(format!("white-box tables failed: {error}"))
+        })?;
         constants.zeroize();
         Ok(PackingSchedule {
             schedule,
+            white_box_tables: Some(white_box_tables),
             binding,
             format: crate::packer::PACKER_VERSION_V2,
             sealed_image_entries: 0,
@@ -844,7 +856,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             let delivery = AndroidRuntimePlan::pack_transformed_dex(
                 &units,
                 delegate.as_deref(),
-                Some(&packing.schedule),
+                Some(&packing),
                 packing.require_hardware_keystore,
             )?;
             plan = plan.with_packed_dex_for_executor(delivery)?;

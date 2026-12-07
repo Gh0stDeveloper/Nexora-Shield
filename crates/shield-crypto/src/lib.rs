@@ -32,6 +32,7 @@ mod resource;
 mod retrace;
 mod runtime;
 mod sensitivity;
+mod whitebox;
 
 pub use aead::{open_aead, seal_aead};
 pub use benchmark::{ExposureBenchmark, ExposureFinding, ExposureProbe, ExposureReport};
@@ -46,8 +47,8 @@ pub use container::{
 pub use entry_obfuscation::{obscure_entry_bytes, reveal_entry_bytes};
 pub use error::{DataProtectionError, Result};
 pub use key::{
-    derive_content_root, hex_lower, sha256, BuildIdentity, KeyDomain, KeySchedule, CONTENT_KEY_LEN,
-    ITEM_ID_LEN, NONCE_LEN, ROOT_SECRET_LEN,
+    derive_content_root, hex_lower, sha256, unwrap_wrapped_content_key, BuildIdentity, KeyDomain,
+    KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN, NONCE_LEN, ROOT_SECRET_LEN,
 };
 pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,
@@ -66,3 +67,4 @@ pub use sensitivity::{
     protect_string, ProtectedString, ProtectedStringRecord, Sensitivity, SensitivityDecision,
     StringCandidate, StringContext, StringSensitivityModel,
 };
+pub use whitebox::{diversification_for_build, WhiteBoxTables};
