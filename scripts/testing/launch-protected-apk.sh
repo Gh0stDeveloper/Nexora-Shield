@@ -77,6 +77,22 @@ LAUNCHABLE="$("$BUILD_TOOLS/aapt2" dump badging "$apk" | awk -F"'" '/^launchable
 echo "Protected launchable activity: $LAUNCHABLE"
 echo "$LAUNCHABLE" > "$out_dir/launchable-activity.txt"
 "$ADB" shell am start -n "dev.nexora.runtime/$LAUNCHABLE"
+# Capture the protected app's PID while it is alive: the final
+# loader/linker check must only look at this process's lines.
+# The device logcat also carries background crashes from system
+# processes — Phase O runs 47825383351 and 47875610203 both failed
+# the API 24 leg because the emulator's Chrome/WebView crashes with
+# ClassNotFoundException: android.webkit.TracingController (a class
+# that does not exist before API 28) and the unscoped grep matched
+# it. An unscoped grep fails the job for a crash that is not the
+# protected app's.
+APP_PID=""
+for _ in $(seq 1 20); do
+  APP_PID="$("$ADB" shell pidof dev.nexora.runtime 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+  [ -n "$APP_PID" ] && break
+  sleep 0.5
+done
+[ -n "$APP_PID" ] || { echo 'protected app has no process after launch' >&2; exit 1; }
 for _ in $(seq 1 600); do
   "$ADB" logcat -d > "$out_dir/logcat.txt" || true
   if [ "$expectation" = 'fail-closed' ]; then
@@ -173,7 +189,10 @@ else
     exit 1
   }
 fi
-if grep -E 'ClassNotFoundException|VerifyError|UnsatisfiedLinkError' "$out_dir/logcat.txt"; then
+# Scoped to the protected app's process (logcat threadtime field 3
+# is the PID): a system-process crash in the same window must not
+# fail the job (see the APP_PID note above).
+if awk -v pid="$APP_PID" '$3 == pid && /ClassNotFoundException|VerifyError|UnsatisfiedLinkError/' "$out_dir/logcat.txt"; then
   echo 'Protected APK crashed with a loader/linker error' >&2
   exit 1
 fi
