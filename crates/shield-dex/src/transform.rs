@@ -1186,7 +1186,12 @@ fn symbol_enabled(symbol: SymbolUse, selection: &Selection, config: &RenameConfi
     }
 }
 
-pub(crate) fn is_contract_name(value: &str) -> bool {
+/// Contract names the rename pass never renames (round 7): `<init>` /
+/// `<clinit>`, `CREATOR` / `serialVersionUID` / `writeToParcel` /
+/// `describeContents`, and the Android lifecycle methods. Exported so
+/// the obfuscation inventory (shield-core) counts renamable members
+/// with exactly the same rule instead of a second copy of the list.
+pub fn is_contract_name(value: &str) -> bool {
     matches!(
         value,
         "<init>"

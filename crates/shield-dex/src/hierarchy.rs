@@ -21,6 +21,13 @@ struct Node {
 pub(crate) struct DexHierarchy {
     nodes: BTreeMap<String, Node>,
     descendants: BTreeMap<String, BTreeSet<String>>,
+    /// Ancestor closure per class, computed once in `build` (which
+    /// already walks every closure to index descendants). Callers
+    /// that check every class — the serialization detector — must
+    /// use this instead of recomputing `closure()` per class: on a
+    /// real DEX file with tens of thousands of classes that is
+    /// quadratic and takes minutes in a debug build.
+    ancestors: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl DexHierarchy {
@@ -77,19 +84,26 @@ impl DexHierarchy {
         let mut graph = Self {
             nodes,
             descendants: BTreeMap::new(),
+            ancestors: BTreeMap::new(),
         };
         let mut descendants = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut ancestors = BTreeMap::<String, BTreeSet<String>>::new();
         for owner in graph.nodes.keys() {
             // Validate the complete local graph once and index ancestors to
             // descendants to avoid repeated O(classes x methods^2) scans.
-            for ancestor in graph.closure(owner)? {
+            // The closure is kept: it is the ancestor set the
+            // serialization detector checks per class.
+            let closure = graph.closure(owner)?;
+            for ancestor in &closure {
                 descendants
-                    .entry(ancestor)
+                    .entry(ancestor.clone())
                     .or_default()
                     .insert(owner.clone());
             }
+            ancestors.insert(owner.clone(), closure);
         }
         graph.descendants = descendants;
+        graph.ancestors = ancestors;
         Ok(graph)
     }
 
@@ -100,6 +114,16 @@ impl DexHierarchy {
         let mut active = BTreeSet::new();
         self.visit(owner, &mut resolved, &mut active, 0)?;
         Ok(resolved)
+    }
+
+    /// The ancestor closure computed in `build`, as a lookup: `None`
+    /// when the class is not defined in this DEX set (an external
+    /// ancestor such as `java.io.Serializable` itself is not a
+    /// defined class, but it appears inside the closures of the
+    /// classes that inherit it).
+    #[must_use]
+    pub(crate) fn ancestors(&self, owner: &str) -> Option<&BTreeSet<String>> {
+        self.ancestors.get(owner)
     }
 
     fn visit(

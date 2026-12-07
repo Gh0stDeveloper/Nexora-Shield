@@ -2017,7 +2017,8 @@ mod tests {
     use crate::dex_stage::OpaqueBlobCounts;
     use crate::packer::{pack_dex, PACKED_DEX_ASSET_DIR};
     use crate::{
-        DexSelectorPolicy, ProductionOverrides, ProtectionProfile, ProtectionRequest, StagedDexUnit,
+        DexSelectorPolicy, ObfuscationLevel, ProductionOverrides, ProtectionProfile,
+        ProtectionRequest, StagedDexUnit,
     };
     use nexora_shield_crypto::BuildIdentity;
     use nexora_shield_dex::{DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE};
@@ -2668,6 +2669,9 @@ mod tests {
                     })
                     .collect(),
                 reflection_allowlist: None,
+                obfuscation_inventory: None,
+                obfuscation_exclusions: Vec::new(),
+                obfuscation_level: ObfuscationLevel::Off,
             },
         };
         let manifest = fixture_bytes("AndroidManifest.xml");
@@ -2962,6 +2966,9 @@ mod tests {
             resource_diff: Vec::new(),
             arsc_allowlisted_classes: Vec::new(),
             reflection_allowlist: None,
+            obfuscation_inventory: None,
+            obfuscation_exclusions: Vec::new(),
+            obfuscation_level: ObfuscationLevel::Off,
         }
     }
 

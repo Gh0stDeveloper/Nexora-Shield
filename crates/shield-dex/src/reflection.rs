@@ -11,6 +11,27 @@
 //! naming them must not be string-encoded), while everything else keeps
 //! renaming.
 //!
+//! Phase F task 1 extends the same flow analysis to two more
+//! name-driven lookups, with the same rules (a resolved name is
+//! allowlisted; an unresolvable name blocks renaming only when it
+//! could name a DEX symbol):
+//!
+//! * `Resources.getIdentifier(name, …)` — the name resolves a
+//!   resource, not a DEX symbol, so its sites are recorded with
+//!   kind `Resource` and never block DEX renaming; their literal
+//!   values join the string-encoding exclusion via
+//!   `naming_resource_names`, and the resource inventory (task 4)
+//!   consumes them.
+//! * Config-driven `Class.forName` — a name that arrives from a
+//!   configuration accessor (`JSch.getConfig(...)` in the VPN: the
+//!   class names come from JSch's config map, not from own code).
+//!   Such a site resolves against the string table: the only classes
+//!   it can name are the ones whose names appear as string literals
+//!   in the DEX set (the config map is initialized from literals),
+//!   so exactly those are allowlisted and renaming stays enabled.
+//!   When no defined class name appears as a literal at all, the
+//!   site stays blocking — fail closed.
+//!
 //! The analysis is intra-method, over the parsed DEX: a small abstract
 //! interpretation over registers, with a block fixpoint (branch merges
 //! demote a register to unknown) and `try` handler edges joined from
@@ -50,7 +71,7 @@
 //! framework class (`java.lang.String`) needs no entry — framework
 //! symbols are never renamed.
 
-use crate::compatibility::is_dynamic_lookup_api;
+use crate::compatibility::{is_dynamic_lookup_api, is_resource_lookup_api};
 use crate::error::{DexError, Result};
 use crate::model::{CodeItem, DexFile, Instruction, ReferenceKind};
 use crate::multidex::MultiDexSet;
@@ -89,6 +110,11 @@ pub enum SiteKind {
     Field,
     Constructor,
     Proxy,
+    /// `Resources.getIdentifier(name, …)`: the name resolves a
+    /// resource, not a DEX symbol. Recorded so the string layer and
+    /// the resource inventory know the literal; never a rename
+    /// blocker on its own.
+    Resource,
 }
 
 /// How the reflected name reached the call site.
@@ -104,6 +130,10 @@ pub enum NameSource {
     Asset,
     /// A known literal prefix followed by an unknown rest.
     Prefix,
+    /// A name read from a configuration accessor (`getConfig` and
+    /// friends): the value is data-driven, but the candidate names
+    /// are the class-name literals in the DEX string table.
+    Config,
     /// No static information about the name at all.
     Unresolved,
 }
@@ -116,6 +146,7 @@ impl fmt::Display for NameSource {
             Self::Array => "array",
             Self::Asset => "asset",
             Self::Prefix => "prefix",
+            Self::Config => "config",
             Self::Unresolved => "unresolved",
         })
     }
@@ -134,6 +165,8 @@ pub enum UnresolvedKind {
     BranchMerge,
     /// A value read from assets, resources, or similar runtime input.
     AssetOrResource,
+    /// A value read from a configuration accessor (`getConfig`).
+    ConfigValue,
     /// A decrypted, decoded, or otherwise computed value.
     Computed,
     /// The result of an untracked invoke.
@@ -150,6 +183,7 @@ impl fmt::Display for UnresolvedKind {
             Self::ArrayElement => "array element",
             Self::BranchMerge => "control-flow merge",
             Self::AssetOrResource => "asset/resource read",
+            Self::ConfigValue => "config value",
             Self::Computed => "decrypted/computed value",
             Self::InvokeResult => "invoke result",
             Self::Other => "untracked value",
@@ -264,7 +298,10 @@ impl ReflectionAllowlist {
             .iter()
             .filter(|site| {
                 matches!(site.via, NameSource::Asset | NameSource::Unresolved)
-                    && !matches!(site.kind, SiteKind::Constructor | SiteKind::Proxy)
+                    && !matches!(
+                        site.kind,
+                        SiteKind::Constructor | SiteKind::Proxy | SiteKind::Resource
+                    )
             })
             .map(|site| {
                 format!(
@@ -316,6 +353,31 @@ impl ReflectionAllowlist {
             .filter(|prefix| prefix.contains('.') || prefix.contains('/'))
             .collect()
     }
+
+    /// Resource names resolved by `getIdentifier` calls (literal
+    /// names plus every concatenation part). The string-encoding
+    /// layer excludes exactly these values, and the resource
+    /// inventory (Phase F task 4) treats them as resources that must
+    /// keep their names. Unresolved `getIdentifier` names contribute
+    /// nothing here: a name the analysis cannot see cannot be
+    /// allowlisted, and it blocks nothing — it names a resource, not
+    /// a DEX symbol.
+    #[must_use]
+    pub fn naming_resource_names(&self) -> BTreeSet<String> {
+        let mut values = BTreeSet::new();
+        for site in &self.sites {
+            if site.kind != SiteKind::Resource {
+                continue;
+            }
+            for part in &site.literal_parts {
+                values.insert(part.clone());
+            }
+            if let Some(name) = &site.name {
+                values.insert(name.clone());
+            }
+        }
+        values
+    }
 }
 
 /// Symbols actually defined in the DEX set, for set-level resolution.
@@ -323,6 +385,14 @@ struct DefinedSymbols {
     classes: BTreeSet<String>,
     superclasses: BTreeMap<String, Option<String>>,
     members: BTreeSet<(String, SiteKind, String)>,
+    /// Defined classes whose dotted name appears as a string literal
+    /// in the DEX set (dotted name → descriptor). A config-driven
+    /// `forName` can only name one of these: the config map is
+    /// initialized from literals, so a class no literal names is
+    /// unreachable through the config. Descriptor-form strings are
+    /// excluded: every class's descriptor is in the string table as
+    /// its type id, so they would match every class.
+    string_class_names: BTreeMap<String, String>,
 }
 
 impl DefinedSymbols {
@@ -372,10 +442,35 @@ impl DefinedSymbols {
                 }
             }
         }
+        // Config-driven `forName` candidates: defined classes whose
+        // dotted (or slash) name appears as a string literal in the
+        // DEX set. Descriptor-form strings (`Lcom/foo/Bar;`) are
+        // NOT candidates: every defined class's descriptor is in
+        // the string table as its type id, so counting them would
+        // allowlist every class and make the config arm vacuous —
+        // a config value is a dotted class name, never a
+        // descriptor (a `forName` on a descriptor fails at
+        // runtime). Without this exclusion the JSch config case
+        // allowlists all 22 own VPN classes instead of just the
+        // JSch implementation classes its config can name.
+        let mut string_class_names = BTreeMap::new();
+        for unit in &set.units {
+            for string in &unit.dex.strings {
+                if string.value.starts_with('L') && string.value.ends_with(';') {
+                    continue;
+                }
+                if let Some(descriptor) = normalize_class_name(&string.value) {
+                    if classes.contains(&descriptor) {
+                        string_class_names.insert(string.value.clone(), descriptor);
+                    }
+                }
+            }
+        }
         Self {
             classes,
             superclasses,
             members,
+            string_class_names,
         }
     }
 
@@ -427,7 +522,9 @@ fn resolve_site(
     blocking: &mut Vec<String>,
 ) {
     match site.kind {
-        SiteKind::Constructor | SiteKind::Proxy => {}
+        // Constructors and proxies need no symbol, and a resource
+        // name never names a DEX symbol: none of these block renaming.
+        SiteKind::Constructor | SiteKind::Proxy | SiteKind::Resource => {}
         SiteKind::Class => {
             if let Some(name) = &site.name {
                 if let Some(descriptor) = normalize_class_name(name) {
@@ -445,6 +542,31 @@ fn resolve_site(
                             site.symbols.push(symbol.clone());
                             symbols.insert(symbol);
                         }
+                    }
+                }
+            } else if site.via == NameSource::Config {
+                // Config-driven `forName` (JSch): the name is a config
+                // value, so the only classes it can name are the
+                // defined classes whose names appear as string
+                // literals. Allowlist exactly those; the literal
+                // parts carry the candidate names so the string layer
+                // keeps them out of encoding too. When no defined
+                // class name appears as a literal at all, nothing
+                // bounds the name and the site stays blocking.
+                if defined.string_class_names.is_empty() {
+                    blocking.push(format!(
+                        "{}: {} at method {} offset {} (config-driven name with no class-name literal in the DEX set)",
+                        site.dex_name,
+                        site.api,
+                        site.method_idx,
+                        site.offset,
+                    ));
+                } else {
+                    for (dotted, descriptor) in &defined.string_class_names {
+                        let symbol = ReflectionSymbol::Class(descriptor.clone());
+                        site.symbols.push(symbol.clone());
+                        symbols.insert(symbol);
+                        site.literal_parts.push(dotted.clone());
                     }
                 }
             } else {
@@ -748,6 +870,10 @@ enum ReflectiveApi {
     Constructor,
     /// `Proxy.newProxyInstance`: interfaces arrive as class objects.
     Proxy,
+    /// `Resources.getIdentifier`: the name is argument `name_arg`
+    /// (receiver is argument 0); it resolves a resource, not a DEX
+    /// symbol.
+    ResourceName { name_arg: usize },
 }
 
 fn classify_reflective_api(owner: &str, name: &str) -> Option<ReflectiveApi> {
@@ -772,6 +898,9 @@ fn classify_reflective_api(owner: &str, name: &str) -> Option<ReflectiveApi> {
             Some(ReflectiveApi::ClassName { name_arg: 1 })
         }
         ("Ljava/lang/reflect/Proxy;", "newProxyInstance") => Some(ReflectiveApi::Proxy),
+        ("Landroid/content/res/Resources;", "getIdentifier") => {
+            Some(ReflectiveApi::ResourceName { name_arg: 1 })
+        }
         (
             "Ljava/lang/invoke/MethodHandles$Lookup;",
             "findVirtual" | "findStatic" | "findSpecial",
@@ -795,6 +924,13 @@ fn classify_reflective_api(owner: &str, name: &str) -> Option<ReflectiveApi> {
 /// Classify an untracked invoke result by its owner, so the report can
 /// tell an asset/resource read from a decryption from a plain call.
 fn invoke_unknown_kind(owner: &str, name: &str) -> UnresolvedKind {
+    if name == "getConfig" {
+        // A configuration accessor (JSch's `JSch.getConfig(...)` in
+        // the VPN): the returned value is a config value, and the
+        // candidate class names are the literals in the DEX string
+        // table — see the `Config` arm of `resolve_site`.
+        return UnresolvedKind::ConfigValue;
+    }
     if matches!(
         owner,
         "Landroid/content/res/AssetManager;"
@@ -995,6 +1131,11 @@ fn record_site(
             args.get(*name_arg).map(|reg| get_register(state, *reg)),
             None,
         ),
+        ReflectiveApi::ResourceName { name_arg } => (
+            SiteKind::Resource,
+            args.get(*name_arg).map(|reg| get_register(state, *reg)),
+            None,
+        ),
         ReflectiveApi::MemberName {
             kind,
             name_arg,
@@ -1101,6 +1242,12 @@ fn record_site(
             value
                 .unknown_provenance()
                 .unwrap_or_else(|| "name read from assets/resources".to_owned()),
+        ),
+        Some(UnresolvedKind::ConfigValue) => (
+            NameSource::Config,
+            value
+                .unknown_provenance()
+                .unwrap_or_else(|| "name read from a configuration accessor".to_owned()),
         ),
         _ => (
             NameSource::Unresolved,
@@ -1823,11 +1970,14 @@ fn analyze_dex(dex: &DexFile, dex_name: &str) -> Vec<ReflectionSite> {
     sites
 }
 
-/// True when a method's code invokes any dynamic lookup API.
+/// True when a method's code invokes any dynamic lookup API (or a
+/// resource-name lookup: `getIdentifier` sites are analyzed by the
+/// same flow pass).
 fn method_uses_reflection(dex: &DexFile, code: &CodeItem) -> bool {
     code.instructions.iter().any(|insn| {
-        method_reference(dex, insn)
-            .is_some_and(|(owner, name)| is_dynamic_lookup_api(&owner, &name))
+        method_reference(dex, insn).is_some_and(|(owner, name)| {
+            is_dynamic_lookup_api(&owner, &name) || is_resource_lookup_api(&owner, &name)
+        })
     })
 }
 
@@ -2469,6 +2619,121 @@ mod tests {
             allowlist.symbols,
             BTreeSet::from([ReflectionSymbol::Class("Lcom/test/Foo;".to_owned())])
         );
+    }
+
+    #[test]
+    fn get_identifier_literal_is_a_resource_site_not_a_blocker() {
+        let (mut dex, std) = std_dex();
+        let string_ty = dex.ty("Ljava/lang/String;");
+        let string_param = u16::try_from(string_ty).expect("ty");
+        let int_ty = dex.ty("I");
+        let get_id_proto = dex.proto("ILLL", int_ty, &[string_param, string_param, string_param]);
+        let resources_ty = dex.ty("Landroid/content/res/Resources;");
+        let get_identifier = dex.method(resources_ty, get_id_proto, "getIdentifier");
+        let name_literal = dex.string("app_icon");
+        let type_literal = dex.string("drawable");
+        let package_literal = dex.string("com.test");
+        let code = TestCode::simple(words(&[
+            &w_const_string(1, u16::try_from(name_literal).expect("idx")),
+            &w_const_string(2, u16::try_from(type_literal).expect("idx")),
+            &w_const_string(3, u16::try_from(package_literal).expect("idx")),
+            &w_invoke(
+                0x6e,
+                u16::try_from(get_identifier).expect("idx"),
+                &[0, 1, 2, 3],
+            ),
+            &w_return_void(),
+        ]));
+        set_probe(&mut dex, &std, code);
+        let allowlist = analyze_bytes(&dex.build());
+        assert!(!allowlist.rename_disabled);
+        assert_eq!(allowlist.sites.len(), 1);
+        assert_eq!(allowlist.sites[0].kind, SiteKind::Resource);
+        assert_eq!(allowlist.sites[0].via, NameSource::Literal);
+        assert_eq!(allowlist.sites[0].name.as_deref(), Some("app_icon"));
+        assert!(allowlist.symbols.is_empty());
+        assert_eq!(
+            allowlist.naming_resource_names(),
+            BTreeSet::from(["app_icon".to_owned()])
+        );
+    }
+
+    #[test]
+    fn get_identifier_with_unknown_name_never_blocks_renaming() {
+        let (mut dex, std) = std_dex();
+        let string_ty = dex.ty("Ljava/lang/String;");
+        let string_param = u16::try_from(string_ty).expect("ty");
+        let int_ty = dex.ty("I");
+        let get_id_proto = dex.proto("ILLL", int_ty, &[string_param, string_param, string_param]);
+        let resources_ty = dex.ty("Landroid/content/res/Resources;");
+        let get_identifier = dex.method(resources_ty, get_id_proto, "getIdentifier");
+        let type_literal = dex.string("drawable");
+        let package_literal = dex.string("com.test");
+        // Register 1 (the name) is never written: the name is unknown.
+        // It names a resource, not a DEX symbol, so renaming stays on.
+        let code = TestCode::simple(words(&[
+            &w_const_string(2, u16::try_from(type_literal).expect("idx")),
+            &w_const_string(3, u16::try_from(package_literal).expect("idx")),
+            &w_invoke(
+                0x6e,
+                u16::try_from(get_identifier).expect("idx"),
+                &[0, 1, 2, 3],
+            ),
+            &w_return_void(),
+        ]));
+        set_probe(&mut dex, &std, code);
+        let allowlist = analyze_bytes(&dex.build());
+        assert!(!allowlist.rename_disabled);
+        assert_eq!(allowlist.sites.len(), 1);
+        assert_eq!(allowlist.sites[0].kind, SiteKind::Resource);
+        assert_eq!(allowlist.sites[0].via, NameSource::Unresolved);
+        assert!(allowlist.naming_resource_names().is_empty());
+    }
+
+    #[test]
+    fn config_driven_for_name_allowists_string_table_class_names() {
+        // The VPN JSch case: `Class.forName(JSch.getConfig(key))`.
+        // The provider class names live as string literals in the DEX
+        // (JSch's config map is initialized from literals), so the
+        // site resolves to exactly those classes and renaming stays on.
+        let (mut dex, std) = std_dex();
+        let object = dex.ty("Ljava/lang/Object;");
+        let string = dex.ty("Ljava/lang/String;");
+        let jsch = dex.ty("Lcom/jcraft/jsch/JSch;");
+        let provider = dex.ty("Lcom/jcraft/jsch/jce/AES256CTR;");
+        let get_config_proto = dex.proto("LL", string, &[u16::try_from(string).expect("ty")]);
+        let get_config = dex.method(jsch, get_config_proto, "getConfig");
+        // The provider class is defined in the set, and its dotted
+        // name is a string literal in the table (the config map's
+        // value), as in the real JSch static initializer.
+        dex.classes.push(TestClass {
+            class_idx: provider,
+            super_idx: object,
+            direct: Vec::new(),
+            virtual_methods: Vec::new(),
+            instance_fields: Vec::new(),
+        });
+        let _provider_literal = dex.string("com.jcraft.jsch.jce.AES256CTR");
+        let key_literal = dex.string("aes256-ctr");
+        let code = TestCode::simple(words(&[
+            &w_const_string(0, u16::try_from(key_literal).expect("idx")),
+            &w_invoke(0x71, u16::try_from(get_config).expect("idx"), &[0]),
+            &w_move_result_object(1),
+            &w_invoke(0x71, u16::try_from(std.for_name).expect("idx"), &[1]),
+            &w_return_void(),
+        ]));
+        set_probe(&mut dex, &std, code);
+        let allowlist = analyze_bytes(&dex.build());
+        assert!(!allowlist.rename_disabled);
+        assert_eq!(allowlist.sites.len(), 1);
+        assert_eq!(allowlist.sites[0].via, NameSource::Config);
+        assert_eq!(allowlist.sites[0].kind, SiteKind::Class);
+        assert!(allowlist.symbols.contains(&ReflectionSymbol::Class(
+            "Lcom/jcraft/jsch/jce/AES256CTR;".to_owned()
+        )));
+        assert!(allowlist
+            .naming_exact_values()
+            .contains("com.jcraft.jsch.jce.AES256CTR"));
     }
 
     #[test]

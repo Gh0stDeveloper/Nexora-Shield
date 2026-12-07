@@ -596,6 +596,7 @@ mod tests {
     };
     use crate::android_runtime::{DiversitySeedEvidence, RuntimeStageEvidence};
     use crate::dex_stage::{OpaqueBlobCounts, StagedDexResult};
+    use crate::obfuscation_inventory::ObfuscationLevel;
     use crate::production::{ProductionStage, StageIntegration, StageRequirement};
     use nexora_shield_package::{
         ApkInspection, DexFileInspection, ManifestFormat, ManifestInspection,
@@ -676,6 +677,9 @@ mod tests {
             arsc_allowlisted_classes: Vec::new(),
             units: Vec::new(),
             reflection_allowlist: None,
+            obfuscation_inventory: None,
+            obfuscation_exclusions: Vec::new(),
+            obfuscation_level: ObfuscationLevel::Off,
         }));
         let runtime = Box::leak(Box::new(RuntimeStageEvidence {
             input_sha256: "aa".to_owned(),

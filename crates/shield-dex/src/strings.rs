@@ -286,6 +286,32 @@ pub fn non_code_string_refs(dex: &DexFile) -> Result<BTreeSet<u32>> {
     collect_non_code_string_refs(dex)
 }
 
+/// Annotation type descriptors attached to each class definition, keyed
+/// by class index: the class-level annotations plus every annotation on
+/// its fields, methods and method parameters. A malformed annotation
+/// directory is an error, so the caller can record the detector as
+/// unavailable instead of trusting a partial scan.
+///
+/// Phase F task 1: the serialization detector (`serialization.rs`)
+/// reads this — a class carrying `@Entity`, `@SerializedName` or
+/// `@Json` on any member is a wire-format class whose names must not
+/// be renamed, even when the annotation sits on a field rather than
+/// on the class itself.
+pub(crate) fn annotation_types_by_class(dex: &DexFile) -> Result<BTreeMap<u32, BTreeSet<String>>> {
+    let mut out: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for class in &dex.classes {
+        if class.annotations_off == 0 {
+            continue;
+        }
+        let mut types = BTreeSet::new();
+        AnnotationWalker::new(dex).walk_directory_types(class.annotations_off, &mut types)?;
+        if !types.is_empty() {
+            out.insert(class.class_idx, types);
+        }
+    }
+    Ok(out)
+}
+
 /// String indices referenced outside executable code: annotations, static
 /// values and debug-info parameter names. Any malformed structure is an
 /// error, so the caller can disable string encoding fail-closed.
@@ -355,6 +381,156 @@ impl<'a> AnnotationWalker<'a> {
         Ok(())
     }
 
+    fn walk_directory_types(&mut self, offset: u32, types: &mut BTreeSet<String>) -> Result<()> {
+        let mut cursor = offset as usize;
+        let class_annotations = read_u32_at(self.dex, cursor)?;
+        cursor += 4;
+        if class_annotations != 0 {
+            self.walk_set_types(class_annotations, types)?;
+        }
+        let fields_size = read_u32_at(self.dex, cursor)?;
+        cursor += 4;
+        let methods_size = read_u32_at(self.dex, cursor)?;
+        cursor += 4;
+        let parameters_size = read_u32_at(self.dex, cursor)?;
+        cursor += 4;
+        // Directory entries are two u32s each (index, set offset):
+        // the index is a plain uint, NOT a uleb128 — real R8/d8 DEX
+        // files encode consecutive entries as (0x2615, off),
+        // (0x2616, off), and reading the index as a uleb consumes
+        // one byte of a four-byte index and lands on a garbage
+        // offset (Player: 0xf0000026). This matches the emitter
+        // (`emit.rs::parse_annotation_directory`), which reads and
+        // writes the same two-u32 layout.
+        for _ in 0..fields_size {
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            let set_off = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            self.walk_set_types(set_off, types)?;
+        }
+        for _ in 0..methods_size {
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            let set_off = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            self.walk_set_types(set_off, types)?;
+        }
+        for _ in 0..parameters_size {
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            let list_off = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            self.walk_ref_list_types(list_off, types)?;
+        }
+        Ok(())
+    }
+
+    fn walk_ref_list_types(&mut self, offset: u32, types: &mut BTreeSet<String>) -> Result<()> {
+        let size = read_u32_at(self.dex, offset as usize)?;
+        let mut cursor = offset as usize + 4;
+        for _ in 0..size {
+            let set_off = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            self.walk_set_types(set_off, types)?;
+        }
+        Ok(())
+    }
+
+    fn walk_set_types(&mut self, offset: u32, types: &mut BTreeSet<String>) -> Result<()> {
+        let size = read_u32_at(self.dex, offset as usize)?;
+        let mut cursor = offset as usize + 4;
+        for _ in 0..size {
+            let annotation_off = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
+            self.walk_annotation_type(annotation_off, types)?;
+        }
+        Ok(())
+    }
+
+    fn walk_annotation_type(&mut self, offset: u32, types: &mut BTreeSet<String>) -> Result<()> {
+        self.tick()?;
+        // Visibility byte, then the encoded annotation, whose first
+        // uleb is the annotation's type index.
+        let cursor = offset as usize + 1;
+        let _ = self.walk_encoded_annotation_types(cursor, types)?;
+        Ok(())
+    }
+
+    fn walk_encoded_annotation_types(
+        &mut self,
+        mut cursor: usize,
+        types: &mut BTreeSet<String>,
+    ) -> Result<usize> {
+        let (type_idx, next) = read_uleb(self.dex, cursor)?;
+        cursor = next;
+        if let Some(descriptor) = self.dex.type_descriptor(type_idx) {
+            types.insert(descriptor.to_owned());
+        }
+        let (size, next) = read_uleb(self.dex, cursor)?;
+        cursor = next;
+        for _ in 0..size {
+            let (_, next) = read_uleb(self.dex, cursor)?;
+            cursor = next;
+            cursor = self.walk_encoded_value_types(cursor, types)?;
+        }
+        Ok(cursor)
+    }
+
+    fn walk_encoded_value_types(
+        &mut self,
+        cursor: usize,
+        types: &mut BTreeSet<String>,
+    ) -> Result<usize> {
+        self.tick()?;
+        let byte = *self.dex.bytes.get(cursor).ok_or(DexError::InvalidOffset {
+            context: "encoded value".into(),
+            offset: cursor as u32,
+        })?;
+        let value_arg = usize::from(byte >> 5);
+        let value_type = byte & 0x1f;
+        let mut next = cursor + 1;
+        match value_type {
+            0x17 => {
+                let _ = self.dex.bytes.get(next..next + value_arg + 1).ok_or(
+                    DexError::InvalidOffset {
+                        context: "encoded value index".into(),
+                        offset: cursor as u32,
+                    },
+                )?;
+                next += value_arg + 1;
+            }
+            0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x10 | 0x11 | 0x15 | 0x16 | 0x18 | 0x19 | 0x1a
+            | 0x1b => {
+                let _ = self.dex.bytes.get(next..next + value_arg + 1).ok_or(
+                    DexError::InvalidOffset {
+                        context: "encoded value payload".into(),
+                        offset: cursor as u32,
+                    },
+                )?;
+                next += value_arg + 1;
+            }
+            0x1c => {
+                let (size, after) = read_uleb(self.dex, next)?;
+                next = after;
+                for _ in 0..size {
+                    next = self.walk_encoded_value_types(next, types)?;
+                }
+            }
+            0x1d => {
+                next = self.walk_encoded_annotation_types(next, types)?;
+            }
+            0x1e | 0x1f => {}
+            _ => {
+                return Err(DexError::InvalidOffset {
+                    context: format!("unknown encoded value type 0x{value_type:02x}"),
+                    offset: cursor as u32,
+                });
+            }
+        }
+        Ok(next)
+    }
+
     fn walk_directory(&mut self, offset: u32, refs: &mut BTreeSet<u32>) -> Result<()> {
         let mut cursor = offset as usize;
         let class_annotations = read_u32_at(self.dex, cursor)?;
@@ -368,23 +544,26 @@ impl<'a> AnnotationWalker<'a> {
         cursor += 4;
         let parameters_size = read_u32_at(self.dex, cursor)?;
         cursor += 4;
+        // Directory entries are two u32s each (index, set offset) —
+        // see `walk_directory_types`: the index is a plain uint, not
+        // a uleb128.
         for _ in 0..fields_size {
-            let (_, next) = read_uleb(self.dex, cursor)?;
-            cursor = next;
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
             let set_off = read_u32_at(self.dex, cursor)?;
             cursor += 4;
             self.walk_set(set_off, refs)?;
         }
         for _ in 0..methods_size {
-            let (_, next) = read_uleb(self.dex, cursor)?;
-            cursor = next;
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
             let set_off = read_u32_at(self.dex, cursor)?;
             cursor += 4;
             self.walk_set(set_off, refs)?;
         }
         for _ in 0..parameters_size {
-            let (_, next) = read_uleb(self.dex, cursor)?;
-            cursor = next;
+            let _index = read_u32_at(self.dex, cursor)?;
+            cursor += 4;
             let list_off = read_u32_at(self.dex, cursor)?;
             cursor += 4;
             self.walk_ref_list(list_off, refs)?;

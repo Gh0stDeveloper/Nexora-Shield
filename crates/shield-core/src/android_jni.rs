@@ -248,18 +248,15 @@ pub(crate) fn inspect_native_elf(bytes: &[u8], path: &str) -> Result<NativeExpor
     collect_dynamic_exports(bytes, &sections, wide)
 }
 
-/// Check whether an unchanged static JNI export still refers to a class
-/// descriptor that the DEX rewrite proposes to rename.
-///
-/// JNI mangle escaping is applied to the class name, not a raw substring:
-/// underscores must be encoded as `_1` and package separators as `_`.
-pub(crate) fn references_renamed_class(export: &str, old_descriptor: &str) -> bool {
-    let Some(class) = old_descriptor
+/// The mangled JNI prefix of a class descriptor (`Lcom/foo/Bar;` →
+/// `Java_com_foo_Bar_`): the exact bytes a static JNI export for any
+/// method of the class starts with. JNI mangle escaping is applied
+/// to the class name, not a raw substring: underscores must be
+/// encoded as `_1` and package separators as `_`.
+pub(crate) fn jni_mangled_class_prefix(old_descriptor: &str) -> Option<String> {
+    let class = old_descriptor
         .strip_prefix('L')
-        .and_then(|value| value.strip_suffix(';'))
-    else {
-        return false;
-    };
+        .and_then(|value| value.strip_suffix(';'))?;
     let mut prefix = String::from("Java_");
     for ch in class.chars() {
         match ch {
@@ -271,7 +268,44 @@ pub(crate) fn references_renamed_class(export: &str, old_descriptor: &str) -> bo
         }
     }
     prefix.push('_');
-    export.starts_with(&prefix)
+    Some(prefix)
+}
+
+/// Check whether an unchanged static JNI export still refers to a class
+/// descriptor that the DEX rewrite proposes to rename.
+pub(crate) fn references_renamed_class(export: &str, old_descriptor: &str) -> bool {
+    jni_mangled_class_prefix(old_descriptor).is_some_and(|prefix| export.starts_with(&prefix))
+}
+
+/// Unmangle the method part of a static JNI export
+/// (`Java_com_foo_Bar_run` → `run`): reverse the JNI escaping
+/// (`_1` → `_`, `_2` → `;`, `_3` → `[`) and drop an overload
+/// `__<signature>` suffix. Returns `None` when the export does not
+/// name a method of `descriptor`.
+pub(crate) fn jni_export_method(export: &str, descriptor: &str) -> Option<String> {
+    let prefix = jni_mangled_class_prefix(descriptor)?;
+    let rest = export.strip_prefix(prefix.as_str())?;
+    let rest = rest.split("__").next().unwrap_or(rest);
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '_' {
+            match chars.next() {
+                // `_1` is an escaped underscore; a trailing `_`
+                // (no following digit) is a literal underscore.
+                Some('1') | None => out.push('_'),
+                Some('2') => out.push(';'),
+                Some('3') => out.push('['),
+                Some(other) => {
+                    out.push('_');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -440,6 +474,32 @@ mod tests {
             "Java_com_test_A2_run",
             "Lcom/test/A;"
         ));
+    }
+
+    #[test]
+    fn phase_f_jni_export_method_unmangles_and_strips_overloads() {
+        assert_eq!(
+            super::jni_export_method("Java_com_test_A_run", "Lcom/test/A;"),
+            Some("run".to_owned())
+        );
+        // `_1` in the method name unmangles to `_`; the overload
+        // `__<signature>` suffix is dropped.
+        assert_eq!(
+            super::jni_export_method(
+                "Java_com_my_1app_A_do_1work__Ljava_lang_String_2",
+                "Lcom/my_app/A;"
+            ),
+            Some("do_work".to_owned())
+        );
+        assert_eq!(
+            super::jni_export_method("Java_com_test_Another_run", "Lcom/test/A;"),
+            None
+        );
+        assert_eq!(
+            super::jni_mangled_class_prefix("Lcom/test/A;"),
+            Some("Java_com_test_A_".to_owned())
+        );
+        assert_eq!(super::jni_mangled_class_prefix("I"), None);
     }
 
     #[test]

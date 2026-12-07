@@ -3,6 +3,10 @@
 
 use crate::apk_compat::ClassReferenceChange;
 use crate::dex_selection::DexTransformOptions;
+use crate::obfuscation_inventory::{
+    build_inventory_for_apk, ObfuscationExclusionSummary, ObfuscationInventory,
+    ObfuscationInventorySummary, ObfuscationLevel,
+};
 use crate::{CoreError, ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 use nexora_shield_crypto::{seal_retrace_map, KeySchedule, RetraceMap, RetraceRecord};
 use nexora_shield_dex::{
@@ -84,6 +88,22 @@ pub struct StagedDexResult {
     /// arrived, and whether an unresolvable name disabled renaming.
     /// `None` only when the allowlist analysis itself failed.
     pub reflection_allowlist: Option<ReflectionAllowlistReport>,
+    /// Phase F task 1: the obfuscation inventory (counts by
+    /// category), recorded whether or not renaming ran — a run with
+    /// exclusions still emits evidence (degradation, not silence).
+    /// `None` only on paths that predate the inventory (test
+    /// fixtures). The full per-class map is the inventory itself,
+    /// consumed by the later passes and the sealed retrace sidecar,
+    /// not the public report.
+    pub obfuscation_inventory: Option<ObfuscationInventorySummary>,
+    /// Exclusions for the public evidence: reason → count + up to
+    /// 5 examples, never full name lists (see
+    /// `ObfuscationExclusionSummary`).
+    pub obfuscation_exclusions: Vec<ObfuscationExclusionSummary>,
+    /// The obfuscation level actually recorded for this run
+    /// (`InventoryOnly` in task 1: the inventory is computed, the
+    /// rename guards are unchanged).
+    pub obfuscation_level: ObfuscationLevel,
 }
 
 /// One reflective call site in the reflection allowlist report
@@ -105,7 +125,7 @@ pub struct ReflectionSiteReport {
     /// The reflected name, when it was resolved statically.
     pub name: Option<String>,
     /// How the name arrived: `literal`, `concatenation`, `array`,
-    /// `asset`, `prefix` or `unresolved`.
+    /// `asset`, `prefix`, `config` or `unresolved`.
     pub via: String,
     /// Known literal prefix, when only a prefix was resolvable.
     pub prefix: Option<String>,
@@ -160,6 +180,7 @@ impl ReflectionAllowlistReport {
                         nexora_shield_dex::SiteKind::Field => "field".to_owned(),
                         nexora_shield_dex::SiteKind::Constructor => "constructor".to_owned(),
                         nexora_shield_dex::SiteKind::Proxy => "proxy".to_owned(),
+                        nexora_shield_dex::SiteKind::Resource => "resource".to_owned(),
                     },
                     name: site.name.clone(),
                     via: site.via.to_string(),
@@ -364,6 +385,15 @@ pub struct DexTransformReport {
     /// see `StagedDexResult::reflection_allowlist`. `None` only when
     /// the allowlist analysis itself failed.
     pub reflection_allowlist: Option<ReflectionAllowlistReport>,
+    /// Phase F task 1: the obfuscation inventory, as in
+    /// `StagedDexResult::obfuscation_inventory`.
+    pub obfuscation_inventory: Option<ObfuscationInventorySummary>,
+    /// Phase F task 1: the exclusions, as in
+    /// `StagedDexResult::obfuscation_exclusions`.
+    pub obfuscation_exclusions: Vec<ObfuscationExclusionSummary>,
+    /// Phase F task 1: the recorded level, as in
+    /// `StagedDexResult::obfuscation_level`.
+    pub obfuscation_level: ObfuscationLevel,
 }
 
 /// What the diagnostic DEX transform did to one DEX unit (round 6).
@@ -922,6 +952,17 @@ impl ProductionBuildContext {
                 .reflection_allowlist
                 .as_ref()
                 .map(ReflectionAllowlistReport::from_allowlist),
+            obfuscation_inventory: rename.inventory.as_ref().map(ObfuscationInventory::summary),
+            obfuscation_exclusions: rename
+                .inventory
+                .as_ref()
+                .map(ObfuscationInventory::exclusion_summaries)
+                .unwrap_or_default(),
+            obfuscation_level: if rename.inventory.is_some() {
+                ObfuscationLevel::InventoryOnly
+            } else {
+                ObfuscationLevel::Off
+            },
         })
     }
 
@@ -1065,6 +1106,20 @@ impl ProductionBuildContext {
             .reflection_allowlist
             .as_ref()
             .map(ReflectionAllowlistReport::from_allowlist);
+        // Phase F task 1: the inventory is computed and recorded
+        // here, in the production lane. It changes no protect
+        // behaviour — the rename guards are untouched — but the
+        // evidence now carries the renamable set and its exclusions
+        // (degradation, not silence, when renaming stays off).
+        let inventory = build_inventory_for_apk(
+            &set,
+            &directory,
+            &source,
+            effective_config.reflection_allowlist.as_ref(),
+        );
+        result.obfuscation_inventory = Some(inventory.summary());
+        result.obfuscation_exclusions = inventory.exclusion_summaries();
+        result.obfuscation_level = ObfuscationLevel::InventoryOnly;
         result.arsc_allowlisted_classes = effective_config
             .rename
             .as_ref()
@@ -1281,6 +1336,12 @@ fn collect_staged_outputs(
         arsc_allowlisted_classes: Vec::new(),
         units: Vec::new(),
         reflection_allowlist: None,
+        // Phase F task 1: the staging path fills these in from the
+        // inventory (see `stage_dex_rewrite_internal`); a result
+        // built anywhere else records `Off` until it does.
+        obfuscation_inventory: None,
+        obfuscation_exclusions: Vec::new(),
+        obfuscation_level: ObfuscationLevel::Off,
     };
     let mut replacements = BTreeMap::new();
     let mut retrace_records = Vec::new();
@@ -1367,6 +1428,11 @@ pub(crate) struct RenameDecision {
     /// the rename config and the string layer both need it, whether
     /// or not renaming runs.
     pub(crate) reflection_allowlist: Option<ReflectionAllowlist>,
+    /// Phase F task 1: the obfuscation inventory for the set,
+    /// computed for RECORDING only — the verdict above is unchanged
+    /// (the gate replacement is task 2). Every return path carries
+    /// it, so a run with exclusions still records the inventory.
+    pub(crate) inventory: Option<ObfuscationInventory>,
 }
 
 /// Decide whether DEX renaming may run. Any native `.so` in the APK
@@ -1395,6 +1461,11 @@ pub(crate) fn decide_rename(
     // malformed method body degrades that method's sites to
     // unresolvable (rename off), it never errors.
     let allowlist = ReflectionAllowlist::analyze_set(set);
+    // Phase F task 1: the inventory is computed for RECORDING only.
+    // It does not change any verdict below — the gate replacement is
+    // task 2 — but every return path carries it, so the evidence
+    // records the renamable set even when renaming stays off.
+    let inventory = build_inventory_for_apk(set, directory, source, Some(&allowlist));
     let Some(config) = rename else {
         return RenameDecision {
             enabled: false,
@@ -1402,6 +1473,7 @@ pub(crate) fn decide_rename(
                 "renaming requires a provisioned diversity seed; none was supplied".into(),
             ),
             reflection_allowlist: Some(allowlist),
+            inventory: Some(inventory.clone()),
         };
     };
     if allowlist.rename_disabled {
@@ -1411,6 +1483,7 @@ pub(crate) fn decide_rename(
                 Some("DEX renaming disabled: reflection name not statically resolvable".into())
             }),
             reflection_allowlist: Some(allowlist),
+            inventory: Some(inventory.clone()),
         };
     }
     for unit in &set.units {
@@ -1424,6 +1497,7 @@ pub(crate) fn decide_rename(
                             unit.name
                         )),
                         reflection_allowlist: Some(allowlist),
+                        inventory: Some(inventory.clone()),
                     };
                 }
             }
@@ -1435,6 +1509,7 @@ pub(crate) fn decide_rename(
                         unit.name
                     )),
                     reflection_allowlist: Some(allowlist),
+                    inventory: Some(inventory.clone()),
                 };
             }
         }
@@ -1450,6 +1525,7 @@ pub(crate) fn decide_rename(
             enabled: false,
             reason: Some(reason),
             reflection_allowlist: Some(allowlist),
+            inventory: Some(inventory.clone()),
         };
     }
     // Round 7 (R6.3 #13): pre-check the linked planner's shared member-name
@@ -1470,6 +1546,7 @@ pub(crate) fn decide_rename(
                     collision.name, collision.renamed, collision.untouched
                 )),
                 reflection_allowlist: Some(allowlist),
+            inventory: Some(inventory.clone()),
             };
         }
         Ok(None) => {}
@@ -1480,6 +1557,7 @@ pub(crate) fn decide_rename(
                     "DEX renaming disabled: shared member-name pre-check failed ({error}); renaming refused rather than risking a partial rewrite"
                 )),
                 reflection_allowlist: Some(allowlist),
+            inventory: Some(inventory.clone()),
             };
         }
     }
@@ -1487,6 +1565,7 @@ pub(crate) fn decide_rename(
         enabled: true,
         reason: None,
         reflection_allowlist: Some(allowlist),
+        inventory: Some(inventory.clone()),
     }
 }
 
@@ -2429,6 +2508,67 @@ mod tests {
             "covered reflection must enable renaming, got reason: {:?}",
             decision.reason
         );
+    }
+
+    #[test]
+    fn decide_rename_records_inventory_even_when_renaming_runs() {
+        // Phase F task 1: the inventory is RECORDING only — the
+        // verdict is unchanged (renaming stays enabled here), and
+        // the decision carries the inventory for the report.
+        let fixture = fixture_apk("reflection_resources/reflection_resources.apk");
+        let (set, directory) = load_set(&fixture);
+        let selected = resolve_effective_selection(&set, &DexSelectorPolicy::default())
+            .expect("resolve selection");
+        let candidate = RenameConfig {
+            seed: 0x5eed,
+            ..RenameConfig::default()
+        };
+        let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
+        assert!(
+            decision.enabled,
+            "renaming must stay enabled: {:?}",
+            decision.reason
+        );
+        let inventory = decision.inventory.expect("inventory recorded");
+        let summary = inventory.summary();
+        assert_eq!(summary.manifest_package, "dev.nexora.shield.reflect");
+        assert_eq!(summary.own_classes_total, 10);
+        assert_eq!(
+            summary.renamable_classes + summary.excluded_classes,
+            summary.own_classes_total
+        );
+        assert!(!inventory.renamable_classes.is_empty());
+        // The verdict did not change: no new disable reason appeared
+        // just because the inventory was computed.
+        assert_eq!(decision.reason, None);
+    }
+
+    #[test]
+    fn decide_rename_records_inventory_when_renaming_is_disabled() {
+        // The unresolvable-reflection fixture disables renaming; the
+        // inventory is still recorded (degradation, not silence).
+        let bytes = unresolvable_dex();
+        let set = MultiDexSet::parse(vec![DexInput {
+            name: "classes.dex".to_owned(),
+            bytes,
+        }])
+        .expect("parse synthetic DEX");
+        let selected = resolve_effective_selection(&set, &DexSelectorPolicy::default())
+            .expect("resolve selection");
+        let fixture = fixture_apk("executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let candidate = RenameConfig {
+            seed: 0x5eed,
+            ..RenameConfig::default()
+        };
+        let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
+        assert!(!decision.enabled);
+        assert!(decision.reason.is_some());
+        let inventory = decision.inventory.expect("inventory recorded");
+        // The synthetic DEX defines no own-package classes (its
+        // package is not the fixture manifest's), so the inventory
+        // is empty-but-present, not missing.
+        assert_eq!(inventory.summary().own_classes_total, 0);
     }
 
     #[test]

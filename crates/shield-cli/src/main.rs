@@ -529,7 +529,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
                         let (class, member) = split_member_selector(value, option)?;
                         Selector::new(kind, class, Some(member.to_owned()))
                     }
-                    SelectorKind::Any => unreachable!(),
+                    SelectorKind::Any | SelectorKind::PackagePrefix => unreachable!(),
                 }
                 .map_err(|error| error.to_string())?;
                 if excluded {

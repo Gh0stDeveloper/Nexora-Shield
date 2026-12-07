@@ -33,10 +33,12 @@ mod linked_classes;
 mod linked_members;
 mod model;
 mod multidex;
+mod ownership;
 mod parser;
 mod rebuild;
 mod reflection;
 mod selector;
+mod serialization;
 mod strings;
 mod transform;
 mod validator;
@@ -66,18 +68,24 @@ pub use multidex::{
     canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit, FlowLayerConfig,
     MultiDexRewriteConfig, MultiDexSet,
 };
+pub use ownership::{
+    descriptor_to_dotted, dotted_to_descriptor, package_of, package_of_dotted, Ownership,
+};
 pub use parser::DexParser;
 pub use rebuild::{rebuild_with_code, RebuildReport};
 pub use reflection::{
     NameSource, ReflectionAllowlist, ReflectionSite, ReflectionSymbol, SiteKind, UnresolvedKind,
 };
-pub use selector::{glob_match, Selection, Selector, SelectorKind, SelectorResolver};
+pub use selector::{
+    glob_match, package_matches_prefix, Selection, Selector, SelectorKind, SelectorResolver,
+};
+pub use serialization::{SerializationKind, SerializationReport};
 pub use strings::{
     const_string_sites, is_literal_only_string, non_code_string_refs, EncodedString,
     StringObfuscationPlan, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN,
 };
 pub use transform::{
-    DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer, MetadataReductionReport,
-    RenameConfig, RenamePass, RenameRecord, RenameReport, RenameResult,
+    is_contract_name, DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer,
+    MetadataReductionReport, RenameConfig, RenamePass, RenameRecord, RenameReport, RenameResult,
 };
 pub use validator::{DexValidator, ValidationReport};

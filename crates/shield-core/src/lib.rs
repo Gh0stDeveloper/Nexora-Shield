@@ -20,6 +20,7 @@ mod executor;
 mod input_snapshot;
 mod integrated;
 mod keystore_rewrap;
+mod obfuscation_inventory;
 // The packer is wired into data-protection by the registered executor
 // (round 4): `AndroidRuntimePlan::pack_transformed_dex` packs the
 // transformed DEX units and `with_packed_dex_for_executor` attaches the
@@ -77,6 +78,10 @@ pub use keystore_rewrap::{
     RewrapLoad, RewrapStore, HARDWARE_REQUIRED_NO_KEYSTORE_REASON,
     HARDWARE_REQUIRED_SOFTWARE_REASON, REWRAP_DIR_NAME, REWRAP_FILE_SUFFIX, REWRAP_GCM_IV_LEN,
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
+};
+pub use obfuscation_inventory::{
+    build_inventory_for_apk, ExclusionReason, ObfuscationExclusionSummary, ObfuscationInventory,
+    ObfuscationInventorySummary, ObfuscationLevel, MAX_EXCLUSION_EXAMPLES,
 };
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;

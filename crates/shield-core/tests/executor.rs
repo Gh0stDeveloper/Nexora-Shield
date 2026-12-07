@@ -25,11 +25,12 @@
 use nexora_shield_core::{
     check_o1_eligibility, check_production_evidence, execute_production_apk,
     protect_production_apk, AndroidRuntimePlan, CoreError, DexPreflight, DexSelectorPolicy,
-    FinalVerification, NativeBuild, NativeBuildEvidence, ProductionBuildContext, ProductionControl,
-    ProductionEvidence, ProductionExecutor, ProductionOverrides, ProductionStage,
-    ProtectionProfile, ProtectionRequest, RebuildOutcome, RuntimeDiversityEvidence,
-    RuntimeStageEvidence, StageEvidence, StageIntegration, StageRequirement, StageSelection,
-    StagedDexResult, TransformedDex, UnregisteredProductionExecutor,
+    FinalVerification, NativeBuild, NativeBuildEvidence, ObfuscationLevel, ProductionBuildContext,
+    ProductionControl, ProductionEvidence, ProductionExecutor, ProductionOverrides,
+    ProductionStage, ProtectionProfile, ProtectionRequest, RebuildOutcome,
+    RuntimeDiversityEvidence, RuntimeStageEvidence, StageEvidence, StageIntegration,
+    StageRequirement, StageSelection, StagedDexResult, TransformedDex,
+    UnregisteredProductionExecutor,
 };
 use nexora_shield_crypto::BuildIdentity;
 use nexora_shield_dex::{
@@ -434,6 +435,9 @@ impl ProductionExecutor for FakeExecutor {
                 resource_diff: Vec::new(),
                 arsc_allowlisted_classes: Vec::new(),
                 reflection_allowlist: None,
+                obfuscation_inventory: None,
+                obfuscation_exclusions: Vec::new(),
+                obfuscation_level: ObfuscationLevel::Off,
             },
         })
     }

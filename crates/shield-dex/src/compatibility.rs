@@ -212,6 +212,15 @@ pub(crate) fn is_dynamic_lookup_api(owner: &str, name: &str) -> bool {
     }
 }
 
+/// `Resources.getIdentifier(name, defType, defPackage)` resolves a
+/// resource by name. It is not reflection over DEX symbols — the
+/// reflection flow analysis tracks it separately (kind `Resource`),
+/// but a method that only calls it still needs analyzing, so the
+/// gate lives here next to the dynamic-lookup predicate.
+pub(crate) fn is_resource_lookup_api(owner: &str, name: &str) -> bool {
+    owner == "Landroid/content/res/Resources;" && name == "getIdentifier"
+}
+
 fn runtime_string_indices(dex: &DexFile) -> BTreeSet<u32> {
     dex.code_items
         .values()

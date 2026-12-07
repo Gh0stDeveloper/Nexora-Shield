@@ -1125,6 +1125,183 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// One DEX symbol a native library names (Phase F, task 1): the
+/// per-symbol form of the binary [`audit_native_library_bytes`] gate.
+/// The gate's verdict is unchanged — this only records *which*
+/// symbols the `.so` binds, so a later task can exclude exactly
+/// those instead of disabling renaming for the whole DEX set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NativeNamedSymbol {
+    /// The DEX class descriptor the `.so` names.
+    pub class_descriptor: String,
+    /// The method the `.so` binds, when it binds a specific method
+    /// (a static JNI export `Java_<class>_<method>`); `None` when
+    /// only the class is named (a `FindClass` string in the `.so`'s
+    /// bytes, where no method is visible).
+    pub method_name: Option<String>,
+}
+
+/// The result of auditing one native library: the binary gate verdict
+/// (exactly what [`audit_native_library_bytes`] returns) plus the
+/// list of DEX symbols the library names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NativeLibraryAudit {
+    /// The gate verdict for this library: `Some(reason)` when the
+    /// library blocks renaming (unparseable ELF, `JNI_OnLoad`,
+    /// static JNI binding, or a `FindClass` byte reference), `None`
+    /// when it is inert. The reason strings are byte-identical to
+    /// the ones [`audit_native_library_bytes`] has always returned.
+    pub blocked_reason: Option<String>,
+    /// DEX symbols this library names, in deterministic order.
+    pub named: BTreeSet<NativeNamedSymbol>,
+    /// True when the library exports `JNI_OnLoad` (dynamic
+    /// registration): the named list is then a lower bound, because
+    /// dynamically registered natives name classes the static audit
+    /// cannot see.
+    pub has_jni_onload: bool,
+    /// Entry names of the libraries that export `JNI_OnLoad`
+    /// (only populated by [`native_library_exclusions`], which sees
+    /// the entry names; a single-library audit leaves it empty).
+    pub dynamic_libraries: Vec<String>,
+}
+
+/// Audit one native library against DEX renaming, recording which DEX
+/// symbols it names. This is the same audit as
+/// [`audit_native_library_bytes`] — same predicates, same order,
+/// same blocking reasons — with the named-symbol list attached, so
+/// the inventory can turn the binary gate into a per-symbol
+/// exclusion list. The fail-closed refusals are unchanged: an
+/// unparseable ELF (including a hollow dynamic export) and a
+/// `JNI_OnLoad` library still block renaming outright.
+pub(crate) fn audit_native_library_names(
+    bytes: &[u8],
+    name: &str,
+    class_descriptors: &[&str],
+) -> NativeLibraryAudit {
+    let mut audit = NativeLibraryAudit::default();
+    let evidence = match crate::android_jni::inspect_native_elf(bytes, name) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            let detail = match &error {
+                CoreError::InvalidRequest(message) => message.clone(),
+                other => other.to_string(),
+            };
+            audit.blocked_reason = Some(format!(
+                "native library {name} cannot be parsed as an ELF ({detail}); renaming refused"
+            ));
+            return audit;
+        }
+    };
+    audit.has_jni_onload = evidence.has_jni_onload;
+    if evidence.has_jni_onload {
+        audit.blocked_reason = Some(format!(
+            "native library {name} has JNI_OnLoad (dynamic registration); renaming refused"
+        ));
+    }
+    // Static JNI bindings name a class *and* a method. The blocking
+    // reason is recorded for the first binding in the same order the
+    // gate has always used (exports outer, descriptors inner); the
+    // named list collects every binding regardless of order.
+    for binding in &evidence.static_jni {
+        for descriptor in class_descriptors {
+            if crate::android_jni::references_renamed_class(binding, descriptor) {
+                if audit.blocked_reason.is_none() {
+                    audit.blocked_reason = Some(format!(
+                        "native library {name} binds DEX class {descriptor} via JNI; renaming refused"
+                    ));
+                }
+                audit.named.insert(NativeNamedSymbol {
+                    class_descriptor: (*descriptor).to_owned(),
+                    method_name: crate::android_jni::jni_export_method(binding, descriptor),
+                });
+            }
+        }
+    }
+    // `FindClass` string literals name a class only.
+    for descriptor in class_descriptors {
+        let slash = descriptor.trim_start_matches('L').trim_end_matches(';');
+        for candidate in [*descriptor, slash] {
+            if candidate.len() < 4 {
+                continue;
+            }
+            if contains_bytes(bytes, candidate.as_bytes()) {
+                if audit.blocked_reason.is_none() {
+                    audit.blocked_reason = Some(format!(
+                        "native library {name} references DEX class {descriptor}; renaming refused"
+                    ));
+                }
+                audit.named.insert(NativeNamedSymbol {
+                    class_descriptor: (*descriptor).to_owned(),
+                    method_name: None,
+                });
+            }
+        }
+    }
+    audit
+}
+
+/// Audit one native library entry from an APK against DEX renaming
+/// (read + [`audit_native_library_names`]). Returns the blocking
+/// reason, or `None` when the library is inert for renaming. An
+/// unreadable or oversized entry blocks renaming (fail closed).
+pub(crate) fn native_library_blocks_rename(
+    path: &Path,
+    entry: &ZipEntry,
+    class_descriptors: &[&str],
+) -> Option<String> {
+    let Ok(bytes) = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES) else {
+        return Some(format!(
+            "native library {} cannot be inspected; renaming refused",
+            entry.name
+        ));
+    };
+    audit_native_library_names(&bytes, &entry.name, class_descriptors).blocked_reason
+}
+
+/// Audit every native library entry in the APK (Phase F, task 1):
+/// the union of the DEX symbols all `.so` files name, plus the first
+/// blocking reason in ZIP order (the same reason
+/// [`native_library_blocks_rename`] would return for the first
+/// blocking library). Unlike the gate, this keeps auditing after the
+/// first blocking library: the inventory needs the complete named
+/// list, not just the first refusal. An unreadable entry records its
+/// blocking reason and is skipped, never trusted as inert.
+pub(crate) fn native_library_exclusions(
+    source: &Path,
+    directory: &ZipDirectory,
+    class_descriptors: &[&str],
+) -> NativeLibraryAudit {
+    let mut combined = NativeLibraryAudit::default();
+    for entry in &directory.entries {
+        if !(entry.name.starts_with("lib/")
+            && Path::new(&entry.name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("so")))
+        {
+            continue;
+        }
+        let Ok(bytes) = read_decoded_entry(source, entry, MAX_CONTRACT_ENTRY_BYTES) else {
+            if combined.blocked_reason.is_none() {
+                combined.blocked_reason = Some(format!(
+                    "native library {} cannot be inspected; renaming refused",
+                    entry.name
+                ));
+            }
+            continue;
+        };
+        let audit = audit_native_library_names(&bytes, &entry.name, class_descriptors);
+        if combined.blocked_reason.is_none() {
+            combined.blocked_reason = audit.blocked_reason;
+        }
+        combined.has_jni_onload |= audit.has_jni_onload;
+        if audit.has_jni_onload {
+            combined.dynamic_libraries.push(entry.name.clone());
+        }
+        combined.named.extend(audit.named);
+    }
+    combined
+}
+
 /// Audit one native library against DEX renaming. It blocks renaming
 /// when the library cannot be parsed as an ELF — the inspector's
 /// specific reason is carried, not swallowed, so a hollow dynamic
@@ -1143,69 +1320,16 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// descriptors (fewer than 4 bytes in the scanned form) are not
 /// byte-scanned: they would match everywhere, and their JNI binding
 /// is still caught by the export check above.
+///
+/// This is now a thin wrapper over [`audit_native_library_names`]:
+/// the verdict is identical, the named-symbol list is what the
+/// inventory consumes.
 pub(crate) fn audit_native_library_bytes(
     bytes: &[u8],
     name: &str,
     class_descriptors: &[&str],
 ) -> Option<String> {
-    let evidence = match crate::android_jni::inspect_native_elf(bytes, name) {
-        Ok(evidence) => evidence,
-        Err(error) => {
-            let detail = match &error {
-                CoreError::InvalidRequest(message) => message.clone(),
-                other => other.to_string(),
-            };
-            return Some(format!(
-                "native library {name} cannot be parsed as an ELF ({detail}); renaming refused"
-            ));
-        }
-    };
-    if evidence.has_jni_onload {
-        return Some(format!(
-            "native library {name} has JNI_OnLoad (dynamic registration); renaming refused"
-        ));
-    }
-    for binding in &evidence.static_jni {
-        for descriptor in class_descriptors {
-            if crate::android_jni::references_renamed_class(binding, descriptor) {
-                return Some(format!(
-                    "native library {name} binds DEX class {descriptor} via JNI; renaming refused"
-                ));
-            }
-        }
-    }
-    for descriptor in class_descriptors {
-        let slash = descriptor.trim_start_matches('L').trim_end_matches(';');
-        for candidate in [*descriptor, slash] {
-            if candidate.len() < 4 {
-                continue;
-            }
-            if contains_bytes(bytes, candidate.as_bytes()) {
-                return Some(format!(
-                    "native library {name} references DEX class {descriptor}; renaming refused"
-                ));
-            }
-        }
-    }
-    None
-}
-
-/// Audit one native library entry from an APK against DEX renaming
-/// (read + [`audit_native_library_bytes`]). Returns the blocking
-/// reason, or `None` when the library is inert for renaming. An
-/// unreadable or oversized entry blocks renaming (fail closed).
-pub(crate) fn native_library_blocks_rename(
-    path: &Path,
-    entry: &ZipEntry,
-    class_descriptors: &[&str],
-) -> Option<String> {
-    let Ok(bytes) = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES) else {
-        return Some(format!(
-            "native library {} cannot be inspected; renaming refused",
-            entry.name
-        ));
-    };
-    audit_native_library_bytes(&bytes, &entry.name, class_descriptors)
+    audit_native_library_names(bytes, name, class_descriptors).blocked_reason
 }
 
 fn guard_native_archive_entry(

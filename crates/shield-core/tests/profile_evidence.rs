@@ -18,8 +18,9 @@
 
 use nexora_shield_core::{
     applied_stage_names, build_production_evidence, derive_profile_evidence, DiversitySeedEvidence,
-    OpaqueBlobCounts, ProductionEvidenceInput, ProductionStage, ProductionStageEvidence,
-    ProfileDegradation, RuntimeStageEvidence, StageIntegration, StageRequirement, StagedDexResult,
+    ObfuscationLevel, OpaqueBlobCounts, ProductionEvidenceInput, ProductionStage,
+    ProductionStageEvidence, ProfileDegradation, RuntimeStageEvidence, StageIntegration,
+    StageRequirement, StagedDexResult,
 };
 use nexora_shield_package::{ApkInspection, DexFileInspection, ManifestFormat, ManifestInspection};
 use std::collections::BTreeMap;
@@ -87,6 +88,9 @@ fn dex_result() -> StagedDexResult {
         arsc_allowlisted_classes: Vec::new(),
         units: Vec::new(),
         reflection_allowlist: None,
+        obfuscation_inventory: None,
+        obfuscation_exclusions: Vec::new(),
+        obfuscation_level: ObfuscationLevel::Off,
     }
 }
 
