@@ -88,7 +88,11 @@ echo "$LAUNCHABLE" > "$out_dir/launchable-activity.txt"
 # protected app's.
 APP_PID=""
 for _ in $(seq 1 20); do
-  APP_PID="$("$ADB" shell pidof dev.nexora.runtime 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+  # pidof exits 1 while the process does not exist yet; without
+  # `|| true` the assignment fails the whole script under
+  # `set -e -o pipefail` (Phase O run 47881453273 died 50 ms after
+  # `am start` exactly this way).
+  APP_PID="$("$ADB" shell pidof dev.nexora.runtime 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
   [ -n "$APP_PID" ] && break
   sleep 0.5
 done
@@ -191,8 +195,11 @@ else
 fi
 # Scoped to the protected app's process (logcat threadtime field 3
 # is the PID): a system-process crash in the same window must not
-# fail the job (see the APP_PID note above).
-if awk -v pid="$APP_PID" '$3 == pid && /ClassNotFoundException|VerifyError|UnsatisfiedLinkError/' "$out_dir/logcat.txt"; then
+# fail the job (see the APP_PID note above). awk exits 0 on success
+# even with no match, so the END block must set the status from
+# whether a line matched — a bare `if awk 'pattern'` would be true
+# on every boot.
+if awk -v pid="$APP_PID" '$3 == pid && /ClassNotFoundException|VerifyError|UnsatisfiedLinkError/ { found=1 } END { exit(found ? 0 : 1) }' "$out_dir/logcat.txt"; then
   echo 'Protected APK crashed with a loader/linker error' >&2
   exit 1
 fi
