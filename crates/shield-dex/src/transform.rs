@@ -116,7 +116,7 @@ impl MetadataReducer {
     /// method sharing it is selected (the emitter enforces this); a
     /// partially selected shared item keeps its blob, exactly as the old
     /// in-place reducer did. A DEX version the emitter does not model
-    /// (038/039, linked) now fails closed here with the emitter's
+    /// (039+, linked) now fails closed here with the emitter's
     /// specific reason instead of being reduced in place — the rest of
     /// the transform pipeline already requires the emitter, so metadata
     /// stripping is no longer the odd one out.

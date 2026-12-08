@@ -720,7 +720,13 @@ fn walk_xml_string_uses(
                                     && COMPONENT_CLASS_ATTRS.contains(&name.as_str())
                             }
                             XmlClassKind::Resource => {
-                                (android_ns && name == "name")
+                                // `<locale android:name="es">` in an
+                                // auto-derived locale-config names a
+                                // BCP47 language tag, never a class;
+                                // every other resource `android:name`
+                                // slot (fragment, view, dialog, …)
+                                // binds one.
+                                (android_ns && name == "name" && tag != "locale")
                                     || (ns == u32::MAX && name == "class")
                             }
                         };
@@ -1618,6 +1624,86 @@ mod tests {
             assert!(
                 refs.iter().all(|r| !r.resolved.contains("MainActivity")),
                 "no stale class name survives: {refs:?}"
+            );
+        }
+    }
+
+    /// Phase F, task 2: an `activity-alias`'s `android:targetActivity`
+    /// follows a rename of the target activity, while the alias's
+    /// own `android:name` (an identifier, not a class) is untouched.
+    /// The VPN ships six such aliases targeting `MainActivity`.
+    #[test]
+    fn f2_activity_alias_target_activity_rewrites_alias_name_untouched() {
+        let values = [
+            "manifest",                                   // 0
+            "application",                                // 1
+            "name",                                       // 2
+            "http://schemas.android.com/apk/res/android", // 3
+            "activity-alias",                             // 4
+            "targetActivity",                             // 5
+            ".LauncherX",                                 // 6
+            ".MainActivity",                              // 7
+        ];
+        let android = 3;
+        let attr = |name: u32, value: u32| TestAttr {
+            ns: android,
+            name,
+            value,
+        };
+        let nodes = [
+            TestNode::Start {
+                tag: 0,
+                attrs: vec![],
+            },
+            TestNode::Start {
+                tag: 4,
+                attrs: vec![attr(2, 6), attr(5, 7)],
+            },
+            TestNode::End { tag: 4 },
+            TestNode::End { tag: 0 },
+        ];
+        let renames = std::collections::BTreeMap::from([(
+            "com.test.MainActivity".to_owned(),
+            "com.test.M".to_owned(),
+        )]);
+        for utf8 in [true, false] {
+            let original = build_tree(utf8, &values, &nodes);
+            let (written, changes) = super::rewrite_binary_xml_classes(
+                &original,
+                "com.test",
+                &renames,
+                super::XmlClassKind::Manifest,
+            )
+            .expect("alias targetActivity rewrite");
+            let after = inspect_binary_xml(&written).unwrap_or_default();
+            assert_eq!(after[7], ".M", "targetActivity follows the rename");
+            assert_eq!(
+                after[6], ".LauncherX",
+                "the alias name is an identifier, not a class: untouched"
+            );
+            assert!(
+                changes.iter().any(|(field, old, new)| {
+                    field == "activity-alias android:targetActivity"
+                        && old == ".MainActivity"
+                        && new == ".M"
+                }),
+                "diff names the targetActivity field: {changes:?}"
+            );
+            let refs = super::binary_xml_class_references(
+                &written,
+                "com.test",
+                super::XmlClassKind::Manifest,
+            )
+            .expect("references collect");
+            assert!(
+                refs.iter().any(|r| r.resolved == "com.test.M"
+                    && r.field == "activity-alias android:targetActivity"),
+                "rewritten targetActivity resolves to the renamed class: {refs:?}"
+            );
+            assert!(
+                refs.iter().any(|r| r.resolved == "com.test.LauncherX"
+                    && r.field == "activity-alias android:name"),
+                "alias name reference still collected: {refs:?}"
             );
         }
     }

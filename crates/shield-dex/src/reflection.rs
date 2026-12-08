@@ -3205,6 +3205,7 @@ mod tests {
             .map(|unit| SelectorResolver::resolve(&unit.dex, &[]).expect("select all"))
             .collect();
         let config = MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig::default()),
             strip_metadata: false,
             conservative_cross_dex_reflection: true,
@@ -3232,6 +3233,7 @@ mod tests {
         let control = set
             .rewrite_selected(
                 &MultiDexRewriteConfig {
+                    rename_selection: None,
                     rename: Some(RenameConfig::default()),
                     ..MultiDexRewriteConfig::default()
                 },

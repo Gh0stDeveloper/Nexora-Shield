@@ -570,10 +570,14 @@ impl OrdinaryProductionExecutor {
     /// (round 6): the rename + flow seeds are derived per build from
     /// the executor's diversity seed source, never a fixed constant.
     /// Rename is enabled only when `decide_rename` allows it for this
-    /// input (no native methods, native libraries proven unrelated,
-    /// and every reflective name covered by the allowlist — or no
-    /// reflection at all); otherwise it stays off and the returned
-    /// reason is recorded on the staged result by `transform_dex`.
+    /// input (Phase F, task 2: a non-empty inventory renamable set
+    /// and no unresolvable reflective site in own code; native and
+    /// manifest-bound classes are excluded per class instead of
+    /// disabling renaming wholesale); otherwise it stays off and the
+    /// returned reason is recorded on the staged result by
+    /// `transform_dex`. The default config is never flipped:
+    /// Standard (no diversity seed) stays rename-off with the reason
+    /// recorded, exactly as before.
     /// The flow layers run whenever a seed resolves, with the
     /// runtime-eligible methods reserved: they are claimed later by
     /// body shape, and encoding their literals would make them
@@ -694,6 +698,16 @@ impl OrdinaryProductionExecutor {
             candidate
                 .reflection_allowlist
                 .clone_from(&decision.reflection_allowlist);
+            // Phase F, task 2: the inventory exclusion set travels
+            // with the candidate (`excluded_classes` mechanism); the
+            // renamable selection travels on the rewrite config
+            // below. Staging re-derives the same decision, so the
+            // two lanes cannot diverge.
+            if let Some(inventory) = &decision.inventory {
+                candidate
+                    .excluded_classes
+                    .clone_from(&inventory.excluded_descriptors());
+            }
             (Some(candidate), None)
         } else {
             (None, decision.reason)
@@ -728,6 +742,14 @@ impl OrdinaryProductionExecutor {
         };
         Ok((
             MultiDexRewriteConfig {
+                // Phase F, task 2: only when renaming actually runs
+                // under this decision (profile on + decision enabled);
+                // `None` keeps the legacy shared-selection behaviour.
+                rename_selection: if rename.is_some() {
+                    decision.rename_selection.clone()
+                } else {
+                    None
+                },
                 rename,
                 strip_metadata: base.strip_metadata,
                 conservative_cross_dex_reflection: base.conservative_cross_dex_reflection,

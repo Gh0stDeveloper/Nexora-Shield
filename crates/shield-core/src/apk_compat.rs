@@ -4,15 +4,22 @@
 //! parsed and linked, the DEX-only fixed-layout writer MUST NOT publish
 //! renamed symbols whose non-DEX ABI contracts cannot be rewritten.
 use crate::{CoreError, Result};
-use nexora_shield_dex::{
-    CompatibilityAnalyzer, DexRewriteOutput, MultiDexSet, ReflectionAllowlist, ReflectionSymbol,
-};
+use nexora_shield_dex::{DexRewriteOutput, MultiDexSet, ReflectionAllowlist, ReflectionSymbol};
 use nexora_shield_package::{read_decoded_entry, ZipDirectory, ZipEntry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const MAX_CONTRACT_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CONTRACT_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTRACT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Per-entry read cap for the native-library audit (Phase F,
+/// task 2). Real `.so` files exceed the 16 MiB contract-scan cap
+/// routinely (the VPN's Go libraries are 33–46 MiB per ABI), and
+/// the audit must actually read them to name the classes they
+/// bind — skipping an oversized library would blind the per-class
+/// gate. 64 MiB covers the measured targets with headroom; a
+/// larger library fails the audit closed (unparseable) instead of
+/// being silently skipped.
+pub(crate) const MAX_NATIVE_AUDIT_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameKind {
@@ -677,28 +684,56 @@ pub(crate) fn verify_apk_compatibility(
     // Round 7 (R3): reflection no longer blocks relinking wholesale.
     // The allowlist protects exactly the symbols a reflective call can
     // name, so relinking is safe when renaming ran under it. Fail
-    // closed only when the allowlist reports rename disabled (an
-    // unresolvable name — renaming should not have run) or when a
-    // renamed record renames an allowlisted symbol (a planner or
-    // wiring bug).
+    // closed only when a renamed record renames an allowlisted symbol
+    // (a planner or wiring bug).
+    //
+    // Phase F, task 2: the old blanket refusals are gone.
+    // `ACC_NATIVE` methods no longer block relinking — the inventory
+    // excludes every class that declares one, and the rename pass
+    // never selects them; a renamed native method is caught below by
+    // the allowlisted-symbol check and by the per-library guard in
+    // `verify_non_dex_entries`. Likewise `rename_disabled` no longer
+    // blocks wholesale: it blocks only when an unresolvable site is
+    // owned by an own class (the same scoped rule `decide_rename`
+    // applies — see `unresolvable_reflection_blockers`), or, on the
+    // legacy no-manifest path, under the old blanket rule.
     let allowlist = ReflectionAllowlist::analyze_set(set);
-    for unit in &set.units {
-        let report = CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, &allowlist)
-            .map_err(|e| CoreError::InvalidRequest(format!("O.1.3 reflection analysis: {e}")))?;
-        if !report.native_methods.is_empty() {
-            return Err(CoreError::InvalidRequest(
-                "O.1.3 DEX native-method linkage needs verified JNI registration".into(),
-            ));
+    let inventory = crate::obfuscation_inventory::build_inventory_for_apk(
+        set,
+        directory,
+        path,
+        Some(&allowlist),
+    );
+    if inventory.manifest_unavailable {
+        if allowlist.rename_disabled {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 dynamic reflection prevents safe static symbol relinking: {}",
+                allowlist
+                    .rename_disabled_reason
+                    .as_deref()
+                    .unwrap_or("reflection name not statically resolvable")
+            )));
         }
-    }
-    if allowlist.rename_disabled {
-        return Err(CoreError::InvalidRequest(format!(
-            "O.1.3 dynamic reflection prevents safe static symbol relinking: {}",
-            allowlist
-                .rename_disabled_reason
-                .as_deref()
-                .unwrap_or("reflection name not statically resolvable")
-        )));
+    } else {
+        let blockers = crate::obfuscation_inventory::unresolvable_reflection_blockers(
+            set,
+            &allowlist,
+            &inventory.own_classes,
+        );
+        if let Some(blocker) = blockers.first() {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 dynamic reflection in own code prevents safe static symbol relinking: {blocker}"
+            )));
+        }
+        if inventory.native_unparseable {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 {}",
+                inventory
+                    .native_audit_blocked
+                    .as_deref()
+                    .unwrap_or("native library cannot be parsed as an ELF; renaming refused")
+            )));
+        }
     }
     for change in &changed {
         for symbol in &allowlist.symbols {
@@ -806,6 +841,16 @@ fn verify_xml_class_bindings(
 ) -> Result<()> {
     let refs = crate::android_binary_xml::binary_xml_class_references(bytes, package, kind)?;
     for reference in refs {
+        // Phase F, task 2: an `activity-alias`'s own `android:name`
+        // is an identifier for the alias, not a class — the system
+        // never loads a class by that name. Only its
+        // `android:targetActivity` must resolve to a defined class,
+        // and that field stays schema-checked below. Requiring the
+        // alias name itself to resolve would reject every app with
+        // launcher aliases (the VPN declares six).
+        if reference.field == "activity-alias android:name" {
+            continue;
+        }
         let resolved = reference.resolved.as_str();
         if FRAMEWORK_CLASS_PREFIXES
             .iter()
@@ -1126,7 +1171,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// One DEX symbol a native library names (Phase F, task 1): the
-/// per-symbol form of the binary [`audit_native_library_bytes`] gate.
+/// per-symbol form of the binary the former binary audit gate.
 /// The gate's verdict is unchanged — this only records *which*
 /// symbols the `.so` binds, so a later task can exclude exactly
 /// those instead of disabling renaming for the whole DEX set.
@@ -1142,7 +1187,7 @@ pub(crate) struct NativeNamedSymbol {
 }
 
 /// The result of auditing one native library: the binary gate verdict
-/// (exactly what [`audit_native_library_bytes`] returns) plus the
+/// (exactly what the former binary audit returns) plus the
 /// list of DEX symbols the library names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NativeLibraryAudit {
@@ -1150,7 +1195,7 @@ pub(crate) struct NativeLibraryAudit {
     /// library blocks renaming (unparseable ELF, `JNI_OnLoad`,
     /// static JNI binding, or a `FindClass` byte reference), `None`
     /// when it is inert. The reason strings are byte-identical to
-    /// the ones [`audit_native_library_bytes`] has always returned.
+    /// the ones the former binary audit has always returned.
     pub blocked_reason: Option<String>,
     /// DEX symbols this library names, in deterministic order.
     pub named: BTreeSet<NativeNamedSymbol>,
@@ -1163,11 +1208,18 @@ pub(crate) struct NativeLibraryAudit {
     /// (only populated by [`native_library_exclusions`], which sees
     /// the entry names; a single-library audit leaves it empty).
     pub dynamic_libraries: Vec<String>,
+    /// True when the library could not be parsed as an ELF at all
+    /// (including a hollow dynamic export, which the inspector
+    /// refuses) or could not be read: its JNI surface is then
+    /// unverifiable, so renaming fails closed regardless of which
+    /// classes were renamed (Phase F, task 2). Distinct from the
+    /// other blocking reasons, which name specific classes.
+    pub unparseable: bool,
 }
 
 /// Audit one native library against DEX renaming, recording which DEX
 /// symbols it names. This is the same audit as
-/// [`audit_native_library_bytes`] — same predicates, same order,
+/// the former binary audit — same predicates, same order,
 /// same blocking reasons — with the named-symbol list attached, so
 /// the inventory can turn the binary gate into a per-symbol
 /// exclusion list. The fail-closed refusals are unchanged: an
@@ -1186,6 +1238,7 @@ pub(crate) fn audit_native_library_names(
                 CoreError::InvalidRequest(message) => message.clone(),
                 other => other.to_string(),
             };
+            audit.unparseable = true;
             audit.blocked_reason = Some(format!(
                 "native library {name} cannot be parsed as an ELF ({detail}); renaming refused"
             ));
@@ -1240,28 +1293,10 @@ pub(crate) fn audit_native_library_names(
     audit
 }
 
-/// Audit one native library entry from an APK against DEX renaming
-/// (read + [`audit_native_library_names`]). Returns the blocking
-/// reason, or `None` when the library is inert for renaming. An
-/// unreadable or oversized entry blocks renaming (fail closed).
-pub(crate) fn native_library_blocks_rename(
-    path: &Path,
-    entry: &ZipEntry,
-    class_descriptors: &[&str],
-) -> Option<String> {
-    let Ok(bytes) = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES) else {
-        return Some(format!(
-            "native library {} cannot be inspected; renaming refused",
-            entry.name
-        ));
-    };
-    audit_native_library_names(&bytes, &entry.name, class_descriptors).blocked_reason
-}
-
 /// Audit every native library entry in the APK (Phase F, task 1):
 /// the union of the DEX symbols all `.so` files name, plus the first
 /// blocking reason in ZIP order (the same reason
-/// [`native_library_blocks_rename`] would return for the first
+/// the former per-library gate would return for the first
 /// blocking library). Unlike the gate, this keeps auditing after the
 /// first blocking library: the inventory needs the complete named
 /// list, not just the first refusal. An unreadable entry records its
@@ -1280,7 +1315,8 @@ pub(crate) fn native_library_exclusions(
         {
             continue;
         }
-        let Ok(bytes) = read_decoded_entry(source, entry, MAX_CONTRACT_ENTRY_BYTES) else {
+        let Ok(bytes) = read_decoded_entry(source, entry, MAX_NATIVE_AUDIT_ENTRY_BYTES) else {
+            combined.unparseable = true;
             if combined.blocked_reason.is_none() {
                 combined.blocked_reason = Some(format!(
                     "native library {} cannot be inspected; renaming refused",
@@ -1290,6 +1326,7 @@ pub(crate) fn native_library_exclusions(
             continue;
         };
         let audit = audit_native_library_names(&bytes, &entry.name, class_descriptors);
+        combined.unparseable |= audit.unparseable;
         if combined.blocked_reason.is_none() {
             combined.blocked_reason = audit.blocked_reason;
         }
@@ -1302,65 +1339,56 @@ pub(crate) fn native_library_exclusions(
     combined
 }
 
-/// Audit one native library against DEX renaming. It blocks renaming
-/// when the library cannot be parsed as an ELF — the inspector's
-/// specific reason is carried, not swallowed, so a hollow dynamic
-/// export (a defined function symbol that resolves to no code
-/// section) is refused here as an unverifiable JNI contract — when
-/// it registers natives dynamically (`JNI_OnLoad`), exports a static
-/// JNI binding for any of `class_descriptors`, or contains any of
-/// those descriptors as bytes (a `FindClass` string literal, full
-/// `L...;` form or slash form). Returns the blocking reason, or
-/// `None` when the library is inert for renaming: it touches no
-/// renamed class, so it is copied byte-for-byte. A library with no
-/// JNI surface at all is inert on this evidence (the round-5
-/// foreign-library passthrough): only its exports are evidence, and
-/// an export that resolves to real code is verifiable evidence; a
-/// hollow export is not, and the inspector refuses it. Short
-/// descriptors (fewer than 4 bytes in the scanned form) are not
-/// byte-scanned: they would match everywhere, and their JNI binding
-/// is still caught by the export check above.
-///
-/// This is now a thin wrapper over [`audit_native_library_names`]:
-/// the verdict is identical, the named-symbol list is what the
-/// inventory consumes.
-pub(crate) fn audit_native_library_bytes(
-    bytes: &[u8],
-    name: &str,
-    class_descriptors: &[&str],
-) -> Option<String> {
-    audit_native_library_names(bytes, name, class_descriptors).blocked_reason
-}
-
 fn guard_native_archive_entry(
     path: &Path,
     entry: &ZipEntry,
-    total: &mut usize,
     changed: &[ChangedName],
 ) -> Result<()> {
     let name = entry.name.as_str();
     let size = usize::try_from(entry.uncompressed_size)
         .map_err(|_| CoreError::InvalidRequest("O.1.3 native library size overflow".into()))?;
-    *total = total
-        .checked_add(size)
-        .ok_or_else(|| CoreError::InvalidRequest("O.1.3 native library budget overflow".into()))?;
-    if size > MAX_CONTRACT_ENTRY_BYTES || *total > MAX_CONTRACT_TOTAL_BYTES {
+    // Native-audit budget (task 2): per-entry cap only. Real `.so`
+    // files exceed the 16 MiB contract-scan cap (33–46 MiB on the
+    // VPN target, ~230 MiB across ABIs), so the shared contract
+    // total must not count them; the per-entry cap bounds each
+    // read, and the entries themselves are bounded by the ZIP
+    // directory the pipeline already accepted.
+    if size > MAX_NATIVE_AUDIT_ENTRY_BYTES {
         return Err(CoreError::InvalidRequest(
             "O.1.3 native ELF exceeds bounded inspection budget".into(),
         ));
     }
-    let elf = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
-    // The renamed class descriptors: a renamed class is unsafe when
-    // the library binds it (static JNI or `FindClass` bytes) or
-    // registers natives dynamically (JNI_OnLoad). A library that
-    // touches none of them is inert for renaming and passes.
+    let elf = read_decoded_entry(path, entry, MAX_NATIVE_AUDIT_ENTRY_BYTES)?;
+    // Phase F, task 2 (per-class semantics): a renamed class is
+    // unsafe only when THIS library names it (static JNI binding or
+    // a `FindClass` byte reference), or when the library cannot be
+    // parsed as an ELF at all (its JNI surface is unverifiable).
+    // `JNI_OnLoad` alone no longer blocks: dynamic registration can
+    // only bind native methods, and a renamable class declares none
+    // (classes with `ACC_NATIVE` methods are excluded by the
+    // inventory); the dynamic-registration caveat is recorded in
+    // the inventory evidence. A library that names no renamed class
+    // is inert for renaming and passes.
     let renamed_classes: Vec<&str> = changed
         .iter()
         .filter(|change| change.kind == NameKind::Class)
         .map(|change| change.old.as_str())
         .collect();
-    if let Some(reason) = audit_native_library_bytes(&elf, name, &renamed_classes) {
-        return Err(CoreError::InvalidRequest(format!("O.1.3 {reason}")));
+    let audit = audit_native_library_names(&elf, name, &renamed_classes);
+    if audit.unparseable {
+        return Err(CoreError::InvalidRequest(format!(
+            "O.1.3 {}",
+            audit
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("native library cannot be parsed as an ELF; renaming refused")
+        )));
+    }
+    if let Some(named) = audit.named.iter().next() {
+        return Err(CoreError::InvalidRequest(format!(
+            "O.1.3 native library {name} names renamed DEX class {} via JNI; renaming refused without a JNI re-link",
+            named.class_descriptor
+        )));
     }
     Ok(())
 }
@@ -1451,23 +1479,31 @@ fn verify_non_dex_entries(
         if extension.is_some_and(|suffix| suffix.eq_ignore_ascii_case("so"))
             && name.starts_with("lib/")
         {
-            // Round 6 carve-out: the guard audits the library against
-            // the renamed classes (no JNI_OnLoad, no static JNI
-            // binding, no FindClass reference to a renamed class). A
-            // library that touches no renamed class is inert for
-            // renaming and passes; it is copied byte-for-byte below.
-            // The inspector already refused hollow exports (a defined
-            // function symbol that resolves to no code section), so
-            // an inert library's exports are verifiable evidence.
-            // Renaming is only enabled when `decide_rename` already
-            // proved every library unrelated, so this is the second
-            // line of defence, not a blind opt-in.
-            guard_native_archive_entry(path, entry, &mut total, changed)?;
+            // Round 6 carve-out, Phase F task 2 semantics: the guard
+            // audits the library against the renamed classes (no
+            // static JNI binding and no FindClass reference to a
+            // renamed class; an unparseable ELF always refuses).
+            // `JNI_OnLoad` alone no longer refuses — see
+            // `guard_native_archive_entry`. A library that names no
+            // renamed class is inert for renaming and passes; it is
+            // copied byte-for-byte below. This is the second line of
+            // defence behind `decide_rename`'s inventory exclusions,
+            // not a blind opt-in.
+            guard_native_archive_entry(path, entry, changed)?;
             continue;
         }
         if name.eq_ignore_ascii_case("resources.arsc") {
+            // Phase F, task 2: the resource table binds classes only
+            // (a meta-data `@string` value can name one); no key or
+            // value invokes a member by name — `android:onClick`
+            // literals live in layout XML, not here. Guarding member
+            // names against display strings false-positives on
+            // ordinary words (`code`, `profile`, `title`) that
+            // collide with renamed members, the same defect the
+            // manifest's class-only list already avoids. The alias
+            // rewrite keeps the full map.
             if let Some(rewritten) =
-                inspect_resource_entry(path, entry, &mut total, changed, &aliases)?
+                inspect_resource_entry(path, entry, &mut total, &manifest_changed, &aliases)?
             {
                 linked.entries.insert(name.to_owned(), rewritten);
             }
@@ -1578,11 +1614,18 @@ fn verify_non_dex_entries(
             }
             continue;
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            CoreError::InvalidRequest(
-                "O.1.3 non-UTF8 XML/configuration needs a verified reference remapper".into(),
-            )
-        })?;
+        // Non-UTF8 text-extension entries (ISO-8859-1 .properties
+        // bundles, gzip payloads shipped under a .properties name)
+        // cannot be rewritten, but they can still be scanned: lossy
+        // decoding preserves every ASCII byte, so renamed class
+        // references — ASCII dotted/descriptor forms — remain
+        // detectable by the same guard. The entry itself is copied
+        // unchanged.
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            let lossy = String::from_utf8_lossy(&bytes);
+            guard_text_reference(&lossy, checked, name)?;
+            continue;
+        };
         if is_xml && !text.trim_start().starts_with('<') {
             return Err(CoreError::InvalidRequest(
                 "O.1.3 unrecognized Android XML format".into(),
@@ -1623,12 +1666,79 @@ mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::{
-        guard_text_reference, rewrite_text_xml_classes, verify_non_dex_entries, ChangedName,
-        NameKind,
+        guard_text_reference, rewrite_text_xml_classes, verify_non_dex_entries,
+        verify_xml_class_bindings, ChangedName, NameKind,
     };
     use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
     use std::fs;
     use std::path::PathBuf;
+
+    /// Phase F, task 2: a manifest component that a (hypothetical
+    /// mis-)rename left pointing at a class that is not in the
+    /// output DEX set is REJECTED by the resolution check before
+    /// delivery — synthetic fixture manifest, never a real app.
+    /// Positive control: the same manifest verifies when every
+    /// schema reference resolves.
+    #[test]
+    fn f2_misrenamed_manifest_component_is_rejected_by_resolution_check() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "AndroidManifest.xml")
+            .expect("fixture manifest");
+        let bytes =
+            read_decoded_entry(&fixture, entry, 16 * 1024 * 1024).expect("decode fixture manifest");
+        let package =
+            crate::android_binary_xml::binary_xml_manifest_package(&bytes).expect("package");
+        let refs = crate::android_binary_xml::binary_xml_class_references(
+            &bytes,
+            &package,
+            crate::android_binary_xml::XmlClassKind::Manifest,
+        )
+        .expect("collect references");
+        let schema_refs: Vec<_> = refs
+            .iter()
+            .filter(|reference| {
+                reference.schema_class && reference.field != "activity-alias android:name"
+            })
+            .collect();
+        assert!(
+            !schema_refs.is_empty(),
+            "fixture manifest must carry schema class references: {refs:?}"
+        );
+        // Positive control: every schema reference resolves.
+        let expected: std::collections::BTreeSet<String> =
+            schema_refs.iter().map(|r| r.resolved.clone()).collect();
+        verify_xml_class_bindings(
+            &bytes,
+            &package,
+            crate::android_binary_xml::XmlClassKind::Manifest,
+            &expected,
+            "AndroidManifest.xml",
+        )
+        .expect("resolving manifest verifies");
+        // Mis-rename: drop one component from the output set (the
+        // manifest still names it) — the check must refuse.
+        let victim = schema_refs[0].resolved.clone();
+        let mut broken = expected.clone();
+        assert!(broken.remove(&victim));
+        let error = verify_xml_class_bindings(
+            &bytes,
+            &package,
+            crate::android_binary_xml::XmlClassKind::Manifest,
+            &broken,
+            "AndroidManifest.xml",
+        )
+        .expect_err("dangling manifest component must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains(&victim) && message.contains("would dangle"),
+            "rejection must name the dangling class: {message}"
+        );
+    }
 
     fn write_u16(file: &mut fs::File, value: u16) {
         use std::io::Write as _;

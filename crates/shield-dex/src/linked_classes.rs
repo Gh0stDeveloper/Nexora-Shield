@@ -37,7 +37,12 @@ pub(crate) fn rewrite_linked_classes(
     // reachable by name; only `rename_disabled` — a name no static
     // analysis can resolve — keeps the old skip. Without an allowlist
     // the old blanket skip stands.
-    let skip_for_reflection = config.conservative_cross_dex_reflection
+    // Phase F, task 2: with an inventory-derived rename selection the
+    // caller already applied the scoped reflection rule, so the
+    // blanket skip must not re-decide it here (same rule as the
+    // single-selection path in `multidex.rs`).
+    let skip_for_reflection = config.rename_selection.is_none()
+        && config.conservative_cross_dex_reflection
         && match &config.reflection_allowlist {
             Some(allowlist) => allowlist.rename_disabled,
             None => compatibility
@@ -54,6 +59,7 @@ pub(crate) fn rewrite_linked_classes(
                 // by the rewriter; this recursion is rename-only.
                 flow: None,
                 reflection_allowlist: config.reflection_allowlist.clone(),
+                rename_selection: None,
             },
             selected,
         )?;
@@ -67,7 +73,7 @@ pub(crate) fn rewrite_linked_classes(
     // spelling for the same class. The deterministic per-unit seed is retained.
     let mut plans = Vec::with_capacity(set.units.len());
     let mut global = BTreeMap::<String, String>::new();
-    for (unit, selection) in set.units.iter().zip(selected) {
+    for (unit_index, unit) in set.units.iter().enumerate() {
         let mut policy = rename.clone();
         policy.rename_methods = false;
         policy.rename_fields = false;
@@ -75,6 +81,12 @@ pub(crate) fn rewrite_linked_classes(
         policy
             .reflection_allowlist
             .clone_from(&config.reflection_allowlist);
+        // Phase F, task 2: the coordinated class rename follows the
+        // inventory-derived rename selection when present.
+        let selection = config
+            .rename_selection
+            .as_ref()
+            .map_or(&selected[unit_index], |selections| &selections[unit_index]);
         let planned = RenamePass::apply_selected(&unit.dex, &policy, selection)?;
         for class in &unit.dex.classes {
             let type_id = &unit.dex.types[class.class_idx as usize];
@@ -144,7 +156,10 @@ pub(crate) fn rewrite_linked_classes(
     // Resolve defining owners and descriptor-based signatures before changing
     // any DEX string bytes. Reference-only method_ids/field_ids inherit that
     // global plan, while ambiguous or externally-bound aliases fail closed.
-    let member_plan = crate::linked_members::plan(set, rename, &compatibility, selected)?;
+    // Phase F, task 2: member renaming follows the same
+    // inventory-derived selection as the class rename.
+    let member_selection: &[Selection] = config.rename_selection.as_deref().unwrap_or(selected);
+    let member_plan = crate::linked_members::plan(set, rename, &compatibility, member_selection)?;
     let mut outputs = Vec::with_capacity(set.units.len());
     for (unit_index, ((unit, mut report), compatibility)) in
         set.units.iter().zip(plans).zip(&compatibility).enumerate()
@@ -227,7 +242,7 @@ pub(crate) fn rewrite_linked_classes(
         // (`emit_dex`), not the fixed-width writer. A variable-length
         // rename no longer fails closed here: the emitter re-encodes
         // ULEBs and relocates sections, so a longer or shorter name is
-        // routine. A DEX the emitter cannot model (version 038/039,
+        // routine. A DEX the emitter cannot model (version 039+,
         // linked, unmodelled map entry) fails closed with the emitter's
         // specific reason, never silently. With no patches there is
         // nothing to emit, so the input bytes are carried through

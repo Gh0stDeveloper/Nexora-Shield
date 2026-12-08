@@ -63,6 +63,7 @@ fn o11_frozen_selection_drives_real_staging_and_preserves_excluded_dex() {
     assert_eq!(preflight.units[1].selected_methods, 0);
     let staging = directory.join("staging.apk");
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
@@ -216,6 +217,7 @@ fn resource_table(binding: &str, key: &str, typed_string: bool) -> Vec<u8> {
 
 fn stage_config() -> nexora_shield_dex::MultiDexRewriteConfig {
     nexora_shield_dex::MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(nexora_shield_dex::RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
@@ -522,6 +524,7 @@ fn dex_staging_refuses_aliases_of_source_and_planned_output() {
     let context = nexora_shield_core::ProductionBuildContext::prepare(&request)
         .expect("read-only production plan");
     let config = nexora_shield_dex::MultiDexRewriteConfig {
+        rename_selection: None,
         strip_metadata: true,
         ..Default::default()
     };
@@ -566,6 +569,7 @@ fn staging_rejects_symlink_parent_then_dotdot_alias_of_planned_output() {
     let context = nexora_shield_core::ProductionBuildContext::prepare(&request)
         .expect("valid read-only plan");
     let config = nexora_shield_dex::MultiDexRewriteConfig {
+        rename_selection: None,
         strip_metadata: true,
         ..Default::default()
     };

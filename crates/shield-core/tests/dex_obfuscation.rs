@@ -504,6 +504,7 @@ fn rename_is_reversible_through_the_retrace_map() {
     let outputs = set
         .rewrite_selected(
             &MultiDexRewriteConfig {
+                rename_selection: None,
                 rename: Some(RenameConfig::default()),
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
@@ -1003,6 +1004,7 @@ fn shared_member_name_collision_still_rejected_by_the_planner() {
     let error = set
         .rewrite_selected(
             &MultiDexRewriteConfig {
+                rename_selection: None,
                 rename: Some(RenameConfig::default()),
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,
@@ -1079,6 +1081,7 @@ fn staging_retries_without_rename_on_shared_member_name() {
     let context = context_for(&input, &directory);
     let staging = directory.join("staging.apk");
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig {
             seed: 0x4e45_584f_5241_5348,
             ..RenameConfig::default()

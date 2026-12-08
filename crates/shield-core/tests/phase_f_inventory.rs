@@ -129,7 +129,18 @@ fn player_inventory_is_the_r8_fact() {
             .copied()
             .unwrap_or(0),
         0,
-        "no own class carries @Entity: R8 stripped the Room annotations; the database class itself is renamable (see PHASE-F-NOTES.md)"
+        "no own class carries @Entity: R8 stripped the Room annotations"
+    );
+    // Phase F, task 2: the Room database pair is excluded together
+    // (Room resolves `_Impl` by name at runtime; independent rename
+    // tokens would break the lookup).
+    assert_eq!(
+        counts
+            .get(&ExclusionReason::RoomDatabase)
+            .copied()
+            .unwrap_or(0),
+        2,
+        "Player Room pair: NexoraDatabase + NexoraDatabase_Impl"
     );
     assert_eq!(
         counts
@@ -152,22 +163,32 @@ fn player_inventory_is_the_r8_fact() {
             .unwrap_or(0),
         0
     );
-    // Renamable: NexoraDatabase + NexoraDatabase_Impl (the Room
-    // @Database pair; both rename together).
-    assert_eq!(summary.renamable_classes, 2);
-    assert_eq!(summary.renamable_methods, 30);
-    assert_eq!(summary.renamable_fields, 23);
+    // Every own class is excluded (manifest 4 + native-method 1 +
+    // Room pair 2), so Player renames nothing — recorded, not
+    // silent (task 2 acceptance: Player ≥ 0 with the reason).
+    assert_eq!(summary.renamable_classes, 0);
+    assert_eq!(summary.renamable_methods, 0);
+    assert_eq!(summary.renamable_fields, 0);
     // 50 reflectively named members (on third-party classes) and 5
     // `getIdentifier` resource names; both are member/resource
     // counts, not class exclusions.
     assert_eq!(summary.reflected_members, 50);
     assert_eq!(summary.resource_names, 5);
-    // 8 `.so` entries export JNI_OnLoad (dynamic registration).
-    assert_eq!(summary.dynamic_native_registration.len(), 8);
+    // 55 unresolvable reflective sites, all third-party-owned
+    // (task 2 measurement): recorded caveat, none blocks.
+    assert_eq!(summary.unresolved_reflection_sites, 55);
+    // 9 `.so` entries export JNI_OnLoad (dynamic registration).
+    // Task 1 counted 8: the x86_64 `libtranslate_jni.so` (17 MiB)
+    // exceeded the old 16 MiB audit read cap and was skipped; the
+    // task-2 audit budget (64 MiB) reads it and finds JNI_OnLoad.
+    assert_eq!(summary.dynamic_native_registration.len(), 9);
     assert!(summary.serialization_unavailable.is_none());
-    // The native gate trips: libandroidx.graphics.path.so has
-    // JNI_OnLoad, so renaming is refused for the whole DEX today.
+    // The legacy audit still records its first gate reason
+    // (libandroidx.graphics.path.so has JNI_OnLoad); every `.so`
+    // parses within the task-2 audit budget, so nothing is
+    // unparseable.
     assert!(summary.native_audit_blocked.is_some());
+    assert!(!summary.native_unparseable);
 }
 
 #[test]
@@ -221,6 +242,15 @@ fn vpn_inventory_is_the_r8_fact() {
             .unwrap_or(0),
         0
     );
+    // Phase F, task 2: the Room database pair is excluded together.
+    assert_eq!(
+        counts
+            .get(&ExclusionReason::RoomDatabase)
+            .copied()
+            .unwrap_or(0),
+        2,
+        "VPN Room pair: AppDatabase + AppDatabase_Impl"
+    );
     assert_eq!(
         counts
             .get(&ExclusionReason::JsonModel)
@@ -243,15 +273,21 @@ fn vpn_inventory_is_the_r8_fact() {
         2,
         "VPN reflection exclusions: TlsVerificationMode + VpnProfileJson, named by array-descriptor literals ('[L...;') the JSch config-driven forName can load"
     );
-    assert_eq!(summary.renamable_classes, 14);
-    assert_eq!(summary.renamable_methods, 158);
-    assert_eq!(summary.renamable_fields, 75);
+    assert_eq!(summary.renamable_classes, 12);
+    assert_eq!(summary.renamable_methods, 136);
+    assert_eq!(summary.renamable_fields, 55);
     assert_eq!(summary.reflected_members, 42);
     assert_eq!(summary.resource_names, 0);
+    // 28 unresolvable reflective sites, all third-party-owned
+    // (task 2 measurement): recorded caveat, none blocks.
+    assert_eq!(summary.unresolved_reflection_sites, 28);
     // 3 `.so` entries export JNI_OnLoad: libnexoraguard.so x 3 ABIs.
     assert_eq!(summary.dynamic_native_registration.len(), 3);
     assert!(summary.serialization_unavailable.is_none());
-    // The native gate trips: libghostguard.so binds NativeGuard via
-    // static JNI, so renaming is refused for the whole DEX today.
+    // The legacy audit still records its first gate reason
+    // (libghostguard.so binds NativeGuard via static JNI — that
+    // class is excluded, the rest renames); every `.so` parses
+    // within the task-2 audit budget.
     assert!(summary.native_audit_blocked.is_some());
+    assert!(!summary.native_unparseable);
 }

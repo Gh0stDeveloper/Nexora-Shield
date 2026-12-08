@@ -14,10 +14,10 @@
 //! them verbatim, and the rename/string/resource/manifest passes
 //! (tasks 2–5) consume the same variants. One class carries exactly
 //! one reason — the first match in precedence order
-//! `ManifestComponent > NativeLibrary > NativeMethod > RoomEntity >
-//! JsonModel > Serialization > Reflection` — so exclusion counts
-//! stay additive. The precedence is a reporting rule only: every
-//! matching reason excludes the class.
+//! `ManifestComponent > NativeLibrary > NativeMethod > RoomDatabase >
+//! RoomEntity > JsonModel > Serialization > Reflection` — so exclusion
+//! counts stay additive. The precedence is a reporting rule only:
+//! every matching reason excludes the class.
 //!
 //! The public evidence carries counts plus up to
 //! [`MAX_EXCLUSION_EXAMPLES`] example names per reason — never full
@@ -36,8 +36,9 @@ use crate::android_binary_xml::{
 use crate::apk_compat::{native_library_exclusions, NativeLibraryAudit};
 use nexora_shield_dex::MultiDexSet;
 use nexora_shield_dex::{
-    dotted_to_descriptor, is_contract_name, Ownership, ReflectionAllowlist, ReflectionSymbol,
-    SerializationKind, SerializationReport, ACC_NATIVE,
+    dotted_to_descriptor, is_contract_name, NameSource, Ownership, ReflectionAllowlist,
+    ReflectionSymbol, Selection, SerializationKind, SerializationReport, SiteKind, ACC_NATIVE,
+    NO_INDEX,
 };
 use nexora_shield_package::{read_decoded_entry, ZipDirectory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +63,13 @@ pub enum ExclusionReason {
     /// Declares `ACC_NATIVE` methods: the native side calls them by
     /// name.
     NativeMethod,
+    /// Room database pair: a class `X` and its generated `X_Impl`
+    /// (direct subclass) are excluded together. Room resolves the
+    /// implementation by `Class.forName(name + "_Impl")` at runtime,
+    /// and the rename pass generates independent tokens per string,
+    /// so renaming either half — or both independently — breaks the
+    /// lookup. Excluding the pair is the safe decision (task 2).
+    RoomDatabase,
     /// Room `@Entity`: table/column names derive from the class and
     /// field names.
     RoomEntity,
@@ -83,6 +91,7 @@ impl ExclusionReason {
             Self::ManifestComponent => "manifest-component",
             Self::NativeLibrary => "native-library",
             Self::NativeMethod => "native-method",
+            Self::RoomDatabase => "room-database",
             Self::RoomEntity => "room-entity",
             Self::JsonModel => "json-model",
             Self::Serialization => "serialization",
@@ -155,6 +164,14 @@ pub struct ObfuscationInventorySummary {
     /// already subtracted from `renamable_methods` /
     /// `renamable_fields`).
     pub reflected_members: usize,
+    /// Reflective call sites whose name could not be resolved
+    /// statically (task 2): recorded so the scoped reflection rule
+    /// in `decide_rename` never silently ignores them. Sites owned
+    /// by a renamable own class disable renaming; sites owned by
+    /// third-party classes are counted here as the residual-risk
+    /// caveat (their reflective targets are third-party classes,
+    /// which the own-package rename never touches).
+    pub unresolved_reflection_sites: usize,
     /// `getIdentifier` literal names (resource names that must keep
     /// their names; consumed by the resource pass, task 4).
     pub resource_names: usize,
@@ -170,6 +187,10 @@ pub struct ObfuscationInventorySummary {
     /// renaming under the current binary gate (the gate itself is
     /// unchanged in this task — task 2 consumes the list).
     pub native_audit_blocked: Option<String>,
+    /// True when any `.so` could not be parsed as an ELF (or read):
+    /// its JNI surface is unverifiable, so renaming fails closed
+    /// even under the per-class gate (task 2).
+    pub native_unparseable: bool,
 }
 
 /// One exclusion reason in the public evidence: the count plus up to
@@ -201,6 +222,9 @@ pub struct ObfuscationInventory {
     /// Reflectively named methods/fields as `(owner descriptor,
     /// member name)`: subtracted from the renamable member counts.
     pub reflected_members: BTreeSet<(String, String)>,
+    /// Count of reflective sites whose name could not be resolved
+    /// statically (see the summary field of the same name).
+    pub unresolved_reflection_sites: usize,
     /// `getIdentifier` literal names.
     pub resource_names: BTreeSet<String>,
     /// Classes named by a native library, with the method when the
@@ -221,6 +245,8 @@ pub struct ObfuscationInventory {
     pub serialization_unavailable: Option<String>,
     /// The first native-library gate reason, when any.
     pub native_audit_blocked: Option<String>,
+    /// True when any `.so` is unparseable/unreadable (see summary).
+    pub native_unparseable: bool,
     /// (renamable methods, renamable fields) on renamable classes,
     /// computed at build time; read by `summary()`.
     pub renamable_member_counts: (usize, usize),
@@ -275,6 +301,8 @@ impl ObfuscationInventory {
             .collect();
 
         let native_method_classes = native_method_classes(set);
+        let room_database_classes = room_database_pair_classes(set, &own_classes);
+        let unresolved_reflection_sites = allowlist.unresolved_descriptions().len();
         let resource_names = allowlist.naming_resource_names();
 
         let mut excluded: BTreeMap<ExclusionReason, BTreeSet<String>> = BTreeMap::new();
@@ -286,6 +314,8 @@ impl ObfuscationInventory {
                 Some(ExclusionReason::NativeLibrary)
             } else if native_method_classes.contains(descriptor) {
                 Some(ExclusionReason::NativeMethod)
+            } else if room_database_classes.contains(descriptor) {
+                Some(ExclusionReason::RoomDatabase)
             } else {
                 match serialization.kind_of(descriptor) {
                     Some(SerializationKind::RoomEntity) => Some(ExclusionReason::RoomEntity),
@@ -326,6 +356,7 @@ impl ObfuscationInventory {
             renamable_classes,
             excluded,
             reflected_members,
+            unresolved_reflection_sites,
             resource_names,
             native_named_classes,
             native_named_methods,
@@ -335,6 +366,7 @@ impl ObfuscationInventory {
             manifest_unavailable: false,
             serialization_unavailable: serialization.unavailable.clone(),
             native_audit_blocked: native.blocked_reason.clone(),
+            native_unparseable: native.unparseable,
             renamable_member_counts: (renamable_methods, renamable_fields),
         }
     }
@@ -353,10 +385,12 @@ impl ObfuscationInventory {
             renamable_methods: self.renamable_methods_count(),
             renamable_fields: self.renamable_fields_count(),
             reflected_members: self.reflected_members.len(),
+            unresolved_reflection_sites: self.unresolved_reflection_sites,
             resource_names: self.resource_names.len(),
             dynamic_native_registration: self.dynamic_libraries.clone(),
             serialization_unavailable: self.serialization_unavailable.clone(),
             native_audit_blocked: self.native_audit_blocked.clone(),
+            native_unparseable: self.native_unparseable,
         }
     }
 
@@ -378,6 +412,14 @@ impl ObfuscationInventory {
                     .collect(),
             })
             .collect()
+    }
+
+    /// Every excluded own-class descriptor, across all reasons:
+    /// the set the rename pass's `excluded_classes` mechanism
+    /// consumes (Phase F, task 2).
+    #[must_use]
+    pub fn excluded_descriptors(&self) -> BTreeSet<String> {
+        self.excluded.values().flatten().cloned().collect()
     }
 
     /// Methods on renamable classes that may be renamed (recomputed
@@ -416,6 +458,156 @@ fn native_method_classes(set: &MultiDexSet) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// Room database pairs (`X` + generated `X_Impl`, a direct subclass
+/// of `X`), restricted to own classes. Room resolves the impl at
+/// runtime by `Class.forName(name + "_Impl")`; the rename pass
+/// generates independent tokens per string, so neither half may
+/// rename. The direct-superclass requirement keeps the rule to the
+/// generated pair Room actually produces (verified on both real
+/// targets: `NexoraDatabase_Impl extends NexoraDatabase`,
+/// `AppDatabase_Impl extends AppDatabase`).
+fn room_database_pair_classes(
+    set: &MultiDexSet,
+    own_classes: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for unit in &set.units {
+        for class in &unit.dex.classes {
+            let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) else {
+                continue;
+            };
+            let Some(base_inner) = descriptor
+                .strip_prefix('L')
+                .and_then(|inner| inner.strip_suffix("_Impl;"))
+            else {
+                continue;
+            };
+            if !own_classes.contains(descriptor) {
+                continue;
+            }
+            let base = format!("L{base_inner};");
+            if !own_classes.contains(&base) || class.superclass_idx == NO_INDEX {
+                continue;
+            }
+            if unit.dex.type_descriptor(class.superclass_idx) == Some(base.as_str()) {
+                out.insert(descriptor.to_owned());
+                out.insert(base);
+            }
+        }
+    }
+    out
+}
+
+/// The inventory-derived rename selection (Phase F, task 2):
+/// per-DEX `Selection`s covering exactly the renamable classes and
+/// their renamable members. A member is renamable when it is not
+/// native, not a contract name, not reflectively named and not
+/// named by a native library — the same subtractions
+/// `renamable_members` counts, so the counts and the selection can
+/// never drift apart. The rename pass's own protections (shared
+/// names, protected strings, contract names) still apply on top.
+#[must_use]
+pub fn inventory_rename_selection(
+    set: &MultiDexSet,
+    inventory: &ObfuscationInventory,
+) -> Vec<Selection> {
+    let mut selections = Vec::with_capacity(set.units.len());
+    for unit in &set.units {
+        let mut selection = Selection::default();
+        for class in &unit.dex.classes {
+            let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) else {
+                continue;
+            };
+            if !inventory.renamable_classes.contains(descriptor) {
+                continue;
+            }
+            selection.classes.insert(class.class_idx);
+            let Some(data) = unit.dex.class_data.get(&class.class_idx) else {
+                continue;
+            };
+            for encoded in data.methods() {
+                let Some(name) = unit.dex.method_name(encoded.method_idx) else {
+                    continue;
+                };
+                if encoded.access_flags & ACC_NATIVE != 0
+                    || is_contract_name(name)
+                    || inventory
+                        .reflected_members
+                        .contains(&(descriptor.to_owned(), name.to_owned()))
+                    || inventory
+                        .native_named_methods
+                        .contains(&(descriptor.to_owned(), name.to_owned()))
+                {
+                    continue;
+                }
+                selection.methods.insert(encoded.method_idx);
+            }
+            for encoded in data.static_fields.iter().chain(&data.instance_fields) {
+                let Some(name) = unit.dex.field_name(encoded.field_idx) else {
+                    continue;
+                };
+                if is_contract_name(name)
+                    || inventory
+                        .reflected_members
+                        .contains(&(descriptor.to_owned(), name.to_owned()))
+                {
+                    continue;
+                }
+                selection.fields.insert(encoded.field_idx);
+            }
+        }
+        selections.push(selection);
+    }
+    selections
+}
+
+/// Unresolvable reflective sites owned by an own class (Phase F,
+/// task 2): the scoped replacement for the old blanket
+/// `rename_disabled` gate. A site blocks renaming only when the
+/// method holding it belongs to an own class — own code computing
+/// a class/member name at runtime plausibly names own renamable
+/// symbols. Sites in third-party classes do not block: the
+/// own-package rename never touches third-party classes, so their
+/// reflective targets keep their names, and own classes named by
+/// literal are already excluded through the allowlist. The count
+/// of all unresolved sites is recorded in the inventory summary
+/// as the residual-risk caveat; this list is the blocking subset.
+/// Returns one human-readable entry per blocking site.
+#[must_use]
+pub(crate) fn unresolvable_reflection_blockers(
+    set: &MultiDexSet,
+    allowlist: &ReflectionAllowlist,
+    own_classes: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for site in &allowlist.sites {
+        if !matches!(site.via, NameSource::Asset | NameSource::Unresolved)
+            || matches!(
+                site.kind,
+                SiteKind::Constructor | SiteKind::Proxy | SiteKind::Resource
+            )
+        {
+            continue;
+        }
+        let Some(unit) = set.units.iter().find(|unit| unit.name == site.dex_name) else {
+            continue;
+        };
+        let Some(method) = unit.dex.methods.get(site.method_idx as usize) else {
+            continue;
+        };
+        let Some(owner) = unit.dex.type_descriptor(u32::from(method.class_idx)) else {
+            continue;
+        };
+        if own_classes.contains(owner) {
+            blockers.push(format!(
+                "{}: {} at method {} offset {} (owner {owner})",
+                site.dex_name, site.api, site.method_idx, site.offset
+            ));
+        }
+    }
+    blockers
 }
 
 /// Methods/fields defined on renamable classes that may be renamed:

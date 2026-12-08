@@ -272,19 +272,30 @@ fn emit_code_replacement_beyond_uleb3() {
 }
 
 #[test]
-fn emit_rejects_version_038_and_039() {
-    for version in ["038", "039"] {
+fn emit_rejects_version_039_and_later_but_accepts_038_without_unmodelled_sections() {
+    // Phase F, task 2: `038` is modelled when the file carries no
+    // call-site/method-handle sections (the map-list check in the
+    // emitter still refuses those); `039`+ stay refused.
+    for version in ["039", "040"] {
         let mut bytes = build_test_dex("Lcom/test/A;", "run");
         bytes[4..7].copy_from_slice(version.as_bytes());
         refresh_integrity(&mut bytes).expect("refresh fixture integrity");
         let dex = DexParser::parse(&bytes).expect("parse versioned DEX");
         assert_eq!(dex.header.version, version);
-        let error = emit_dex(&dex, &RewritePlan::default()).expect_err("038/039 must fail");
+        let error = emit_dex(&dex, &RewritePlan::default()).expect_err("039+ must fail");
         assert!(
             error.to_string().contains(version),
             "error {error} must name the version"
         );
     }
+    let mut bytes = build_test_dex("Lcom/test/A;", "run");
+    bytes[4..7].copy_from_slice(b"038");
+    refresh_integrity(&mut bytes).expect("refresh fixture integrity");
+    let dex = DexParser::parse(&bytes).expect("parse 038 DEX");
+    let (emitted, _) =
+        emit_dex(&dex, &RewritePlan::default()).expect("038 without call sites emits");
+    let reparsed = DexParser::parse(&emitted).expect("038 output re-parses");
+    assert_eq!(reparsed.header.version, "038", "original version preserved");
 }
 
 #[test]

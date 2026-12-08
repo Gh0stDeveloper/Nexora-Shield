@@ -272,6 +272,7 @@ fn rewrite_configuration(
         None
     };
     Ok(MultiDexRewriteConfig {
+        rename_selection: None,
         rename,
         strip_metadata: c.dex.strip_metadata,
         ..MultiDexRewriteConfig::default()

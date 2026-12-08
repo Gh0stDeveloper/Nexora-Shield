@@ -72,8 +72,10 @@
 //!
 //! # Fail-closed behaviour
 //!
-//! * Versions other than `035`/`036`/`037` are refused (`038`/`039` add
-//!   call sites and method handles, which this emitter does not model).
+//! * Versions other than `035`/`036`/`037`/`038` are refused (`039`
+//!   and later are not modelled). `038` is accepted only under the
+//!   map-list rule below: a `038` file that actually carries
+//!   call-site or method-handle sections is still refused.
 //! * A linked DEX (`link_size != 0` or `link_off != 0`) is refused.
 //! * A rename or code entry that names an unknown string/method, or a
 //!   code entry for a method without code, is refused.
@@ -138,9 +140,14 @@ const TYPE_ENCODED_ARRAY_ITEM: u16 = 0x2005;
 const TYPE_ANNOTATIONS_DIRECTORY_ITEM: u16 = 0x2006;
 const TYPE_HIDDENAPI_CLASS_DATA_ITEM: u16 = 0xF000;
 
-/// DEX versions this emitter models. `038`/`039` add call sites and
-/// method handles and are refused (fail-closed).
-const SUPPORTED_VERSIONS: [&str; 3] = ["035", "036", "037"];
+/// DEX versions this emitter models. `038` is included (Phase F,
+/// task 2): the modelled section set is unchanged, the original
+/// version string is preserved on emit, and the map-list check in
+/// `validate_inputs` still refuses any file — `038` included —
+/// whose map carries call-site/method-handle (or other unmodelled)
+/// sections. The measured `038` target (GhostNexoraVPN 1.0.82)
+/// carries none. `039` and later remain refused (fail-closed).
+const SUPPORTED_VERSIONS: [&str; 4] = ["035", "036", "037", "038"];
 
 /// How many times the layout may be recomputed while the `code_off` ULEB
 /// widths settle. The widths move monotonically (the layout only grows or
@@ -321,7 +328,7 @@ pub fn emit_dex(dex: &DexFile, plan: &RewritePlan) -> Result<(Vec<u8>, EmitRepor
 fn validate_inputs(dex: &DexFile, plan: &RewritePlan) -> Result<()> {
     if !SUPPORTED_VERSIONS.contains(&dex.header.version.as_str()) {
         return Err(DexError::InvalidHeader(format!(
-            "unsupported DEX version {}, only 035/036/037 are modelled",
+            "unsupported DEX version {}, only 035/036/037/038 are modelled",
             dex.header.version
         )));
     }

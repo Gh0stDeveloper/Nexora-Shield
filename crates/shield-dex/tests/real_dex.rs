@@ -173,6 +173,7 @@ fn real_dex_metadata_only_rewrite() {
     let outputs = set
         .rewrite_selected(
             &MultiDexRewriteConfig {
+                rename_selection: None,
                 rename: None,
                 strip_metadata: true,
                 conservative_cross_dex_reflection: true,

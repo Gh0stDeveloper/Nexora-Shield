@@ -244,7 +244,9 @@ fn executor_e2e_fixture_full_cycle() {
     assert!(input.is_file(), "fixture APK missing: {}", input.display());
     let directory = test_directory("fixture-full-cycle");
     let output = directory.join("protected.apk");
-    let request = protection_request(input.clone(), output.clone());
+    let private_report = directory.join("production-evidence-rich.json");
+    let mut request = protection_request(input.clone(), output.clone());
+    request.private_report = Some(private_report.clone());
 
     let input_dex = {
         let zip = read_zip_directory(&input).expect("read fixture ZIP directory");
@@ -280,10 +282,22 @@ fn executor_e2e_fixture_full_cycle() {
             .unwrap_or_else(|| panic!("protected APK is missing entry {name}"))
     };
 
-    // 1. The output classes.dex is the stub DEX.
+    // 1. The output classes.dex is the stub DEX. Phase F task 2:
+    // the inventory excludes the manifest-component MainActivity
+    // from renaming, so on this minSdk<28 fixture mechanism D
+    // ships it unpacked in the stub DEX — the evidence records
+    // exactly that one class, and only it is permitted here.
+    // (Before task 2 the blanket rename renamed MainActivity too,
+    // so no exemption was recorded.)
+    let exempt = launcher_exempt_classes(&private_report);
+    assert_eq!(
+        exempt,
+        ["Ldev/nexora/shield/fixture/MainActivity;".to_owned()],
+        "launcher exemption is not the known minimal closure for this fixture"
+    );
     let stub_dex = read_decoded_entry(&output, entry("classes.dex"), MAX_DECODED_ENTRY_BYTES)
         .expect("decode stub DEX");
-    assert_stub_dex(&stub_dex, &[]);
+    assert_stub_dex(&stub_dex, &exempt);
 
     // 2. The real DEX is hidden in assets as a packed .dat.
     let packed = read_decoded_entry(

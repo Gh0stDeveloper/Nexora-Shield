@@ -71,6 +71,18 @@ pub struct MultiDexRewriteConfig {
     /// rename is skipped exactly as before. `None` keeps the
     /// pre-round-7 behaviour (any reflection skips the rename).
     pub reflection_allowlist: Option<ReflectionAllowlist>,
+    /// Inventory-derived rename selection (Phase F, task 2), parallel
+    /// to the set's units: the rename pass runs against THIS
+    /// selection instead of the shared `selected` one. The shared
+    /// selection still governs metadata stripping and the flow
+    /// layers; the rename selection is the obfuscation inventory's
+    /// renamable set (own-package classes minus every exclusion),
+    /// computed by the caller (`decide_rename` in shield-core).
+    /// `None` keeps the legacy behaviour: renaming follows the
+    /// shared selection. When `Some`, the caller has already made
+    /// the rename decision (including the scoped reflection rule),
+    /// so the cross-DEX reflection skip below does not re-decide it.
+    pub rename_selection: Option<Vec<Selection>>,
 }
 
 impl Default for MultiDexRewriteConfig {
@@ -81,6 +93,7 @@ impl Default for MultiDexRewriteConfig {
             conservative_cross_dex_reflection: true,
             flow: None,
             reflection_allowlist: None,
+            rename_selection: None,
         }
     }
 }
@@ -209,6 +222,18 @@ impl MultiDexSet {
         for (unit, selection) in self.units.iter().zip(selected) {
             selection.validate(&unit.dex)?;
         }
+        // Phase F, task 2: an inventory-derived rename selection must
+        // line up with the units exactly like the shared selection.
+        if let Some(rename_selection) = &config.rename_selection {
+            if rename_selection.len() != self.units.len() {
+                return Err(DexError::InvalidSelector(
+                    "rename selection count does not match canonical DEX inventory".into(),
+                ));
+            }
+            for (unit, selection) in self.units.iter().zip(rename_selection) {
+                selection.validate(&unit.dex)?;
+            }
+        }
         // Linked descriptors and signature-bound members share the same owner
         // selection across all units; unresolved contracts still fail closed.
         // Since round 4 the linked path below routes its global patches
@@ -226,7 +251,13 @@ impl MultiDexSet {
         // which could name any symbol in any unit — skips the rename,
         // exactly as the old blanket rule did. Without an allowlist
         // the old rule stands: any reflection skips the rename.
-        let cross_dex_reflection = config.conservative_cross_dex_reflection
+        // Phase F, task 2: with an inventory-derived rename selection
+        // the caller already applied the scoped reflection rule
+        // (unresolvable sites block only when their owner is a
+        // renamable own class), so the blanket skip must not
+        // re-decide it here.
+        let cross_dex_reflection = config.rename_selection.is_none()
+            && config.conservative_cross_dex_reflection
             && self.units.len() > 1
             && match &config.reflection_allowlist {
                 Some(allowlist) => allowlist.rename_disabled,
@@ -240,7 +271,8 @@ impl MultiDexSet {
             };
 
         let mut outputs = Vec::with_capacity(self.units.len());
-        for (unit, selection) in self.units.iter().zip(selected) {
+        for (unit_index, unit) in self.units.iter().enumerate() {
+            let selection = &selected[unit_index];
             let mut current = DexWriter::round_trip(&unit.dex)?;
             let mut rename_report = None;
             let mut metadata_report = None;
@@ -266,7 +298,16 @@ impl MultiDexSet {
                     unique_rename
                         .reflection_allowlist
                         .clone_from(&config.reflection_allowlist);
-                    let result = RenamePass::apply_selected(&parsed, &unique_rename, selection)?;
+                    // Phase F, task 2: with an inventory-derived
+                    // rename selection the rename pass runs against
+                    // it; the shared selection above still governs
+                    // metadata stripping below.
+                    let rename_selection = config
+                        .rename_selection
+                        .as_ref()
+                        .map_or(selection, |selections| &selections[unit_index]);
+                    let result =
+                        RenamePass::apply_selected(&parsed, &unique_rename, rename_selection)?;
                     current = result.bytes;
                     opaque_blobs_copied = result.opaque_blobs_copied;
                     rename_report = Some(result.report);

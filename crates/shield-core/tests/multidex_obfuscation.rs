@@ -56,10 +56,12 @@
 )]
 
 use nexora_shield_core::{
-    default_transform_config, DexTransformOptions, ProductionBuildContext, ProductionOverrides,
-    ProtectionProfile, ProtectionRequest,
+    build_inventory_for_apk, default_transform_config, DexTransformOptions, ProductionBuildContext,
+    ProductionOverrides, ProtectionProfile, ProtectionRequest, MAX_DEX_BYTES,
 };
-use nexora_shield_dex::{DexFile, DexParser, DexValidator};
+use nexora_shield_dex::{
+    canonical_dex_index, DexFile, DexInput, DexParser, DexValidator, MultiDexSet,
+};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::BTreeSet;
 use std::fs;
@@ -357,6 +359,29 @@ fn obfuscation_applies_to_every_dex_unit() {
         "per-DEX encoded strings must sum to the aggregate"
     );
 
+    // Phase F, task 2: the inventory exclusion set for the input,
+    // re-derived independently of the transform report.
+    let excluded_classes: BTreeSet<String> = {
+        let directory = read_zip_directory(&input_apk).unwrap();
+        let mut inputs = Vec::new();
+        for entry in &directory.entries {
+            if canonical_dex_index(&entry.name).is_none() {
+                continue;
+            }
+            let bytes = read_decoded_entry(&input_apk, entry, MAX_DEX_BYTES).unwrap();
+            inputs.push(DexInput {
+                name: entry.name.clone(),
+                bytes,
+            });
+        }
+        let set = MultiDexSet::parse(inputs).unwrap();
+        build_inventory_for_apk(&set, &directory, &input_apk, None).excluded_descriptors()
+    };
+    assert!(
+        !excluded_classes.is_empty(),
+        "fixture inventory must exclude at least the manifest components"
+    );
+
     // Per-DEX measurement, independent of the report: parse each
     // output unit and diff it against the matching input unit.
     let mut total_renamed = 0_usize;
@@ -425,15 +450,26 @@ fn obfuscation_applies_to_every_dex_unit() {
                 "fixture literal {literal:?} survives in the output {name} bytes"
             );
         }
-        // The original class descriptors of this unit must be gone
-        // from the output unit (they live only in the retrace map,
-        // never in the shipped DEX).
+        // Phase F, task 2 semantics: renamable class descriptors of
+        // this unit must be gone from the output unit (they live
+        // only in the retrace map, never in the shipped DEX), while
+        // inventory-excluded classes (manifest components such as
+        // MainActivity) survive under their original names by
+        // design. The exclusion set is re-derived from the input
+        // inventory, not taken from the report.
         let output_strings = string_values(&output_dex);
         for class in classes {
-            assert!(
-                !output_strings.contains(*class),
-                "original class descriptor {class} survives in the output {name}"
-            );
+            if excluded_classes.contains(*class) {
+                assert!(
+                    output_strings.contains(*class),
+                    "excluded class descriptor {class} must survive in the output {name}"
+                );
+            } else {
+                assert!(
+                    !output_strings.contains(*class),
+                    "renamable class descriptor {class} survives in the output {name}"
+                );
+            }
         }
         total_renamed += measured.renamed_total();
         total_code_changed += measured.code_changed_methods;

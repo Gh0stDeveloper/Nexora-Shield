@@ -4,8 +4,9 @@
 use crate::apk_compat::ClassReferenceChange;
 use crate::dex_selection::DexTransformOptions;
 use crate::obfuscation_inventory::{
-    build_inventory_for_apk, ObfuscationExclusionSummary, ObfuscationInventory,
-    ObfuscationInventorySummary, ObfuscationLevel,
+    build_inventory_for_apk, inventory_rename_selection, unresolvable_reflection_blockers,
+    ObfuscationExclusionSummary, ObfuscationInventory, ObfuscationInventorySummary,
+    ObfuscationLevel,
 };
 use crate::{CoreError, ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 use nexora_shield_crypto::{seal_retrace_map, KeySchedule, RetraceMap, RetraceRecord};
@@ -752,11 +753,20 @@ impl ProductionBuildContext {
         // the per-unit rename pass and the cross-DEX skip protect the
         // same symbols the decision computed.
         let rewrite_config = MultiDexRewriteConfig {
+            // Phase F, task 2: the inventory-derived rename
+            // selection + exclusion set from the decision. The
+            // shared `selected` still governs metadata/flow.
+            rename_selection: rename.rename_selection.clone(),
             rename: if rename.enabled {
                 rename_candidate.map(|mut candidate| {
                     candidate
                         .reflection_allowlist
                         .clone_from(&rename.reflection_allowlist);
+                    if let Some(inventory) = &rename.inventory {
+                        candidate
+                            .excluded_classes
+                            .clone_from(&inventory.excluded_descriptors());
+                    }
                     candidate
                 })
             } else {
@@ -958,7 +968,10 @@ impl ProductionBuildContext {
                 .as_ref()
                 .map(ObfuscationInventory::exclusion_summaries)
                 .unwrap_or_default(),
-            obfuscation_level: if rename.inventory.is_some() {
+            obfuscation_level: if rename.enabled {
+                // Phase F, task 2: inventory-driven rename ran.
+                ObfuscationLevel::SafeRename
+            } else if rename.inventory.is_some() {
                 ObfuscationLevel::InventoryOnly
             } else {
                 ObfuscationLevel::Off
@@ -1087,7 +1100,51 @@ impl ProductionBuildContext {
         // `verify_apk_compatibility`. The config is still cloned so
         // the retry below (which re-runs the rewrite from the same
         // config) sees the same plan.
-        let effective_config = config.clone();
+        let mut effective_config = config.clone();
+        // Phase F, task 2 (production lane): when renaming was
+        // requested, re-derive the inventory decision here so this
+        // lane never diverges from the diagnostic one — the rename
+        // runs against the inventory selection with the inventory
+        // exclusion set, or not at all (reason recorded). The
+        // provisioner (`provision_transform_config`) already ran
+        // the same decision; the derivation is deterministic on the
+        // same input, and re-deriving here keeps direct callers
+        // (retrace staging, integrated lane) fail-closed too. The
+        // flow/string layers keep the decision's allowlist either
+        // way.
+        let mut staging_inventory: Option<ObfuscationInventory> = None;
+        let mut staging_rename_ran = false;
+        let mut staging_rename_disabled_reason: Option<String> = None;
+        if let Some(candidate) = effective_config.rename.clone() {
+            let decision = decide_rename(&set, &directory, &source, Some(&candidate), &selected);
+            staging_inventory.clone_from(&decision.inventory);
+            if decision.enabled {
+                if let Some(rename) = &mut effective_config.rename {
+                    rename
+                        .reflection_allowlist
+                        .clone_from(&decision.reflection_allowlist);
+                    if let Some(inventory) = &decision.inventory {
+                        rename
+                            .excluded_classes
+                            .clone_from(&inventory.excluded_descriptors());
+                    }
+                }
+                effective_config
+                    .rename_selection
+                    .clone_from(&decision.rename_selection);
+                effective_config
+                    .reflection_allowlist
+                    .clone_from(&decision.reflection_allowlist);
+                staging_rename_ran = true;
+            } else {
+                staging_rename_disabled_reason.clone_from(&decision.reason);
+                effective_config.rename = None;
+                effective_config.rename_selection = None;
+                effective_config
+                    .reflection_allowlist
+                    .clone_from(&decision.reflection_allowlist);
+            }
+        }
         // Round 7 (R6.3 #13): a planner refusal on a shared member name
         // retries once without renaming instead of failing the whole
         // protect; every other refusal still fails the stage.
@@ -1099,6 +1156,9 @@ impl ProductionBuildContext {
             collect_staged_outputs(outputs, &originals, true);
         if let Some(reason) = rename_retry_reason {
             result.rename_disabled_reason = Some(reason);
+            staging_rename_ran = false;
+        } else if let Some(reason) = staging_rename_disabled_reason {
+            result.rename_disabled_reason = Some(reason);
         }
         result.manifest_diff = linked.manifest_diff;
         result.resource_diff = linked.resource_diff;
@@ -1106,20 +1166,27 @@ impl ProductionBuildContext {
             .reflection_allowlist
             .as_ref()
             .map(ReflectionAllowlistReport::from_allowlist);
-        // Phase F task 1: the inventory is computed and recorded
-        // here, in the production lane. It changes no protect
-        // behaviour — the rename guards are untouched — but the
-        // evidence now carries the renamable set and its exclusions
-        // (degradation, not silence, when renaming stays off).
-        let inventory = build_inventory_for_apk(
-            &set,
-            &directory,
-            &source,
-            effective_config.reflection_allowlist.as_ref(),
-        );
+        // Phase F tasks 1–2: the inventory is computed and recorded
+        // here, in the production lane — the renamable set, its
+        // exclusions and the level actually applied (degradation,
+        // not silence, when renaming stays off). Reuse the decision's
+        // inventory when staging derived one above (same input, same
+        // deterministic result); build it otherwise.
+        let inventory = staging_inventory.unwrap_or_else(|| {
+            build_inventory_for_apk(
+                &set,
+                &directory,
+                &source,
+                effective_config.reflection_allowlist.as_ref(),
+            )
+        });
         result.obfuscation_inventory = Some(inventory.summary());
         result.obfuscation_exclusions = inventory.exclusion_summaries();
-        result.obfuscation_level = ObfuscationLevel::InventoryOnly;
+        result.obfuscation_level = if staging_rename_ran {
+            ObfuscationLevel::SafeRename
+        } else {
+            ObfuscationLevel::InventoryOnly
+        };
         result.arsc_allowlisted_classes = effective_config
             .rename
             .as_ref()
@@ -1428,25 +1495,64 @@ pub(crate) struct RenameDecision {
     /// the rename config and the string layer both need it, whether
     /// or not renaming runs.
     pub(crate) reflection_allowlist: Option<ReflectionAllowlist>,
-    /// Phase F task 1: the obfuscation inventory for the set,
-    /// computed for RECORDING only — the verdict above is unchanged
-    /// (the gate replacement is task 2). Every return path carries
-    /// it, so a run with exclusions still records the inventory.
+    /// Phase F task 1: the obfuscation inventory for the set. Every
+    /// return path carries it, so a run with exclusions still
+    /// records the inventory.
     pub(crate) inventory: Option<ObfuscationInventory>,
+    /// Phase F, task 2: the inventory-derived rename selection the
+    /// caller threads into the rewrite config. `None` on the legacy
+    /// no-manifest path (the shared context selection governs, as
+    /// before Phase F) and whenever renaming is disabled.
+    pub(crate) rename_selection: Option<Vec<Selection>>,
 }
 
-/// Decide whether DEX renaming may run. Any native `.so` in the APK
-/// or any native method disables renaming: a DEX-only writer cannot
-/// relink the dynamic JNI contracts (`RegisterNatives`, `FindClass`
-/// strings, `dlsym`) that native code may use, so renaming a real app
-/// such as Nexora Player would risk breaking it at runtime. Reflection
-/// no longer disables renaming wholesale (round 7, R3): the allowlist
-/// protects exactly the symbols a reflective call can name, so
-/// renaming runs for the rest. Only a name no static analysis can
-/// resolve disables renaming — it could name any symbol in any unit.
+/// Decide whether DEX renaming may run (Phase F, task 2: the
+/// inventory-driven gate that replaces the old blanket native gate).
+///
+/// Renaming is enabled iff the inventory's renamable set is
+/// non-empty AND no unresolvable reflective site is owned by an own
+/// class. The exclusions that used to disable renaming wholesale
+/// now exclude exactly the affected classes:
+///
+/// * classes declaring `ACC_NATIVE` methods, classes named by a
+///   `.so` (static JNI binding or `FindClass` bytes), manifest
+///   components, Room database pairs, serialization/JSON classes
+///   and reflectively named classes never rename — the inventory
+///   carries each with its reason, and the caller threads both the
+///   exclusion set (`RenameConfig::excluded_classes`) and the
+///   renamable selection into the rewrite.
+/// * a `.so` that cannot be parsed as an ELF (including a hollow
+///   dynamic export) or cannot be read still disables renaming
+///   outright: its JNI surface is unverifiable at any granularity.
+/// * `JNI_OnLoad` (dynamic registration) alone no longer disables
+///   renaming. Dynamic registration can only bind native methods,
+///   and renamable classes declare none; `FindClass` references are
+///   byte-scanned per class. The dynamic libraries are recorded in
+///   the inventory evidence as the residual-risk caveat.
+/// * a renamable `NativeActivity` subclass still disables renaming
+///   (the framework loads its library at startup by name).
+///
+/// Reflection keeps its fail-closed core, scoped to the code being
+/// renamed: an unresolvable site owned by an own class disables
+/// renaming (own code computing a name at runtime plausibly names
+/// own renamable symbols). Unresolvable sites in third-party
+/// classes do not disable own-package renaming — third-party
+/// classes are never renamed, so their reflective targets keep
+/// their names — and are counted in the inventory summary as the
+/// recorded caveat, never silently ignored. On both real targets
+/// every unresolvable site is third-party-owned (measured, task 2
+/// notes).
+///
+/// Legacy fallback: when the manifest cannot be read there is no
+/// own-package scope to apply (synthetic/test inputs). The context
+/// selection then governs exactly as before Phase F, under the old
+/// blanket reflection rule. Real APKs always carry a readable
+/// binary manifest — later pipeline stages fail closed without
+/// one — so this path never applies to a shippable input.
+///
 /// The decision is recorded in the report instead of failing the
-#[allow(clippy::too_many_lines)]
 /// stage, so the other layers still run.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn decide_rename(
     set: &MultiDexSet,
     directory: &ZipDirectory,
@@ -1456,78 +1562,119 @@ pub(crate) fn decide_rename(
 ) -> RenameDecision {
     // Round 7 (R3): compute the reflection allowlist first. It is
     // needed even when renaming is off — the string layer must not
-    // encode the names it carries — and it decides whether reflection
-    // still disables renaming at all. The analysis never fails: a
+    // encode the names it carries. The analysis never fails: a
     // malformed method body degrades that method's sites to
-    // unresolvable (rename off), it never errors.
+    // unresolvable, it never errors.
     let allowlist = ReflectionAllowlist::analyze_set(set);
-    // Phase F task 1: the inventory is computed for RECORDING only.
-    // It does not change any verdict below — the gate replacement is
-    // task 2 — but every return path carries it, so the evidence
-    // records the renamable set even when renaming stays off.
+    // Phase F: the inventory drives the verdict (task 2); every
+    // return path carries it, so the evidence records the renamable
+    // set and its exclusions even when renaming stays off.
     let inventory = build_inventory_for_apk(set, directory, source, Some(&allowlist));
-    let Some(config) = rename else {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(
-                "renaming requires a provisioned diversity seed; none was supplied".into(),
-            ),
-            reflection_allowlist: Some(allowlist),
+    let make = |enabled: bool,
+                reason: Option<String>,
+                rename_selection: Option<Vec<Selection>>|
+     -> RenameDecision {
+        RenameDecision {
+            enabled,
+            reason,
+            reflection_allowlist: Some(allowlist.clone()),
             inventory: Some(inventory.clone()),
-        };
+            rename_selection,
+        }
     };
-    if allowlist.rename_disabled {
-        return RenameDecision {
-            enabled: false,
-            reason: allowlist.rename_disabled_reason.clone().or_else(|| {
+    let Some(config) = rename else {
+        return make(
+            false,
+            Some("renaming requires a provisioned diversity seed; none was supplied".into()),
+            None,
+        );
+    };
+    let legacy = inventory.manifest_unavailable;
+    if legacy && allowlist.rename_disabled {
+        return make(
+            false,
+            allowlist.rename_disabled_reason.clone().or_else(|| {
                 Some("DEX renaming disabled: reflection name not statically resolvable".into())
             }),
-            reflection_allowlist: Some(allowlist),
-            inventory: Some(inventory.clone()),
-        };
+            None,
+        );
     }
-    for unit in &set.units {
-        match CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, &allowlist) {
-            Ok(report) => {
-                if !report.native_methods.is_empty() {
-                    return RenameDecision {
-                        enabled: false,
-                        reason: Some(format!(
-                            "DEX renaming disabled: native methods in {}",
-                            unit.name
-                        )),
-                        reflection_allowlist: Some(allowlist),
-                        inventory: Some(inventory.clone()),
-                    };
-                }
-            }
-            Err(_) => {
-                return RenameDecision {
-                    enabled: false,
-                    reason: Some(format!(
-                        "DEX renaming disabled: compatibility analysis failed for {}",
-                        unit.name
-                    )),
-                    reflection_allowlist: Some(allowlist),
-                    inventory: Some(inventory.clone()),
-                };
-            }
+    if inventory.native_unparseable {
+        return make(
+            false,
+            Some(format!(
+                "DEX renaming disabled: {}",
+                inventory
+                    .native_audit_blocked
+                    .as_deref()
+                    .unwrap_or("native library cannot be parsed as an ELF; renaming refused")
+            )),
+            None,
+        );
+    }
+    if !legacy {
+        let blockers = unresolvable_reflection_blockers(set, &allowlist, &inventory.own_classes);
+        if let Some(blocker) = blockers.first() {
+            return make(
+                false,
+                Some(format!(
+                    "DEX renaming disabled: reflection name not statically resolvable in own code ({blocker}); {} blocking site(s) total",
+                    blockers.len()
+                )),
+                None,
+            );
+        }
+        if inventory.renamable_classes.is_empty() {
+            let counts: Vec<String> = inventory
+                .excluded
+                .iter()
+                .map(|(reason, classes)| format!("{}={}", reason.as_str(), classes.len()))
+                .collect();
+            let detail = if counts.is_empty() {
+                "no own classes defined".to_owned()
+            } else {
+                format!("all excluded: {}", counts.join(", "))
+            };
+            return make(
+                false,
+                Some(format!(
+                    "DEX renaming disabled: no renamable own classes ({} own classes, {detail})",
+                    inventory.own_classes.len()
+                )),
+                None,
+            );
+        }
+        if renamable_uses_native_activity(set, &inventory.renamable_classes) {
+            return make(
+                false,
+                Some(
+                    "DEX renaming disabled: a renamable class uses NativeActivity (the framework loads its native library at startup)"
+                        .to_owned(),
+                ),
+                None,
+            );
         }
     }
-    // Foreign-library gate: renaming is refused when the DEX loads a
-    // native library, a NativeActivity is in use, or a `.so` cannot be
-    // parsed as an ELF (including a hollow dynamic export), registers
-    // natives dynamically, or binds or references a DEX class (see
-    // `foreign_library_blocks_rename` — the orchestrator re-checks the
-    // same verdict after the transform as a fail-closed invariant).
-    if let Some(reason) = foreign_library_blocks_rename(set, directory, source) {
-        return RenameDecision {
-            enabled: false,
-            reason: Some(reason),
-            reflection_allowlist: Some(allowlist),
-            inventory: Some(inventory.clone()),
-        };
+    // Compatibility analysis must still succeed per unit; its
+    // native-method list no longer disables renaming (excluded
+    // classes carry the native methods — see the doc comment).
+    for unit in &set.units {
+        if CompatibilityAnalyzer::analyze_with_allowlist(&unit.dex, &allowlist).is_err() {
+            return make(
+                false,
+                Some(format!(
+                    "DEX renaming disabled: compatibility analysis failed for {}",
+                    unit.name
+                )),
+                None,
+            );
+        }
     }
+    let rename_selection = if legacy {
+        None
+    } else {
+        Some(inventory_rename_selection(set, &inventory))
+    };
     // Round 7 (R6.3 #13): pre-check the linked planner's shared member-name
     // criterion before deciding to rename. A defined member that shares its
     // name string with a framework reference in the same DEX (for example a
@@ -1535,73 +1682,44 @@ pub(crate) fn decide_rename(
     // planner refuse the whole transform at the rewrite step; disabling
     // renaming here, with the colliding member recorded, lets the other
     // layers (flow, strings, packer, VM) still run instead. The probe
-    // takes the allowlist computed above, so it reads the same
-    // compatibility reports the planner would.
-    match find_shared_member_name_collision(set, config, Some(&allowlist), selected) {
+    // takes the allowlist computed above and the effective rename
+    // selection, so it reads the same plan the planner would.
+    let probe_selection: &[Selection] = rename_selection.as_deref().unwrap_or(selected);
+    match find_shared_member_name_collision(set, config, Some(&allowlist), probe_selection) {
         Ok(Some(collision)) => {
-            return RenameDecision {
-                enabled: false,
-                reason: Some(format!(
+            return make(
+                false,
+                Some(format!(
                     "DEX renaming disabled: shared member name '{}' binds both {} (would be renamed) and {} (must stay untouched); renaming the string would also rename the framework reference",
                     collision.name, collision.renamed, collision.untouched
                 )),
-                reflection_allowlist: Some(allowlist),
-            inventory: Some(inventory.clone()),
-            };
+                None,
+            );
         }
         Ok(None) => {}
         Err(error) => {
-            return RenameDecision {
-                enabled: false,
-                reason: Some(format!(
+            return make(
+                false,
+                Some(format!(
                     "DEX renaming disabled: shared member-name pre-check failed ({error}); renaming refused rather than risking a partial rewrite"
                 )),
-                reflection_allowlist: Some(allowlist),
-            inventory: Some(inventory.clone()),
-            };
+                None,
+            );
         }
     }
-    RenameDecision {
-        enabled: true,
-        reason: None,
-        reflection_allowlist: Some(allowlist),
-        inventory: Some(inventory.clone()),
-    }
+    make(true, None, rename_selection)
 }
 
-/// A DEX references `System.loadLibrary` / `System.load` /
-/// `Runtime.loadLibrary` / `Runtime.load` — the DEX itself loads a
-/// native library, so renaming is unsafe even when the library looks
-/// inert on its own. Returns the offending reference, or `None`.
-fn dex_loads_native_libraries(set: &MultiDexSet) -> Option<String> {
-    for unit in &set.units {
-        let count = u32::try_from(unit.dex.methods.len()).unwrap_or(u32::MAX);
-        for index in 0..count {
-            let Some(method) = unit.dex.methods.get(index as usize) else {
-                continue;
-            };
-            let Some(owner) = unit.dex.type_descriptor(u32::from(method.class_idx)) else {
-                continue;
-            };
-            if owner != "Ljava/lang/System;" && owner != "Ljava/lang/Runtime;" {
-                continue;
-            }
-            let Some(name) = unit.dex.method_name(index) else {
-                continue;
-            };
-            if name == "loadLibrary" || name == "load" {
-                return Some(format!("{owner}->{name} referenced in {}", unit.name));
-            }
-        }
-    }
-    None
-}
-
-/// A DEX class extends `android.app.NativeActivity` (directly or
-/// through a chain of classes defined in the set). The framework
-/// loads the native library for such an activity at startup, so
-/// renaming is unsafe.
-fn dex_uses_native_activity(set: &MultiDexSet) -> bool {
+/// True when a renamable class extends `android.app.NativeActivity`
+/// (directly or through a chain of classes defined in the set). The
+/// framework loads the native library for such an activity at
+/// startup, so renaming it is unsafe. Manifest-named activities are
+/// already excluded as manifest components; this covers a renamable
+/// subclass the manifest does not name directly.
+fn renamable_uses_native_activity(
+    set: &MultiDexSet,
+    renamable: &std::collections::BTreeSet<String>,
+) -> bool {
     let mut superclasses: BTreeMap<&str, &str> = BTreeMap::new();
     for unit in &set.units {
         for class in &unit.dex.classes {
@@ -1617,8 +1735,8 @@ fn dex_uses_native_activity(set: &MultiDexSet) -> bool {
             superclasses.insert(class_name, super_name);
         }
     }
-    for class in superclasses.keys() {
-        let mut current = *class;
+    for class in renamable {
+        let mut current = class.as_str();
         let mut depth = 0_usize;
         while let Some(super_name) = superclasses.get(current) {
             if *super_name == "Landroid/app/NativeActivity;" {
@@ -1637,95 +1755,46 @@ fn dex_uses_native_activity(set: &MultiDexSet) -> bool {
     false
 }
 
-/// The manifest names `android.app.NativeActivity` as an activity
-/// directly (no DEX subclass). The framework loads the native
-/// library for it at startup, so renaming is unsafe. A missing or
-/// unparsable manifest is NOT evidence of `NativeActivity`: the
-/// manifest rewrite later in the pipeline parses it and fails
-/// closed there, so an unreadable manifest blocks protect on its
-/// own terms instead of misattributing the refusal to renaming.
-fn manifest_names_native_activity(directory: &ZipDirectory, source: &Path) -> bool {
-    let Some(entry) = directory
-        .entries
-        .iter()
-        .find(|entry| entry.name == "AndroidManifest.xml")
-    else {
-        return false;
-    };
-    let Ok(bytes) = read_decoded_entry(source, entry, 16 * 1024 * 1024) else {
-        return false;
-    };
-    let Ok(strings) = crate::android_binary_xml::inspect_binary_xml(&bytes) else {
-        return false;
-    };
-    strings
-        .iter()
-        .any(|value| value == "android.app.NativeActivity")
-}
-
-/// Audit every native library in the APK against renaming, with all
-/// defined class descriptors: a library blocks renaming when it
-/// cannot be parsed as an ELF (including a hollow dynamic export,
-/// whose function symbol resolves to no code section), registers
-/// natives dynamically, binds a DEX class, or contains a class
-/// descriptor as bytes. Returns the blocking reason, or `None`
-/// when every library is inert for renaming.
-/// Whether a foreign native library blocks DEX renaming for this input,
-/// using exactly the predicates `decide_rename` applies (same
-/// order, same reasons): the DEX loads a native library, a
-/// `NativeActivity` is in use, or a `.so` cannot be parsed as an ELF
-/// (including a hollow dynamic export), registers natives
-/// dynamically, or binds or references a DEX class. `None` means
-/// renaming is not blocked on foreign-library
-/// grounds (it may still be disabled for reflection, native methods or
-/// a shared member name — those are `decide_rename`'s other gates, not
-/// this one).
+/// Per-class native check for an explicit set of renamed class
+/// descriptors (Phase F, task 2): the scoped replacement for the
+/// old blanket foreign-library gate. Returns the blocking reason
+/// when a renamed class is unsafe, `None` when every renamed class
+/// is proven unrelated to every native library:
 ///
-/// The orchestrator (`crate::executor`) re-checks this after the DEX
-/// transform as a fail-closed invariant: renaming must never have run
-/// while a foreign library blocked it. The check re-derives the verdict
-/// from the input instead of trusting the executor implementation's
-/// report, so an implementation that ignored the decision fails closed
-/// here instead of shipping a DEX whose JNI names no longer resolve.
-/// A run whose rename was disabled by this gate proceeds with renaming
-/// off and the exact reason recorded on the staged result
-/// (`StagedDexResult::rename_disabled_reason`); that recorded
-/// degradation — never silence — is the pre-profile behaviour this
-/// re-check preserves.
-pub(crate) fn foreign_library_blocks_rename(
+/// * a `.so` that cannot be parsed as an ELF (including a hollow
+///   dynamic export) or cannot be read blocks — its JNI surface is
+///   unverifiable at any granularity;
+/// * a `.so` that names a renamed class (static JNI binding or a
+///   `FindClass` byte reference) blocks — renaming it would break
+///   the JNI link with no compile-time error;
+/// * a renamed `NativeActivity` subclass blocks — the framework
+///   loads its library at startup by name.
+///
+/// `JNI_OnLoad` alone does not block (see `decide_rename`): dynamic
+/// registration can only bind native methods, and the inventory
+/// never renames a class that declares one.
+///
+/// The orchestrator (`crate::executor`) re-checks this after the
+/// DEX transform as a fail-closed invariant, with the renamed set
+/// re-derived by diffing input and staged DEX class tables instead
+/// of trusting the executor implementation's report.
+pub(crate) fn renamed_classes_blocked_by_native(
     set: &MultiDexSet,
     directory: &ZipDirectory,
     source: &Path,
+    renamed_descriptors: &BTreeSet<String>,
 ) -> Option<String> {
-    if let Some(reference) = dex_loads_native_libraries(set) {
-        return Some(format!(
-            "DEX renaming disabled: DEX loads a native library ({reference})"
-        ));
-    }
-    if dex_uses_native_activity(set) || manifest_names_native_activity(directory, source) {
+    // An unparseable `.so` blocks even an empty renamed set: the
+    // caller only invokes this when renaming claimed symbols, and
+    // an unverifiable JNI surface means renaming must not have run
+    // at all (the `decide_rename` rule, re-derived here).
+    if renamable_uses_native_activity(set, renamed_descriptors) {
         return Some(
-            "DEX renaming disabled: NativeActivity in use (the framework loads its native library at startup)"
+            "a renamed class uses NativeActivity (the framework loads its native library at startup)"
                 .to_owned(),
         );
     }
-    native_library_blocks_rename_for_set(source, directory, set)
-        .map(|reason| format!("DEX renaming disabled: {reason}"))
-}
-
-fn native_library_blocks_rename_for_set(
-    source: &Path,
-    directory: &ZipDirectory,
-    set: &MultiDexSet,
-) -> Option<String> {
-    let mut descriptors: Vec<String> = Vec::new();
-    for unit in &set.units {
-        for class in &unit.dex.classes {
-            if let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) {
-                descriptors.push(descriptor.to_owned());
-            }
-        }
-    }
-    let descriptor_refs: Vec<&str> = descriptors.iter().map(String::as_str).collect();
+    let descriptor_refs: Vec<&str> = renamed_descriptors.iter().map(String::as_str).collect();
     for entry in &directory.entries {
         if !(entry.name.starts_with("lib/")
             && Path::new(&entry.name)
@@ -1734,10 +1803,26 @@ fn native_library_blocks_rename_for_set(
         {
             continue;
         }
-        if let Some(reason) =
-            crate::apk_compat::native_library_blocks_rename(source, entry, &descriptor_refs)
-        {
-            return Some(reason);
+        let Ok(bytes) = read_decoded_entry(
+            source,
+            entry,
+            crate::apk_compat::MAX_NATIVE_AUDIT_ENTRY_BYTES,
+        ) else {
+            return Some(format!(
+                "native library {} cannot be inspected; renaming refused",
+                entry.name
+            ));
+        };
+        let audit =
+            crate::apk_compat::audit_native_library_names(&bytes, &entry.name, &descriptor_refs);
+        if audit.unparseable {
+            return audit.blocked_reason;
+        }
+        if let Some(named) = audit.named.iter().next() {
+            return Some(format!(
+                "native library {} names renamed DEX class {} via JNI; renaming refused without a JNI re-link",
+                entry.name, named.class_descriptor
+            ));
         }
     }
     None
@@ -1767,6 +1852,7 @@ fn rewrite_with_rename_off_retry(
         {
             let reason = shared_name_retry_reason(set, config, selected);
             let retry_config = MultiDexRewriteConfig {
+                rename_selection: None,
                 rename: None,
                 strip_metadata: config.strip_metadata,
                 conservative_cross_dex_reflection: config.conservative_cross_dex_reflection,
@@ -2573,7 +2659,12 @@ mod tests {
 
     #[test]
     fn decide_rename_disables_unresolvable_reflection() {
-        let bytes = unresolvable_dex();
+        // Phase F, task 2 scoped rule: the probe class sits in the
+        // fixture manifest's own package, so its unresolvable
+        // `forName` site is own-code-owned and still disables
+        // renaming fail-closed (the pre-Phase-F blanket rule,
+        // scoped to the code being renamed).
+        let bytes = unresolvable_dex_for("Ldev/nexora/shield/fixture/Probe;");
         let set = MultiDexSet::parse(vec![DexInput {
             name: "classes.dex".to_owned(),
             bytes,
@@ -2593,7 +2684,7 @@ mod tests {
         let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
         assert!(
             !decision.enabled,
-            "unresolvable reflection must disable renaming"
+            "unresolvable reflection in own code must disable renaming"
         );
         let reason = decision.reason.clone().unwrap_or_default();
         assert!(
@@ -2606,6 +2697,43 @@ mod tests {
             .expect("allowlist computed");
         assert!(allowlist.rename_disabled);
         assert_ne!(allowlist.unresolved_descriptions().len(), 0);
+    }
+
+    #[test]
+    fn decide_rename_scopes_unresolvable_reflection_to_own_code() {
+        // The same unresolvable site in a THIRD-PARTY class (the
+        // probe stays under `com.test`, outside the fixture
+        // manifest package) must not disable own-package renaming:
+        // third-party classes are never renamed, so their
+        // reflective targets keep their names. The synthetic set
+        // defines no own classes at all here, so renaming is
+        // disabled for the empty-renamable reason instead — the
+        // assertion pins that the reflection rule did NOT fire.
+        let bytes = unresolvable_dex();
+        let set = MultiDexSet::parse(vec![DexInput {
+            name: "classes.dex".to_owned(),
+            bytes,
+        }])
+        .expect("parse synthetic DEX");
+        let selected = resolve_effective_selection(&set, &DexSelectorPolicy::default())
+            .expect("resolve selection");
+        let fixture = fixture_apk("executor_fixture/executor_fixture.apk");
+        let directory = read_zip_directory(&fixture).expect("read fixture ZIP");
+        let candidate = RenameConfig {
+            seed: 0x5eed,
+            ..RenameConfig::default()
+        };
+        let decision = decide_rename(&set, &directory, &fixture, Some(&candidate), &selected);
+        assert!(!decision.enabled, "no own classes to rename in this set");
+        let reason = decision.reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("no renamable own classes"),
+            "third-party unresolvable sites must not be the reason: {reason}"
+        );
+        assert!(
+            !reason.contains("in own code"),
+            "third-party unresolvable sites must not block: {reason}"
+        );
     }
 
     // --- Minimal byte-level DEX builder (test-only) -------------------
@@ -2637,6 +2765,13 @@ mod tests {
     /// register that is never written (a parameter), so the name is
     /// unresolvable and the allowlist disables renaming.
     fn unresolvable_dex() -> Vec<u8> {
+        unresolvable_dex_for("Lcom/test/Probe;")
+    }
+
+    /// Same DEX with the probe class under `probe_descriptor` (the
+    /// task 2 scoped reflection test puts it in the fixture's own
+    /// package so the unresolvable site is own-code-owned).
+    fn unresolvable_dex_for(probe_descriptor: &str) -> Vec<u8> {
         let mut strings: Vec<String> = Vec::new();
         let intern = |strings: &mut Vec<String>, value: &str| -> u32 {
             if let Some(index) = strings.iter().position(|s| s == value) {
@@ -2650,7 +2785,7 @@ mod tests {
         let class = intern(&mut strings, "Ljava/lang/Class;");
         let void = intern(&mut strings, "V");
         let foo = intern(&mut strings, "Lcom/test/Foo;");
-        let probe = intern(&mut strings, "Lcom/test/Probe;");
+        let probe = intern(&mut strings, probe_descriptor);
         let for_name_name = intern(&mut strings, "forName");
         let probe_name = intern(&mut strings, "probe");
         let run_name = intern(&mut strings, "run");

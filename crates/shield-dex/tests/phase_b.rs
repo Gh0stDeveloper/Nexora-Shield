@@ -148,6 +148,7 @@ fn canonical_multidex_round_trip_rewrites_every_unit() {
 
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig::default()),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,
@@ -236,6 +237,7 @@ fn o13_multidex_refuses_class_name_collisions_with_foreign_types() {
     .expect("single valid DEX");
     let renamed = solo
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig::default()),
             ..MultiDexRewriteConfig::default()
         })
@@ -256,6 +258,7 @@ fn o13_multidex_refuses_class_name_collisions_with_foreign_types() {
     ])
     .expect("original DEX inputs valid");
     let result = linked.rewrite(&MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig::default()),
         ..MultiDexRewriteConfig::default()
     });
@@ -282,6 +285,7 @@ fn o13_multidex_refuses_unsafe_cross_unit_renames_but_allows_metadata() {
     .expect("valid cross-unit link");
     let linked = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig::default()),
             strip_metadata: true,
             ..MultiDexRewriteConfig::default()
@@ -293,6 +297,7 @@ fn o13_multidex_refuses_unsafe_cross_unit_renames_but_allows_metadata() {
         .all(|output| output.audit.source_files_removed == 1));
     let metadata_only = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: None,
             strip_metadata: true,
             ..MultiDexRewriteConfig::default()
@@ -321,6 +326,7 @@ fn o13_linked_class_only_remapping_updates_cross_dex_type_references() {
     .expect("linked multidex input");
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: true,
                 rename_methods: false,
@@ -366,6 +372,7 @@ fn o13_linked_class_remapping_is_deterministic() {
     ])
     .expect("valid linked set");
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig {
             rename_classes: true,
             rename_methods: false,
@@ -398,6 +405,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
     .expect("canonical cross-DEX member fixture");
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_methods: true,
@@ -437,6 +445,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
     );
     let repeated = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_methods: true,
@@ -481,6 +490,7 @@ fn o13_member_linking_rejects_alias_to_untouched_import() {
     // string to also name the Owner.run import: conflicting definitions
     // must not be partially rewritten.
     let reject = set.rewrite(&MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig {
             selectors: vec![Selector::new(
                 SelectorKind::Method,
@@ -596,6 +606,7 @@ fn o13_member_linker_updates_inherited_method_and_field_aliases() {
     .expect("valid inherited references");
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_methods: true,
@@ -634,6 +645,7 @@ fn o13_virtual_closed_hierarchy_renames_owner_and_inherited_call() {
     .expect("valid virtual member fixture");
     let output = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_fields: false,
@@ -671,6 +683,7 @@ fn o13_virtual_method_with_external_superclass_is_kept() {
     .expect("local class extends unknown external SDK superclass");
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_methods: true,
@@ -704,6 +717,7 @@ fn o13_interface_method_and_inherited_implementation_share_one_name() {
     .expect("local parent and interface declarations");
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 rename_fields: false,
@@ -751,6 +765,7 @@ fn o13_interface_override_family_rejects_partial_selection() {
     };
     let error = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(policy),
             ..MultiDexRewriteConfig::default()
         })
@@ -786,6 +801,7 @@ fn o13_inherited_private_member_does_not_get_public_alias() {
     .expect("synthetic inputs");
     let err = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig {
                 rename_classes: false,
                 ..RenameConfig::default()
@@ -814,6 +830,7 @@ fn o13_cyclic_superclass_graph_is_rejected_before_rewrite() {
     ])
     .expect("structurally accepted input");
     let result = set.rewrite(&MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig {
             rename_classes: false,
             rename_fields: false,
@@ -918,6 +935,7 @@ fn o13_resolved_selection_preserves_excluded_dex_bytes_and_metadata() {
         nexora_shield_dex::Selection::default(),
     ];
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
@@ -963,6 +981,7 @@ fn o13_resolved_owner_selection_updates_imports_without_renaming_consumer_defini
     let outputs = set
         .rewrite_selected(
             &MultiDexRewriteConfig {
+                rename_selection: None,
                 rename: Some(RenameConfig {
                     rename_classes: false,
                     ..RenameConfig::default()
@@ -1274,6 +1293,7 @@ fn linked_class_variable_length_rename_goes_through_emitter() {
     ])
     .expect("linked multidex input");
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig {
             rename_classes: true,
             rename_methods: false,
@@ -2467,6 +2487,7 @@ fn multidex_load_order_and_three_unit_rewrite() {
 
     let outputs = set
         .rewrite(&MultiDexRewriteConfig {
+            rename_selection: None,
             rename: Some(RenameConfig::default()),
             strip_metadata: true,
             conservative_cross_dex_reflection: true,

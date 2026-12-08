@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         private_report: None,
     })?;
     let config = MultiDexRewriteConfig {
+        rename_selection: None,
         rename: Some(RenameConfig::default()),
         strip_metadata: true,
         conservative_cross_dex_reflection: true,

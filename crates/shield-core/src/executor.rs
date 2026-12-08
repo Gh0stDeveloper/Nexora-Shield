@@ -808,6 +808,7 @@ impl ProductionExecutor for UnregisteredProductionExecutor {
 #[must_use]
 pub fn default_transform_config() -> MultiDexRewriteConfig {
     MultiDexRewriteConfig {
+        rename_selection: None,
         rename: None,
         strip_metadata: true,
         conservative_cross_dex_reflection: true,
@@ -1023,49 +1024,76 @@ impl StageSelection {
 
 /// Fail-closed re-check of the rename / foreign-`.so` combination
 /// after the DEX transform (round 8, rule (a) — see
-/// [`StageSelection::validate_dependencies`]).
+/// [`StageSelection::validate_dependencies`]; Phase F, task 2
+/// per-class semantics).
 ///
-/// When the transform renamed symbols (`name_records > 0`), the input
-/// is re-examined with the same three foreign-library predicates
-/// `decide_rename` applies: a DEX that loads a native library, a
-/// `NativeActivity`, or a `.so` that binds or references a DEX class.
-/// If any of them blocks renaming, the run fails closed with the
-/// exact reason: renaming ran although a foreign native library
-/// blocks it, and without a JNI re-link the shipped DEX names would
-/// no longer resolve for the native library. The verdict is
-/// re-derived from the input instead of trusting the executor
-/// implementation's report, so an implementation that ignored the
-/// rename decision fails here instead of shipping a broken APK.
-/// Renaming with foreign libraries present but proven unrelated is
-/// legitimate and passes: the predicates only fire on a real block.
+/// When the transform renamed symbols (`name_records > 0`), the
+/// renamed class set is re-derived by diffing the input and staged
+/// DEX class tables — input descriptors that no longer exist in the
+/// staged output are the renamed classes — and each is re-checked
+/// against every native library in the input
+/// (`renamed_classes_blocked_by_native`): a `.so` that names a
+/// renamed class, an unparseable `.so`, or a renamed
+/// `NativeActivity` subclass fails the run closed with the exact
+/// reason. The verdict is re-derived from the input and the staged
+/// bytes instead of trusting the executor implementation's report,
+/// so an implementation that renamed a native-bound class fails
+/// here instead of shipping a DEX whose JNI names no longer
+/// resolve. Renaming with foreign libraries present but proven
+/// unrelated to every renamed class is legitimate and passes (the
+/// inventory-driven rename of Phase F depends on exactly that).
 ///
 /// # Errors
 ///
 /// Returns the exact blocking reason when renaming ran although a
-/// foreign native library blocks it, or when the input cannot be
-/// re-examined.
+/// foreign native library blocks a renamed class, or when the
+/// input/staged APKs cannot be re-examined.
 pub(crate) fn validate_rename_against_foreign_libraries(
     input: &Path,
     transformed: &TransformedDex,
 ) -> Result<()> {
+    fn load_set(path: &Path) -> Result<(MultiDexSet, nexora_shield_package::ZipDirectory)> {
+        let directory = read_zip_directory(path)?;
+        let mut inputs = Vec::new();
+        for entry in &directory.entries {
+            if canonical_dex_index(&entry.name).is_none() {
+                continue;
+            }
+            let bytes = read_decoded_entry(path, entry, crate::MAX_DEX_BYTES)?;
+            inputs.push(DexInput {
+                name: entry.name.clone(),
+                bytes,
+            });
+        }
+        let set = MultiDexSet::parse(inputs).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX transform validation: {error}"))
+        })?;
+        Ok((set, directory))
+    }
+    fn defined_descriptors(set: &MultiDexSet) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for unit in &set.units {
+            for class in &unit.dex.classes {
+                if let Some(descriptor) = unit.dex.type_descriptor(class.class_idx) {
+                    out.insert(descriptor.to_owned());
+                }
+            }
+        }
+        out
+    }
     if transformed.result.name_records == 0 {
         return Ok(());
     }
-    let directory = read_zip_directory(input)?;
-    let mut inputs = Vec::new();
-    for entry in &directory.entries {
-        if canonical_dex_index(&entry.name).is_none() {
-            continue;
-        }
-        let bytes = read_decoded_entry(input, entry, crate::MAX_DEX_BYTES)?;
-        inputs.push(DexInput {
-            name: entry.name.clone(),
-            bytes,
-        });
-    }
-    let set = MultiDexSet::parse(inputs)
-        .map_err(|error| CoreError::InvalidRequest(format!("DEX transform validation: {error}")))?;
-    if let Some(reason) = crate::dex_stage::foreign_library_blocks_rename(&set, &directory, input) {
+    let (input_set, directory) = load_set(input)?;
+    let (staged_set, _) = load_set(&transformed.staged_apk)?;
+    let staged_descriptors = defined_descriptors(&staged_set);
+    let renamed: std::collections::BTreeSet<String> = defined_descriptors(&input_set)
+        .difference(&staged_descriptors)
+        .cloned()
+        .collect();
+    if let Some(reason) =
+        crate::dex_stage::renamed_classes_blocked_by_native(&input_set, &directory, input, &renamed)
+    {
         return Err(CoreError::InvalidRequest(format!(
             "DEX renaming renamed {} symbols although a foreign native library blocks it ({reason}); renaming without a JNI re-link would ship DEX names the native library no longer resolves — no protected APK was created",
             transformed.result.name_records

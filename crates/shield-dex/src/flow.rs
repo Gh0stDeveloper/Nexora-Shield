@@ -1484,6 +1484,12 @@ pub fn verify_flow_rewrite(
             }
         }
     }
+    // Plaintext may only survive as its own string-data item. A raw
+    // framed-byte search false-positives on coincidental alignments
+    // inside other strings (e.g. a string ending "\tChild of " frames
+    // the 9-byte literal "Child of "), so matches count only at real
+    // string-data offsets parsed from the rebuilt header.
+    let string_data_offsets = framed_string_data_offsets(&rebuilt.bytes);
     for (string_idx, encoded) in &plan.encodings {
         let Some(original_value) = original.string(*string_idx) else {
             continue;
@@ -1492,7 +1498,7 @@ pub fn verify_flow_rewrite(
             continue;
         }
         let _ = encoded;
-        if contains_framed_string(&rebuilt.bytes, original_value) {
+        if contains_framed_string(&rebuilt.bytes, original_value, string_data_offsets.as_ref()) {
             return Err(DexError::UnsafeRename(format!(
                 "plaintext literal for string {string_idx} remains in the rebuilt DEX"
             )));
@@ -1617,8 +1623,14 @@ fn is_subsequence(haystack: &[u16], needle: &[u16]) -> bool {
 
 /// Search the rebuilt DEX for a framed string-data item: one-byte length,
 /// the MUTF-8 bytes, NUL terminator. Only used for ASCII literals shorter
-/// than 128 bytes, where the length is a single ULEB byte.
-fn contains_framed_string(bytes: &[u8], value: &str) -> bool {
+/// than 128 bytes, where the length is a single ULEB byte. When the
+/// rebuilt string-data offsets parsed successfully, a match counts only
+/// at a real string-data offset; otherwise any framed occurrence counts.
+fn contains_framed_string(
+    bytes: &[u8],
+    value: &str,
+    string_data_offsets: Option<&std::collections::HashSet<usize>>,
+) -> bool {
     if value.len() >= 128 || !value.is_ascii() {
         return false;
     }
@@ -1626,7 +1638,39 @@ fn contains_framed_string(bytes: &[u8], value: &str) -> bool {
     framed.push(value.len() as u8);
     framed.extend_from_slice(value.as_bytes());
     framed.push(0);
-    bytes.windows(framed.len()).any(|window| window == framed)
+    bytes
+        .windows(framed.len())
+        .enumerate()
+        .any(|(pos, window)| {
+            window == framed && string_data_offsets.is_none_or(|offsets| offsets.contains(&pos))
+        })
+}
+
+/// Parse the rebuilt DEX header's string_ids table (size at 0x38, offset
+/// at 0x3C) into the set of string-data offsets. Returns `None` when the
+/// header is implausible, so callers fall back to the unanchored search.
+fn framed_string_data_offsets(bytes: &[u8]) -> Option<std::collections::HashSet<usize>> {
+    if bytes.len() < 0x40 {
+        return None;
+    }
+    let read_u32 = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
+    let size = read_u32(0x38);
+    let off = read_u32(0x3c);
+    let table_end = off.checked_add(size.checked_mul(4)?)?;
+    if size == 0 || table_end > bytes.len() {
+        return None;
+    }
+    let mut offsets = std::collections::HashSet::with_capacity(size);
+    for i in 0..size {
+        let data_off = read_u32(off + 4 * i);
+        if data_off >= bytes.len() {
+            return None;
+        }
+        offsets.insert(data_off);
+    }
+    Some(offsets)
 }
 
 #[cfg(test)]
