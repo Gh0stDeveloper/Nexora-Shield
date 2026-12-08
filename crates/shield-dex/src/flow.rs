@@ -37,6 +37,17 @@
 //! do not fit the 4-bit fields of `new-array`, two low registers are saved
 //! and restored around that one instruction.
 //!
+//! Phase F task 3 raised the eligible literal length from 32 to a
+//! measured 128 UTF-16 units (`strings::MAX_OBFUSCATED_STRING_LEN`).
+//! No chunking machinery is needed for longer literals: the decode
+//! sequence is already per-unit straight-line code (8 code units per
+//! unit), so a 128-unit literal is the same sequence repeated — the
+//! register budget is unchanged (the same five temporaries), and the
+//! 32,767 code-unit method cap (`MAX_FLATTENED_INSNS`, enforced in
+//! `assess_method`/`rewrite_method`) is what bounds how many long
+//! sites one method may carry. Non-ASCII literals decode identically:
+//! the sequence XORs UTF-16 units, never bytes.
+//!
 //! # Fail-closed eligibility
 //!
 //! A method is rewritten only when every check passes; otherwise it is

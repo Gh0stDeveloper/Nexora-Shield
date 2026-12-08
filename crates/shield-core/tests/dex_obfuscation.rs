@@ -749,7 +749,12 @@ fn method_with_try_catch_is_skipped_not_corrupted() {
 }
 
 #[test]
-fn non_ascii_string_is_skipped_not_encoded() {
+fn non_ascii_string_is_encoded_and_round_trips() {
+    // Phase F task 3: non-ASCII literals encode via UTF-16-unit XOR
+    // (proven MUTF-8-safe in `strings.rs`: only the low 7 bits of
+    // each unit change). The plaintext must leave the table and
+    // some key byte 1..=127 must decode the stored value back to
+    // the exact original — never a silently mangled literal.
     let directory = test_directory("non-ascii");
     let input = directory.join("input.apk");
     let dex = build_const_string_dex("données");
@@ -765,11 +770,28 @@ fn non_ascii_string_is_skipped_not_encoded() {
     let report = context
         .transform_dex(&staging, &DexTransformOptions::default())
         .unwrap();
-    assert_eq!(report.strings_obfuscated, 0);
+    assert_eq!(report.strings_obfuscated, 1);
+    assert_eq!(report.string_protection, "encoding-only");
     let output = read_dex_from_apk(&staging, "classes.dex");
+    let strings = dex_strings(&output);
     assert!(
-        dex_strings(&output).iter().any(|value| value == "données"),
-        "non-ASCII literal must survive untouched, not silently mangled"
+        !strings.iter().any(|value| value == "données"),
+        "non-ASCII plaintext must not survive in the string table"
+    );
+    let round_trips = strings.iter().any(|value| {
+        (1u16..=127).any(|key| {
+            String::from_utf16(
+                &value
+                    .encode_utf16()
+                    .map(|unit| unit ^ key)
+                    .collect::<Vec<u16>>(),
+            )
+            .is_ok_and(|decoded| decoded == "données")
+        })
+    });
+    assert!(
+        round_trips,
+        "encoded value must decode back to the original; strings={strings:?}"
     );
     let reparsed = DexParser::parse(&output).unwrap();
     assert!(DexValidator::validate(&reparsed).is_ok());

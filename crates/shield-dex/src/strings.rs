@@ -7,13 +7,23 @@
 //!
 //! Encoding scheme (public, reversible by anyone reading the DEX):
 //!
-//! * Only ASCII literals whose characters are all in `0x20..=0x7e` and whose
-//!   length is 4..=32 are eligible. Each character `c` becomes `c ^ k`, where
-//!   `k` is a single byte derived deterministically from the string index and
-//!   the build seed. `k` is chosen so every encoded character stays a
-//!   single-byte MUTF-8 character and is never NUL, so the encoded value has
-//!   exactly the same MUTF-8 and UTF-16 length as the original and can be
-//!   written with the fixed-width string patcher.
+//! * Literals of 4..=128 UTF-16 code units are eligible (Phase F
+//!   task 3; the cap is measured — see `MAX_OBFUSCATED_STRING_LEN`).
+//!   Each UTF-16 unit `c` becomes `c ^ k`, where `k` is a single
+//!   byte in `1..=127` derived deterministically from the string
+//!   index and the build seed. XORing only the low 7 bits keeps the
+//!   encoded value a valid string of exactly the same UTF-16 length:
+//!   bits 7..15 of every unit are unchanged, so a BMP unit can never
+//!   enter the surrogate range `0xD800..=0xDFFF` (whose bits 11..15
+//!   it does not share), and a surrogate pair stays a pair (high vs
+//!   low surrogates differ at bit 10, also unchanged). The encoded
+//!   units are additionally required to be non-zero and to form a
+//!   valid `String` (`String::from_utf16` re-checks pairing), and
+//!   the result must differ from the original and from every
+//!   existing string value. Non-ASCII literals are therefore safe
+//!   to encode; their MUTF-8 byte length may change, so the encoded
+//!   value is written through the emitter's rename path (any
+//!   length, index-stable), not the fixed-width patcher.
 //! * The `k` byte is emitted as a `const/16` literal next to the decoding
 //!   instructions (see `flow.rs`). It is visible in the output DEX by
 //!   design: it is an obfuscation parameter, not a secret. Anyone who reads
@@ -38,12 +48,48 @@ use crate::error::{DexError, Result};
 use crate::model::{DexFile, ReferenceKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum literal length accepted for inline decoding. Longer literals
-/// stay plaintext and are reported as skipped.
-pub const MAX_OBFUSCATED_STRING_LEN: usize = 32;
-/// Minimum literal length. Shorter literals are not worth the code growth
-/// and would make the plaintext-absence check unreliable.
+/// Maximum literal length accepted for inline decoding, in UTF-16
+/// code units. Longer literals stay plaintext and are reported as
+/// skipped. Measured on the Phase F task 3 targets (eligible-shape
+/// literals: literal-only, not referenced outside code, every
+/// loading method structurally rewritable): cap 32 covered 75.4%
+/// (VPN) / 71.2% (Player), cap 64 covered 90.5% / 86.4%, cap 128
+/// covered 95.3% / 90.3%, and cap 256 added only +0.9/+0.6 points —
+/// so 128 is the measured knee. Each unit costs 8 code units of
+/// inline decode (`flow.rs`), and the 32,767 code-unit method cap
+/// still applies on top.
+pub const MAX_OBFUSCATED_STRING_LEN: usize = 128;
+/// Minimum literal length, in UTF-16 code units. Shorter literals
+/// are not worth the code growth and would make the
+/// plaintext-absence check unreliable.
 pub const MIN_OBFUSCATED_STRING_LEN: usize = 4;
+
+/// Why one literal was left as plaintext by the encoder itself
+/// (length bounds or no safe key). Recorded verbatim in the plan's
+/// `skipped` map so evidence can count skip reasons per category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeSkip {
+    /// Fewer than [`MIN_OBFUSCATED_STRING_LEN`] UTF-16 units.
+    TooShort,
+    /// More than [`MAX_OBFUSCATED_STRING_LEN`] UTF-16 units.
+    TooLong,
+    /// No key byte in 1..=127 keeps every encoded unit non-zero,
+    /// the result a valid string distinct from the original and
+    /// from every existing value.
+    NoSafeKey,
+}
+
+impl EncodeSkip {
+    /// Stable machine-readable skip reason for evidence.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::TooShort => "literal shorter than 4 UTF-16 units",
+            Self::TooLong => "literal longer than 128 UTF-16 units (inline-decode cap)",
+            Self::NoSafeKey => "no safe encoding key byte exists",
+        }
+    }
+}
 
 /// One encoded literal: the value written into the string table and the
 /// single public byte the runtime decoder XORs with.
@@ -149,15 +195,12 @@ impl StringObfuscationPlan {
                 );
                 continue;
             }
-            match encode_ascii_string(value, *string_idx, seed, &existing_values) {
-                Some(encoded) => {
+            match encode_literal(value, *string_idx, seed, &existing_values) {
+                Ok(encoded) => {
                     plan.encodings.insert(*string_idx, encoded);
                 }
-                None => {
-                    plan.skipped.insert(
-                        *string_idx,
-                        "not an ASCII literal of length 4..=32, or no safe key byte exists".into(),
-                    );
+                Err(skip) => {
+                    plan.skipped.insert(*string_idx, skip.reason().into());
                 }
             }
         }
@@ -233,50 +276,51 @@ pub fn is_literal_only_string(
     true
 }
 
-/// Encode one literal with a public per-string XOR byte.
+/// Encode one literal with a public per-string XOR byte over its
+/// UTF-16 units (see the module header for why this is MUTF-8-safe
+/// for non-ASCII values too).
 ///
-/// Returns `None` when the value cannot be encoded at fixed width (non-ASCII
-/// characters, length outside 4..=32) or when no key byte keeps every encoded
-/// character a valid single-byte MUTF-8 character distinct from every
-/// existing string value.
-fn encode_ascii_string(
+/// Returns the precise skip reason when the literal is outside the
+/// 4..=128 UTF-16-unit bounds or no key byte in 1..=127 works.
+fn encode_literal(
     value: &str,
     string_idx: u32,
     seed: u64,
     existing_values: &BTreeSet<&str>,
-) -> Option<EncodedString> {
-    let chars: Vec<u8> = value.bytes().collect();
-    if chars.len() < MIN_OBFUSCATED_STRING_LEN || chars.len() > MAX_OBFUSCATED_STRING_LEN {
-        return None;
+) -> std::result::Result<EncodedString, EncodeSkip> {
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() < MIN_OBFUSCATED_STRING_LEN {
+        return Err(EncodeSkip::TooShort);
     }
-    if !chars.iter().all(|byte| (0x20..=0x7e).contains(byte)) {
-        return None;
+    if units.len() > MAX_OBFUSCATED_STRING_LEN {
+        return Err(EncodeSkip::TooLong);
     }
-    // Deterministic starting key from the string index and the build seed.
-    let mut key =
-        (0x5a_u64 ^ u64::from(string_idx).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ seed) as u8;
-    for _ in 0..128 {
-        if key == 0 {
-            key = 1;
-            continue;
-        }
-        let encoded: Vec<u8> = chars.iter().map(|byte| byte ^ key).collect();
-        // Encoded bytes must stay single-byte MUTF-8 (never NUL, never >= 0x80).
-        if encoded.iter().all(|byte| (0x01..=0x7f).contains(byte)) {
-            let encoded_string = String::from_utf8(encoded).ok()?;
-            if encoded_string != value && !existing_values.contains(encoded_string.as_str()) {
-                return Some(EncodedString {
-                    key,
-                    encoded: encoded_string,
-                });
+    // Deterministic starting key from the string index and the build
+    // seed, folded into the documented 1..=127 range (only the low
+    // 7 bits flip — see the module header proof).
+    let derived =
+        (0x5a_u64 ^ u64::from(string_idx).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ seed) as u16;
+    let mut key = (derived % 127 + 1) as u8;
+    for _ in 0..127 {
+        let key16 = u16::from(key);
+        let encoded_units: Vec<u16> = units.iter().map(|unit| unit ^ key16).collect();
+        // Encoded units must never be NUL, and the result must be a
+        // valid string (surrogate pairing re-checked here, fail
+        // closed) distinct from the original and from every
+        // existing value.
+        if encoded_units.iter().all(|unit| *unit != 0) {
+            if let Ok(encoded_string) = String::from_utf16(&encoded_units) {
+                if encoded_string != value && !existing_values.contains(encoded_string.as_str()) {
+                    return Ok(EncodedString {
+                        key,
+                        encoded: encoded_string,
+                    });
+                }
             }
         }
-        key = key.wrapping_add(1);
-        if key == 0 {
-            key = 1;
-        }
+        key = if key >= 127 { 1 } else { key + 1 };
     }
-    None
+    Err(EncodeSkip::NoSafeKey)
 }
 
 /// String indices referenced outside executable code: annotations, static
@@ -725,39 +769,124 @@ fn read_uleb(dex: &DexFile, offset: usize) -> Result<(u32, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_ascii_string, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN};
+    use super::{encode_literal, EncodeSkip, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN};
     use std::collections::BTreeSet;
 
-    #[test]
-    fn encoding_is_fixed_width_ascii_and_reversible() -> Result<(), crate::DexError> {
-        let existing: BTreeSet<&str> = BTreeSet::new();
-        let encoded = encode_ascii_string("secret", 3, 0x4e45_584f_5241_5348, &existing).ok_or(
+    /// Decode exactly like the inline sequence in `flow.rs` does:
+    /// XOR every UTF-16 unit of the encoded value with the key.
+    fn decode_like_flow(
+        encoded: &super::EncodedString,
+    ) -> std::result::Result<String, crate::DexError> {
+        String::from_utf16(
+            &encoded
+                .encoded
+                .encode_utf16()
+                .map(|unit| unit ^ u16::from(encoded.key))
+                .collect::<Vec<u16>>(),
+        )
+        .map_err(|_| crate::DexError::InvalidInstruction {
+            offset: 0,
+            reason: "flow decode of an encoded literal must be valid UTF-16".into(),
+        })
+    }
+
+    fn must_encode(
+        value: &str,
+        string_idx: u32,
+        seed: u64,
+        existing: &BTreeSet<&str>,
+    ) -> std::result::Result<super::EncodedString, crate::DexError> {
+        encode_literal(value, string_idx, seed, existing).map_err(|skip| {
             crate::DexError::InvalidInstruction {
                 offset: 0,
-                reason: "fixture literal must be encodable".into(),
-            },
-        )?;
-        assert_eq!(encoded.encoded.len(), "secret".len());
-        assert!(encoded.encoded.is_ascii());
+                reason: format!("literal {value:?} must encode, skipped as {skip:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn encoding_is_same_utf16_length_and_reversible() -> Result<(), crate::DexError> {
+        let existing: BTreeSet<&str> = BTreeSet::new();
+        let encoded =
+            encode_literal("secret", 3, 0x4e45_584f_5241_5348, &existing).map_err(|skip| {
+                crate::DexError::InvalidInstruction {
+                    offset: 0,
+                    reason: format!("fixture literal must be encodable: {skip:?}"),
+                }
+            })?;
+        assert_eq!(
+            encoded.encoded.encode_utf16().count(),
+            "secret".encode_utf16().count()
+        );
         assert_ne!(encoded.encoded, "secret");
-        let decoded: String = encoded
-            .encoded
-            .bytes()
-            .map(|byte| byte ^ encoded.key)
-            .map(char::from)
-            .collect();
-        assert_eq!(decoded, "secret");
+        assert_eq!(decode_like_flow(&encoded)?, "secret");
         Ok(())
     }
 
     #[test]
-    fn encoding_refuses_short_long_and_non_ascii_literals() {
+    fn encoding_bounds_are_measured_utf16_units() -> Result<(), crate::DexError> {
         let existing: BTreeSet<&str> = BTreeSet::new();
-        assert!(encode_ascii_string("abc", 0, 0, &existing).is_none());
-        assert!(encode_ascii_string("s€cret", 0, 0, &existing).is_none());
+        assert_eq!(
+            encode_literal("abc", 0, 0, &existing),
+            Err(EncodeSkip::TooShort)
+        );
         let long = "a".repeat(MAX_OBFUSCATED_STRING_LEN + 1);
-        assert!(encode_ascii_string(&long, 0, 0, &existing).is_none());
+        assert_eq!(
+            encode_literal(&long, 0, 0, &existing),
+            Err(EncodeSkip::TooLong)
+        );
+        let cap = "a".repeat(MAX_OBFUSCATED_STRING_LEN);
+        let encoded = must_encode(&cap, 0, 0, &existing)?;
+        assert_eq!(decode_like_flow(&encoded)?, cap);
         let min = "a".repeat(MIN_OBFUSCATED_STRING_LEN);
-        assert!(encode_ascii_string(&min, 0, 0, &existing).is_some());
+        assert!(encode_literal(&min, 0, 0, &existing).is_ok());
+        // A 33-unit literal — refused before task 3 — now encodes.
+        let over_old_cap = "b".repeat(33);
+        let encoded = must_encode(&over_old_cap, 5, 7, &existing)?;
+        assert_eq!(decode_like_flow(&encoded)?, over_old_cap);
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_covers_non_ascii_and_astral_literals() -> Result<(), crate::DexError> {
+        let existing: BTreeSet<&str> = BTreeSet::new();
+        for value in ["s€cret", "café con leche", "日本語のテキスト", "🔐vault🔐"] {
+            let encoded = must_encode(value, 11, 99, &existing)?;
+            assert_ne!(encoded.encoded, value);
+            assert_eq!(
+                encoded.encoded.encode_utf16().count(),
+                value.encode_utf16().count(),
+                "encoded UTF-16 length must match for {value:?}"
+            );
+            assert_eq!(decode_like_flow(&encoded)?, value);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_never_produces_nul_or_collides_with_existing_values() -> Result<(), crate::DexError>
+    {
+        // 'ZZZZ' with a starting key of 'Z' would encode to NULs; the
+        // key search must move on instead.
+        let existing: BTreeSet<&str> = BTreeSet::new();
+        let encoded = must_encode("ZZZZ", 0, 0, &existing)?;
+        assert!(!encoded.encoded.encode_utf16().any(|unit| unit == 0));
+        assert_eq!(decode_like_flow(&encoded)?, "ZZZZ");
+        // A value whose only encodings collide with an existing
+        // string must be skipped, never written over the other entry.
+        let mut taken: BTreeSet<&str> = BTreeSet::new();
+        let first = must_encode("collide-me", 4, 3, &existing)?;
+        taken.insert(first.encoded.as_str());
+        match encode_literal("collide-me", 4, 3, &taken) {
+            Ok(second) => assert_ne!(second.encoded, first.encoded),
+            Err(EncodeSkip::NoSafeKey) => {}
+            Err(other) => {
+                return Err(crate::DexError::InvalidInstruction {
+                    offset: 0,
+                    reason: format!("unexpected skip reason {other:?}"),
+                });
+            }
+        }
+        Ok(())
     }
 }

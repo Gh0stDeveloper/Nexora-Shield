@@ -72,7 +72,7 @@ pub use ownership::{
     descriptor_to_dotted, dotted_to_descriptor, package_of, package_of_dotted, Ownership,
 };
 pub use parser::DexParser;
-pub use rebuild::{rebuild_with_code, RebuildReport};
+pub use rebuild::{rebuild_with_code, rebuild_with_code_and_renames, RebuildReport};
 pub use reflection::{
     NameSource, ReflectionAllowlist, ReflectionSite, ReflectionSymbol, SiteKind, UnresolvedKind,
 };
@@ -81,7 +81,7 @@ pub use selector::{
 };
 pub use serialization::{SerializationKind, SerializationReport};
 pub use strings::{
-    const_string_sites, is_literal_only_string, non_code_string_refs, EncodedString,
+    const_string_sites, is_literal_only_string, non_code_string_refs, EncodeSkip, EncodedString,
     StringObfuscationPlan, MAX_OBFUSCATED_STRING_LEN, MIN_OBFUSCATED_STRING_LEN,
 };
 pub use transform::{

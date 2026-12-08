@@ -12,7 +12,7 @@ use crate::{CoreError, ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_
 use nexora_shield_crypto::{seal_retrace_map, KeySchedule, RetraceMap, RetraceRecord};
 use nexora_shield_dex::{
     assess_method, canonical_dex_index, const_string_sites, find_shared_member_name_collision,
-    is_literal_only_string, non_code_string_refs, rebuild_with_code, rewrite_method,
+    is_literal_only_string, non_code_string_refs, rebuild_with_code_and_renames, rewrite_method,
     structurally_rewritable, verify_flow_rewrite, CompatibilityAnalyzer, DexInput, DexParser,
     DexRewriteOutput, DexValidator, DexWriter, FlowConfig, FlowLayerConfig, MethodFlowReport,
     MultiDexRewriteConfig, MultiDexSet, NewCode, ReflectionAllowlist, ReflectionSymbol,
@@ -244,6 +244,11 @@ pub struct FlowLayerUnit {
     pub strings_obfuscated: usize,
     /// String literals left as plaintext in this unit.
     pub strings_skipped: usize,
+    /// Plaintext literals by skip reason (Phase F task 3 evidence):
+    /// the plan's per-literal reasons, counted. Reasons are the
+    /// stable strings from `StringObfuscationPlan::build` /
+    /// `EncodeSkip::reason`.
+    pub strings_skipped_by_reason: BTreeMap<String, usize>,
 }
 
 /// Outcome of the flow + string layers (layers 1b + 2) for the whole
@@ -258,6 +263,9 @@ pub struct FlowLayersOutcome {
     pub strings_obfuscated: usize,
     /// String literals left as plaintext across all units.
     pub strings_skipped: usize,
+    /// Plaintext literals by skip reason, across all units (see
+    /// [`FlowLayerUnit::strings_skipped_by_reason`]).
+    pub strings_skipped_by_reason: BTreeMap<String, usize>,
     /// Set when string encoding was unavailable for a unit.
     pub strings_disabled_reason: Option<String>,
     /// Per-DEX outcome, in canonical DEX order.
@@ -350,8 +358,20 @@ pub struct DexTransformReport {
     pub methods_skipped_for_flow: usize,
     pub strings_obfuscated: usize,
     pub strings_skipped: usize,
+    /// Plaintext literals by skip reason (Phase F task 3): length
+    /// bounds, non-literal uses, exclusion categories (reflection
+    /// naming, resource names, manifest actions/authorities),
+    /// non-rewritable loaders. Never labelled "encrypted".
+    pub strings_skipped_by_reason: BTreeMap<String, usize>,
     pub strings_disabled_reason: Option<String>,
     pub string_protection: String,
+    /// Always `true`: lazy AEAD string decryption (PLAN-F design
+    /// (a)) is designed but NOT implemented — it needs a native
+    /// key-lifetime change this stage does not make. See
+    /// `docs/PHASE-F-STRING-DECRYPT-DESIGN.md`. Recorded so the
+    /// evidence never implies ciphertext strings at rest beyond
+    /// the whole-DEX seal option B already provides.
+    pub string_aead_deferred: bool,
     pub assets_renamed: Vec<AssetRename>,
     /// Which rewriter produced the output. Always `"full-emitter"`.
     pub rewriter: String,
@@ -443,6 +463,73 @@ fn reflection_naming_string_indices(
         .collect()
 }
 
+/// String-table indices in one DEX that name resources resolved by
+/// `getIdentifier` (Phase F task 3): the literal names the
+/// allowlist's resource sites proved. The string layer excludes
+/// exactly these indices from encoding — the task 1 inventory
+/// counts the same set as `resource_names`, and
+/// `ReflectionAllowlist::naming_resource_names` documents this
+/// layer as its consumer. Encoding one would still rebuild the
+/// same runtime value, so this is conservative, never correctness-
+/// critical; it keeps resource-name literals out of the encoded
+/// set by construction.
+fn resource_name_string_indices(
+    dex: &nexora_shield_dex::DexFile,
+    allowlist: &ReflectionAllowlist,
+) -> BTreeSet<u32> {
+    let names = allowlist.naming_resource_names();
+    if names.is_empty() {
+        return BTreeSet::new();
+    }
+    dex.strings
+        .iter()
+        .enumerate()
+        .filter(|(_, string)| names.contains(&string.value))
+        .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+        .collect()
+}
+
+/// Manifest string values the string layer must never encode
+/// (Phase F task 3, task 1 oracle categories): intent actions
+/// (`android.intent.action.*`) and provider-authority-shaped
+/// values (dotted, no spaces/slashes/descriptor brackets) from the
+/// manifest string pool. Best-effort by design: an unreadable
+/// manifest yields an empty set — the core safety of encoding
+/// (literal-only + every-site-rewritten) does not depend on this
+/// conservative layer, and the APK was already validated upstream.
+fn manifest_excluded_string_values(source: &Path, directory: &ZipDirectory) -> BTreeSet<String> {
+    let Some(entry) = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name == "AndroidManifest.xml")
+    else {
+        return BTreeSet::new();
+    };
+    let Ok(bytes) = read_decoded_entry(source, entry, 16 * 1024 * 1024) else {
+        return BTreeSet::new();
+    };
+    let Ok(pool) = crate::android_binary_xml::inspect_string_pool(&bytes) else {
+        return BTreeSet::new();
+    };
+    pool.into_iter()
+        .filter(|value| value.starts_with("android.intent.action.") || is_authority_shaped(value))
+        .collect()
+}
+
+/// Whether a manifest pool value has the shape of a provider
+/// authority: at least one dot, only `[A-Za-z0-9._-]`, and not a
+/// class descriptor. Deliberately conservative (over-exclusion is
+/// safe; under-exclusion is what the oracle test guards against
+/// for the authority category).
+fn is_authority_shaped(value: &str) -> bool {
+    value.contains('.')
+        && !value.starts_with('L')
+        && !value.ends_with(';')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Run the flow + string layers (layers 1b + 2) over the staged DEX
 /// units and update `replacements` in place.
 ///
@@ -484,16 +571,18 @@ fn apply_flow_and_string_layers(
     asset_renames: &[PlannedAssetRename],
     asset_excluded: &BTreeMap<String, BTreeSet<u32>>,
     reflection_allowlist: Option<&ReflectionAllowlist>,
+    manifest_excluded_values: &BTreeSet<String>,
     opaque_blobs_copied: &mut OpaqueBlobCounts,
 ) -> Result<FlowLayersOutcome> {
-    // Layers 1b + 2 per unit: string plan, fixed-width table patches,
-    // flow rewrite, emitter rebuild, verification. The table patches
-    // below stay on `DexWriter::patch_strings` deliberately: both
-    // producers guarantee same-length replacements (encoded literals
-    // keep their character count by construction, asset renames keep
-    // the entry-name length by construction), so the fixed-width
-    // writer still applies. Variable-length work — renames and code
-    // rewrites — goes through the emitter (`rebuild_with_code`).
+    // Layers 1b + 2 per unit: string plan, table patches, flow
+    // rewrite, emitter rebuild, verification. Asset renames stay on
+    // `DexWriter::patch_strings` (their producer guarantees
+    // same-length replacements by construction). Encoded literals
+    // go through the emitter's rename path instead (Phase F task
+    // 3): a non-ASCII literal's encoded MUTF-8 byte length may
+    // differ from the original's, which the fixed-width writer
+    // refuses; `RewritePlan.renames` accepts any length with a
+    // stable index, and the code rewrite rides the same rebuild.
     let flow_config = FlowConfig {
         flatten: flow.flatten_control_flow,
         decode_strings: flow.obfuscate_strings,
@@ -504,6 +593,7 @@ fn apply_flow_and_string_layers(
         methods_skipped: 0,
         strings_obfuscated: 0,
         strings_skipped: 0,
+        strings_skipped_by_reason: BTreeMap::new(),
         strings_disabled_reason: None,
         units: Vec::with_capacity(units.len()),
     };
@@ -534,6 +624,20 @@ fn apply_flow_and_string_layers(
         let mut excluded = asset_excluded_here;
         if let Some(allowlist) = reflection_allowlist {
             excluded.extend(reflection_naming_string_indices(dex, allowlist));
+            // Phase F task 3: `getIdentifier` resource-name literals
+            // join the exclusion set (task 1 oracle category).
+            excluded.extend(resource_name_string_indices(dex, allowlist));
+        }
+        // Phase F task 3: manifest intent-action / authority values
+        // join the exclusion set by value (task 1 oracle categories).
+        if !manifest_excluded_values.is_empty() {
+            excluded.extend(
+                dex.strings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, string)| manifest_excluded_values.contains(&string.value))
+                    .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX)),
+            );
         }
         let plan = if flow.obfuscate_strings {
             StringObfuscationPlan::build(dex, &structurally, &excluded, flow.seed)
@@ -557,23 +661,36 @@ fn apply_flow_and_string_layers(
         outcome.strings_skipped += plan.skipped.len();
         let unit_strings_obfuscated = plan.encodings.len();
         let unit_strings_skipped = plan.skipped.len();
+        let mut unit_skipped_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+        for reason in plan.skipped.values() {
+            *unit_skipped_by_reason.entry(reason.clone()).or_default() += 1;
+            *outcome
+                .strings_skipped_by_reason
+                .entry(reason.clone())
+                .or_default() += 1;
+        }
         if outcome.strings_disabled_reason.is_none() {
             outcome
                 .strings_disabled_reason
                 .clone_from(&plan.disabled_reason);
         }
-        // Fixed-width string table patches: encoded literals plus asset
-        // filenames (disjoint indices by construction).
+        // Table writes, split by producer guarantee (Phase F task
+        // 3): asset filenames keep the fixed-width patcher (same
+        // length by construction, disjoint indices); encoded
+        // literals ride the emitter rebuild below as index-stable
+        // renames of any length.
         let mut patches: BTreeMap<u32, String> = BTreeMap::new();
-        for (string_idx, encoded) in &plan.encodings {
-            patches.insert(*string_idx, encoded.encoded.clone());
-        }
         for rename in asset_renames
             .iter()
             .filter(|rename| rename.unit_name == *name)
         {
             patches.insert(rename.string_idx, rename.new_value.clone());
         }
+        let encoding_renames: BTreeMap<u32, String> = plan
+            .encodings
+            .iter()
+            .map(|(string_idx, encoded)| (*string_idx, encoded.encoded.clone()))
+            .collect();
         let patched_bytes = if patches.is_empty() {
             replacements.get(name).cloned().ok_or_else(|| {
                 CoreError::InvalidRequest(format!("DEX transform lost unit '{name}'"))
@@ -625,8 +742,10 @@ fn apply_flow_and_string_layers(
                 },
             });
         }
-        let (final_bytes, rebuild_report) = rebuild_with_code(&reparsed, &new_code)
-            .map_err(|error| CoreError::InvalidRequest(format!("DEX rebuild refused: {error}")))?;
+        let (final_bytes, rebuild_report) =
+            rebuild_with_code_and_renames(&reparsed, &new_code, &encoding_renames).map_err(
+                |error| CoreError::InvalidRequest(format!("DEX rebuild refused: {error}")),
+            )?;
         opaque_blobs_copied.merge(OpaqueBlobCounts::from_dex(
             rebuild_report.opaque_blobs_copied,
         ));
@@ -651,6 +770,7 @@ fn apply_flow_and_string_layers(
             methods_skipped: unit_methods_skipped,
             strings_obfuscated: unit_strings_obfuscated,
             strings_skipped: unit_strings_skipped,
+            strings_skipped_by_reason: unit_skipped_by_reason,
         });
     }
     Ok(outcome)
@@ -825,6 +945,7 @@ impl ProductionBuildContext {
             obfuscate_strings: options.obfuscate_strings,
             excluded_methods: Vec::new(),
         };
+        let manifest_excluded = manifest_excluded_string_values(&source, &directory);
         let flow_outcome = apply_flow_and_string_layers(
             &units,
             &selected,
@@ -833,6 +954,7 @@ impl ProductionBuildContext {
             &asset_renames,
             &asset_excluded,
             rename.reflection_allowlist.as_ref(),
+            &manifest_excluded,
             &mut opaque_blobs_copied,
         )?;
         let flattened_methods = flow_outcome.flattened_methods;
@@ -937,8 +1059,10 @@ impl ProductionBuildContext {
             methods_skipped_for_flow: methods_skipped,
             strings_obfuscated,
             strings_skipped,
+            strings_skipped_by_reason: flow_outcome.strings_skipped_by_reason.clone(),
             strings_disabled_reason,
             string_protection: "encoding-only".to_owned(),
+            string_aead_deferred: true,
             assets_renamed: asset_renames
                 .iter()
                 .map(|rename| AssetRename {
@@ -1221,6 +1345,7 @@ impl ProductionBuildContext {
                         })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let manifest_excluded = manifest_excluded_string_values(&source, &directory);
             let outcome = apply_flow_and_string_layers(
                 &units,
                 &selected,
@@ -1229,6 +1354,7 @@ impl ProductionBuildContext {
                 &[],
                 &BTreeMap::new(),
                 effective_config.reflection_allowlist.as_ref(),
+                &manifest_excluded,
                 &mut result.opaque_blobs_copied,
             )?;
             result.flattened_methods = outcome.flattened_methods;
@@ -2535,7 +2661,11 @@ mod tests {
     use super::*;
     use crate::dex_preflight::resolve_effective_selection;
     use crate::dex_selection::DexSelectorPolicy;
-    use nexora_shield_dex::refresh_integrity;
+    use nexora_shield_dex::{
+        refresh_integrity, ClassData, ClassDef, CodeItem, DexHeader, DexString, EncodedMethod,
+        Instruction, MethodId, NameSource, ProtoId, ReferenceKind, ReflectionSite, SiteKind,
+        TypeId, ACC_STATIC, DEX_ENDIAN_CONSTANT,
+    };
     use std::path::PathBuf;
 
     fn fixture_apk(name: &str) -> PathBuf {
@@ -2973,5 +3103,292 @@ mod tests {
         }
         refresh_integrity(&mut bytes).expect("refresh integrity");
         bytes
+    }
+
+    /// Phase F task 3 oracle: no literal in any exclusion category
+    /// (reflection naming, `getIdentifier` resource name, manifest
+    /// intent action, manifest authority, type descriptor) is ever
+    /// encoded, while plain, long (>32) and non-ASCII literals in
+    /// the same method DO encode. The exclusion union is built
+    /// with the exact helpers `apply_flow_and_string_layers` uses.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn string_plan_never_encodes_exclusion_categories() {
+        let long_literal = "x".repeat(100);
+        let literals: Vec<&str> = vec![
+            "com.example.ReflectedTarget",
+            "probe_resource_name",
+            "android.intent.action.VIEW",
+            "com.example.provider",
+            "Ltest/Probe;",
+            "plainsecretvalue",
+            long_literal.as_str(),
+            "café-secret-€",
+        ];
+        let mut string_values: Vec<&str> = vec![
+            "[C",
+            "Ljava/lang/String;",
+            "<init>",
+            "V",
+            "Ltest/Probe;",
+            "Ljava/lang/Object;",
+            "probe",
+        ];
+        for literal in &literals {
+            if !string_values.contains(literal) {
+                string_values.push(literal);
+            }
+        }
+        let string_idx = |value: &str| -> u32 {
+            string_values
+                .iter()
+                .position(|entry| *entry == value)
+                .map_or_else(
+                    || panic!("fixture string present"),
+                    |i| u32::try_from(i).expect("fixture string index"),
+                )
+        };
+        let strings: Vec<DexString> = string_values
+            .iter()
+            .map(|value| DexString {
+                value: (*value).to_owned(),
+                data_offset: 0,
+                data_start: 0,
+                byte_len: u32::try_from(value.len()).expect("fixture byte len"),
+                utf16_len: u32::try_from(value.encode_utf16().count()).expect("fixture utf16 len"),
+            })
+            .collect();
+        let type_descriptors = [
+            "[C",
+            "Ljava/lang/String;",
+            "Ltest/Probe;",
+            "V",
+            "Ljava/lang/Object;",
+        ];
+        let types: Vec<TypeId> = type_descriptors
+            .iter()
+            .map(|descriptor| TypeId {
+                descriptor_idx: string_idx(descriptor),
+            })
+            .collect();
+        let type_idx = |descriptor: &str| -> u16 {
+            type_descriptors
+                .iter()
+                .position(|entry| *entry == descriptor)
+                .map_or_else(
+                    || panic!("fixture type present"),
+                    |i| u16::try_from(i).expect("fixture type index"),
+                )
+        };
+        let char_array = u32::from(type_idx("[C"));
+        let string_type = type_idx("Ljava/lang/String;");
+        let probe_type = type_idx("Ltest/Probe;");
+        let void_type = type_idx("V");
+        let protos = vec![
+            ProtoId {
+                shorty_idx: string_idx("V"),
+                return_type_idx: u32::from(void_type),
+                parameters_off: 0,
+                parameters: vec![type_idx("[C")],
+            },
+            ProtoId {
+                shorty_idx: string_idx("V"),
+                return_type_idx: u32::from(void_type),
+                parameters_off: 0,
+                parameters: vec![],
+            },
+        ];
+        let methods = vec![
+            MethodId {
+                class_idx: string_type,
+                proto_idx: 0,
+                name_idx: string_idx("<init>"),
+            },
+            MethodId {
+                class_idx: probe_type,
+                proto_idx: 1,
+                name_idx: string_idx("probe"),
+            },
+        ];
+        // One static method: const-string for every literal, then return.
+        let mut insns: Vec<u16> = Vec::new();
+        let mut instructions: Vec<Instruction> = Vec::new();
+        for literal in &literals {
+            let offset = u32::try_from(insns.len()).expect("fixture offset");
+            insns.push(0x001a);
+            insns.push(u16::try_from(string_idx(literal)).expect("string idx fits"));
+            instructions.push(Instruction {
+                offset,
+                opcode: 0x1a,
+                width: 2,
+                pseudo: None,
+                branch_targets: vec![],
+                reference: Some((ReferenceKind::String, string_idx(literal))),
+                secondary_reference: None,
+            });
+        }
+        let return_offset = u32::try_from(insns.len()).expect("fixture return offset");
+        insns.push(0x000e);
+        instructions.push(Instruction {
+            offset: return_offset,
+            opcode: 0x0e,
+            width: 1,
+            pseudo: None,
+            branch_targets: vec![],
+            reference: None,
+            secondary_reference: None,
+        });
+        let code = CodeItem {
+            offset: 0,
+            registers_size: 2,
+            ins_size: 0,
+            outs_size: 1,
+            tries_size: 0,
+            debug_info_off: 0,
+            insns_size: u32::try_from(insns.len()).expect("fixture insns size"),
+            insns,
+            instructions,
+            tries: vec![],
+            handlers: vec![],
+        };
+        let _ = char_array;
+        let dex = nexora_shield_dex::DexFile {
+            bytes: vec![],
+            header: DexHeader {
+                version: "035".to_owned(),
+                checksum: 0,
+                signature: [0; 20],
+                file_size: 0,
+                header_size: 0x70,
+                endian_tag: DEX_ENDIAN_CONSTANT,
+                link_size: 0,
+                link_off: 0,
+                map_off: 0,
+                string_ids_size: u32::try_from(strings.len()).expect("fixture strings size"),
+                string_ids_off: 0,
+                type_ids_size: u32::try_from(types.len()).expect("fixture types size"),
+                type_ids_off: 0,
+                proto_ids_size: u32::try_from(protos.len()).expect("fixture protos size"),
+                proto_ids_off: 0,
+                field_ids_size: 0,
+                field_ids_off: 0,
+                method_ids_size: u32::try_from(methods.len()).expect("fixture methods size"),
+                method_ids_off: 0,
+                class_defs_size: 1,
+                class_defs_off: 0,
+                data_size: 0,
+                data_off: 0,
+            },
+            strings,
+            types,
+            protos,
+            fields: vec![],
+            methods,
+            classes: vec![ClassDef {
+                class_idx: u32::from(probe_type),
+                access_flags: ACC_STATIC,
+                superclass_idx: u32::from(type_idx("Ljava/lang/Object;")),
+                interfaces_off: 0,
+                source_file_idx: 0,
+                annotations_off: 0,
+                class_data_off: 0,
+                static_values_off: 0,
+            }],
+            class_data: [(
+                0,
+                ClassData {
+                    static_fields: vec![],
+                    instance_fields: vec![],
+                    direct_methods: vec![EncodedMethod {
+                        method_idx: 1,
+                        access_flags: ACC_STATIC,
+                        code_off: 0,
+                    }],
+                    virtual_methods: vec![],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            code_items: [(0, code)].into_iter().collect(),
+        };
+
+        let site = |kind: SiteKind, literal: &str| ReflectionSite {
+            dex_name: "classes.dex".to_owned(),
+            method_idx: 1,
+            offset: 0,
+            api: "test".to_owned(),
+            kind,
+            name: Some(literal.to_owned()),
+            via: NameSource::Literal,
+            prefix: None,
+            owner: None,
+            literal_parts: vec![literal.to_owned()],
+            symbols: vec![],
+            unresolved_reason: None,
+        };
+        let allowlist = ReflectionAllowlist {
+            symbols: BTreeSet::new(),
+            sites: vec![
+                site(SiteKind::Class, "com.example.ReflectedTarget"),
+                site(SiteKind::Resource, "probe_resource_name"),
+            ],
+            rename_disabled: false,
+            rename_disabled_reason: None,
+        };
+        let manifest_values: BTreeSet<String> =
+            ["android.intent.action.VIEW", "com.example.provider"]
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect();
+        // The exact exclusion union `apply_flow_and_string_layers`
+        // builds (asset exclusions are empty in this fixture).
+        let mut excluded = reflection_naming_string_indices(&dex, &allowlist);
+        excluded.extend(resource_name_string_indices(&dex, &allowlist));
+        excluded.extend(
+            dex.strings
+                .iter()
+                .enumerate()
+                .filter(|(_, string)| manifest_values.contains(&string.value))
+                .map(|(index, _)| u32::try_from(index).expect("index fits")),
+        );
+        let rewritable: BTreeSet<u32> = [1].into_iter().collect();
+        let plan = StringObfuscationPlan::build(&dex, &rewritable, &excluded, 0x5eed);
+
+        for forbidden in [
+            "com.example.ReflectedTarget",
+            "probe_resource_name",
+            "android.intent.action.VIEW",
+            "com.example.provider",
+            "Ltest/Probe;",
+        ] {
+            assert!(
+                !plan.encodings.contains_key(&string_idx(forbidden)),
+                "exclusion-category literal {forbidden:?} must never encode"
+            );
+            assert!(
+                plan.skipped.contains_key(&string_idx(forbidden)),
+                "exclusion-category literal {forbidden:?} must be recorded skipped"
+            );
+        }
+        for allowed in ["plainsecretvalue", long_literal.as_str(), "café-secret-€"] {
+            assert!(
+                plan.encodings.contains_key(&string_idx(allowed)),
+                "eligible literal {allowed:?} must encode"
+            );
+        }
+        assert!(
+            plan.available,
+            "plan must be available: {:?}",
+            plan.disabled_reason
+        );
+    }
+
+    #[test]
+    fn manifest_exclusion_value_filter_covers_action_and_authority_shapes() {
+        assert!(is_authority_shaped("com.example.provider"));
+        assert!(is_authority_shaped("android.permission.INTERNET"));
+        assert!(!is_authority_shaped("Lcom/example/Provider;"));
+        assert!(!is_authority_shaped("no dots here"));
+        assert!(!is_authority_shaped("two words.com"));
     }
 }

@@ -78,7 +78,22 @@ pub fn rebuild_with_code(
     dex: &DexFile,
     new_code: &BTreeMap<u32, NewCode>,
 ) -> Result<(Vec<u8>, RebuildReport)> {
-    if new_code.is_empty() {
+    rebuild_with_code_and_renames(dex, new_code, &BTreeMap::new())
+}
+
+/// Rewrite methods and string values through the DEX emitter in one
+/// pass (Phase F task 3). `renames` maps string index -> new value
+/// of any length (index-stable); the string-encoding layer routes
+/// its encoded literals here instead of the fixed-width
+/// `DexWriter::patch_strings`, because a non-ASCII literal's
+/// encoded MUTF-8 byte length may differ from the original's. With
+/// both maps empty the input bytes are returned untouched.
+pub fn rebuild_with_code_and_renames(
+    dex: &DexFile,
+    new_code: &BTreeMap<u32, NewCode>,
+    renames: &BTreeMap<u32, String>,
+) -> Result<(Vec<u8>, RebuildReport)> {
+    if new_code.is_empty() && renames.is_empty() {
         return Ok((
             dex.bytes.clone(),
             RebuildReport {
@@ -90,13 +105,13 @@ pub fn rebuild_with_code(
         ));
     }
     let plan = RewritePlan {
-        renames: BTreeMap::new(),
+        renames: renames.clone(),
         code: new_code.clone(),
         drop_debug_info: BTreeSet::new(),
         drop_source_files: BTreeSet::new(),
     };
     let (bytes, report) = emit_dex(dex, &plan)?;
-    check_emit_report(dex, new_code, &bytes, &report)?;
+    check_emit_report(dex, new_code, renames, &bytes, &report)?;
     let reparsed = DexParser::parse(&bytes)?;
     let _ = DexValidator::validate(&reparsed)?;
     let bytes_grown = bytes.len() as isize - dex.bytes.len() as isize;
@@ -141,6 +156,7 @@ fn distinct_code_items(dex: &DexFile, new_code: &BTreeMap<u32, NewCode>) -> Resu
 fn check_emit_report(
     dex: &DexFile,
     new_code: &BTreeMap<u32, NewCode>,
+    renames: &BTreeMap<u32, String>,
     bytes: &[u8],
     report: &EmitReport,
 ) -> Result<()> {
@@ -151,10 +167,11 @@ fn check_emit_report(
             bytes.len()
         )));
     }
-    if report.strings_rewritten != 0 {
+    if report.strings_rewritten != renames.len() {
         return Err(DexError::UnsafeRename(format!(
-            "emitter rewrote {} strings for a code-only rebuild",
-            report.strings_rewritten
+            "emitter rewrote {} strings for {} requested",
+            report.strings_rewritten,
+            renames.len()
         )));
     }
     if report.methods_rewritten != new_code.len() {
