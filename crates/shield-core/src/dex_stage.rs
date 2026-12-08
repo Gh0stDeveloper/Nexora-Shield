@@ -120,6 +120,12 @@ pub struct StagedDexResult {
     pub resource_rename_disabled_reason: Option<String>,
     /// Resource exclusions by reason (counts + examples), task 4.
     pub resource_exclusions: Vec<crate::resource_rename::ResourceExclusionSummary>,
+    /// Phase F task 5: why manifest hygiene stripping did not run
+    /// (`None` when it was eligible and ran — possibly removing
+    /// zero attributes; Standard records its reason). Removals
+    /// themselves are recorded in `manifest_diff`, one entry per
+    /// removed attribute (`new` empty = removed).
+    pub manifest_hygiene_disabled_reason: Option<String>,
 }
 
 /// One reflective call site in the reflection allowlist report
@@ -437,6 +443,10 @@ pub struct DexTransformReport {
     pub resource_rename_disabled_reason: Option<String>,
     /// Resource exclusions by reason (counts + examples), task 4.
     pub resource_exclusions: Vec<crate::resource_rename::ResourceExclusionSummary>,
+    /// Phase F task 5: why manifest hygiene stripping did not run
+    /// (`None` when it was eligible and ran; removals are in
+    /// `manifest_diff`).
+    pub manifest_hygiene_disabled_reason: Option<String>,
 }
 
 /// What the diagnostic DEX transform did to one DEX unit (round 6).
@@ -800,6 +810,64 @@ fn apply_flow_and_string_layers(
     Ok(outcome)
 }
 
+/// Phase F task 5: manifest hygiene strip, shared by the diagnostic
+/// and production lanes so the two can never diverge on it. Operates
+/// on the EFFECTIVE manifest bytes (the linked-rewritten manifest
+/// when a rename relinked it, the original otherwise) inside
+/// `replacements`, and appends one `ClassReferenceChange` per
+/// removed attribute to `manifest_diff` (`new` empty = removed).
+/// Returns the removal count and a skip reason for the one case
+/// that is skipped rather than stripped: a text (non-binary)
+/// manifest, which the compiled-XML hygiene strip cannot read —
+/// text manifests are never rewritten here.
+///
+/// # Errors
+///
+/// Rejects a missing manifest entry and any hygiene-strip refusal.
+fn apply_manifest_hygiene(
+    source: &Path,
+    directory: &ZipDirectory,
+    replacements: &mut BTreeMap<String, Vec<u8>>,
+    manifest_diff: &mut Vec<ClassReferenceChange>,
+) -> Result<(usize, Option<String>)> {
+    let entry = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case("AndroidManifest.xml"))
+        .ok_or_else(|| {
+            CoreError::InvalidRequest("AndroidManifest.xml vanished during staging".into())
+        })?;
+    let name = entry.name.clone();
+    let effective = match replacements.get(&name) {
+        Some(bytes) => bytes.clone(),
+        None => read_decoded_entry(source, entry, crate::apk_compat::MAX_CONTRACT_ENTRY_BYTES)?,
+    };
+    if !effective.starts_with(&[0x03, 0x00, 0x08, 0x00]) {
+        return Ok((
+            0,
+            Some(
+                "text manifest; compiled-XML hygiene strip skipped (text manifests are never rewritten)"
+                    .to_owned(),
+            ),
+        ));
+    }
+    let (hygiened, removals) =
+        crate::android_binary_xml::strip_manifest_hygiene_attributes(&effective)?;
+    let count = removals.len();
+    if count > 0 {
+        for removal in removals {
+            manifest_diff.push(ClassReferenceChange {
+                entry: name.clone(),
+                field: removal.field,
+                old: removal.value,
+                new: String::new(),
+            });
+        }
+        replacements.insert(name, hygiened);
+    }
+    Ok((count, None))
+}
+
 impl ProductionBuildContext {
     /// Rebuilds an unsigned diagnostic APK, not a production-protected APK.
     ///
@@ -1078,12 +1146,27 @@ impl ProductionBuildContext {
         // on the first failure), so the check is recorded once.
         verifications_passed.push("flow-rewrite".to_owned());
 
+        // Phase F task 5 (diagnostic lane): manifest hygiene on the
+        // effective manifest bytes, behind the options toggle like
+        // the resource layer. Removals land in the manifest diff.
+        let mut manifest_diff = linked.manifest_diff;
+        let mut hygiene_removed = 0_usize;
+        let manifest_hygiene_disabled_reason = if options.obfuscate_manifest {
+            let (removed, skip) =
+                apply_manifest_hygiene(&source, &directory, &mut replacements, &mut manifest_diff)?;
+            hygiene_removed = removed;
+            skip
+        } else {
+            Some("manifest hygiene disabled by options".to_owned())
+        };
+
         if renamed_symbols == 0
             && flattened_methods == 0
             && strings_obfuscated == 0
             && asset_renames.is_empty()
             && resource_plan.renames.is_empty()
             && metadata_removed == 0
+            && hygiene_removed == 0
         {
             return Err(CoreError::InvalidRequest(
                 "dex-transform changed no bytes; no protection claimed".into(),
@@ -1170,7 +1253,7 @@ impl ProductionBuildContext {
             opaque_blobs_copied,
             verifications_passed: dedup_labels(verifications_passed),
             output_sha256,
-            manifest_diff: linked.manifest_diff,
+            manifest_diff,
             resource_diff: linked.resource_diff,
             arsc_allowlisted_classes: rewrite_config
                 .rename
@@ -1199,6 +1282,7 @@ impl ProductionBuildContext {
             resources_renamed,
             resource_rename_disabled_reason: resource_disabled_reason,
             resource_exclusions: resource_plan.excluded.clone(),
+            manifest_hygiene_disabled_reason,
         })
     }
 
@@ -1464,6 +1548,9 @@ impl ProductionBuildContext {
             result.resource_rename_disabled_reason = Some(
                 "obfuscation not provisioned (no rename/flow seed); resource renaming off".into(),
             );
+            result.manifest_hygiene_disabled_reason = Some(
+                "obfuscation not provisioned (no rename/flow seed); manifest hygiene off".into(),
+            );
         }
         // Parse the staged units once when the flow layers or the
         // entry-rename planners need them.
@@ -1615,6 +1702,24 @@ impl ProductionBuildContext {
             let rewritten =
                 crate::resource_rename::apply_resource_renames(&effective_arsc, &resource_plan)?;
             replacements.insert(arsc_name, rewritten);
+        }
+        // Phase F task 5 (production lane): manifest hygiene on the
+        // effective manifest bytes, behind the same obfuscation
+        // provisioning as tasks 2–4 (Standard records its reason
+        // above). Hygiene alone does not satisfy the DEX-change
+        // requirement below — it rides along with a provisioned
+        // rename/flow transform, never instead of one.
+        if obfuscation_provisioned {
+            let (removed, skip) = apply_manifest_hygiene(
+                &source,
+                &directory,
+                &mut replacements,
+                &mut result.manifest_diff,
+            )?;
+            let _ = removed;
+            if let Some(reason) = skip {
+                result.manifest_hygiene_disabled_reason = Some(reason);
+            }
         }
         if result.changed_dex_units == 0
             && asset_renames.is_empty()
@@ -1813,6 +1918,7 @@ fn collect_staged_outputs(
         asset_rename_disabled_reason: None,
         resources_renamed: 0,
         resource_rename_disabled_reason: None,
+        manifest_hygiene_disabled_reason: None,
         resource_exclusions: Vec::new(),
     };
     let mut replacements = BTreeMap::new();

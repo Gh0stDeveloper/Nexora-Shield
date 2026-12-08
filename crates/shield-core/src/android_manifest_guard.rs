@@ -873,6 +873,243 @@ pub(crate) fn runtime_manifest_version(bytes: &[u8]) -> Result<u64> {
     Ok((u64::from(high) << 32) | u64::from(low))
 }
 
+/// Phase F task 5: one manifest attribute removed by the hygiene
+/// strip. `field` names the removed attribute in manifest-diff form
+/// (`manifest android:compileSdkVersion`, or `manifest
+/// platformBuildVersionName` for the no-namespace build stamps);
+/// `value` is the attribute value as written (the pool string for a
+/// `TYPE_STRING` attribute, the decimal data otherwise).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestHygieneRemoval {
+    pub field: String,
+    pub value: String,
+}
+
+/// Phase F task 5 — the manifest hygiene allowlist: build-stamp
+/// attributes aapt2 writes on the `<manifest>` root that no platform
+/// code reads at install or runtime (`PackageManager` reads
+/// `package`/`versionCode`/`versionName`/`uses-sdk`, never these).
+/// Each entry is `(attribute name, android-namespace required)`:
+/// `compileSdkVersion`/`compileSdkVersionCodename` carry the android
+/// namespace, `platformBuildVersionCode`/`platformBuildVersionName`
+/// are written with no namespace. The list is deliberately only
+/// these four: every other structure-revealing candidate measured on
+/// the real targets (`versionName`, `allowBackup`, `extractNativeLibs`,
+/// `fullBackupContent`, `dataExtractionRules`, `networkSecurityConfig`,
+/// `appComponentFactory`, authorities, deep-link `data` attributes)
+/// is functional — removing it would change install, backup, UI or
+/// inter-app contracts — so for those classes the safe allowlist is
+/// empty and nothing is stripped. Removal is per-attribute and
+/// recorded; there is no blind strip anywhere in this module.
+const MANIFEST_HYGIENE_ATTRIBUTES: &[(&str, bool)] = &[
+    ("compileSdkVersion", true),
+    ("compileSdkVersionCodename", true),
+    ("platformBuildVersionCode", false),
+    ("platformBuildVersionName", false),
+];
+
+/// Whether `(ns_index, name)` on the manifest root matches the
+/// hygiene allowlist. `ns_index` is the raw attribute namespace
+/// (`u32::MAX` for no namespace); `android_ns` is the pool index of
+/// the android namespace URI when the pool carries it.
+fn hygiene_attribute_matches(ns_index: u32, name: &str, android_ns: Option<u32>) -> Option<bool> {
+    MANIFEST_HYGIENE_ATTRIBUTES
+        .iter()
+        .find(|(attr, android_required)| {
+            *attr == name
+                && if *android_required {
+                    android_ns.is_some_and(|ns| ns_index == ns)
+                } else {
+                    ns_index == u32::MAX
+                }
+        })
+        .map(|(_, android_required)| *android_required)
+}
+
+/// One root-element attribute as `(namespace index, name index,
+/// raw value index, data type, data)`.
+type RootAttribute = (u32, u32, u32, u8, u32);
+
+/// The attributes of the root element of a compiled XML document,
+/// for the hygiene strip's before/after comparison.
+fn root_element_attributes(bytes: &[u8]) -> Result<Vec<RootAttribute>> {
+    let mut offset = 8_usize;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+            let mut attrs = Vec::new();
+            for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                let at = first + n * 20;
+                attrs.push((
+                    u32_at(bytes, at)?,
+                    u32_at(bytes, at + 4)?,
+                    u32_at(bytes, at + 8)?,
+                    u8_at(bytes, at + 15)?,
+                    u32_at(bytes, at + 16)?,
+                ));
+            }
+            return Ok(attrs);
+        }
+        offset += item.size;
+    }
+    Err(reject("hygiene strip requires a document root element"))
+}
+
+/// Phase F task 5: strip the allowlisted build-stamp attributes
+/// ([`MANIFEST_HYGIENE_ATTRIBUTES`]) from the `<manifest>` root of a
+/// compiled manifest. Only the root start chunk changes (attribute
+/// count, special indices and chunk size adjusted; the removed
+/// 20-byte attribute records dropped); the string pool, the resource
+/// map and every other chunk stay byte-identical, so no other
+/// attribute, class reference or resource binding can move. The
+/// output is re-parsed and the kept root attributes are compared
+/// tuple-for-tuple against the input minus the removals before
+/// anything is returned.
+///
+/// Returns the rewritten bytes (the input verbatim when nothing
+/// matched) and one [`ManifestHygieneRemoval`] per removed
+/// attribute, in attribute order.
+///
+/// # Errors
+///
+/// Rejects malformed binary XML, a non-`manifest` root, and any
+/// post-strip verification failure.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn strip_manifest_hygiene_attributes(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<ManifestHygieneRemoval>)> {
+    let strings = inspect_binary_xml(bytes)?;
+    let android_ns = strings
+        .iter()
+        .position(|value| value == ANDROID)
+        .map(|index| u32::try_from(index).unwrap_or(u32::MAX));
+    // Collect every chunk first (the same walk the other guard
+    // rewrites use), and locate the root element start chunk.
+    let mut chunks = Vec::new();
+    let mut offset = 8_usize;
+    let mut root_at = None;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START && root_at.is_none() {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            if tag != "manifest" {
+                return Err(reject("hygiene strip requires a manifest root element"));
+            }
+            root_at = Some(offset);
+        }
+        chunks.push((offset, item));
+        offset += item.size;
+    }
+    let root_at = root_at.ok_or_else(|| reject("hygiene strip requires a manifest root"))?;
+    let root_size = chunks
+        .iter()
+        .find(|(at, _)| *at == root_at)
+        .map(|(_, item)| item.size)
+        .ok_or_else(|| reject("missing manifest root chunk"))?;
+    let root = &bytes[root_at..root_at + root_size];
+    let attr_start = usize::from(u16_at(root, 24)?);
+    let attr_count = usize::from(u16_at(root, 28)?);
+    let first = 16 + attr_start;
+    let android_required = |ns: u32, name: &str| hygiene_attribute_matches(ns, name, android_ns);
+    let mut removals: Vec<ManifestHygieneRemoval> = Vec::new();
+    let mut kept: Vec<u8> = Vec::new();
+    // Attribute indices (0-based) the special-index fields point at;
+    // adjusted below by the number of removals before each.
+    let specials = [
+        usize::from(u16_at(root, 30)?),
+        usize::from(u16_at(root, 32)?),
+        usize::from(u16_at(root, 34)?),
+    ];
+    let mut removed_before: [usize; 3] = [0, 0, 0];
+    for n in 0..attr_count {
+        let at = first + n * 20;
+        let ns = u32_at(root, at)?;
+        let name_idx = usize32(root, at + 4)?;
+        let name = strings
+            .get(name_idx)
+            .ok_or_else(|| reject("invalid manifest attribute name"))?;
+        if let Some(android_ns_attr) = android_required(ns, name) {
+            let kind = u8_at(root, at + 15)?;
+            let data = u32_at(root, at + 16)?;
+            let value = if kind == TYPE_STRING {
+                strings
+                    .get(usize::try_from(data).map_err(|_| reject("string index overflow"))?)
+                    .cloned()
+                    .ok_or_else(|| reject("invalid hygiene attribute value"))?
+            } else {
+                data.to_string()
+            };
+            removals.push(ManifestHygieneRemoval {
+                field: if android_ns_attr {
+                    format!("manifest android:{name}")
+                } else {
+                    format!("manifest {name}")
+                },
+                value,
+            });
+            for (slot, special) in specials.iter().enumerate() {
+                if n < *special {
+                    removed_before[slot] += 1;
+                }
+            }
+        } else {
+            kept.extend_from_slice(&root[at..at + 20]);
+        }
+    }
+    if removals.is_empty() {
+        return Ok((bytes.to_vec(), Vec::new()));
+    }
+    // Rebuild the root chunk: header up to the first attribute, then
+    // the kept attributes, with count/specials/size patched.
+    let mut rewritten_root = root[..first].to_vec();
+    rewritten_root.extend_from_slice(&kept);
+    let new_size =
+        u32::try_from(rewritten_root.len()).map_err(|_| reject("manifest size overflow"))?;
+    rewritten_root[4..8].copy_from_slice(&new_size.to_le_bytes());
+    let new_count = u16::try_from(attr_count - removals.len())
+        .map_err(|_| reject("attribute count overflow"))?;
+    rewritten_root[28..30].copy_from_slice(&new_count.to_le_bytes());
+    for (slot, offset) in [30_usize, 32, 34].iter().enumerate() {
+        let adjusted = u16::try_from(specials[slot] - removed_before[slot])
+            .map_err(|_| reject("special attribute index overflow"))?;
+        rewritten_root[*offset..*offset + 2].copy_from_slice(&adjusted.to_le_bytes());
+    }
+    let mut output = bytes[..8].to_vec();
+    output.reserve(bytes.len() - removals.len() * 20);
+    for (at, item) in &chunks {
+        if *at == root_at {
+            output.extend_from_slice(&rewritten_root);
+        } else {
+            output.extend_from_slice(&bytes[*at..*at + item.size]);
+        }
+    }
+    let size = u32::try_from(output.len()).map_err(|_| reject("manifest size overflow"))?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    // Verify: the pool is unchanged, no allowlisted attribute
+    // remains on the root, and the kept attributes are exactly the
+    // input attributes minus the removals (same tuples, same order).
+    let verified_strings = inspect_binary_xml(&output)?;
+    if verified_strings != strings {
+        return Err(reject("hygiene strip changed the manifest string pool"));
+    }
+    let before = root_element_attributes(bytes)?;
+    let after = root_element_attributes(&output)?;
+    let mut expected: Vec<RootAttribute> = Vec::new();
+    for (ns, name_idx, raw, kind, data) in &before {
+        let name = &strings[usize::try_from(*name_idx).map_err(|_| reject("index overflow"))?];
+        if hygiene_attribute_matches(*ns, name, android_ns).is_none() {
+            expected.push((*ns, *name_idx, *raw, *kind, *data));
+        }
+    }
+    if after != expected {
+        return Err(reject(
+            "hygiene strip changed a non-allowlisted manifest attribute",
+        ));
+    }
+    Ok((output, removals))
+}
+
 fn append(strings: &mut Vec<String>, value: &str) -> Result<u32> {
     if strings.len() >= MAX_POOL_STRINGS {
         return Err(reject("manifest string budget exceeded"));
@@ -1366,6 +1603,220 @@ mod tests {
             !error.to_string().contains("appComponentFactory"),
             "backup rejection must not mention appComponentFactory: {error}"
         );
+    }
+
+    /// Phase F task 5: minimal compiled-XML builder for hygiene
+    /// tests (UTF-16 pool, no resource map — the same shape
+    /// `android_binary_xml`'s own test builder emits).
+    fn hygiene_pool(strings: &[&str]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for word in [
+            u32::try_from(strings.len()).expect("pool count"),
+            0,
+            0,
+            28 + 4 * u32::try_from(strings.len()).expect("pool count"),
+            0,
+        ] {
+            payload.extend(word.to_le_bytes());
+        }
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for value in strings {
+            offsets.push(u32::try_from(data.len()).expect("offset"));
+            let units: Vec<u16> = value.encode_utf16().collect();
+            data.extend(u16::try_from(units.len()).expect("len").to_le_bytes());
+            for unit in units {
+                data.extend(unit.to_le_bytes());
+            }
+            data.extend([0, 0]);
+        }
+        while (28 + payload.len() + data.len()) % 4 != 0 {
+            data.push(0);
+        }
+        for offset in offsets {
+            payload.extend(offset.to_le_bytes());
+        }
+        payload.extend(data);
+        let mut out = Vec::new();
+        out.extend(1u16.to_le_bytes());
+        out.extend(28u16.to_le_bytes());
+        out.extend(
+            u32::try_from(payload.len() + 8)
+                .expect("pool size")
+                .to_le_bytes(),
+        );
+        out.extend(payload);
+        out
+    }
+
+    fn hygiene_start(name_idx: u32, attrs: &[(u32, u32, u32, u8, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0102u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(
+            u32::try_from(36 + attrs.len() * 20)
+                .expect("chunk size")
+                .to_le_bytes(),
+        );
+        for word in [0, u32::MAX, u32::MAX, name_idx] {
+            out.extend(word.to_le_bytes());
+        }
+        for word in [
+            20u16,
+            20u16,
+            u16::try_from(attrs.len()).expect("count"),
+            0,
+            0,
+            0,
+        ] {
+            out.extend(word.to_le_bytes());
+        }
+        for (ns, name, raw, kind, data) in attrs {
+            for word in [*ns, *name, *raw] {
+                out.extend(word.to_le_bytes());
+            }
+            out.extend(8u16.to_le_bytes());
+            out.push(0);
+            out.push(*kind);
+            out.extend(data.to_le_bytes());
+        }
+        out
+    }
+
+    fn hygiene_end(name_idx: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0103u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(24u32.to_le_bytes());
+        for word in [0, u32::MAX, u32::MAX, name_idx] {
+            out.extend(word.to_le_bytes());
+        }
+        out
+    }
+
+    fn hygiene_manifest() -> Vec<u8> {
+        // Pool indices: 0 android ns, 1 manifest, 2 package,
+        // 3 com.example, 4 versionCode, 5 compileSdkVersion,
+        // 6 platformBuildVersionName, 7 application, 8 name,
+        // 9 .MainActivity, 10 "16".
+        let strings = [
+            ANDROID,
+            "manifest",
+            "package",
+            "com.example",
+            "versionCode",
+            "compileSdkVersion",
+            "platformBuildVersionName",
+            "application",
+            "name",
+            ".MainActivity",
+            "16",
+        ];
+        let mut body = hygiene_pool(&strings);
+        body.extend(hygiene_start(
+            1,
+            &[
+                (u32::MAX, 2, 3, TYPE_STRING, 3),
+                (0, 4, u32::MAX, 0x10, 1),
+                (0, 5, u32::MAX, 0x10, 35),
+                (u32::MAX, 6, 10, TYPE_STRING, 10),
+            ],
+        ));
+        // The same compileSdkVersion name+namespace on a NON-root
+        // element is outside the allowlist scope and must survive.
+        body.extend(hygiene_start(
+            7,
+            &[(0, 8, 9, TYPE_STRING, 9), (0, 5, u32::MAX, 0x10, 35)],
+        ));
+        body.extend(hygiene_end(7));
+        body.extend(hygiene_end(1));
+        let mut out = Vec::new();
+        out.extend(3u16.to_le_bytes());
+        out.extend(8u16.to_le_bytes());
+        out.extend(
+            u32::try_from(body.len() + 8)
+                .expect("doc size")
+                .to_le_bytes(),
+        );
+        out.extend(body);
+        out
+    }
+
+    /// Phase F task 5: the hygiene allowlist removes exactly the
+    /// two build stamps present on the synthetic root, records each
+    /// removal by name+value, and leaves every non-allowlisted
+    /// attribute (versionCode, package, the same-named attribute on
+    /// a non-root element) untouched. A second strip is a no-op.
+    #[test]
+    fn hygiene_strip_removes_only_allowlisted_root_attributes() {
+        let manifest = hygiene_manifest();
+        let (stripped, removals) =
+            strip_manifest_hygiene_attributes(&manifest).expect("hygiene strip");
+        assert_eq!(
+            removals,
+            vec![
+                ManifestHygieneRemoval {
+                    field: "manifest android:compileSdkVersion".to_owned(),
+                    value: "35".to_owned(),
+                },
+                ManifestHygieneRemoval {
+                    field: "manifest platformBuildVersionName".to_owned(),
+                    value: "16".to_owned(),
+                },
+            ],
+            "each removal named, in attribute order"
+        );
+        let strings = inspect_binary_xml(&stripped).expect("stripped manifest parses");
+        assert_eq!(
+            strings,
+            inspect_binary_xml(&manifest).expect("original parses"),
+            "string pool unchanged"
+        );
+        let root_names: Vec<String> = root_element_attributes(&stripped)
+            .expect("root attributes")
+            .iter()
+            .map(|(_, name_idx, ..)| strings[*name_idx as usize].clone())
+            .collect();
+        assert_eq!(
+            root_names,
+            vec!["package".to_owned(), "versionCode".to_owned()],
+            "only the allowlisted root attributes were removed"
+        );
+        // The non-root compileSdkVersion survived: walk the chunks
+        // and count attributes named compileSdkVersion overall.
+        let mut remaining = 0_usize;
+        let mut offset = 8_usize;
+        while offset < stripped.len() {
+            let item = chunk(&stripped, offset).expect("chunk");
+            if item.kind == ELEMENT_START {
+                for n in 0..usize::from(u16_at(&stripped, offset + 28).expect("count")) {
+                    let at = offset
+                        + 16
+                        + usize::from(u16_at(&stripped, offset + 24).expect("start"))
+                        + n * 20;
+                    if strings[usize32(&stripped, at + 4).expect("name")] == "compileSdkVersion" {
+                        remaining += 1;
+                    }
+                }
+            }
+            offset += item.size;
+        }
+        assert_eq!(remaining, 1, "the non-root namesake attribute survives");
+        let (again, removals) = strip_manifest_hygiene_attributes(&stripped).expect("second strip");
+        assert!(removals.is_empty(), "second strip removes nothing");
+        assert_eq!(again, stripped, "second strip is byte-identical");
+    }
+
+    /// Phase F task 5: a manifest without build stamps (the
+    /// executor fixture) strips nothing and returns the input
+    /// byte-identical — hygiene never invents removals.
+    #[test]
+    fn hygiene_strip_is_noop_without_allowlisted_attributes() {
+        let manifest = fixture_manifest();
+        let (stripped, removals) =
+            strip_manifest_hygiene_attributes(&manifest).expect("hygiene strip");
+        assert!(removals.is_empty(), "fixture carries no build stamps");
+        assert_eq!(stripped, manifest);
     }
 
     #[test]

@@ -149,6 +149,13 @@ pub struct DexTransformOptions {
     /// task 4. Filename-only: no minSdk gate applies (the minSdk 28
     /// floor covers the encrypted-asset stream, not filenames).
     pub obfuscate_resources: bool,
+    /// Strip the allowlisted manifest build-stamp attributes
+    /// (Phase F task 5: `compileSdkVersion`, `compileSdkVersionCodename`,
+    /// `platformBuildVersionCode`, `platformBuildVersionName` on the
+    /// `<manifest>` root — aapt2 stamps no platform code reads).
+    /// Each removal is recorded in `manifest_diff`; nothing else in
+    /// the manifest is touched.
+    pub obfuscate_manifest: bool,
     /// Deterministic seed for generated names, block order and string keys.
     pub seed: u64,
 }
@@ -161,6 +168,7 @@ impl Default for DexTransformOptions {
             obfuscate_strings: true,
             obfuscate_assets: true,
             obfuscate_resources: true,
+            obfuscate_manifest: true,
             seed: 0x4e45_584f_5241_5348,
         }
     }
@@ -179,6 +187,7 @@ impl DexTransformOptions {
             && !self.obfuscate_strings
             && !self.obfuscate_assets
             && !self.obfuscate_resources
+            && !self.obfuscate_manifest
         {
             return Err(CoreError::InvalidRequest(
                 "dex-transform requires at least one enabled layer".into(),

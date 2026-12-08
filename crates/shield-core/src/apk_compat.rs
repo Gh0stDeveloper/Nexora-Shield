@@ -1959,6 +1959,317 @@ mod tests {
         );
     }
 
+    // --- Phase F task 5: component-rename completeness fixtures ---
+    //
+    // Minimal compiled-manifest builder (UTF-16 pool, no resource
+    // map). Pool indices:
+    //   0 android ns, 1 manifest, 2 package, 3 com.example,
+    //   4 application, 5 name, 6 .ui.MainActivity, 7 activity-alias,
+    //   8 targetActivity, 9 .LauncherAlias, 10 provider,
+    //   11 com.example.ui.MainActivity, 12 authorities,
+    //   13 com.example.fileprovider, 14 meta-data, 15 value,
+    //   16 key1, 17 <meta-data value>, 18 .ui.App
+    fn f5_pool(strings: &[&str]) -> Vec<u8> {
+        let count = u32::try_from(strings.len()).expect("pool count");
+        let mut payload = Vec::new();
+        for word in [count, 0, 0, 28 + 4 * count, 0] {
+            payload.extend(word.to_le_bytes());
+        }
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for value in strings {
+            offsets.push(u32::try_from(data.len()).expect("offset"));
+            let units: Vec<u16> = value.encode_utf16().collect();
+            data.extend(u16::try_from(units.len()).expect("len").to_le_bytes());
+            for unit in units {
+                data.extend(unit.to_le_bytes());
+            }
+            data.extend([0, 0]);
+        }
+        while (28 + payload.len() + data.len()) % 4 != 0 {
+            data.push(0);
+        }
+        for offset in offsets {
+            payload.extend(offset.to_le_bytes());
+        }
+        payload.extend(data);
+        let mut out = Vec::new();
+        out.extend(1u16.to_le_bytes());
+        out.extend(28u16.to_le_bytes());
+        out.extend(
+            u32::try_from(payload.len() + 8)
+                .expect("pool size")
+                .to_le_bytes(),
+        );
+        out.extend(payload);
+        out
+    }
+
+    fn f5_start(name_idx: u32, attrs: &[(u32, u32, u32, u8, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0102u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(
+            u32::try_from(36 + attrs.len() * 20)
+                .expect("chunk size")
+                .to_le_bytes(),
+        );
+        for word in [0, u32::MAX, u32::MAX, name_idx] {
+            out.extend(word.to_le_bytes());
+        }
+        for word in [
+            20u16,
+            20u16,
+            u16::try_from(attrs.len()).expect("count"),
+            0,
+            0,
+            0,
+        ] {
+            out.extend(word.to_le_bytes());
+        }
+        for (ns, name, raw, kind, data) in attrs {
+            for word in [*ns, *name, *raw] {
+                out.extend(word.to_le_bytes());
+            }
+            out.extend(8u16.to_le_bytes());
+            out.push(0);
+            out.push(*kind);
+            out.extend(data.to_le_bytes());
+        }
+        out
+    }
+
+    fn f5_end(name_idx: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0103u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(24u32.to_le_bytes());
+        for word in [0, u32::MAX, u32::MAX, name_idx] {
+            out.extend(word.to_le_bytes());
+        }
+        out
+    }
+
+    fn f5_manifest(meta_value: &str, with_alias: bool, with_provider: bool) -> Vec<u8> {
+        const S: u8 = 0x03;
+        let strings: [&str; 19] = [
+            "http://schemas.android.com/apk/res/android",
+            "manifest",
+            "package",
+            "com.example",
+            "application",
+            "name",
+            ".ui.MainActivity",
+            "activity-alias",
+            "targetActivity",
+            ".LauncherAlias",
+            "provider",
+            "com.example.ui.MainActivity",
+            "authorities",
+            "com.example.fileprovider",
+            "meta-data",
+            "value",
+            "key1",
+            meta_value,
+            ".ui.App",
+        ];
+        let mut body = f5_pool(&strings);
+        body.extend(f5_start(1, &[(u32::MAX, 2, 3, S, 3)]));
+        body.extend(f5_start(4, &[(0, 5, 18, S, 18)]));
+        if with_alias {
+            body.extend(f5_start(7, &[(0, 5, 9, S, 9), (0, 8, 6, S, 6)]));
+            body.extend(f5_end(7));
+        }
+        if with_provider {
+            body.extend(f5_start(10, &[(0, 5, 11, S, 11), (0, 12, 13, S, 13)]));
+            body.extend(f5_end(10));
+        }
+        body.extend(f5_start(14, &[(0, 5, 16, S, 16), (0, 15, 17, S, 17)]));
+        body.extend(f5_end(14));
+        body.extend(f5_end(4));
+        body.extend(f5_end(1));
+        let mut out = Vec::new();
+        out.extend(3u16.to_le_bytes());
+        out.extend(8u16.to_le_bytes());
+        out.extend(
+            u32::try_from(body.len() + 8)
+                .expect("doc size")
+                .to_le_bytes(),
+        );
+        out.extend(body);
+        out
+    }
+
+    fn f5_changed() -> Vec<ChangedName> {
+        vec![ChangedName {
+            old: "Lcom/example/ui/MainActivity;".into(),
+            new: "Lcom/example/ui/Z;".into(),
+            kind: NameKind::Class,
+        }]
+    }
+
+    /// Phase F task 5 (acceptance ii): alias targetActivity, provider
+    /// android:name and an exact meta-data value all follow the
+    /// rename; the alias's own android:name (an identifier, not a
+    /// class) and the provider authority are untouched. Every
+    /// rewritten field is recorded in the manifest diff.
+    #[test]
+    fn f5_alias_provider_and_metadata_value_follow_rename() {
+        let manifest = f5_manifest("com.example.ui.MainActivity", true, true);
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-f5-alias-{}", std::process::id()));
+        let apk = write_test_apk(&directory, &[("AndroidManifest.xml", &manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let set = fixture_dex_set("universal_fixture/universal_fixture.apk", &["classes.dex"]);
+        let linked = verify_non_dex_entries(&apk, &zip, &f5_changed(), &set)
+            .expect("alias/provider/meta-data relink");
+        let fields: Vec<&str> = linked
+            .manifest_diff
+            .iter()
+            .map(|change| change.field.as_str())
+            .collect();
+        for expected in [
+            "activity-alias android:targetActivity",
+            "provider android:name",
+            "meta-data android:value (key1)",
+        ] {
+            assert!(
+                fields.contains(&expected),
+                "diff must record {expected}: {:?}",
+                linked.manifest_diff
+            );
+        }
+        assert!(
+            !fields.contains(&"activity-alias android:name"),
+            "alias identifier must not be rewritten: {:?}",
+            linked.manifest_diff
+        );
+        assert!(
+            linked
+                .manifest_diff
+                .iter()
+                .all(|change| change.field != "provider android:authorities"),
+            "authorities are never renamed: {:?}",
+            linked.manifest_diff
+        );
+        let rewritten = linked
+            .entries
+            .get("AndroidManifest.xml")
+            .expect("rewritten manifest linked");
+        let strings =
+            crate::android_binary_xml::inspect_binary_xml(rewritten).expect("rewritten parses");
+        assert!(strings.iter().any(|value| value == ".ui.Z"), "{strings:?}");
+        assert!(
+            strings.iter().any(|value| value == ".LauncherAlias"),
+            "alias name untouched: {strings:?}"
+        );
+        assert!(
+            strings
+                .iter()
+                .any(|value| value == "com.example.fileprovider"),
+            "authority untouched: {strings:?}"
+        );
+        assert!(
+            !strings.iter().any(|value| value == ".ui.MainActivity"),
+            "old relative spelling gone: {strings:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Phase F task 5 (acceptance i): a component renamed while a
+    /// meta-data value still names the old class in an unrewritable
+    /// form (token-embedded, so the pool relinker cannot rewrite
+    /// that string) is REJECTED before delivery.
+    #[test]
+    fn f5_unrewritable_metadata_reference_is_rejected() {
+        let manifest = f5_manifest("loader=com.example.ui.MainActivity;sync", true, true);
+        let directory: PathBuf =
+            std::env::temp_dir().join(format!("nexora-shield-f5-reject-{}", std::process::id()));
+        let apk = write_test_apk(&directory, &[("AndroidManifest.xml", &manifest)]);
+        let zip = read_zip_directory(&apk).expect("read test ZIP");
+        let set = fixture_dex_set("universal_fixture/universal_fixture.apk", &["classes.dex"]);
+        let error = verify_non_dex_entries(&apk, &zip, &f5_changed(), &set)
+            .expect_err("stale meta-data class reference must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("AndroidManifest.xml"),
+            "rejection names the source entry: {message}"
+        );
+    }
+
+    /// Phase F task 5 (scope 3): the resolution check explicitly
+    /// covers alias targetActivity and provider android:name — a
+    /// dangling target/name for a previously defined class fails
+    /// closed naming that exact field.
+    #[test]
+    fn f5_resolution_check_covers_alias_target_and_provider_name() {
+        let defined_before: std::collections::BTreeSet<String> = [
+            "com.example.ui.App".to_owned(),
+            "com.example.ui.MainActivity".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let expected: std::collections::BTreeSet<String> =
+            ["com.example.ui.App".to_owned()].into_iter().collect();
+        // Alias case: only the alias target dangles.
+        let manifest = f5_manifest("anything", true, false);
+        let refs = crate::android_binary_xml::binary_xml_class_references(
+            &manifest,
+            "com.example",
+            crate::android_binary_xml::XmlClassKind::Manifest,
+        )
+        .expect("collect references");
+        assert!(
+            refs.iter().any(
+                |reference| reference.field == "activity-alias android:targetActivity"
+                    && reference.schema_class
+            ),
+            "alias target is a schema reference: {refs:?}"
+        );
+        let error = verify_xml_class_bindings(
+            &manifest,
+            "com.example",
+            crate::android_binary_xml::XmlClassKind::Manifest,
+            &expected,
+            &defined_before,
+            "AndroidManifest.xml",
+        )
+        .expect_err("dangling alias target must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("activity-alias android:targetActivity"),
+            "rejection names the alias field: {error}"
+        );
+        // Provider case: only the provider name dangles.
+        let manifest = f5_manifest("anything", false, true);
+        let refs = crate::android_binary_xml::binary_xml_class_references(
+            &manifest,
+            "com.example",
+            crate::android_binary_xml::XmlClassKind::Manifest,
+        )
+        .expect("collect references");
+        assert!(
+            refs.iter()
+                .any(|reference| reference.field == "provider android:name"
+                    && reference.schema_class),
+            "provider name is a schema reference: {refs:?}"
+        );
+        let error = verify_xml_class_bindings(
+            &manifest,
+            "com.example",
+            crate::android_binary_xml::XmlClassKind::Manifest,
+            &expected,
+            &defined_before,
+            "AndroidManifest.xml",
+        )
+        .expect_err("dangling provider name must be rejected");
+        assert!(
+            error.to_string().contains("provider android:name"),
+            "rejection names the provider field: {error}"
+        );
+    }
+
     fn write_u16(file: &mut fs::File, value: u16) {
         use std::io::Write as _;
         file.write_all(&value.to_le_bytes())

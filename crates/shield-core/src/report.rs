@@ -684,6 +684,7 @@ mod tests {
             asset_rename_disabled_reason: None,
             resources_renamed: 0,
             resource_rename_disabled_reason: None,
+            manifest_hygiene_disabled_reason: None,
             resource_exclusions: Vec::new(),
         }));
         let runtime = Box::leak(Box::new(RuntimeStageEvidence {
