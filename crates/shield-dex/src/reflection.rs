@@ -2737,6 +2737,93 @@ mod tests {
     }
 
     #[test]
+    fn config_driven_for_name_target_survives_rename_unrenamed() {
+        // Phase F task 6 fixture case: the JSch shape above, taken
+        // through the rename pass. The config-driven `forName`
+        // target must survive unrenamed (allowlist path) while
+        // renaming stays active for everything else; without the
+        // allowlist the same class is renamed (control), which is
+        // exactly the breakage the allowlist exists to prevent.
+        let (mut dex, std) = std_dex();
+        let object = dex.ty("Ljava/lang/Object;");
+        let string = dex.ty("Ljava/lang/String;");
+        let jsch = dex.ty("Lcom/jcraft/jsch/JSch;");
+        let provider = dex.ty("Lcom/jcraft/jsch/jce/AES256CTR;");
+        let get_config_proto = dex.proto("LL", string, &[u16::try_from(string).expect("ty")]);
+        let get_config = dex.method(jsch, get_config_proto, "getConfig");
+        dex.classes.push(TestClass {
+            class_idx: provider,
+            super_idx: object,
+            direct: Vec::new(),
+            virtual_methods: Vec::new(),
+            instance_fields: Vec::new(),
+        });
+        let _provider_literal = dex.string("com.jcraft.jsch.jce.AES256CTR");
+        let key_literal = dex.string("aes256-ctr");
+        let code = TestCode::simple(words(&[
+            &w_const_string(0, u16::try_from(key_literal).expect("idx")),
+            &w_invoke(0x71, u16::try_from(get_config).expect("idx"), &[0]),
+            &w_move_result_object(1),
+            &w_invoke(0x71, u16::try_from(std.for_name).expect("idx"), &[1]),
+            &w_return_void(),
+        ]));
+        set_probe(&mut dex, &std, code);
+        let bytes = dex.build();
+        let parsed = parse(&bytes);
+        let allowlist = analyze_bytes(&bytes);
+        assert!(!allowlist.rename_disabled);
+        assert_eq!(allowlist.sites.len(), 1);
+        assert_eq!(allowlist.sites[0].via, NameSource::Config);
+        let config = RenameConfig {
+            reflection_allowlist: Some(allowlist),
+            ..RenameConfig::default()
+        };
+        let result = RenamePass::apply(&parsed, &config).expect("rename with allowlist");
+        let olds: Vec<&str> = result
+            .report
+            .records
+            .iter()
+            .map(|record| record.old.as_str())
+            .collect();
+        // The config-driven target survives unrenamed...
+        assert!(
+            !olds.contains(&"Lcom/jcraft/jsch/jce/AES256CTR;"),
+            "config-driven forName target must not be renamed: {olds:?}"
+        );
+        // ...and so does `com.test.Foo`: the Config arm allowlists
+        // every dotted class-name literal in the string table (the
+        // JSch config map's values are such literals, and the
+        // shared fixture carries one for Foo), while classes with
+        // no literal (`Bar`) still rename — renaming stays active.
+        assert!(
+            !olds.contains(&"Lcom/test/Foo;"),
+            "string-table class literal must be allowlisted too: {olds:?}"
+        );
+        assert!(
+            olds.contains(&"Lcom/test/Bar;"),
+            "classes without a config literal must still rename: {olds:?}"
+        );
+        let renamed = parse(&result.bytes);
+        assert!(
+            renamed
+                .strings
+                .iter()
+                .any(|s| s.value == "Lcom/jcraft/jsch/jce/AES256CTR;"),
+            "provider descriptor must remain in the renamed DEX"
+        );
+        // Control: without the allowlist the target is renamed.
+        let control = RenamePass::apply(&parsed, &RenameConfig::default()).expect("control rename");
+        assert!(
+            control
+                .report
+                .records
+                .iter()
+                .any(|record| record.old == "Lcom/jcraft/jsch/jce/AES256CTR;"),
+            "control run must rename the unprotected target"
+        );
+    }
+
+    #[test]
     fn string_builder_concatenation_resolves() {
         let (mut dex, std) = std_dex();
         let part_a = dex.string("com.test.");

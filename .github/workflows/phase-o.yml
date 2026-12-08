@@ -454,6 +454,135 @@ jobs:
           assert "launcher_exempt_classes=3:[" in dp24["detail"], dp24["detail"]
           print('PROTECTED_OK_HARDENED_AND_API24')
           PY
+      - name: Phase F task 6 — Maximum protect of the real VPN APK (byte assertions)
+        shell: bash
+        env:
+          NEXORA_SHIELD_NATIVE_SOURCE: ${{ github.workspace }}
+          NEXORA_SHIELD_SMALI_DIR: ${{ github.workspace }}/build/tools/smali
+        run: |
+          set -euo pipefail
+          # Phase F task 6 real-app leg (§9): the GhostNexoraVPN
+          # 1.0.82 release APK (minSdk 26, so the full Maximum
+          # pipeline applies) is downloaded from its public release,
+          # SHA-256-pinned, protected with --profile maximum, and
+          # asserted on the produced bytes + evidence. Boot of the
+          # real app is NOT asserted here: the emulator boot above
+          # (fixture) remains the boot assertion, and real-app
+          # navigation is the on-device leg (§9, Pedro's phone).
+          # --release: a local debug Maximum protect of this 107 MB
+          # APK exceeded a 30-minute timeout without error (Phase F
+          # task 6, 2026-12-07); the release CLI keeps this leg well
+          # inside the job budget.
+          mkdir -p build/o1-real-vpn
+          curl -fsSL -o build/real-vpn.apk \
+            "https://github.com/Gh0stDeveloper/GhostNexoraVPN/releases/download/v1.0.82-build864/NexoraTunnelVPN-1.0.82.apk"
+          echo "21f4453e3ad8f6d7bd81d772eb168a162aabbec381d395208d9ab3bfe8d3a994  build/real-vpn.apk" | sha256sum -c -
+          NEXORA_RUNTIME_TEST_PASSWORD=<redacted>
+            cargo run --release --locked -p nexora-shield -- \
+            protect build/real-vpn.apk \
+            --output build/o1-real-vpn/protected.apk \
+            --profile maximum \
+            --signing-cert keystore \
+            --keystore build/o1-runtime/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-real-vpn/evidence-public.json \
+            --private-report build/o1-real-vpn/evidence-private.json \
+            > build/o1-real-vpn/protect.log 2>&1
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-real-vpn")
+          public = json.loads((root / "evidence-public.json").read_text())
+          assert public["production_protected"] is True, "real VPN protect must verify"
+          assert public["profile"] == "maximum", "leg protects with Maximum"
+          assert public["output_sha256"] != public["input_sha256"], "protect must change the APK"
+          dp = next(s for s in public["stages"] if s["stage"] == "data-protection")
+          assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
+          assert "min_sdk=26" in dp["detail"] and "profile=maximum" in dp["detail"]
+          assert "require_hardware_keystore=true" in dp["detail"], dp["detail"]
+          assert "component_factory=dev.nexora.shield.PackedComponentFactory" in dp["detail"], dp["detail"]
+          assert "launcher_exempt_classes=0:[]" in dp["detail"], dp["detail"]
+          # Byte assertions on the produced APK: the app DEX is
+          # sealed in the .dat (NXPK0002 v2), the shipped stub DEX
+          # carries no app class (a known renamable descriptor from
+          # the inventory is absent), and the APK still parses.
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert "assets/nexora-shield/packed/classes.dat" in names, names
+              assert z.read("assets/nexora-shield/packed/classes.dat")[:8] == b"NXPK0002"
+              stub = z.read("classes.dex")
+              assert b"Lcom/ghostnexora/vpn/tunnel/JschRuntime;" not in stub, \
+                  "renamable app descriptor must not ship in the stub DEX"
+          print("REAL_VPN_MAXIMUM_OK")
+          PY
+          "$BUILD_TOOLS/apksigner" verify build/o1-real-vpn/protected.apk
+          "$BUILD_TOOLS/aapt2" dump badging build/o1-real-vpn/protected.apk \
+            | grep -q "^launchable-activity:" \
+            && echo "REAL_VPN_BADGING_OK"
+      - name: Phase F task 6 — Standard on-disk protect of the real Player APK (byte assertions)
+        shell: bash
+        env:
+          NEXORA_SHIELD_NATIVE_SOURCE: ${{ github.workspace }}
+          NEXORA_SHIELD_SMALI_DIR: ${{ github.workspace }}/build/tools/smali
+          PLAYER_APK_URL: ${{ vars.PLAYER_APK_URL }}
+        run: |
+          set -euo pipefail
+          # Phase F task 6 real-app leg (§9): Nexora Player 3.0.7
+          # (minSdk 24) takes the Standard profile with explicit
+          # data-protection — the on-disk loader leg. The Player
+          # repo is PRIVATE (never made public: a Supabase anon key
+          # sits in its history), so there is no public release
+          # asset to download anonymously. This leg therefore runs
+          # only when the repository variable PLAYER_APK_URL points
+          # at the pinned artifact (SHA-256 checked below); until
+          # then it prints an explicit skip and passes — the
+          # on-disk loader itself stays boot-asserted by the
+          # fixture leg on API 24 above, and real-Player navigation
+          # is the on-device leg (§9, Pedro's phone).
+          if [ -z "${PLAYER_APK_URL:-}" ]; then
+            echo "PLAYER_LEG_SKIPPED: vars.PLAYER_APK_URL is unset (NexoraPlayer repo is private; set it to the 3.0.7 APK URL to enable this leg)"
+            exit 0
+          fi
+          mkdir -p build/o1-real-player
+          curl -fsSL -o build/real-player.apk "$PLAYER_APK_URL"
+          echo "9fb49c2ab2ba6046679e5d99801db3de8e1eb234a8a9b12c927f2d919359320d  build/real-player.apk" | sha256sum -c -
+          NEXORA_RUNTIME_TEST_PASSWORD=<redacted>
+            cargo run --locked -p nexora-shield -- \
+            protect build/real-player.apk \
+            --output build/o1-real-player/protected.apk \
+            --profile standard --enable-control data-protection \
+            --signing-cert keystore \
+            --keystore build/o1-runtime-24/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-real-player/evidence-public.json \
+            --private-report build/o1-real-player/evidence-private.json \
+            > build/o1-real-player/protect.log 2>&1
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-real-player")
+          public = json.loads((root / "evidence-public.json").read_text())
+          assert public["production_protected"] is True, "real Player protect must verify"
+          assert public["profile"] == "standard", "leg protects with Standard"
+          assert public["output_sha256"] != public["input_sha256"], "protect must change the APK"
+          dp = next(s for s in public["stages"] if s["stage"] == "data-protection")
+          # minSdk 24: the on-disk loader (code-cache-dir), never
+          # the in-memory one; the launcher closure ships unpacked
+          # in the stub DEX (mechanism D), so exemptions are > 0.
+          assert "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)" in dp["detail"], dp["detail"]
+          assert "min_sdk=24" in dp["detail"] and "profile=standard" in dp["detail"]
+          assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
+          assert "launcher_exempt_classes=0:[]" not in dp["detail"], dp["detail"]
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert "assets/nexora-shield/packed/classes.dat" in names, names
+              assert z.read("assets/nexora-shield/packed/classes.dat")[:8] == b"NXPK0002"
+          print("REAL_PLAYER_ONDISK_OK")
+          PY
+          "$BUILD_TOOLS/apksigner" verify build/o1-real-player/protected.apk
+          "$BUILD_TOOLS/aapt2" dump badging build/o1-real-player/protected.apk \
+            | grep -q "^launchable-activity:" \
+            && echo "REAL_PLAYER_BADGING_OK"
       - name: Boot representative Android device
         run: bash scripts/testing/start-runtime-emulator.sh
       - name: Install protected APK, launch, assert boot marker

@@ -81,8 +81,9 @@ pub use keystore_rewrap::{
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
 pub use obfuscation_inventory::{
-    build_inventory_for_apk, ExclusionReason, ObfuscationExclusionSummary, ObfuscationInventory,
-    ObfuscationInventorySummary, ObfuscationLevel, MAX_EXCLUSION_EXAMPLES,
+    build_inventory_for_apk, inventory_rename_selection, ExclusionReason,
+    ObfuscationExclusionSummary, ObfuscationInventory, ObfuscationInventorySummary,
+    ObfuscationLevel, MAX_EXCLUSION_EXAMPLES,
 };
 pub use pipeline::{protect_apk, PipelineResult, PipelineStage, ProtectionRequest};
 pub use plan::BuildPlan;

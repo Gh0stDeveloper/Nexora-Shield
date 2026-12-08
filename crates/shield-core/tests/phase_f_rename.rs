@@ -4,10 +4,17 @@
 //!
 //! Diagnostic lane (`transform_dex`): the renamed DEX re-parses and
 //! validates, the staged APK verifies inside the stage, the VPN
-//! renames its 12 renamable own classes (> 0 symbols), and Player
-//! renames nothing with the reason recorded (all 7 own classes are
-//! excluded: 4 manifest components, 1 native-method class, the
-//! Room pair). Inputs are copied to a temp dir and only read.
+//! renames > 0 symbols, and Player renames its 4 manifest-component
+//! classes (renamable-with-relink since the task 2 correction; the
+//! native-method class and the Room pair stay excluded). Inputs are
+//! copied to a temp dir and only read.
+//!
+//! Goldens re-measured in Phase F task 6 (2026-12-07): the task 2
+//! correction made manifest components renamable-with-relink, so
+//! the VPN renamable count is 16 (`renamed_symbols=120`) and Player
+//! renames 6 symbols over 4 renamable classes — the pre-correction
+//! goldens (12 / 0) failed this gated run and were updated to the
+//! measured values, matching `phase_f_inventory`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -114,12 +121,15 @@ fn vpn_diagnostic_rename_round_trip() {
     );
     assert!(
         report.renamed_symbols > 0,
-        "VPN rename must rename > 0 symbols (12 renamable own classes)"
+        "VPN rename must rename > 0 symbols (16 renamable own classes)"
     );
+    assert_eq!(report.renamed_symbols, 120);
     assert_eq!(report.rename_disabled_reason, None);
     assert_eq!(report.obfuscation_level, ObfuscationLevel::SafeRename);
     let summary = report.obfuscation_inventory.expect("inventory recorded");
-    assert_eq!(summary.renamable_classes, 12);
+    assert_eq!(summary.renamable_classes, 16);
+    assert_eq!(summary.excluded_classes, 6);
+    assert_eq!(summary.manifest_component_classes, 4);
     assert_eq!(summary.unresolved_reflection_sites, 28);
     assert!(!summary.native_unparseable);
 
@@ -136,9 +146,15 @@ fn vpn_diagnostic_rename_round_trip() {
             "renamable descriptor {descriptor} survives in output"
         );
     }
+    // Manifest components are renamable-with-relink (task 2
+    // correction): the launcher descriptor is gone from the DEX
+    // (the manifest/alias relink is asserted by phase_f_manifest).
+    assert!(
+        !strings.contains("Lcom/ghostnexora/vpn/ui/MainActivity;"),
+        "renamed-with-relink MainActivity must not survive in output"
+    );
     // ...excluded classes survive under their original names.
     for descriptor in [
-        "Lcom/ghostnexora/vpn/ui/MainActivity;",
         "Lcom/ghostnexora/vpn/security/NativeGuard;",
         "Lcom/ghostnexora/vpn/data/local/AppDatabase;",
         "Lcom/ghostnexora/vpn/data/local/AppDatabase_Impl;",
@@ -166,27 +182,30 @@ fn player_diagnostic_rename_round_trip() {
         report.obfuscation_level,
         report.obfuscation_inventory
     );
-    // All 7 own classes are excluded, so the rename layer renames
-    // nothing — with the reason recorded (task 2 acceptance).
-    assert_eq!(report.renamed_symbols, 0);
-    let reason = report
-        .rename_disabled_reason
-        .expect("rename-off reason recorded");
-    assert!(
-        reason.contains("no renamable own classes"),
-        "unexpected reason: {reason}"
-    );
-    assert_eq!(report.obfuscation_level, ObfuscationLevel::InventoryOnly);
+    // Task 2 correction: the 4 manifest components are
+    // renamable-with-relink, so Player renames 6 symbols (the 4
+    // class descriptors plus their uniquely-owned member names);
+    // NativeMedia (native method) and the Room pair stay excluded.
+    assert_eq!(report.renamed_symbols, 6);
+    assert_eq!(report.rename_disabled_reason, None);
+    assert_eq!(report.obfuscation_level, ObfuscationLevel::SafeRename);
     let summary = report.obfuscation_inventory.expect("inventory recorded");
-    assert_eq!(summary.renamable_classes, 0);
+    assert_eq!(summary.renamable_classes, 4);
+    assert_eq!(summary.excluded_classes, 3);
+    assert_eq!(summary.manifest_component_classes, 4);
     assert_eq!(summary.own_classes_total, 7);
     assert_eq!(summary.unresolved_reflection_sites, 55);
     assert!(!summary.native_unparseable);
 
     let staging = directory.join("staging.apk");
     let strings = output_dex_strings(&staging);
+    // Renamable-with-relink: the launcher descriptor is gone.
+    assert!(
+        !strings.contains("Lcom/nexora/player/MainActivity;"),
+        "renamed-with-relink MainActivity must not survive in output"
+    );
+    // Excluded classes survive under their original names.
     for descriptor in [
-        "Lcom/nexora/player/MainActivity;",
         "Lcom/nexora/player/media/NativeMedia;",
         "Lcom/nexora/player/data/local/NexoraDatabase;",
         "Lcom/nexora/player/data/local/NexoraDatabase_Impl;",
