@@ -72,8 +72,13 @@ pub struct MultiDexRewriteConfig {
     /// pre-round-7 behaviour (any reflection skips the rename).
     pub reflection_allowlist: Option<ReflectionAllowlist>,
     /// Inventory-derived rename selection (Phase F, task 2), parallel
-    /// to the set's units: the rename pass runs against THIS
-    /// selection instead of the shared `selected` one. The shared
+    /// to the set's units. The rename pass runs against the
+    /// per-unit INTERSECTION of this selection with the shared
+    /// `selected` one (fix for Phase O run 47978207033): an explicit
+    /// configured selector must restrict renaming even when the
+    /// inventory would rename more, and the inventory exclusions
+    /// still apply on top of the configured selection. A default-all
+    /// shared selection makes the intersection a no-op. The shared
     /// selection still governs metadata stripping and the flow
     /// layers; the rename selection is the obfuscation inventory's
     /// renamable set (own-package classes minus every exclusion),
@@ -234,6 +239,24 @@ impl MultiDexSet {
                 selection.validate(&unit.dex)?;
             }
         }
+        // Fix (Phase O run 47978207033): the effective rename
+        // selection is the per-unit intersection of the inventory
+        // selection with the shared configured selection. Replacing
+        // the configured selection outright silently ignored explicit
+        // selectors (the integrated runtime test configures only
+        // `Probe`, yet every renamable own class renamed). With a
+        // default-all shared selection the intersection is the
+        // inventory selection unchanged; with `rename_selection ==
+        // None` there is no intersection and behaviour is identical
+        // to the legacy path.
+        let effective_rename_selection: Option<Vec<Selection>> =
+            config.rename_selection.as_ref().map(|selections| {
+                selections
+                    .iter()
+                    .zip(selected)
+                    .map(|(inventory, configured)| intersect_selections(inventory, configured))
+                    .collect()
+            });
         // Linked descriptors and signature-bound members share the same owner
         // selection across all units; unresolved contracts still fail closed.
         // Since round 4 the linked path below routes its global patches
@@ -241,7 +264,17 @@ impl MultiDexSet {
         // variable-length rename works there exactly as in the
         // single-unit path.
         if config.rename.is_some() && self.has_cross_dex_symbol_references()? {
-            return crate::linked_classes::rewrite_linked_classes(self, config, selected);
+            // Thread the intersected selection through a cloned
+            // config so both linked consumption sites (class rename
+            // and member planning) see the effective selection. The
+            // `is_none()` skip-rule semantics inside are preserved:
+            // `effective_rename_selection` is `Some` exactly when the
+            // caller's `rename_selection` is.
+            let mut linked_config = config.clone();
+            linked_config
+                .rename_selection
+                .clone_from(&effective_rename_selection);
+            return crate::linked_classes::rewrite_linked_classes(self, &linked_config, selected);
         }
         // Round 7 (R3): with a reflection allowlist, multi-DEX
         // reflection no longer skips the rename for every unit. The
@@ -298,12 +331,12 @@ impl MultiDexSet {
                     unique_rename
                         .reflection_allowlist
                         .clone_from(&config.reflection_allowlist);
-                    // Phase F, task 2: with an inventory-derived
-                    // rename selection the rename pass runs against
-                    // it; the shared selection above still governs
-                    // metadata stripping below.
-                    let rename_selection = config
-                        .rename_selection
+                    // Phase F, task 2 + intersection fix: with an
+                    // inventory-derived rename selection the rename
+                    // pass runs against its intersection with the
+                    // shared selection; the shared selection above
+                    // still governs metadata stripping below.
+                    let rename_selection = effective_rename_selection
                         .as_ref()
                         .map_or(selection, |selections| &selections[unit_index]);
                     let result =
@@ -441,6 +474,29 @@ impl MultiDexSet {
             }
         }
         Ok(false)
+    }
+}
+
+/// Per-field set intersection of two selections for the same unit:
+/// a symbol renames only when both the inventory selection and the
+/// configured selection include it.
+fn intersect_selections(inventory: &Selection, configured: &Selection) -> Selection {
+    Selection {
+        classes: inventory
+            .classes
+            .intersection(&configured.classes)
+            .copied()
+            .collect(),
+        methods: inventory
+            .methods
+            .intersection(&configured.methods)
+            .copied()
+            .collect(),
+        fields: inventory
+            .fields
+            .intersection(&configured.fields)
+            .copied()
+            .collect(),
     }
 }
 

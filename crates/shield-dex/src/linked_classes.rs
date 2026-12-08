@@ -82,7 +82,11 @@ pub(crate) fn rewrite_linked_classes(
             .reflection_allowlist
             .clone_from(&config.reflection_allowlist);
         // Phase F, task 2: the coordinated class rename follows the
-        // inventory-derived rename selection when present.
+        // inventory-derived rename selection when present. Since the
+        // intersection fix (Phase O run 47978207033) the caller hands
+        // us that selection already intersected with the configured
+        // selection, so an explicit configured selector restricts
+        // the linked rename too.
         let selection = config
             .rename_selection
             .as_ref()
@@ -157,7 +161,9 @@ pub(crate) fn rewrite_linked_classes(
     // any DEX string bytes. Reference-only method_ids/field_ids inherit that
     // global plan, while ambiguous or externally-bound aliases fail closed.
     // Phase F, task 2: member renaming follows the same
-    // inventory-derived selection as the class rename.
+    // inventory-derived selection as the class rename (already
+    // intersected with the configured selection by the caller —
+    // see `MultiDexSet::rewrite_selected`).
     let member_selection: &[Selection] = config.rename_selection.as_deref().unwrap_or(selected);
     let member_plan = crate::linked_members::plan(set, rename, &compatibility, member_selection)?;
     let mut outputs = Vec::with_capacity(set.units.len());
