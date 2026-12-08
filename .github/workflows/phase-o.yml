@@ -477,7 +477,7 @@ jobs:
           curl -fsSL -o build/real-vpn.apk \
             "https://github.com/Gh0stDeveloper/GhostNexoraVPN/releases/download/v1.0.82-build864/NexoraTunnelVPN-1.0.82.apk"
           echo "21f4453e3ad8f6d7bd81d772eb168a162aabbec381d395208d9ab3bfe8d3a994  build/real-vpn.apk" | sha256sum -c -
-          NEXORA_RUNTIME_TEST_PASSWORD=<redacted>
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime/signing-password.nshield-private)" \
             cargo run --release --locked -p nexora-shield -- \
             protect build/real-vpn.apk \
             --output build/o1-real-vpn/protected.apk \
@@ -546,7 +546,7 @@ jobs:
           mkdir -p build/o1-real-player
           curl -fsSL -o build/real-player.apk "$PLAYER_APK_URL"
           echo "9fb49c2ab2ba6046679e5d99801db3de8e1eb234a8a9b12c927f2d919359320d  build/real-player.apk" | sha256sum -c -
-          NEXORA_RUNTIME_TEST_PASSWORD=<redacted>
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-24/signing-password.nshield-private)" \
             cargo run --locked -p nexora-shield -- \
             protect build/real-player.apk \
             --output build/o1-real-player/protected.apk \
