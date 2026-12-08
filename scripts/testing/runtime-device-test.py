@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -34,6 +36,40 @@ def dump_failure_logcat():
     print('--- device logcat (last 120 lines) ---', flush=True)
     for line in lines[-120:]:
         print(line, flush=True)
+
+def launchable_activity(apk):
+    # The protector may rename the launcher Activity and relink the
+    # manifest to the renamed name (Phase F task 2 correction restored
+    # component rename-with-relink; Phase O run 47975284487 failed here
+    # with "Activity class {...MainActivity} does not exist" on the
+    # integrated-report-only matrix, the same failure launch-protected-
+    # apk.sh already documents for run 47456015057). The renamed name
+    # is re-randomized per build, so resolve the launchable activity
+    # from the APK being installed instead of hard-coding .MainActivity.
+    # Falls back to .MainActivity when no aapt2 is available (local runs
+    # without build tools keep the historical behavior).
+    candidates = []
+    build_tools = os.environ.get('BUILD_TOOLS')
+    if build_tools:
+        candidates.append(Path(build_tools) / 'aapt2')
+    found = shutil.which('aapt2')
+    if found:
+        candidates.append(Path(found))
+    sdk_root = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+    if sdk_root:
+        candidates.extend(sorted((Path(sdk_root) / 'build-tools').glob('*/aapt2')))
+    for aapt2 in candidates:
+        if not aapt2.exists():
+            continue
+        result = subprocess.run([str(aapt2), 'dump', 'badging', str(apk)],
+                                capture_output=True, text=True, timeout=60)
+        for line in result.stdout.splitlines():
+            if line.startswith('launchable-activity:'):
+                match = re.search(r"name='([^']+)'", line)
+                if match:
+                    return match.group(1)
+        break
+    return '.MainActivity'
 
 root = args.directory
 evidence = json.loads((root/'evidence.json').read_text())
@@ -82,7 +118,7 @@ for name, expected_hash in evidence['artifacts'].items():
     adb('logcat', '-c')
     # A deliberately rejected startup never completes ActivityManager's -W wait.
     # The functional/security marker below remains mandatory for every case.
-    adb('shell', 'am', 'start', '-n', 'dev.nexora.runtime/.MainActivity', check=positive)
+    adb('shell', 'am', 'start', '-n', 'dev.nexora.runtime/' + launchable_activity(apk), check=positive)
     for _ in range(40):
         log = adb('logcat', '-d', '-s', 'NexoraRuntime:I', 'NexoraGuard:I', '*:S')
         if 'UNEXPECTED_FAILURE' in log:
