@@ -233,8 +233,12 @@ pub(crate) extern "system" fn nx_bind(
 /// `dlopen` + unlink on API 24–25). Every failure throws the one
 /// generic preload `SecurityException`; no partial load happens
 /// because loading starts only after the whole container opened.
+///
+/// # Safety
+/// Called by the JVM through `RegisterNatives` with valid JNI
+/// references, like every other `nx_*` entry in this module.
 #[allow(unsafe_code)]
-pub(crate) extern "system" fn nx_preload_native(
+pub(crate) unsafe extern "system" fn nx_preload_native(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     certificates: JObjectArray<'_>,
@@ -270,7 +274,7 @@ pub(crate) extern "system" fn nx_preload_native(
 }
 
 #[allow(unsafe_code)]
-fn preload_native(
+unsafe fn preload_native(
     env: &mut JNIEnv<'_>,
     certificates: &JObjectArray<'_>,
     container: &JByteArray<'_>,

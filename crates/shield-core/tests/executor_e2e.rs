@@ -234,6 +234,7 @@ fn assert_packed_dat(packed: &[u8], _input_set: &MultiDexSet) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one coherent full-cycle flow (fixture + protect + verify)
 fn executor_e2e_fixture_full_cycle() {
     if std::env::var_os("NEXORA_SHIELD_EXECUTOR_E2E").is_none() {
         eprintln!(
@@ -444,6 +445,7 @@ fn read_entry_bytes(apk: &Path, name: &str) -> Vec<u8> {
 /// passthrough at Hardened: both `.so` files are now sealed into
 /// their per-ABI native containers (see assertions inside).
 #[test]
+#[allow(clippy::too_many_lines)] // one coherent full-cycle flow (fixture + protect + verify)
 fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
     if std::env::var_os("NEXORA_SHIELD_EXECUTOR_E2E").is_none() {
         eprintln!(

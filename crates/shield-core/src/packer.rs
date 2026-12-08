@@ -3890,6 +3890,7 @@ mod tests {
     /// temporary DEX after creating the loader (and on failure too),
     /// and sweeps leftovers from earlier boots before loading.
     #[test]
+    #[allow(clippy::too_many_lines)] // one coherent disk-path flow: write, load, delete, sweep
     fn loader_disk_path_is_private_temp_and_deleted() {
         let loader = packed_dex_loader_smali(1, false);
         let on_disk = generated_method_body(&loader, "installDexOnDisk")

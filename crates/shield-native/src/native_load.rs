@@ -516,7 +516,16 @@ fn try_open_once_for_preload(
 /// On a non-Android target this is a fail-closed stub: the JNI
 /// surface only exists on device, and host tests exercise the
 /// open/verify path above, never a load.
-pub fn load_verified_libraries(
+///
+/// # Safety
+/// The caller must have obtained `libraries` from
+/// `open_native_container_for_preload` /
+/// `open_native_container_with_schedule` (digest-verified
+/// plaintext); loading arbitrary bytes through `dlopen` would
+/// execute untrusted code. On device this runs inside the JNI
+/// preload entry, after the container opened successfully.
+#[allow(unsafe_code)]
+pub unsafe fn load_verified_libraries(
     libraries: &[VerifiedNativeLibrary],
     sdk_int: i32,
     code_cache_dir: &str,
@@ -596,7 +605,8 @@ mod android_load {
         fn getpid() -> i32;
     }
 
-    pub(super) fn load(
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn load(
         libraries: &[VerifiedNativeLibrary],
         sdk_int: i32,
         code_cache_dir: &str,
@@ -617,11 +627,11 @@ mod android_load {
     }
 
     #[allow(unsafe_code)]
-    fn load_from_memfd(library: &VerifiedNativeLibrary) -> Result<(), RuntimeError> {
+    unsafe fn load_from_memfd(library: &VerifiedNativeLibrary) -> Result<(), RuntimeError> {
         let name = CString::new(library.soname.as_str()).map_err(|_| generic())?;
         // SAFETY: `name` is a valid NUL-terminated string for the
         // duration of the call; flags is MFD_CLOEXEC only.
-        let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), i64::from(MFD_CLOEXEC)) };
+        let fd = syscall(SYS_MEMFD_CREATE, name.as_ptr(), i64::from(MFD_CLOEXEC));
         if fd < 0 || fd > i32::MAX as i64 {
             return Err(generic());
         }
@@ -630,7 +640,7 @@ mod android_load {
         let loaded = if written.is_ok() {
             // Rewind: the linker reads the image from the fd.
             // SAFETY: fd is the live memfd just written.
-            let _ = unsafe { lseek(fd, 0, SEEK_SET) };
+            let _ = lseek(fd, 0, SEEK_SET);
             let info = AndroidDlopenExtInfo {
                 flags: ANDROID_DLEXT_USE_LIBRARY_FD,
                 reserved_addr: std::ptr::null_mut(),
@@ -643,7 +653,7 @@ mod android_load {
             // SAFETY: filename is the SONAME CString (the linker
             // uses it to identify/cache the library, per the
             // header); info points at the fd above.
-            let handle = unsafe { android_dlopen_ext(name.as_ptr(), RTLD_NOW, &raw const info) };
+            let handle = android_dlopen_ext(name.as_ptr(), RTLD_NOW, &raw const info);
             if handle.is_null() {
                 Err(generic())
             } else {
@@ -653,24 +663,20 @@ mod android_load {
             Err(generic())
         };
         // SAFETY: fd is ours and still open on both paths.
-        unsafe {
-            let _ = close(fd);
-        }
+        let _ = close(fd);
         loaded
     }
 
     #[allow(unsafe_code)]
-    fn write_all(fd: i32, bytes: &[u8]) -> Result<(), RuntimeError> {
+    unsafe fn write_all(fd: i32, bytes: &[u8]) -> Result<(), RuntimeError> {
         let mut offset = 0_usize;
         while offset < bytes.len() {
             // SAFETY: the slice is valid for the count passed.
-            let written = unsafe {
-                write(
-                    fd,
-                    bytes[offset..].as_ptr().cast::<c_void>(),
-                    bytes.len() - offset,
-                )
-            };
+            let written = write(
+                fd,
+                bytes[offset..].as_ptr().cast::<c_void>(),
+                bytes.len() - offset,
+            );
             if written <= 0 {
                 return Err(generic());
             }
@@ -680,7 +686,7 @@ mod android_load {
     }
 
     #[allow(unsafe_code)]
-    fn load_from_temp_file(
+    unsafe fn load_from_temp_file(
         library: &VerifiedNativeLibrary,
         code_cache_dir: &str,
     ) -> Result<(), RuntimeError> {
@@ -698,20 +704,18 @@ mod android_load {
             })
             .collect();
         // SAFETY: getpid has no arguments and cannot fail here.
-        let pid = unsafe { getpid() };
+        let pid = getpid();
         let path = dir.join(format!("nxshield-{}-{}.so", pid, safe_soname));
         std::fs::write(&path, &library.plaintext).map_err(|_| generic())?;
         let c_path = CString::new(path.to_string_lossy().into_owned()).map_err(|_| generic())?;
         // SAFETY: c_path is a valid NUL-terminated path.
-        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+        let handle = dlopen(c_path.as_ptr(), RTLD_NOW);
         // Unlink immediately: dlopen has mapped the image
         // synchronously (unlike the async DEX disk loader), so
         // the file can go now; a crash before this point leaves
         // a stale file for the stub sweep at the next boot.
         // SAFETY: c_path is still valid.
-        unsafe {
-            let _ = unlink(c_path.as_ptr());
-        }
+        let _ = unlink(c_path.as_ptr());
         if handle.is_null() {
             Err(generic())
         } else {

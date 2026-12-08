@@ -685,19 +685,30 @@ fn has_static_symbol_table(bytes: &[u8]) -> bool {
         return false;
     }
     let is_64 = bytes[4] == 2;
-    let (shoff, shentsize, shnum) = if is_64 {
+    // `e_shoff` is carried as `u64` first: a 32-bit target cannot
+    // represent every ELF64 offset, and a truncated offset must
+    // not be trusted to locate (or miss) a section table — an
+    // unrepresentable offset simply cannot positively identify a
+    // `.symtab`, so the check answers `false` like any other
+    // unreadable table.
+    let (shoff_raw, shentsize, shnum) = if is_64 {
         (
-            u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8])) as usize,
+            u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8])),
             u16::from_le_bytes(bytes[58..60].try_into().unwrap_or([0; 2])) as usize,
             u16::from_le_bytes(bytes[60..62].try_into().unwrap_or([0; 2])) as usize,
         )
     } else if bytes[4] == 1 {
         (
-            u32::from_le_bytes(bytes[32..36].try_into().unwrap_or([0; 4])) as usize,
+            u64::from(u32::from_le_bytes(
+                bytes[32..36].try_into().unwrap_or([0; 4]),
+            )),
             u16::from_le_bytes(bytes[46..48].try_into().unwrap_or([0; 2])) as usize,
             u16::from_le_bytes(bytes[48..50].try_into().unwrap_or([0; 2])) as usize,
         )
     } else {
+        return false;
+    };
+    let Ok(shoff) = usize::try_from(shoff_raw) else {
         return false;
     };
     if shoff == 0 {
@@ -717,7 +728,13 @@ fn has_static_symbol_table(bytes: &[u8]) -> bool {
             return false;
         };
         count = if is_64 {
-            u64::from_le_bytes(size_bytes.try_into().unwrap_or([0; 8])) as usize
+            // Same rule as `e_shoff` above: an unrepresentable
+            // extended count cannot positively identify a
+            // `.symtab`, so it fails the check closed.
+            match usize::try_from(u64::from_le_bytes(size_bytes.try_into().unwrap_or([0; 8]))) {
+                Ok(count) => count,
+                Err(_) => return false,
+            }
         } else {
             u32::from_le_bytes(size_bytes.try_into().unwrap_or([0; 4])) as usize
         };
@@ -898,7 +915,13 @@ mod tests {
         }
         blob[32..40].copy_from_slice(&shoff.to_le_bytes());
         blob[58..60].copy_from_slice(&64u16.to_le_bytes());
-        blob[60..62].copy_from_slice(&(section_types.len() as u16).to_le_bytes());
+        // Test fixtures carry a handful of sections; saturate
+        // rather than truncate if a fixture ever exceeds `u16`.
+        blob[60..62].copy_from_slice(
+            &u16::try_from(section_types.len())
+                .unwrap_or(u16::MAX)
+                .to_le_bytes(),
+        );
         blob
     }
 

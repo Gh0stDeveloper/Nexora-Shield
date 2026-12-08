@@ -805,7 +805,7 @@ pub(crate) fn assert_generated_smali_registers_fit(source: &str, what: &str) {
             }
             continue;
         }
-        if let Some((declared, params, max_v, _header)) = &mut current {
+        if let Some((declared, params, max_v, header)) = &mut current {
             if let Some(value) = trimmed.strip_prefix(".registers ") {
                 *declared = value.trim().parse().expect("registers value");
             }
@@ -822,7 +822,7 @@ pub(crate) fn assert_generated_smali_registers_fit(source: &str, what: &str) {
                         let index: usize = token[1..].parse().expect("register number");
                         assert!(
                             index < *params,
-                            "{what}: {_header} uses p{index} but has only {params} parameter registers"
+                            "{what}: {header} uses p{index} but has only {params} parameter registers"
                         );
                     }
                     _ => {}

@@ -1463,36 +1463,7 @@ impl AndroidRuntimePlan {
                     fs::write(path, rewritten)?;
                 }
             }
-            for binding in self.bindings.iter().filter(|b| b.dex == index) {
-                let path = smali.join(format!(
-                    "{}.smali",
-                    &binding.owner[1..binding.owner.len() - 1]
-                ));
-                let original =
-                    String::from_utf8(runtime_smali::read_bounded(&path, 64 * 1024 * 1024)?)
-                        .map_err(|_| refuse("invalid smali text"))?;
-                let body = match binding.kind {
-                    RuntimeEntryKind::Constant => runtime_smali::constant_stub(
-                        binding.slot,
-                        binding
-                            .signature
-                            .chars()
-                            .last()
-                            .ok_or_else(|| refuse("missing constant signature"))?,
-                    )?,
-                    RuntimeEntryKind::String => runtime_smali::string_stub(binding.slot),
-                    RuntimeEntryKind::IntVm => {
-                        runtime_smali::int_stub(binding.slot, binding.arguments)
-                    }
-                    RuntimeEntryKind::Resource => {
-                        return Err(refuse("resource metadata is not a method binding"))
-                    }
-                };
-                fs::write(
-                    path,
-                    runtime_smali::replace_method(&original, &binding.signature, &body)?,
-                )?;
-            }
+            self.rewrite_unit_bindings(&smali, index)?;
             smali_dirs.push(smali);
         }
         if asset_calls != self.asset_calls {
@@ -1547,6 +1518,40 @@ impl AndroidRuntimePlan {
             }
         }
         Ok((replacements, exempt_smali, exempt_descriptors))
+    }
+
+    /// Replace every runtime binding of one disassembled unit with
+    /// its stub body (constant/string/int-VM), in place in the
+    /// Smali tree. Extracted from `rewrite_units` unchanged.
+    fn rewrite_unit_bindings(&self, smali: &Path, index: usize) -> Result<()> {
+        for binding in self.bindings.iter().filter(|b| b.dex == index) {
+            let path = smali.join(format!(
+                "{}.smali",
+                &binding.owner[1..binding.owner.len() - 1]
+            ));
+            let original = String::from_utf8(runtime_smali::read_bounded(&path, 64 * 1024 * 1024)?)
+                .map_err(|_| refuse("invalid smali text"))?;
+            let body = match binding.kind {
+                RuntimeEntryKind::Constant => runtime_smali::constant_stub(
+                    binding.slot,
+                    binding
+                        .signature
+                        .chars()
+                        .last()
+                        .ok_or_else(|| refuse("missing constant signature"))?,
+                )?,
+                RuntimeEntryKind::String => runtime_smali::string_stub(binding.slot),
+                RuntimeEntryKind::IntVm => runtime_smali::int_stub(binding.slot, binding.arguments),
+                RuntimeEntryKind::Resource => {
+                    return Err(refuse("resource metadata is not a method binding"))
+                }
+            };
+            fs::write(
+                path,
+                runtime_smali::replace_method(&original, &binding.signature, &body)?,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -4104,11 +4109,12 @@ mod tests {
     }
 
     /// Synthetic DEX carrying the identity-delegate shape (or a
-    /// mutation of it): CoreComponentFactory (type 0) extending
-    /// AppComponentFactory (type 1), one `<init>` whose body is
+    /// mutation of it): `CoreComponentFactory` (type 0) extending
+    /// `AppComponentFactory` (type 1), one `<init>` whose body is
     /// `invoke-super` to the superclass `<init>` (method 0) then
     /// `return-void`. `extra_virtual` adds an `instantiateActivity`
     /// override; `wide_init` widens the `<init>` body.
+    #[allow(clippy::too_many_lines)] // one synthetic DEX literal: strings, ids and code items
     fn delegate_factory_dex(extra_virtual: bool, wide_init: bool) -> nexora_shield_dex::DexFile {
         use nexora_shield_dex::{
             ClassData, ClassDef, CodeItem, DexFile, DexHeader, DexString, EncodedMethod,

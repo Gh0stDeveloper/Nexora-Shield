@@ -102,9 +102,16 @@ pub(crate) fn registrations() -> Vec<Registration> {
 /// natives and reports the JNI version. A failure returns
 /// `JNI_ERR`, which makes `System.loadLibrary` throw
 /// `UnsatisfiedLinkError` — the library never loads half-bound.
+///
+/// # Safety
+/// Called by the JVM with a valid `JavaVM` pointer (the same
+/// contract the JVM itself guarantees for `JNI_OnLoad`).
 #[no_mangle]
 #[allow(unsafe_code)]
-pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
+pub unsafe extern "system" fn JNI_OnLoad(
+    vm: *mut jni::sys::JavaVM,
+    _reserved: *mut c_void,
+) -> jint {
     match load(vm) {
         Ok(()) => JNI_VERSION_1_6,
         Err(()) => JNI_ERR,
@@ -112,9 +119,9 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_v
 }
 
 #[allow(unsafe_code)]
-fn load(vm: *mut jni::sys::JavaVM) -> Result<(), ()> {
+unsafe fn load(vm: *mut jni::sys::JavaVM) -> Result<(), ()> {
     // SAFETY: the VM passes a valid `JavaVM` pointer to `JNI_OnLoad`.
-    let vm = unsafe { JavaVM::from_raw(vm) }.map_err(|_| ())?;
+    let vm = JavaVM::from_raw(vm).map_err(|_| ())?;
     let mut env = vm.get_env().map_err(|_| ())?;
     let class_name = decode_obfuscated(NATIVE_SHIELD_JNI_CLASS_OBFUSCATED);
     debug_assert_eq!(class_name, NATIVE_SHIELD_JNI_CLASS);

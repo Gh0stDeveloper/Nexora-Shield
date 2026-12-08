@@ -2844,7 +2844,7 @@ fn rename_zip_entries(
 fn verify_zip_entry_renames(
     source: &Path,
     renamed: &Path,
-    renames: &BTreeMap<String, String>,
+    rename_map: &BTreeMap<String, String>,
 ) -> Result<String> {
     let source_dir = read_zip_directory(source)?;
     let final_dir = read_zip_directory(renamed)?;
@@ -2853,7 +2853,7 @@ fn verify_zip_entry_renames(
         if is_legacy_signature_entry(&entry.name) {
             continue;
         }
-        let final_name = renames
+        let final_name = rename_map
             .get(&entry.name)
             .cloned()
             .unwrap_or_else(|| entry.name.clone());
@@ -2944,23 +2944,23 @@ fn apply_asset_string_patches(
     replacements: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
     for (name, dex) in units {
-        let mut patches: BTreeMap<u32, String> = BTreeMap::new();
+        let mut string_patches: BTreeMap<u32, String> = BTreeMap::new();
         for rename in asset_renames
             .iter()
             .filter(|rename| rename.unit_name == *name)
         {
-            patches.insert(rename.string_idx, rename.new_value.clone());
+            string_patches.insert(rename.string_idx, rename.new_value.clone());
         }
-        if patches.is_empty() {
+        if string_patches.is_empty() {
             continue;
         }
-        let patched = DexWriter::patch_strings(dex, &patches).map_err(|error| {
+        let patched_dex = DexWriter::patch_strings(dex, &string_patches).map_err(|error| {
             CoreError::InvalidRequest(format!("DEX staging asset patch refused: {error}"))
         })?;
-        let _ = DexParser::parse(&patched).map_err(|error| {
+        let _ = DexParser::parse(&patched_dex).map_err(|error| {
             CoreError::InvalidRequest(format!("DEX staging re-parse after asset patch: {error}"))
         })?;
-        replacements.insert(name.clone(), patched);
+        replacements.insert(name.clone(), patched_dex);
     }
     Ok(())
 }
@@ -3379,6 +3379,7 @@ mod tests {
     /// Same DEX with the probe class under `probe_descriptor` (the
     /// task 2 scoped reflection test puts it in the fixture's own
     /// package so the unresolvable site is own-code-owned).
+    #[allow(clippy::too_many_lines)] // one synthetic DEX literal: strings, ids and code items
     fn unresolvable_dex_for(probe_descriptor: &str) -> Vec<u8> {
         let mut strings: Vec<String> = Vec::new();
         let intern = |strings: &mut Vec<String>, value: &str| -> u32 {
