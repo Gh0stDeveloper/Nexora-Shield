@@ -540,16 +540,64 @@ fn normalize_smali_source(source: &str) -> String {
 ///   two's-complement form) and `0x01000193` as `0x1000193` (no leading
 ///   zeros);
 /// * a `const` whose value is a plausible float gains a trailing comment
-///   (`const v2, 0x4b50584e    # 1.3654094E7f`).
+///   (`const v2, 0x4b50584e    # 1.3654094E7f`);
+/// * baksmali renders a static field's initializer even when it is
+///   the type default (`= null`, `= false`, `= 0x0`, ... — 29 files
+///   in the real VPN 1.0.82 DEX carry `= null`), but the smali
+///   assembler omits TRAILING default-valued entries from the DEX
+///   `static_values` array (verified empirically: a lone
+///   `.field public static a:Z = false` loses its initializer on
+///   assembly, while the same field followed by `= true` keeps it).
+///   An encoded default and an absent initializer are identical in
+///   DEX semantics — the field starts at the type default either
+///   way — so `.field` lines lose a trailing default initializer
+///   for their declared type on BOTH sides. Round 11 Fase F task 6
+///   fix: the first local Maximum protect of the real VPN died
+///   exactly here, in `assemble_verified`, once the O.1.3 factory
+///   refusal was fixed.
 ///
-/// Neither changes the code, so the check compares the canonical form.
-/// `const-string` lines are left alone: their content is literal text,
-/// not a number.
+/// None of these change the code, so the check compares the canonical
+/// form. `const-string` lines are left alone: their content is literal
+/// text, not a number. Only `.field` lines lose a default suffix —
+/// an annotation element `name = null` is real encoded content and
+/// keeps comparing literally, and a non-default initializer
+/// (`= 0x1`, `= true`, ...) is never stripped.
 fn normalize_smali_line(trimmed: &str) -> String {
     if trimmed.starts_with("const-string") {
         return trimmed.to_owned();
     }
     let mut line = trimmed.to_owned();
+    if trimmed.starts_with(".field ") {
+        if let Some(type_token) = line
+            .split(':')
+            .nth(1)
+            .and_then(|rest| rest.split([' ', '=']).next())
+            .map(str::to_owned)
+        {
+            let type_token = type_token.as_str();
+            let default_suffix = match type_token {
+                "Z" => Some(" = false"),
+                "B" => Some(" = 0x0t"),
+                "S" => Some(" = 0x0s"),
+                "C" | "I" => Some(" = 0x0"),
+                "J" => Some(" = 0x0L"),
+                "F" | "D" => Some(" = 0.0"),
+                _ if type_token.starts_with('L') || type_token.starts_with('[') => Some(" = null"),
+                _ => None,
+            };
+            if let Some(suffix) = default_suffix {
+                if let Some(stripped) = line.strip_suffix(suffix) {
+                    line = stripped.to_owned();
+                }
+            }
+            // baksmali may render a float default with an `f` suffix.
+            if type_token == "F" {
+                if let Some(stripped) = line.strip_suffix(" = 0.0f") {
+                    line = stripped.to_owned();
+                }
+            }
+        }
+    }
     if trimmed.starts_with("const") {
         if let Some(index) = line.find(" #") {
             line.truncate(index);
@@ -901,6 +949,43 @@ mod tests {
         assert_eq!(
             normalize_smali_source(source),
             normalize_smali_source(rendered)
+        );
+    }
+
+    #[test]
+    fn normalized_inventory_ignores_null_field_initializer_spelling() {
+        // Round 11 Fase F task 6 fix: baksmali renders a null static
+        // initializer as a trailing `= null` on the `.field` line;
+        // smali drops it on assembly (null is the DEX default). The
+        // two spellings must compare equal — but a NON-null
+        // initializer is real content and must still differ.
+        let with_null = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field private static volatile parser:Ltest/U; = null\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let without_null = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field private static volatile parser:Ltest/U;\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_eq!(
+            normalize_smali_source(with_null),
+            normalize_smali_source(without_null)
+        );
+        let with_value = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field private static final count:I = 0x7\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let with_other_value = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field private static final count:I = 0x8\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_ne!(
+            normalize_smali_source(with_value),
+            normalize_smali_source(with_other_value),
+            "a changed field initializer must still be caught"
+        );
+        // The other defaults smali drops when trailing: boolean
+        // false and int 0x0 (the next two failures the real VPN
+        // protect hit, in H2/t3.smali and a1/I.smali).
+        let bool_default = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field public static b:Z = false\n.field public static c:I = 0x0\n.field public static d:J = 0x0L\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        let bool_bare = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field public static b:Z\n.field public static c:I\n.field public static d:J\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_eq!(
+            normalize_smali_source(bool_default),
+            normalize_smali_source(bool_bare)
+        );
+        let bool_true = ".class public Ltest/A;\n.super Ljava/lang/Object;\n.field public static b:Z = true\n.field public static c:I = 0x0\n.field public static d:J = 0x0L\n.method public <init>()V\n.registers 1\nreturn-void\n.end method\n";
+        assert_ne!(
+            normalize_smali_source(bool_true),
+            normalize_smali_source(bool_bare),
+            "true is not the default and must still differ"
         );
     }
 

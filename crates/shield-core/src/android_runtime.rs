@@ -15,13 +15,14 @@ pub use diversity::{
 mod guard;
 use crate::{
     android_binary_xml::{
-        resolve_xml_class_name, runtime_manifest_contract, runtime_manifest_launcher_activities,
-        set_app_component_factory, set_application_name,
+        resolve_xml_class_name, runtime_manifest_component_factory, runtime_manifest_contract,
+        runtime_manifest_launcher_activities, set_app_component_factory, set_application_name,
     },
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
     packer::{
         pack_dex, packed_asset_file_name, unpack_dex, PackedDexDelivery, PackingSchedule,
+        CORE_COMPONENT_FACTORY_BINARY_NAME, CORE_COMPONENT_FACTORY_CLASS,
         STUB_APPLICATION_BINARY_NAME, STUB_COMPONENT_FACTORY_BINARY_NAME,
     },
     runtime_smali::{self, refuse, HELPER},
@@ -252,6 +253,16 @@ pub struct RuntimeStageEvidence {
     /// resource id they do not know, and the same APK uses the
     /// factory when it runs on API 28+.
     pub component_factory: bool,
+    /// The verified identity delegate factory the stub factory
+    /// replaced (round 11 Fase F task 6), as a binary name — set
+    /// only when the input manifest declared
+    /// `androidx.core.app.CoreComponentFactory` AND the DEX proof
+    /// (`verify_identity_delegate_factory`) showed the shipped
+    /// class overrides nothing, so the stub's `super` fallback is
+    /// behaviourally identical to delegating to it. `None` when the
+    /// input declared no factory (the stub is simply appended) and
+    /// on the unpacked lane.
+    pub component_factory_delegate: Option<String>,
     pub native_sha256: BTreeMap<String, String>,
     /// Third-party native libraries passed through byte-identical
     /// (round 5, analyst 3): every `lib/<abi>/*.so` entry of the input
@@ -1022,6 +1033,7 @@ impl AndroidRuntimePlan {
         // so the guard inventory covers the stub-named manifest.
         let mut deletions = BTreeSet::new();
         let mut packed_units = 0usize;
+        let mut component_factory_delegate: Option<String> = None;
         if let Some(delivery) = &self.packed {
             let manifest_bytes = packed_manifest
                 .as_ref()
@@ -1035,8 +1047,29 @@ impl AndroidRuntimePlan {
             // Declaring it on a minSdk 24–27 APK is inert there
             // (pre-28 platforms ignore an unknown attribute id) and
             // lets the same APK use the factory when it runs on 28+.
-            let staged_manifest =
-                set_app_component_factory(&staged_manifest, STUB_COMPONENT_FACTORY_BINARY_NAME)?;
+            // Round 11 Fase F task 6: both real targets (VPN 1.0.82,
+            // Player 3.0.7) already declare AndroidX's
+            // CoreComponentFactory. That factory is accepted as the
+            // stub's delegate ONLY after the DEX proof below shows
+            // the shipped class is an identity factory (direct
+            // AppComponentFactory subclass, only a no-arg <init>
+            // calling super) — then the stub's super fallback is
+            // exactly the delegate's behaviour, and the rewrite
+            // records the delegate in the manifest and the evidence.
+            // Any other declared factory still refuses fail-closed.
+            let declared_factory = runtime_manifest_component_factory(&staged_manifest)?;
+            let delegate = match declared_factory.as_deref() {
+                Some(CORE_COMPONENT_FACTORY_BINARY_NAME) => {
+                    Some(verify_identity_delegate_factory(&self.units)?)
+                }
+                None | Some(_) => None,
+            };
+            let staged_manifest = set_app_component_factory(
+                &staged_manifest,
+                STUB_COMPONENT_FACTORY_BINARY_NAME,
+                delegate.as_deref(),
+            )?;
+            component_factory_delegate = delegate;
             replacements.insert("AndroidManifest.xml".into(), staged_manifest);
             for asset in &delivery.assets {
                 let bytes = match replacements.remove(&asset.dex_name) {
@@ -1163,6 +1196,7 @@ impl AndroidRuntimePlan {
                     .map(|descriptor| descriptor[1..descriptor.len() - 1].replace('/', "."))
                     .collect(),
                 component_factory: self.packed.is_some(),
+                component_factory_delegate,
                 native_sha256: native_hashes,
                 foreign_libraries,
                 diversity: self
@@ -1319,6 +1353,147 @@ impl AndroidRuntimePlan {
         }
         Ok((replacements, exempt_smali, exempt_descriptors))
     }
+}
+
+/// Round 11 Fase F task 6: prove from the input DEX units that the
+/// shipped `androidx.core.app.CoreComponentFactory` is an IDENTITY
+/// factory — the only shape for which replacing it with the Shield
+/// stub factory is sound, because the stub's fallback is
+/// `invoke-super` to `AppComponentFactory`'s own default
+/// implementation, and an identity delegate's behaviour IS that
+/// default implementation. Returns the delegate's binary name for
+/// the manifest record and the evidence.
+///
+/// The proof, over the parsed DEX (never the name alone): exactly
+/// one class definition of `Landroidx/core/app/CoreComponentFactory;`
+/// across all units; its superclass is
+/// `Landroid/app/AppComponentFactory;`; it is neither abstract nor
+/// an interface; and every method it declares is a no-arg `<init>`
+/// whose code is exactly `invoke-super`/`invoke-direct` to
+/// `AppComponentFactory.<init>()V` followed by `return-void`, with
+/// no try handlers. Any deviation — an `instantiate*` override, a
+/// `<clinit>`, a second `<init>` shape, a missing class — refuses
+/// fail-closed: a factory with real behaviour would need runtime
+/// delegation the stub does not implement, and silently dropping
+/// that behaviour is exactly what the O.1.3 guard exists to refuse.
+/// (Evidence for the two real targets: baksmali of VPN 1.0.82's and
+/// Player 3.0.7's `classes.dex` shows this exact shape — one
+/// `<init>` delegating to super, nothing else.)
+fn verify_identity_delegate_factory(units: &[DexInput]) -> Result<String> {
+    use nexora_shield_dex::DexFile;
+    let dexes = units
+        .iter()
+        .map(|unit| {
+            nexora_shield_dex::DexParser::parse(&unit.bytes).map_err(|_| {
+                refuse(
+                    "declared androidx.core.app.CoreComponentFactory is not a verified identity delegating factory; a foreign factory requires a verified delegating component factory",
+                )
+            })
+        })
+        .collect::<Result<Vec<DexFile>>>()?;
+    verify_identity_delegate_factory_in(&dexes)
+}
+
+fn verify_identity_delegate_factory_in(dexes: &[nexora_shield_dex::DexFile]) -> Result<String> {
+    use nexora_shield_dex::{ClassData, CodeItem, DexFile, Instruction, ReferenceKind};
+    const SUPER_CLASS: &str = "Landroid/app/AppComponentFactory;";
+    const INVOKE_DIRECT: u8 = 0x70;
+    const INVOKE_SUPER: u8 = 0x74;
+    const RETURN_VOID: u8 = 0x0e;
+    const ACC_INTERFACE: u32 = 0x0200;
+    const ACC_ABSTRACT: u32 = 0x0400;
+    fn refuse_delegate() -> crate::CoreError {
+        refuse(
+            "declared androidx.core.app.CoreComponentFactory is not a verified identity delegating factory; a foreign factory requires a verified delegating component factory",
+        )
+    }
+    fn proto_is_void_no_params(dex: &DexFile, proto_idx: u32) -> bool {
+        dex.protos.get(proto_idx as usize).is_some_and(|proto| {
+            proto.parameters_off == 0
+                && proto.parameters.is_empty()
+                && dex.type_descriptor(proto.return_type_idx) == Some("V")
+        })
+    }
+    fn method_is_super_init(dex: &DexFile, method_idx: u32) -> bool {
+        let Some(method) = dex.methods.get(method_idx as usize) else {
+            return false;
+        };
+        dex.type_descriptor(u32::from(method.class_idx)) == Some(SUPER_CLASS)
+            && dex.string(method.name_idx) == Some("<init>")
+            && proto_is_void_no_params(dex, u32::from(method.proto_idx))
+    }
+    let mut found: Option<(&DexFile, u32)> = None;
+    for dex in dexes {
+        let matching = dex
+            .classes
+            .iter()
+            .find(|class| {
+                dex.type_descriptor(class.class_idx) == Some(CORE_COMPONENT_FACTORY_CLASS)
+            })
+            .map(|class| class.class_idx);
+        if let Some(class_idx) = matching {
+            if found.is_some() {
+                return Err(refuse_delegate());
+            }
+            found = Some((dex, class_idx));
+        }
+    }
+    let Some((dex, class_idx)) = found else {
+        return Err(refuse_delegate());
+    };
+    let class = dex
+        .classes
+        .iter()
+        .find(|class| class.class_idx == class_idx)
+        .ok_or_else(refuse_delegate)?;
+    if dex.type_descriptor(class.superclass_idx) != Some(SUPER_CLASS)
+        || class.access_flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0
+    {
+        return Err(refuse_delegate());
+    }
+    let data: &ClassData = dex.class_data.get(&class_idx).ok_or_else(refuse_delegate)?;
+    if data.methods().next().is_none() {
+        return Err(refuse_delegate());
+    }
+    for method in data.methods() {
+        let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
+            return Err(refuse_delegate());
+        };
+        if dex.string(method_id.name_idx) != Some("<init>")
+            || !proto_is_void_no_params(dex, u32::from(method_id.proto_idx))
+            || method.code_off == 0
+        {
+            return Err(refuse_delegate());
+        }
+        let Some(code): Option<&CodeItem> = dex.code_items.get(&method.code_off) else {
+            return Err(refuse_delegate());
+        };
+        if !code.tries.is_empty() {
+            return Err(refuse_delegate());
+        }
+        let instructions: Vec<&Instruction> = code
+            .instructions
+            .iter()
+            .filter(|instruction| !instruction.is_payload())
+            .collect();
+        // Exactly: invoke-super/-direct to AppComponentFactory's own
+        // no-arg <init>, then return-void. Anything else (a wider
+        // body, a different callee) is real behaviour this proof
+        // does not cover.
+        let Some((ReferenceKind::Method, referenced)) = instructions.first().and_then(|first| {
+            (instructions.len() == 2
+                && matches!(first.opcode, INVOKE_DIRECT | INVOKE_SUPER)
+                && instructions[1].opcode == RETURN_VOID)
+                .then_some(first.reference)
+                .flatten()
+        }) else {
+            return Err(refuse_delegate());
+        };
+        if !method_is_super_init(dex, referenced) {
+            return Err(refuse_delegate());
+        }
+    }
+    Ok(CORE_COMPONENT_FACTORY_BINARY_NAME.to_owned())
 }
 
 /// Smali descriptor of a class from its disassembled file path
@@ -2838,5 +3013,235 @@ mod tests {
             "unexpected error: {error}"
         );
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Synthetic DEX carrying the identity-delegate shape (or a
+    /// mutation of it): CoreComponentFactory (type 0) extending
+    /// AppComponentFactory (type 1), one `<init>` whose body is
+    /// `invoke-super` to the superclass `<init>` (method 0) then
+    /// `return-void`. `extra_virtual` adds an `instantiateActivity`
+    /// override; `wide_init` widens the `<init>` body.
+    fn delegate_factory_dex(extra_virtual: bool, wide_init: bool) -> nexora_shield_dex::DexFile {
+        use nexora_shield_dex::{
+            ClassData, ClassDef, CodeItem, DexFile, DexHeader, DexString, EncodedMethod,
+            Instruction, MethodId, ProtoId, ReferenceKind, TypeId,
+        };
+        let string = |value: &str| DexString {
+            value: value.to_owned(),
+            data_offset: 0,
+            data_start: 0,
+            byte_len: 0,
+            utf16_len: 0,
+        };
+        // strings: 0 core, 1 super, 2 <init>, 3 V, 4 instantiateActivity
+        let mut instructions = vec![
+            Instruction {
+                offset: 0,
+                opcode: 0x74,
+                width: 1,
+                pseudo: None,
+                branch_targets: Vec::new(),
+                reference: Some((ReferenceKind::Method, 0)),
+                secondary_reference: None,
+            },
+            Instruction {
+                offset: 1,
+                opcode: 0x0e,
+                width: 1,
+                pseudo: None,
+                branch_targets: Vec::new(),
+                reference: None,
+                secondary_reference: None,
+            },
+        ];
+        if wide_init {
+            instructions.push(Instruction {
+                offset: 2,
+                opcode: 0x0e,
+                width: 1,
+                pseudo: None,
+                branch_targets: Vec::new(),
+                reference: None,
+                secondary_reference: None,
+            });
+        }
+        let mut virtual_methods = Vec::new();
+        if extra_virtual {
+            virtual_methods.push(EncodedMethod {
+                method_idx: 2,
+                access_flags: 0x0001,
+                code_off: 200,
+            });
+        }
+        let mut code_items = BTreeMap::from([(
+            100u32,
+            CodeItem {
+                offset: 100,
+                registers_size: 1,
+                ins_size: 1,
+                outs_size: 1,
+                tries_size: 0,
+                debug_info_off: 0,
+                insns_size: u32::try_from(instructions.len()).unwrap_or(0),
+                insns: Vec::new(),
+                instructions,
+                tries: Vec::new(),
+                handlers: Vec::new(),
+            },
+        )]);
+        if extra_virtual {
+            code_items.insert(
+                200,
+                CodeItem {
+                    offset: 200,
+                    registers_size: 1,
+                    ins_size: 1,
+                    outs_size: 0,
+                    tries_size: 0,
+                    debug_info_off: 0,
+                    insns_size: 1,
+                    insns: Vec::new(),
+                    instructions: vec![Instruction {
+                        offset: 0,
+                        opcode: 0x0e,
+                        width: 1,
+                        pseudo: None,
+                        branch_targets: Vec::new(),
+                        reference: None,
+                        secondary_reference: None,
+                    }],
+                    tries: Vec::new(),
+                    handlers: Vec::new(),
+                },
+            );
+        }
+        DexFile {
+            bytes: Vec::new(),
+            header: DexHeader {
+                version: "039".to_owned(),
+                checksum: 0,
+                signature: [0u8; 20],
+                file_size: 0,
+                header_size: 0,
+                endian_tag: 0,
+                link_size: 0,
+                link_off: 0,
+                map_off: 0,
+                string_ids_size: 0,
+                string_ids_off: 0,
+                type_ids_size: 0,
+                type_ids_off: 0,
+                proto_ids_size: 0,
+                proto_ids_off: 0,
+                field_ids_size: 0,
+                field_ids_off: 0,
+                method_ids_size: 0,
+                method_ids_off: 0,
+                class_defs_size: 0,
+                class_defs_off: 0,
+                data_size: 0,
+                data_off: 0,
+            },
+            strings: vec![
+                string("Landroidx/core/app/CoreComponentFactory;"),
+                string("Landroid/app/AppComponentFactory;"),
+                string("<init>"),
+                string("V"),
+                string("instantiateActivity"),
+            ],
+            types: vec![
+                TypeId { descriptor_idx: 0 },
+                TypeId { descriptor_idx: 1 },
+                TypeId { descriptor_idx: 3 },
+            ],
+            protos: vec![ProtoId {
+                shorty_idx: 3,
+                return_type_idx: 2,
+                parameters_off: 0,
+                parameters: Vec::new(),
+            }],
+            fields: Vec::new(),
+            methods: vec![
+                // 0: AppComponentFactory.<init>()V (the super call)
+                MethodId {
+                    class_idx: 1,
+                    proto_idx: 0,
+                    name_idx: 2,
+                },
+                // 1: CoreComponentFactory.<init>()V (the delegate's own)
+                MethodId {
+                    class_idx: 0,
+                    proto_idx: 0,
+                    name_idx: 2,
+                },
+                // 2: CoreComponentFactory.instantiateActivity (only
+                // referenced when extra_virtual mutates the shape)
+                MethodId {
+                    class_idx: 0,
+                    proto_idx: 0,
+                    name_idx: 4,
+                },
+            ],
+            classes: vec![ClassDef {
+                class_idx: 0,
+                access_flags: 0x0001,
+                superclass_idx: 1,
+                interfaces_off: 0,
+                source_file_idx: u32::MAX,
+                annotations_off: 0,
+                class_data_off: 1,
+                static_values_off: 0,
+            }],
+            class_data: BTreeMap::from([(
+                0u32,
+                ClassData {
+                    static_fields: Vec::new(),
+                    instance_fields: Vec::new(),
+                    direct_methods: vec![EncodedMethod {
+                        method_idx: 1,
+                        access_flags: 0x10001,
+                        code_off: 100,
+                    }],
+                    virtual_methods,
+                },
+            )]),
+            code_items,
+        }
+    }
+
+    #[test]
+    fn identity_delegate_factory_proof_accepts_the_empty_subclass() {
+        // Round 11 Fase F task 6: the exact shape both real targets
+        // ship (baksmali-verified) must pass the DEX proof.
+        let dex = delegate_factory_dex(false, false);
+        assert_eq!(
+            verify_identity_delegate_factory_in(std::slice::from_ref(&dex))
+                .expect("identity delegate proof"),
+            "androidx.core.app.CoreComponentFactory"
+        );
+    }
+
+    #[test]
+    fn identity_delegate_factory_proof_refuses_real_behaviour() {
+        // An instantiate* override is real factory behaviour the
+        // stub cannot reproduce by falling back to super: refuse.
+        let dex = delegate_factory_dex(true, false);
+        assert!(
+            verify_identity_delegate_factory_in(std::slice::from_ref(&dex)).is_err(),
+            "an overriding factory must refuse"
+        );
+        // A wider <init> body is behaviour the proof does not cover.
+        let dex = delegate_factory_dex(false, true);
+        assert!(
+            verify_identity_delegate_factory_in(std::slice::from_ref(&dex)).is_err(),
+            "a widened <init> must refuse"
+        );
+        // No such class at all: the manifest name alone never suffices.
+        let mut dex = delegate_factory_dex(false, false);
+        dex.classes.clear();
+        assert!(
+            verify_identity_delegate_factory_in(std::slice::from_ref(&dex)).is_err(),
+            "a missing delegate class must refuse"
+        );
     }
 }

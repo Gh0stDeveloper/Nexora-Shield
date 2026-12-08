@@ -610,6 +610,7 @@ impl ProductionExecutor for FakeExecutor {
             packed_dex_units: 0,
             launcher_exempt_classes: Vec::new(),
             component_factory: false,
+            component_factory_delegate: None,
             native_sha256: native_libraries,
             foreign_libraries: Vec::new(),
             diversity: if self.diversity_mismatch {

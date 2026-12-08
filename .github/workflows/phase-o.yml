@@ -487,7 +487,8 @@ jobs:
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-real-vpn/evidence-public.json \
             --private-report build/o1-real-vpn/evidence-private.json \
-            > build/o1-real-vpn/protect.log 2>&1
+            > build/o1-real-vpn/protect.log 2>&1 \
+            || { echo "REAL_VPN_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-real-vpn/protect.log; exit 1; }
           python - <<'PY'
           import json, zipfile
           from pathlib import Path
@@ -556,7 +557,8 @@ jobs:
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
             --public-report build/o1-real-player/evidence-public.json \
             --private-report build/o1-real-player/evidence-private.json \
-            > build/o1-real-player/protect.log 2>&1
+            > build/o1-real-player/protect.log 2>&1 \
+            || { echo "REAL_PLAYER_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-real-player/protect.log; exit 1; }
           python - <<'PY'
           import json, zipfile
           from pathlib import Path

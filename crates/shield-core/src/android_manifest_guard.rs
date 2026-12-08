@@ -181,6 +181,16 @@ pub(crate) fn runtime_manifest_application(bytes: &[u8]) -> Result<Option<String
 /// target survives a manifest-only read and the guard inventory covers
 /// it like any other manifest string.
 pub(crate) const DELEGATE_APPLICATION_META_KEY: &str = "dev.nexora.shield.delegateApplication";
+/// Manifest-side record of the component factory the stub factory
+/// replaced (round 11 Fase F task 6), mirroring
+/// `DELEGATE_APPLICATION_META_KEY`: when the input APK declared a
+/// VERIFIED identity delegate factory (the
+/// `CoreComponentFactory` class of the `AndroidX` library,, proven in the DEX to override nothing),
+/// the rewritten manifest records it in a `<meta-data>` child of
+/// `<application>` so the delegation target survives a manifest-only
+/// read and the guard inventory covers it like any other string.
+pub(crate) const DELEGATE_COMPONENT_FACTORY_META_KEY: &str =
+    "dev.nexora.shield.delegateComponentFactory";
 /// Android resource id of `android:value` (`android.R.attr.value`).
 const ATTR_VALUE_ID: u32 = 0x0101_0024;
 
@@ -595,10 +605,20 @@ pub(crate) fn runtime_manifest_launcher_activities(bytes: &[u8]) -> Result<Vec<S
 /// verified against aapt2 output — never guessed), and only the
 /// `<application>` start chunk changes.
 ///
-/// A manifest that already declares any `appComponentFactory`
-/// (Shield's own or a foreign one) is refused: appending a second
-/// attribute would leave a duplicate, and a foreign factory needs a
-/// delegating factory Shield does not generate (see
+/// A manifest that already declares an `appComponentFactory` is
+/// refused, with ONE verified exception (round 11 Fase F task 6):
+/// when `delegate` names the factory the manifest currently
+/// declares, the existing attribute is repointed at the stub in
+/// place (no duplicate attribute) and a `<meta-data
+/// android:name="dev.nexora.shield.delegateComponentFactory"
+/// android:value="<delegate>"/>` child records the replaced factory,
+/// mirroring the custom-Application delegation in
+/// `set_application_name`. The caller may pass a delegate ONLY after
+/// proving from the APK's DEX that the delegate is an identity
+/// factory (see `packer::CORE_COMPONENT_FACTORY_BINARY_NAME`): this
+/// function performs the manifest rewrite, never the proof, and a
+/// foreign factory presented without that proof — or any factory
+/// presented where none was declared — still refuses (see
 /// `audit_process_contract`). Declaring the factory on an APK whose
 /// minSdk is below 28 is harmless — platforms before API 28 ignore
 /// an attribute whose resource id they do not know — and it is what
@@ -606,22 +626,41 @@ pub(crate) fn runtime_manifest_launcher_activities(bytes: &[u8]) -> Result<Vec<S
 ///
 /// # Errors
 ///
-/// Refuses a manifest that already declares a component factory,
-/// styled string pools, a conflicting `android:appComponentFactory`
-/// resource binding, and any manifest the rewrite cannot verify
-/// afterwards.
-pub(crate) fn set_app_component_factory(bytes: &[u8], factory_class: &str) -> Result<Vec<u8>> {
-    if runtime_manifest_component_factory(bytes)?.is_some() {
-        return Err(reject(
-            "manifest already declares an appComponentFactory; a foreign factory requires a verified delegating component factory",
-        ));
-    }
+/// Refuses a manifest that already declares a component factory
+/// other than the verified delegate, styled string pools, a
+/// conflicting `android:appComponentFactory` resource binding, and
+/// any manifest the rewrite cannot verify afterwards.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn set_app_component_factory(
+    bytes: &[u8],
+    factory_class: &str,
+    delegate: Option<&str>,
+) -> Result<Vec<u8>> {
+    let existing = runtime_manifest_component_factory(bytes)?;
+    // Repoint in place only for the caller-verified delegate; every
+    // other already-declared factory (Shield's own stub included)
+    // refuses, exactly as before this round.
+    let repoint = match (&existing, delegate) {
+        (None, None) => false,
+        (Some(current), Some(verified)) if current == verified && verified != factory_class => true,
+        (Some(current), _) if current == factory_class => {
+            return Err(reject(
+                "stub component factory is already set; refusing to rewrite the manifest twice",
+            ));
+        }
+        _ => {
+            return Err(reject(
+                "manifest already declares an appComponentFactory; a foreign factory requires a verified delegating component factory",
+            ));
+        }
+    };
     let mut strings = inspect_binary_xml(bytes)?;
     let original_count = strings.len();
     let mut chunks = Vec::new();
     let mut offset = 8;
     let mut map = Vec::new();
     let mut application_at = None;
+    let mut application_end_at = None;
     let mut stack: Vec<&str> = Vec::new();
     while offset < bytes.len() {
         let item = chunk(bytes, offset)?;
@@ -648,6 +687,9 @@ pub(crate) fn set_app_component_factory(bytes: &[u8], factory_class: &str) -> Re
             stack.push(name.as_str());
         } else if item.kind == ELEMENT_END {
             let name = &strings[usize32(bytes, offset + 20)?];
+            if name == "application" && stack.len() == 2 {
+                application_end_at = Some(offset);
+            }
             if stack.pop() != Some(name.as_str()) {
                 return Err(reject("manifest hierarchy mismatch"));
             }
@@ -695,29 +737,114 @@ pub(crate) fn set_app_component_factory(bytes: &[u8], factory_class: &str) -> Re
     let attr_start = usize::from(u16_at(application, 24)?);
     let attr_count = usize::from(u16_at(application, 28)?);
     let mut rewritten = application.to_vec();
-    let new_size =
-        u32::try_from(application.len() + 20).map_err(|_| reject("manifest size overflow"))?;
-    rewritten[4..8].copy_from_slice(&new_size.to_le_bytes());
-    let new_count =
-        u16::try_from(attr_count + 1).map_err(|_| reject("attribute count overflow"))?;
-    rewritten[28..30].copy_from_slice(&new_count.to_le_bytes());
-    let attr_at = 16 + attr_start + attr_count * 20;
-    debug_assert_eq!(attr_at, application.len());
-    let mut attribute = Vec::with_capacity(20);
-    for value in [namespace, factory_attr_index, factory_index] {
-        attribute.extend(value.to_le_bytes());
+    if repoint {
+        // The verified delegate's attribute is repointed at the stub
+        // in place: appending a second `appComponentFactory` would
+        // leave a duplicate attribute on one element.
+        let verified = delegate.ok_or_else(|| {
+            reject("component factory delegate vanished during the manifest rewrite")
+        })?;
+        if existing.as_deref() != Some(verified) {
+            return Err(reject(
+                "manifest names a component factory the reader did not report",
+            ));
+        }
+        let existing_factory_attr = (0..attr_count).find(|&n| {
+            let attr = 16 + attr_start + n * 20;
+            u32_at(application, attr).is_ok_and(|ns| ns == namespace)
+                && usize32(application, attr + 4)
+                    .is_ok_and(|name| name == factory_attr_index as usize)
+        });
+        let Some(n) = existing_factory_attr else {
+            return Err(reject(
+                "manifest names a component factory with no appComponentFactory attribute",
+            ));
+        };
+        let attr = 16 + attr_start + n * 20;
+        // rawValue (string index for a TYPE_STRING attribute) and data.
+        rewritten[attr + 8..attr + 12].copy_from_slice(&factory_index.to_le_bytes());
+        rewritten[attr + 16..attr + 20].copy_from_slice(&factory_index.to_le_bytes());
+    } else {
+        let new_size =
+            u32::try_from(application.len() + 20).map_err(|_| reject("manifest size overflow"))?;
+        rewritten[4..8].copy_from_slice(&new_size.to_le_bytes());
+        let new_count =
+            u16::try_from(attr_count + 1).map_err(|_| reject("attribute count overflow"))?;
+        rewritten[28..30].copy_from_slice(&new_count.to_le_bytes());
+        let attr_at = 16 + attr_start + attr_count * 20;
+        debug_assert_eq!(attr_at, application.len());
+        let mut attribute = Vec::with_capacity(20);
+        for value in [namespace, factory_attr_index, factory_index] {
+            attribute.extend(value.to_le_bytes());
+        }
+        attribute.extend(8u16.to_le_bytes());
+        attribute.push(0);
+        attribute.push(TYPE_STRING);
+        attribute.extend(factory_index.to_le_bytes());
+        rewritten.extend(attribute);
     }
-    attribute.extend(8u16.to_le_bytes());
-    attribute.push(0);
-    attribute.push(TYPE_STRING);
-    attribute.extend(factory_index.to_le_bytes());
-    rewritten.extend(attribute);
+    // The manifest keeps the verified delegate factory as its record:
+    // a `<meta-data>` child of `<application>` (same shape as the
+    // custom-Application delegate record), emitted just before the
+    // `</application>` end chunk.
+    let delegate_node = if repoint {
+        let verified = delegate.ok_or_else(|| {
+            reject("component factory delegate vanished during the manifest rewrite")
+        })?;
+        if application_end_at.is_none() {
+            return Err(reject("missing application end element"));
+        }
+        let tag = intern(&mut strings, "meta-data")?;
+        let key = intern(&mut strings, DELEGATE_COMPONENT_FACTORY_META_KEY)?;
+        let name_index = if let Some(index) = strings.iter().position(|value| value == "name") {
+            let existing_binding = map.get(index).copied().unwrap_or(0);
+            if existing_binding != 0 && existing_binding != ATTR_NAME_ID {
+                return Err(reject("android:name resource binding conflict"));
+            }
+            map[index] = ATTR_NAME_ID;
+            u32::try_from(index).map_err(|_| reject("string index overflow"))?
+        } else {
+            let index = append(&mut strings, "name")?;
+            map.resize(strings.len(), 0);
+            map[index as usize] = ATTR_NAME_ID;
+            index
+        };
+        let value_index = if let Some(index) = strings.iter().position(|value| value == "value") {
+            let existing_binding = map.get(index).copied().unwrap_or(0);
+            if existing_binding != 0 && existing_binding != ATTR_VALUE_ID {
+                return Err(reject("android:value resource binding conflict"));
+            }
+            map[index] = ATTR_VALUE_ID;
+            u32::try_from(index).map_err(|_| reject("string index overflow"))?
+        } else {
+            let index = append(&mut strings, "value")?;
+            map.resize(strings.len(), 0);
+            map[index as usize] = ATTR_VALUE_ID;
+            index
+        };
+        let delegate_index = intern(&mut strings, verified)?;
+        Some(element_node(
+            tag,
+            namespace,
+            &[
+                (name_index, TYPE_STRING, key),
+                (value_index, TYPE_STRING, delegate_index),
+            ],
+        )?)
+    } else {
+        None
+    };
     let mut output = bytes[..8].to_vec();
     output.extend(encode_pool(&strings)?);
     output.extend(encode_map(&map)?);
     for (at, item) in chunks {
         if matches!(item.kind, STRING_POOL | RESOURCE_MAP) {
             continue;
+        }
+        if Some(at) == application_end_at {
+            if let Some(node) = &delegate_node {
+                output.extend_from_slice(node);
+            }
         }
         if at == application_at {
             output.extend_from_slice(&rewritten);
@@ -1255,6 +1382,7 @@ fn element_node(tag: u32, namespace: u32, attrs: &[(u32, u8, u32)]) -> Result<Ve
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
+    use crate::packer::CORE_COMPONENT_FACTORY_BINARY_NAME;
     use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 
     fn fixture_manifest() -> Vec<u8> {
@@ -1352,8 +1480,9 @@ mod tests {
             runtime_manifest_component_factory(&manifest).expect("read factory"),
             None
         );
-        let rewritten = set_app_component_factory(&manifest, STUB_COMPONENT_FACTORY_BINARY_NAME)
-            .expect("set stub component factory");
+        let rewritten =
+            set_app_component_factory(&manifest, STUB_COMPONENT_FACTORY_BINARY_NAME, None)
+                .expect("set stub component factory");
         assert_eq!(
             runtime_manifest_component_factory(&rewritten).expect("read rewritten factory"),
             Some(STUB_COMPONENT_FACTORY_BINARY_NAME.to_owned())
@@ -1363,7 +1492,10 @@ mod tests {
         assert!(strings
             .iter()
             .any(|value| value == STUB_COMPONENT_FACTORY_BINARY_NAME));
-        assert!(set_app_component_factory(&rewritten, STUB_COMPONENT_FACTORY_BINARY_NAME).is_err());
+        assert!(
+            set_app_component_factory(&rewritten, STUB_COMPONENT_FACTORY_BINARY_NAME, None,)
+                .is_err()
+        );
         // The rewritten manifest (stub factory + stub Application)
         // passes the guard provider audit: the audit allows exactly
         // the stub factory value.
@@ -1371,6 +1503,88 @@ mod tests {
             .expect("set stub application name");
         inject_guard_provider(&stubbed, "dev.nexora.shield.fixture.nexora.guard")
             .expect("guard provider accepts the stub component factory");
+    }
+
+    #[test]
+    fn verified_delegate_component_factory_repoints_in_place() {
+        // Round 11 Fase F task 6: a manifest declaring the VERIFIED
+        // delegate (AndroidX CoreComponentFactory — the caller has
+        // already proven from the DEX that it overrides nothing)
+        // is repointed at the stub factory in place, and the
+        // delegate is recorded in a meta-data child, mirroring the
+        // custom-Application record. Without the verified delegate
+        // argument the same manifest still refuses.
+        let manifest = fixture_manifest();
+        let with_core =
+            set_app_component_factory(&manifest, CORE_COMPONENT_FACTORY_BINARY_NAME, None)
+                .expect("declare the delegate factory");
+        assert_eq!(
+            runtime_manifest_component_factory(&with_core).expect("read delegate factory"),
+            Some(CORE_COMPONENT_FACTORY_BINARY_NAME.to_owned())
+        );
+        // No verified delegate: refuse (the pre-existing behaviour).
+        let refused =
+            set_app_component_factory(&with_core, STUB_COMPONENT_FACTORY_BINARY_NAME, None)
+                .expect_err("an unverified foreign factory must refuse");
+        assert!(
+            refused.to_string().contains("appComponentFactory"),
+            "refusal must name the factory: {refused}"
+        );
+        // A delegate argument that does not match the declared
+        // factory refuses too.
+        assert!(set_app_component_factory(
+            &with_core,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+            Some("com.example.NotTheDeclaredFactory"),
+        )
+        .is_err());
+        // Verified delegate: repoint in place.
+        let rewritten = set_app_component_factory(
+            &with_core,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+            Some(CORE_COMPONENT_FACTORY_BINARY_NAME),
+        )
+        .expect("repoint the verified delegate at the stub factory");
+        assert_eq!(
+            runtime_manifest_component_factory(&rewritten).expect("read rewritten factory"),
+            Some(STUB_COMPONENT_FACTORY_BINARY_NAME.to_owned())
+        );
+        // The delegate record survives as a meta-data child.
+        let children = manifest_application_children(&rewritten);
+        assert!(
+            children.iter().any(|(tag, attrs)| tag == "meta-data"
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "name"
+                        && value == DELEGATE_COMPONENT_FACTORY_META_KEY)
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "value"
+                        && value == CORE_COMPONENT_FACTORY_BINARY_NAME)),
+            "rewritten manifest must carry the delegate factory record, got {children:?}"
+        );
+        // And the rewritten manifest passes the guard provider audit
+        // and keeps the record through the injection.
+        let stubbed = set_application_name(&rewritten, STUB_APPLICATION_BINARY_NAME)
+            .expect("set stub application name");
+        let guarded = inject_guard_provider(&stubbed, "dev.nexora.shield.fixture.nexora.guard")
+            .expect("guard provider accepts the stubbed delegate factory");
+        let children = manifest_application_children(&guarded);
+        assert!(
+            children.iter().any(|(tag, attrs)| tag == "meta-data"
+                && attrs
+                    .iter()
+                    .any(|(name, value)| name == "name"
+                        && value == DELEGATE_COMPONENT_FACTORY_META_KEY)),
+            "guard provider must preserve the delegate factory record, got {children:?}"
+        );
+        // Repointing twice refuses: the stub is already declared.
+        assert!(set_app_component_factory(
+            &rewritten,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+            Some(CORE_COMPONENT_FACTORY_BINARY_NAME),
+        )
+        .is_err());
     }
 
     #[test]

@@ -701,6 +701,7 @@ mod tests {
             packed_dex_units: 0,
             launcher_exempt_classes: Vec::new(),
             component_factory: false,
+            component_factory_delegate: None,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
             diversity: None,

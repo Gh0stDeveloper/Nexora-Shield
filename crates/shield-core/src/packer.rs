@@ -195,6 +195,22 @@ pub const STUB_COMPONENT_FACTORY_CLASS: &str = "Ldev/nexora/shield/PackedCompone
 /// this form, for the same reason as the stub Application's
 /// `android:name` above.
 pub const STUB_COMPONENT_FACTORY_BINARY_NAME: &str = "dev.nexora.shield.PackedComponentFactory";
+/// The own component factory of the `AndroidX` library (round 11
+/// Fase F task 6): the
+/// factory most AndroidX-based apps declare in their manifest
+/// (`android:appComponentFactory="androidx.core.app.CoreComponentFactory"`,
+/// emitted by the manifest merger of that library). It is accepted as a
+/// DELEGATE for the stub factory only when the DEX proof in
+/// `android_runtime` shows the class shipped in THIS APK is an
+/// identity factory — a direct `AppComponentFactory` subclass whose
+/// only method is a no-arg `<init>` delegating straight to
+/// `super.<init>()` (verified from the real VPN 1.0.82 and Player
+/// 3.0.7 bytecode: neither overrides any `instantiate*` method) —
+/// so the stub's `super` fallback is behaviourally identical to
+/// delegating to it. The name alone never suffices.
+pub const CORE_COMPONENT_FACTORY_BINARY_NAME: &str = "androidx.core.app.CoreComponentFactory";
+/// The same class as a DEX descriptor, for the identity proof.
+pub const CORE_COMPONENT_FACTORY_CLASS: &str = "Landroidx/core/app/CoreComponentFactory;";
 
 /// Which packed-DEX loader the generated stub uses on the device
 /// (round 10 phase E, PLAN §7.1): chosen at runtime from

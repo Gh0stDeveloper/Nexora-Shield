@@ -1834,25 +1834,34 @@ fn promote_runtime_stages(
             None => "data-protection requested=true applied=none (no packing schedule attached)"
                 .to_string(),
         };
+        // Round 11 Fase F task 6: when the input declared the
+        // verified identity delegate factory, the detail records
+        // it (`component_factory_delegate=<binary name>`) so the
+        // evidence never silently drops the replaced factory.
+        let detail = format!(
+            "protected_strings={} protected_constants={} protected_resources={} output_sha256={} {} component_factory={} launcher_exempt_classes={}:[{}]",
+            runtime.protected_strings,
+            runtime.protected_constants,
+            runtime.protected_resources,
+            runtime.output_sha256,
+            encryption,
+            if runtime.component_factory {
+                "dev.nexora.shield.PackedComponentFactory"
+            } else {
+                "none"
+            },
+            runtime.launcher_exempt_classes.len(),
+            runtime.launcher_exempt_classes.join(","),
+        );
+        let detail = match &runtime.component_factory_delegate {
+            Some(delegate) => format!("{detail} component_factory_delegate={delegate}"),
+            None => detail,
+        };
         promote_verified(
             context,
             ProductionStage::DataProtection,
             Some(&runtime.output_sha256),
-            &format!(
-                "protected_strings={} protected_constants={} protected_resources={} output_sha256={} {} component_factory={} launcher_exempt_classes={}:[{}]",
-                runtime.protected_strings,
-                runtime.protected_constants,
-                runtime.protected_resources,
-                runtime.output_sha256,
-                encryption,
-                if runtime.component_factory {
-                    "dev.nexora.shield.PackedComponentFactory"
-                } else {
-                    "none"
-                },
-                runtime.launcher_exempt_classes.len(),
-                runtime.launcher_exempt_classes.join(","),
-            ),
+            &detail,
             details,
         )?;
     }
@@ -2751,6 +2760,7 @@ mod tests {
             packed_dex_units: 3,
             launcher_exempt_classes: Vec::new(),
             component_factory: false,
+            component_factory_delegate: None,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
             diversity: None,
