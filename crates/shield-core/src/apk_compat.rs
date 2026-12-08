@@ -1468,6 +1468,29 @@ fn inspect_resource_entry(
     }
     let bytes = read_decoded_entry(path, entry, MAX_CONTRACT_ENTRY_BYTES)?;
     let rewritten = crate::android_resources::rewrite_resource_string_aliases(&bytes, aliases)?;
+    // Phase F task 4: the bounded alias relink must preserve every
+    // resource id and every key binding — only the aliased
+    // global-pool class values may change. An entry whose
+    // TYPE_STRING value is itself an aliased class name (the
+    // synthetic-fixture shape; real file paths are `res/...` and
+    // never class names) declares its new path expectation here.
+    let mut expected_paths: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+    for (id, info) in crate::android_resources::resource_id_map(&bytes)? {
+        for path in &info.file_paths {
+            if let Some(new) = aliases.get(path) {
+                expected_paths
+                    .entry(id)
+                    .or_default()
+                    .insert(path.clone(), new.clone());
+            }
+        }
+    }
+    crate::android_resources::verify_resource_id_stability(
+        &bytes,
+        &rewritten,
+        &BTreeMap::new(),
+        &expected_paths,
+    )?;
     for value in crate::android_resources::inspect_resource_table(&rewritten)? {
         // Reject unresolved class-name bindings in resource keys or values.
         guard_text_reference(&format!("\"{value}\""), changed, &entry.name)?;
@@ -1477,6 +1500,48 @@ fn inspect_resource_entry(
     } else {
         Ok(Some(rewritten))
     }
+}
+
+/// Phase F task 4: cross-check a resource-rename result. For every
+/// renamed `(old_entry, new_entry)` pair: the new entry is present
+/// both as a zip entry and as an arsc file path, and the old name
+/// survives in neither. Id stability itself is proven by
+/// `android_resources::verify_resource_id_stability` inside the
+/// writer; this is the zip↔arsc consistency half.
+///
+/// # Errors
+///
+/// Rejects a renamed entry missing from the zip or the arsc, or an
+/// old name still present in either.
+pub(crate) fn verify_resource_rename_consistency(
+    arsc_after: &[u8],
+    zip_entries: &BTreeSet<String>,
+    renames: &[(String, String)],
+) -> Result<()> {
+    let paths = crate::android_resources::resource_file_paths(arsc_after)?;
+    for (old, new) in renames {
+        if !zip_entries.contains(new) {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 renamed resource entry '{new}' is missing from the APK"
+            )));
+        }
+        if !paths.contains(new) {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 renamed resource entry '{new}' is missing from resources.arsc"
+            )));
+        }
+        if paths.contains(old) {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 old resource entry '{old}' still present in resources.arsc"
+            )));
+        }
+        if zip_entries.contains(old) {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 old resource entry '{old}' still present in the APK"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]

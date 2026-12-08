@@ -680,6 +680,11 @@ mod tests {
             obfuscation_inventory: None,
             obfuscation_exclusions: Vec::new(),
             obfuscation_level: ObfuscationLevel::Off,
+            assets_renamed_count: 0,
+            asset_rename_disabled_reason: None,
+            resources_renamed: 0,
+            resource_rename_disabled_reason: None,
+            resource_exclusions: Vec::new(),
         }));
         let runtime = Box::leak(Box::new(RuntimeStageEvidence {
             input_sha256: "aa".to_owned(),

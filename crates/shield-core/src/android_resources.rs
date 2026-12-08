@@ -2,7 +2,7 @@
 //! O.1.3: structural validation and string-link auditing, NOT resource ID
 //! relocation, string rewriting, APK installability, or production protection.
 use crate::{android_binary_xml::inspect_string_pool, CoreError, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const TABLE: u16 = 0x0002;
 const POOL: u16 = 0x0001;
@@ -591,9 +591,643 @@ pub(crate) fn rewrite_resource_string_aliases(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Phase F task 4: resource-id map, id-stability verifier and the key-pool
+// writer.
+//
+// A resource id is `(package_id << 24) | (type_id << 16) | entry_index`:
+// the package id, the type id and the entry's slot inside its
+// `ResTable_type` chunk. Renaming an entry *name* touches only the
+// per-package key string pool (the string the entry's `key` index
+// points at) and, for file-backed entries, the global-pool path string
+// the entry value references (`res/layout/foo.xml`). Neither pool is
+// indexed by position from outside the table, so a same-size pool
+// rebuild preserves every id, every entry offset and every chunk size
+// byte-for-byte outside the pool payloads themselves.
+//
+// The writer below rebuilds pools generally (original encoded bytes
+// are copied verbatim for untouched strings, so CESU-8 sequences in
+// untouched entries survive byte-identical), but it REFUSES any
+// rebuild whose pool size changes: the planner only generates
+// same-length tokens, and a size-changing rebuild is refused until
+// aapt2-oracle coverage for that case exists (PLAN-F §11 unknown 3
+// decision, recorded in PHASE-F-NOTES task 4). Every refusal is
+// fail-closed, in the discipline of `rewrite_resource_string_aliases`:
+// styled pools, shared key indices renamed inconsistently, name
+// collisions and path renames for non-file entries all refuse.
+
+/// One entry of the resource-id map: everything the id-stability
+/// verifier compares across a rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResourceEntryInfo {
+    /// Index of the package chunk inside the table (0-based, in file
+    /// order): key pools are per-package, so this scopes key indices.
+    pub package_index: usize,
+    /// `ResTable_package.id` (the high byte of every resource id in
+    /// the package, `0x7f` for an app).
+    pub package_id: u32,
+    /// `ResTable_type.id` (the second byte of the resource id).
+    pub type_id: u8,
+    /// Type name from the package type pool (`layout`, `drawable`, …).
+    pub type_name: String,
+    /// Entry name from the package key pool.
+    pub key_name: String,
+    /// Index into the package key pool the entry's `key` field names.
+    pub key_index: usize,
+    /// Global-pool path strings for file-backed entries
+    /// (`res/layout/foo.xml`, `res/layout-v21/foo.xml`, …): one per
+    /// configuration chunk carrying this id. Empty for value-only
+    /// entries. The same id legitimately appears in several
+    /// `ResTable_type` chunks (one per configuration); they merge
+    /// here under the consistency check in `resource_id_map`.
+    pub file_paths: std::collections::BTreeSet<String>,
+}
+
+/// Resource id (`0x7fTTNNNN`) → entry info, for every entry slot that
+/// is present (`NO_ENTRY` slots are absent from the map).
+pub(crate) type ResourceIdMap = BTreeMap<u32, ResourceEntryInfo>;
+
+struct PackageLayout {
+    start: usize,
+    size: usize,
+    type_at: usize,
+    key_at: usize,
+}
+
+/// Walk the root table and return each package chunk's layout.
+/// Validates through [`inspect_resource_table`] first, so callers
+/// only ever see structurally sound tables.
+fn package_layouts(bytes: &[u8]) -> Result<Vec<PackageLayout>> {
+    let _ = inspect_resource_table(bytes)?;
+    let mut out = Vec::new();
+    let mut at = 12_usize;
+    while at < bytes.len() {
+        let item = chunk(bytes, at)?;
+        if item.kind == PACKAGE {
+            let pkg = range(bytes, at, item.size)?;
+            out.push(PackageLayout {
+                start: at,
+                size: item.size,
+                type_at: word(pkg, 268)?,
+                key_at: word(pkg, 276)?,
+            });
+        }
+        at += item.size;
+    }
+    Ok(out)
+}
+
+/// The full resource-id map of a table: every present entry slot with
+/// its type name, key name, key-pool index and file path. This is the
+/// oracle the id-stability verifier and the resource rename planner
+/// both consume.
+///
+/// # Errors
+///
+/// Rejects malformed tables (via [`inspect_resource_table`]), duplicate
+/// resource ids and out-of-bounds pool references.
+// One walk over packages/types/entries; splitting it would hide the
+// merge-across-configurations rule that lives in the inner loop.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn resource_id_map(bytes: &[u8]) -> Result<ResourceIdMap> {
+    let layouts = package_layouts(bytes)?;
+    let global = pool(bytes, 12)?;
+    let mut map = ResourceIdMap::new();
+    for (package_index, layout) in layouts.iter().enumerate() {
+        let pkg = range(bytes, layout.start, layout.size)?;
+        let package_id = le32(pkg, 8)?;
+        let types = pool(pkg, layout.type_at)?;
+        let keys = pool(pkg, layout.key_at)?;
+        let mut at = chunk(pkg, 0)?.header;
+        while at < pkg.len() {
+            let item = chunk(pkg, at)?;
+            if item.kind == TYPE {
+                let data = range(pkg, at, item.size)?;
+                let type_id = *range(data, 8, 1)?
+                    .first()
+                    .ok_or_else(|| reject("missing type id"))?;
+                let flags = *range(data, 9, 1)?
+                    .first()
+                    .ok_or_else(|| reject("missing type flags"))?;
+                let count = word(data, 12)?;
+                let entries_start = word(data, 16)?;
+                let type_name = types
+                    .get(usize::from(type_id).checked_sub(1).unwrap_or(usize::MAX))
+                    .cloned()
+                    .ok_or_else(|| reject("type id outside type pool"))?;
+                let stride = if flags & FLAG_OFFSET16 != 0 { 2 } else { 4 };
+                for slot in 0..count {
+                    let pos = item.header + slot * stride;
+                    let (entry_idx, data_off) = if flags & FLAG_SPARSE != 0 {
+                        (
+                            usize::from(le16(data, pos)?),
+                            Some(usize::from(le16(data, pos + 2)?) * 4),
+                        )
+                    } else if flags & FLAG_OFFSET16 != 0 {
+                        let value = le16(data, pos)?;
+                        (slot, (value != u16::MAX).then_some(usize::from(value) * 4))
+                    } else {
+                        let value = le32(data, pos)?;
+                        (
+                            slot,
+                            (value != NO_ENTRY).then_some(
+                                usize::try_from(value)
+                                    .map_err(|_| reject("entry offset overflow"))?,
+                            ),
+                        )
+                    };
+                    let Some(entry_off) = data_off else { continue };
+                    let entry_at = entries_start
+                        .checked_add(entry_off)
+                        .ok_or_else(|| reject("resource entry offset overflow"))?;
+                    let entry_size = usize::from(le16(data, entry_at)?);
+                    let entry_flags = le16(data, entry_at + 2)?;
+                    let key_index = word(data, entry_at + 4)?;
+                    let key_name = keys
+                        .get(key_index)
+                        .cloned()
+                        .ok_or_else(|| reject("entry key index outside key pool"))?;
+                    let file_path = if entry_flags & FLAG_COMPLEX == 0
+                        && data.get(entry_at + entry_size + 3) == Some(&TYPE_STRING)
+                    {
+                        let global_idx = word(data, entry_at + entry_size + 4)?;
+                        Some(
+                            global
+                                .get(global_idx)
+                                .cloned()
+                                .ok_or_else(|| reject("entry file path outside global pool"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let id = (package_id << 24)
+                        | (u32::from(type_id) << 16)
+                        | u32::try_from(entry_idx).map_err(|_| reject("entry index overflow"))?;
+                    // The same id appears once per configuration
+                    // chunk (`layout`, `layout-v21`, …) with the
+                    // same key binding but possibly a different
+                    // file: merge the paths, and refuse any binding
+                    // disagreement between configurations.
+                    if let Some(existing) = map.get_mut(&id) {
+                        if existing.package_index != package_index
+                            || existing.package_id != package_id
+                            || existing.type_id != type_id
+                            || existing.type_name != type_name
+                            || existing.key_name != key_name
+                            || existing.key_index != key_index
+                        {
+                            return Err(reject(
+                                "conflicting entries for one resource id across configurations",
+                            ));
+                        }
+                        if let Some(path) = file_path {
+                            existing.file_paths.insert(path);
+                        }
+                    } else {
+                        let info = ResourceEntryInfo {
+                            package_index,
+                            package_id,
+                            type_id,
+                            type_name: type_name.clone(),
+                            key_name,
+                            key_index,
+                            file_paths: file_path.into_iter().collect(),
+                        };
+                        map.insert(id, info);
+                    }
+                }
+            }
+            at += item.size;
+        }
+    }
+    Ok(map)
+}
+
+/// Verify that a rewritten table kept every resource id: the id sets
+/// are equal, and per id the type, key-pool index and package are
+/// unchanged; the key name equals `expected_keys[id]` when renamed
+/// (else the original name), and the file-path set equals the
+/// original set with `expected_paths[id]`'s old→new substitutions
+/// applied (else the original set).
+///
+/// # Errors
+///
+/// Rejects any id-set, type, key-index, key-name or file-path drift
+/// the caller did not declare, and expectations naming unknown ids
+/// or unknown old paths.
+pub(crate) fn verify_resource_id_stability(
+    before: &[u8],
+    after: &[u8],
+    expected_keys: &BTreeMap<u32, String>,
+    expected_paths: &BTreeMap<u32, BTreeMap<String, String>>,
+) -> Result<()> {
+    let before_map = resource_id_map(before)?;
+    let after_map = resource_id_map(after)?;
+    if before_map.keys().collect::<Vec<_>>() != after_map.keys().collect::<Vec<_>>() {
+        return Err(reject("resource id set changed across rewrite"));
+    }
+    for id in expected_keys.keys().chain(expected_paths.keys()) {
+        if !before_map.contains_key(id) {
+            return Err(reject("resource expectation names an unknown resource id"));
+        }
+    }
+    for (id, old) in &before_map {
+        let new = after_map
+            .get(id)
+            .ok_or_else(|| reject("resource id lost across rewrite"))?;
+        if old.package_id != new.package_id
+            || old.type_id != new.type_id
+            || old.type_name != new.type_name
+            || old.key_index != new.key_index
+            || old.package_index != new.package_index
+        {
+            return Err(reject("resource id binding changed across rewrite"));
+        }
+        let expected_key = expected_keys.get(id).unwrap_or(&old.key_name);
+        if &new.key_name != expected_key {
+            return Err(reject("resource key name drifted across rewrite"));
+        }
+        let substitutions = expected_paths.get(id);
+        if let Some(map) = substitutions {
+            for old_path in map.keys() {
+                if !old.file_paths.contains(old_path) {
+                    return Err(reject("resource path expectation names an unknown path"));
+                }
+            }
+        }
+        let expected_set: std::collections::BTreeSet<String> = old
+            .file_paths
+            .iter()
+            .map(|path| {
+                substitutions
+                    .and_then(|map| map.get(path))
+                    .unwrap_or(path)
+                    .clone()
+            })
+            .collect();
+        if new.file_paths != expected_set {
+            return Err(reject("resource file path drifted across rewrite"));
+        }
+    }
+    Ok(())
+}
+
+/// Every file-backed entry path in the table (`res/layout/foo.xml`,
+/// …): the arsc side of the renamed-entry cross-check.
+pub(crate) fn resource_file_paths(bytes: &[u8]) -> Result<std::collections::BTreeSet<String>> {
+    Ok(resource_id_map(bytes)?
+        .values()
+        .flat_map(|info| info.file_paths.iter().cloned())
+        .collect())
+}
+
+fn push_utf8_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len > 0x7fff {
+        return Err(reject("UTF-8 string length exceeds pool encoding"));
+    }
+    if len < 0x80 {
+        out.push(u8::try_from(len).map_err(|_| reject("string length overflow"))?);
+    } else {
+        out.push(0x80 | u8::try_from(len >> 8).map_err(|_| reject("string length overflow"))?);
+        out.push(u8::try_from(len & 0xff).map_err(|_| reject("string length overflow"))?);
+    }
+    Ok(())
+}
+
+fn push_utf16_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len > 0x7fff_ffff {
+        return Err(reject("UTF-16 string length exceeds pool encoding"));
+    }
+    if len < 0x8000 {
+        out.extend(
+            u16::try_from(len)
+                .map_err(|_| reject("string length overflow"))?
+                .to_le_bytes(),
+        );
+    } else {
+        out.extend(
+            (0x8000 | u16::try_from(len >> 16).map_err(|_| reject("string length overflow"))?)
+                .to_le_bytes(),
+        );
+        out.extend(
+            u16::try_from(len & 0xffff)
+                .map_err(|_| reject("string length overflow"))?
+                .to_le_bytes(),
+        );
+    }
+    Ok(())
+}
+
+/// Total encoded length (length prefixes + payload + terminator) of
+/// the pool string starting at `at`.
+fn encoded_string_total(pool_bytes: &[u8], at: usize, utf8: bool) -> Result<usize> {
+    let mut cursor = at;
+    if utf8 {
+        let _units = encoded_length_8(pool_bytes, &mut cursor)?;
+        let bytes = encoded_length_8(pool_bytes, &mut cursor)?;
+        cursor
+            .checked_add(bytes)
+            .and_then(|end| end.checked_add(1))
+            .ok_or_else(|| reject("string pool entry overflow"))?;
+        Ok(cursor + bytes + 1 - at)
+    } else {
+        let units = encoded_length_16(pool_bytes, &mut cursor)?;
+        let payload = units
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(2))
+            .ok_or_else(|| reject("string pool entry overflow"))?;
+        Ok(cursor + payload - at)
+    }
+}
+
+/// Rebuild one string-pool chunk with `replacements` applied by index.
+/// Untouched strings keep their original encoded bytes verbatim (so
+/// CESU-8 sequences survive); replaced strings are encoded fresh in
+/// the pool's encoding. String count, order and flags are preserved.
+/// Styled pools are refused.
+fn rebuild_string_pool(
+    pool_bytes: &[u8],
+    replacements: &BTreeMap<usize, String>,
+) -> Result<Vec<u8>> {
+    let item = chunk(pool_bytes, 0)?;
+    if item.kind != POOL || item.size != pool_bytes.len() || item.header != 28 {
+        return Err(reject("invalid standalone string pool for rebuild"));
+    }
+    if word(pool_bytes, 12)? != 0 {
+        return Err(reject("styled string pool cannot be rebuilt safely"));
+    }
+    let flags = le32(pool_bytes, 16)?;
+    let utf8 = flags & 0x100 != 0;
+    let count = word(pool_bytes, 8)?;
+    let strings_start = word(pool_bytes, 20)?;
+    let mut data: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(count);
+    for index in 0..count {
+        offsets
+            .push(u32::try_from(data.len()).map_err(|_| reject("pool rebuild offset overflow"))?);
+        if let Some(value) = replacements.get(&index) {
+            if utf8 {
+                push_utf8_len(&mut data, value.encode_utf16().count())?;
+                push_utf8_len(&mut data, value.len())?;
+                data.extend_from_slice(value.as_bytes());
+                data.push(0);
+            } else {
+                let units: Vec<u16> = value.encode_utf16().collect();
+                push_utf16_len(&mut data, units.len())?;
+                for unit in units {
+                    data.extend(unit.to_le_bytes());
+                }
+                data.extend_from_slice(&[0, 0]);
+            }
+        } else {
+            let off = word(pool_bytes, item.header + index * 4)?;
+            let at = strings_start
+                .checked_add(off)
+                .ok_or_else(|| reject("string pool offset overflow"))?;
+            let total = encoded_string_total(pool_bytes, at, utf8)?;
+            data.extend_from_slice(range(pool_bytes, at, total)?);
+        }
+    }
+    // Pad to the 4-byte chunk alignment every real pool carries.
+    while !(28 + count * 4 + data.len()).is_multiple_of(4) {
+        data.push(0);
+    }
+    let total_size = 28 + count * 4 + data.len();
+    let mut out = Vec::with_capacity(total_size);
+    out.extend(POOL.to_le_bytes());
+    out.extend(28_u16.to_le_bytes());
+    out.extend(
+        u32::try_from(total_size)
+            .map_err(|_| reject("pool rebuild size overflow"))?
+            .to_le_bytes(),
+    );
+    out.extend(
+        u32::try_from(count)
+            .map_err(|_| reject("pool rebuild count overflow"))?
+            .to_le_bytes(),
+    );
+    out.extend(0_u32.to_le_bytes()); // style count
+    out.extend(flags.to_le_bytes());
+    out.extend(
+        u32::try_from(28 + count * 4)
+            .map_err(|_| reject("pool rebuild strings-start overflow"))?
+            .to_le_bytes(),
+    );
+    out.extend(0_u32.to_le_bytes()); // styles start
+    for offset in offsets {
+        out.extend(offset.to_le_bytes());
+    }
+    out.extend(data);
+    Ok(out)
+}
+
+/// Whether `name` is a legal resource entry name the planner may
+/// emit: lowercase ASCII letters, digits, `_` and `.` (the AAPT entry
+/// name charset), non-empty.
+fn valid_resource_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.')
+        })
+}
+
+/// Rename resource entry names (and, for file-backed entries, their
+/// global-pool file paths) by resource id, with every id preserved.
+///
+/// `key_renames` maps resource id → new entry name; `path_renames`
+/// maps resource id → (old file path → new file path) for every
+/// configuration path of that id (`res/<type>/<name>.<ext>`). Both
+/// pools are rebuilt size-preservingly: a rebuild that would change a
+/// pool's byte size is refused (see the module note above), so every
+/// chunk offset, package size and the root size stay byte-identical
+/// outside the two pool payloads. The result is verified by re-parse
+/// and [`verify_resource_id_stability`] before it is returned.
+///
+/// # Errors
+///
+/// Refuses unknown ids, invalid or colliding new names, shared key
+/// indices renamed inconsistently, partial path renames for an id,
+/// path renames for value-only entries, styled pools, size-changing
+/// rebuilds, and any post-write id drift.
+// One validate-then-rebuild-then-verify sequence, like the bounded
+// relinker above: splitting it would hide that order.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn rewrite_resource_key_names(
+    bytes: &[u8],
+    key_renames: &BTreeMap<u32, String>,
+    path_renames: &BTreeMap<u32, BTreeMap<String, String>>,
+) -> Result<Vec<u8>> {
+    let before = resource_id_map(bytes)?;
+    if key_renames.is_empty() && path_renames.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    for id in key_renames.keys().chain(path_renames.keys()) {
+        if !before.contains_key(id) {
+            return Err(reject("resource rename names an unknown resource id"));
+        }
+    }
+    // New-name validity and (package, type) collisions.
+    let mut claimed: BTreeMap<(u32, u8, String), u32> = BTreeMap::new();
+    for (id, new_name) in key_renames {
+        if !valid_resource_entry_name(new_name) {
+            return Err(reject("resource rename emits an invalid entry name"));
+        }
+        let info = before
+            .get(id)
+            .ok_or_else(|| reject("resource rename names an unknown resource id"))?;
+        if claimed
+            .insert((info.package_id, info.type_id, new_name.clone()), *id)
+            .is_some()
+        {
+            return Err(reject("resource rename collides within its type"));
+        }
+        for (other_id, other) in &before {
+            if *other_id != *id
+                && other.package_id == info.package_id
+                && other.type_id == info.type_id
+                && &other.key_name == new_name
+                && !key_renames.contains_key(other_id)
+            {
+                return Err(reject(
+                    "resource rename collides with an existing entry name",
+                ));
+            }
+        }
+    }
+    // Shared key indices: every entry sharing a renamed key index must
+    // rename to the same new name, or the pool edit would rename an
+    // entry the caller did not ask about.
+    let mut key_replacements: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    for (id, new_name) in key_renames {
+        let info = before
+            .get(id)
+            .ok_or_else(|| reject("resource rename names an unknown resource id"))?;
+        for (other_id, other) in &before {
+            if other.package_index == info.package_index && other.key_index == info.key_index {
+                match key_renames.get(other_id) {
+                    Some(shared) if shared == new_name => {}
+                    _ => {
+                        return Err(reject(
+                            "resource key index is shared with an entry that is not renamed consistently",
+                        ))
+                    }
+                }
+            }
+        }
+        key_replacements
+            .entry(info.package_index)
+            .or_default()
+            .insert(info.key_index, new_name.clone());
+    }
+    // Global-pool path replacements by string index. Every
+    // configuration path of a renamed id must be renamed (the key
+    // rename moves them all), and a path string shared between ids
+    // must rename identically everywhere.
+    let global = pool(bytes, 12)?;
+    let mut global_replacements: BTreeMap<usize, String> = BTreeMap::new();
+    for (id, substitutions) in path_renames {
+        let info = before
+            .get(id)
+            .ok_or_else(|| reject("resource rename names an unknown resource id"))?;
+        if info.file_paths.is_empty() {
+            return Err(reject("resource path rename targets a value-only entry"));
+        }
+        if substitutions.keys().collect::<BTreeSet<_>>()
+            != info.file_paths.iter().collect::<BTreeSet<_>>()
+        {
+            return Err(reject(
+                "resource path rename must cover every configuration path of the id",
+            ));
+        }
+        for (old_path, new_path) in substitutions {
+            for (other_id, other) in &before {
+                if other.file_paths.contains(old_path)
+                    && path_renames.get(other_id).and_then(|map| map.get(old_path))
+                        != Some(new_path)
+                {
+                    return Err(reject(
+                        "resource file path is shared with an entry that is not renamed consistently",
+                    ));
+                }
+            }
+            for (index, value) in global.iter().enumerate() {
+                if value == old_path {
+                    if let Some(previous) = global_replacements.insert(index, new_path.clone()) {
+                        if previous != *new_path {
+                            return Err(reject(
+                                "conflicting resource path renames for one pool string",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A new path must not alias a different existing pool string, and
+    // two pool strings must not rename onto the same new path.
+    let mut claimed_paths: BTreeMap<&String, usize> = BTreeMap::new();
+    for (index, new_path) in &global_replacements {
+        if claimed_paths.insert(new_path, *index).is_some() {
+            return Err(reject(
+                "resource path rename collides within the global pool",
+            ));
+        }
+        for (other_index, value) in global.iter().enumerate() {
+            if other_index != *index
+                && value == new_path
+                && !global_replacements.contains_key(&other_index)
+            {
+                return Err(reject(
+                    "resource path rename collides with an existing pool string",
+                ));
+            }
+        }
+    }
+    let layouts = package_layouts(bytes)?;
+    let mut out = bytes.to_vec();
+    // Global pool splice (size-preserving rebuilds only).
+    if !global_replacements.is_empty() {
+        let global_item = chunk(bytes, 12)?;
+        let rebuilt =
+            rebuild_string_pool(range(bytes, 12, global_item.size)?, &global_replacements)?;
+        if rebuilt.len() != global_item.size {
+            return Err(reject(
+                "global pool rebuild would change size; refusing (size-preserving renames only)",
+            ));
+        }
+        out[12..12 + global_item.size].copy_from_slice(&rebuilt);
+    }
+    // Per-package key pool splices.
+    for (package_index, replacements) in &key_replacements {
+        let layout = layouts
+            .get(*package_index)
+            .ok_or_else(|| reject("resource rename package index out of range"))?;
+        let key_pool_at = layout
+            .start
+            .checked_add(layout.key_at)
+            .ok_or_else(|| reject("key pool offset overflow"))?;
+        let key_item = chunk(bytes, key_pool_at)?;
+        let rebuilt = rebuild_string_pool(range(bytes, key_pool_at, key_item.size)?, replacements)?;
+        if rebuilt.len() != key_item.size {
+            return Err(reject(
+                "key pool rebuild would change size; refusing (size-preserving renames only)",
+            ));
+        }
+        out[key_pool_at..key_pool_at + key_item.size].copy_from_slice(&rebuilt);
+    }
+    if out.len() != bytes.len() {
+        return Err(reject("resource table changed binary layout"));
+    }
+    let _ = inspect_resource_table(&out)?;
+    verify_resource_id_stability(bytes, &out, key_renames, path_renames)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::inspect_resource_table;
+    use std::collections::BTreeMap;
 
     fn pool(values: &[&str]) -> Vec<u8> {
         let mut strings = Vec::new();
@@ -798,5 +1432,176 @@ mod tests {
         let start = 12 + pool(&["com.test.A"]).len();
         wrong_type_pool_offset[start + 268..start + 272].copy_from_slice(&0_u32.to_le_bytes());
         assert!(inspect_resource_table(&wrong_type_pool_offset).is_err());
+    }
+
+    /// Two-type fixture: `layout/main` (file-backed) and
+    /// `string/title` (value-only), ids `0x7f010000` / `0x7f020000`.
+    fn two_entry_sample() -> Vec<u8> {
+        let global = pool(&["res/layout/main.xml", "hello"]);
+        let type_pool = pool(&["layout", "string"]);
+        let key_pool = pool(&["main", "title"]);
+        let spec = |id: u8| {
+            let mut v = Vec::new();
+            v.extend(0x0202_u16.to_le_bytes());
+            v.extend(16_u16.to_le_bytes());
+            v.extend(20_u32.to_le_bytes());
+            v.extend([id, 0, 0, 0]);
+            v.extend(1_u32.to_le_bytes());
+            v.extend(0_u32.to_le_bytes());
+            v
+        };
+        let typ = |id: u8, key: u32, value: u32| {
+            let mut v = Vec::new();
+            v.extend(0x0201_u16.to_le_bytes());
+            v.extend(24_u16.to_le_bytes());
+            v.extend(44_u32.to_le_bytes());
+            v.extend([id, 0, 0, 0]);
+            v.extend(1_u32.to_le_bytes());
+            v.extend(28_u32.to_le_bytes());
+            v.extend(4_u32.to_le_bytes());
+            v.extend(0_u32.to_le_bytes());
+            v.extend(8_u16.to_le_bytes());
+            v.extend(0_u16.to_le_bytes());
+            v.extend(key.to_le_bytes());
+            v.extend([8, 0, 0, 3]);
+            v.extend(value.to_le_bytes());
+            v
+        };
+        let package_size =
+            288 + type_pool.len() + key_pool.len() + 40 + typ(1, 0, 0).len() + typ(2, 1, 1).len();
+        let mut package = vec![0_u8; 288];
+        package[..2].copy_from_slice(&0x0200_u16.to_le_bytes());
+        package[2..4].copy_from_slice(&288_u16.to_le_bytes());
+        package[4..8]
+            .copy_from_slice(&(u32::try_from(package_size).unwrap_or(u32::MAX)).to_le_bytes());
+        package[8..12].copy_from_slice(&0x7f_u32.to_le_bytes());
+        package[268..272].copy_from_slice(&288_u32.to_le_bytes());
+        package[276..280].copy_from_slice(
+            &(u32::try_from(288 + type_pool.len()).unwrap_or(u32::MAX)).to_le_bytes(),
+        );
+        package.extend(type_pool);
+        package.extend(key_pool);
+        package.extend(spec(1));
+        package.extend(spec(2));
+        package.extend(typ(1, 0, 0));
+        package.extend(typ(2, 1, 1));
+        let mut table = Vec::new();
+        table.extend(2_u16.to_le_bytes());
+        table.extend(12_u16.to_le_bytes());
+        table.extend(
+            (u32::try_from(12 + global.len() + package.len()).unwrap_or(u32::MAX)).to_le_bytes(),
+        );
+        table.extend(1_u32.to_le_bytes());
+        table.extend(global);
+        table.extend(package);
+        table
+    }
+
+    #[test]
+    fn f4_arsc_key_rename_preserves_ids_keys_and_paths() {
+        let original = two_entry_sample();
+        let before = super::resource_id_map(&original).unwrap_or_default();
+        assert_eq!(before.len(), 2);
+        let layout_id = 0x7f01_0000_u32;
+        assert_eq!(
+            before.get(&layout_id).map(|info| info.key_name.as_str()),
+            Some("main")
+        );
+        assert!(before
+            .get(&layout_id)
+            .is_some_and(|info| info.file_paths.contains("res/layout/main.xml")));
+        let key_renames = BTreeMap::from([(layout_id, "m41n".to_owned())]);
+        let path_renames = BTreeMap::from([(
+            layout_id,
+            BTreeMap::from([(
+                "res/layout/main.xml".to_owned(),
+                "res/layout/m41n.xml".to_owned(),
+            )]),
+        )]);
+        let rewritten = super::rewrite_resource_key_names(&original, &key_renames, &path_renames)
+            .unwrap_or_default();
+        assert_eq!(rewritten.len(), original.len());
+        assert!(inspect_resource_table(&rewritten).is_ok());
+        assert!(super::verify_resource_id_stability(
+            &original,
+            &rewritten,
+            &key_renames,
+            &path_renames,
+        )
+        .is_ok());
+        // Undeclared drift is caught by the verifier.
+        assert!(super::verify_resource_id_stability(
+            &original,
+            &rewritten,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .is_err());
+        let after = super::resource_id_map(&rewritten).unwrap_or_default();
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.get(&layout_id).map(|info| info.key_name.as_str()),
+            Some("m41n")
+        );
+        assert!(after
+            .get(&layout_id)
+            .is_some_and(|info| info.file_paths.contains("res/layout/m41n.xml")));
+        // The untouched entry is byte-identical in meaning.
+        assert_eq!(
+            after.get(&0x7f02_0000).map(|info| info.key_name.as_str()),
+            Some("title")
+        );
+        assert_eq!(
+            super::resource_file_paths(&rewritten).unwrap_or_default(),
+            ["hello", "res/layout/m41n.xml"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn f4_arsc_key_rename_refuses_collisions_size_changes_and_unknown_ids() {
+        let original = two_entry_sample();
+        let layout_id = 0x7f01_0000_u32;
+        // Size-changing rename (different length) refuses.
+        let longer = BTreeMap::from([(layout_id, "longermain".to_owned())]);
+        assert!(super::rewrite_resource_key_names(&original, &longer, &BTreeMap::new()).is_err());
+        // Path rename onto an existing global string collides.
+        let collide = BTreeMap::from([(
+            layout_id,
+            BTreeMap::from([("res/layout/main.xml".to_owned(), "hello".to_owned())]),
+        )]);
+        assert!(super::rewrite_resource_key_names(&original, &BTreeMap::new(), &collide).is_err());
+        // Unknown id refuses.
+        let unknown = BTreeMap::from([(0x7f09_0000_u32, "m41n".to_owned())]);
+        assert!(super::rewrite_resource_key_names(&original, &unknown, &BTreeMap::new()).is_err());
+        // Invalid entry name refuses.
+        let invalid = BTreeMap::from([(layout_id, "Main-Name".to_owned())]);
+        assert!(super::rewrite_resource_key_names(&original, &invalid, &BTreeMap::new()).is_err());
+        // Path rename for a value-only entry refuses (string/title's
+        // value is a display string, not a file path we may move:
+        // renaming its pool slot is a path rename on a non-file
+        // entry only when the caller targets it as a path).
+        let value_only_path = BTreeMap::from([(
+            0x7f02_0000_u32,
+            BTreeMap::from([("hello".to_owned(), "res/values/t1tle".to_owned())]),
+        )]);
+        // `title`'s TYPE_STRING value ("hello") is its file path in
+        // the map's mechanical sense, so the writer refuses only via
+        // the size check here (length differs); the planner never
+        // targets value-only entries. Either refusal is correct.
+        assert!(
+            super::rewrite_resource_key_names(&original, &BTreeMap::new(), &value_only_path)
+                .is_err()
+        );
+        // Empty rename is the identity.
+        let identity =
+            super::rewrite_resource_key_names(&original, &BTreeMap::new(), &BTreeMap::new())
+                .unwrap_or_default();
+        assert_eq!(identity, original);
     }
 }

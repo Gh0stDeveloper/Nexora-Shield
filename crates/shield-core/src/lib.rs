@@ -33,6 +33,7 @@ mod production;
 mod profile;
 mod registered_executor;
 mod report;
+mod resource_rename;
 mod runtime_smali;
 mod signing_cert;
 
@@ -97,6 +98,9 @@ pub use report::{
     apk_inspection_json, applied_stage_names, build_production_evidence, derive_profile_evidence,
     write_report_atomic, PrivateBuildReport, ProductionEvidenceInput, ProductionStageEvidence,
     ProfileDegradation, ProfileEvidence, PublicBuildReport,
+};
+pub use resource_rename::{
+    PlannedResourceRename, ResourceExclusionReason, ResourceExclusionSummary, ResourceRenamePlan,
 };
 pub use signing_cert::{
     GeneratedKeystore, PlayCert, ResolvedSigningCert, SigningCertSource,

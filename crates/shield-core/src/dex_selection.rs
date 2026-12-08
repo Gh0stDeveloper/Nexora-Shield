@@ -144,6 +144,11 @@ pub struct DexTransformOptions {
     pub obfuscate_strings: bool,
     /// Rename `assets/*` files referenced only by DEX string literals.
     pub obfuscate_assets: bool,
+    /// Rename file-backed `res/*` entries (zip entry, arsc key pool
+    /// and arsc file path together, resource ids unchanged). Phase F
+    /// task 4. Filename-only: no minSdk gate applies (the minSdk 28
+    /// floor covers the encrypted-asset stream, not filenames).
+    pub obfuscate_resources: bool,
     /// Deterministic seed for generated names, block order and string keys.
     pub seed: u64,
 }
@@ -155,6 +160,7 @@ impl Default for DexTransformOptions {
             flatten_control_flow: true,
             obfuscate_strings: true,
             obfuscate_assets: true,
+            obfuscate_resources: true,
             seed: 0x4e45_584f_5241_5348,
         }
     }
@@ -172,6 +178,7 @@ impl DexTransformOptions {
             && !self.flatten_control_flow
             && !self.obfuscate_strings
             && !self.obfuscate_assets
+            && !self.obfuscate_resources
         {
             return Err(CoreError::InvalidRequest(
                 "dex-transform requires at least one enabled layer".into(),

@@ -20,12 +20,12 @@ use nexora_shield_dex::{
 };
 use nexora_shield_package::{
     crc32_ieee, is_legacy_signature_entry, read_decoded_entry, read_stored_entry,
-    read_zip_directory, rewrite_stored_entries, sha256_file, verify_apk_structure,
-    verify_preserved_entry_payload, ZipDirectory,
+    read_zip_directory, rewrite_stored_entries, rewrite_with_additions_and_deletions, sha256_file,
+    verify_apk_structure, verify_preserved_entry_payload, ZipDirectory,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // Bind the validated multidex input set and its exact source bytes.
@@ -105,6 +105,21 @@ pub struct StagedDexResult {
     /// (`InventoryOnly` in task 1: the inventory is computed, the
     /// rename guards are unchanged).
     pub obfuscation_level: ObfuscationLevel,
+    /// Phase F task 4: `assets/*` entries renamed (zip entry + DEX
+    /// literal together). Filename-only: the minSdk 28 gate covers
+    /// the encrypted-asset stream (`runtime_assets.rs`), never
+    /// filenames, so this runs below 28 too.
+    pub assets_renamed_count: usize,
+    /// Why asset renaming did not run (`None` when it was eligible;
+    /// Standard — no obfuscation provisioned — records its reason).
+    pub asset_rename_disabled_reason: Option<String>,
+    /// Phase F task 4: file-backed `res/*` entries renamed (zip
+    /// entry + arsc key pool + arsc file path; ids unchanged).
+    pub resources_renamed: usize,
+    /// Why resource renaming did not run (`None` when eligible).
+    pub resource_rename_disabled_reason: Option<String>,
+    /// Resource exclusions by reason (counts + examples), task 4.
+    pub resource_exclusions: Vec<crate::resource_rename::ResourceExclusionSummary>,
 }
 
 /// One reflective call site in the reflection allowlist report
@@ -415,6 +430,13 @@ pub struct DexTransformReport {
     /// Phase F task 1: the recorded level, as in
     /// `StagedDexResult::obfuscation_level`.
     pub obfuscation_level: ObfuscationLevel,
+    /// Phase F task 4: file-backed `res/*` entries renamed (zip
+    /// entry + arsc key pool + arsc file path; ids unchanged).
+    pub resources_renamed: usize,
+    /// Why resource renaming did not run (`None` when eligible).
+    pub resource_rename_disabled_reason: Option<String>,
+    /// Resource exclusions by reason (counts + examples), task 4.
+    pub resource_exclusions: Vec<crate::resource_rename::ResourceExclusionSummary>,
 }
 
 /// What the diagnostic DEX transform did to one DEX unit (round 6).
@@ -545,9 +567,11 @@ fn is_authority_shaped(value: &str) -> bool {
 /// (and the string plan is rebuilt against that set, so their
 /// literals are never encoded), and they are reported as skipped
 /// with the reservation reason instead of a structural one.
-/// `asset_renames` / `asset_excluded` are the diagnostic layer-3
-/// plan (empty in production: the production lane never renames
-/// assets). `reflection_allowlist` (round 7, R3) excludes the string
+/// `asset_renames` / `asset_excluded` are the layer-3 plan: the
+/// diagnostic lane always plans it (option-gated); the production
+/// lane plans it only when obfuscation is provisioned (Phase F
+/// task 4 — Standard passes empty plans and records why).
+/// `reflection_allowlist` (round 7, R3) excludes the string
 /// indices that name allowlisted symbols from encoding: encoding a
 /// `forName` literal would break the reflective lookup at runtime,
 /// whether or not renaming ran.
@@ -937,6 +961,67 @@ impl ProductionBuildContext {
             (Vec::new(), BTreeMap::new())
         };
 
+        // Phase F task 4: resource renames (diagnostic lane). Planned
+        // against the original arsc (ids and key names are identical
+        // in the linked table — the O.1.3 alias relinker preserves
+        // both) and applied on top of the effective arsc bytes in
+        // `replacements`, so the class-alias rewrite and the
+        // key-pool rewrite compose instead of overwriting.
+        let (resource_plan, resource_disabled_reason) = if options.obfuscate_resources {
+            let dex_values: BTreeSet<String> = units
+                .iter()
+                .flat_map(|(_, dex)| dex.strings.iter().map(|string| string.value.clone()))
+                .collect();
+            let resource_names = rename
+                .inventory
+                .as_ref()
+                .map(|inventory| inventory.resource_names.clone())
+                .unwrap_or_default();
+            let plan = crate::resource_rename::plan_resource_renames(
+                &source,
+                &directory,
+                &dex_values,
+                &resource_names,
+                options.seed,
+            )?;
+            if plan.arsc_present {
+                (plan, None)
+            } else {
+                (
+                    plan,
+                    Some("no resources.arsc in APK; resource renaming skipped".to_owned()),
+                )
+            }
+        } else {
+            (
+                crate::resource_rename::ResourceRenamePlan::default(),
+                Some("resource renaming disabled by options".to_owned()),
+            )
+        };
+        let resources_renamed = resource_plan.renamed_entry_count();
+        if !resource_plan.renames.is_empty() {
+            let arsc_name = directory
+                .entries
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case("resources.arsc"))
+                .map(|entry| entry.name.clone())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("resources.arsc vanished during DEX transform".into())
+                })?;
+            let effective_arsc = match replacements.get(&arsc_name) {
+                Some(bytes) => bytes.clone(),
+                None => crate::resource_rename::read_resources_arsc(&source, &directory)?
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest(
+                            "resources.arsc vanished during DEX transform".into(),
+                        )
+                    })?,
+            };
+            let rewritten =
+                crate::resource_rename::apply_resource_renames(&effective_arsc, &resource_plan)?;
+            replacements.insert(arsc_name, rewritten);
+        }
+
         // Layers 1b + 2, shared with the production staging path
         // (see `apply_flow_and_string_layers`).
         let flow_layer = FlowLayerConfig {
@@ -997,6 +1082,7 @@ impl ProductionBuildContext {
             && flattened_methods == 0
             && strings_obfuscated == 0
             && asset_renames.is_empty()
+            && resource_plan.renames.is_empty()
             && metadata_removed == 0
         {
             return Err(CoreError::InvalidRequest(
@@ -1019,11 +1105,15 @@ impl ProductionBuildContext {
         verifications_passed.push("staged-apk".to_owned());
         self.verify_input_unchanged()?;
         let mut output_sha256 = staged_hash;
-        if !asset_renames.is_empty() {
-            let rename_map: BTreeMap<String, String> = asset_renames
-                .iter()
-                .map(|rename| (rename.old_entry.clone(), rename.new_entry.clone()))
-                .collect();
+        // Phase F task 4: asset and resource zip renames share one
+        // verified entry-rename pass (the arsc bytes themselves were
+        // already committed as a replacement above).
+        let mut rename_map: BTreeMap<String, String> = asset_renames
+            .iter()
+            .map(|rename| (rename.old_entry.clone(), rename.new_entry.clone()))
+            .collect();
+        rename_map.extend(resource_plan.zip_rename_map());
+        if !rename_map.is_empty() {
             let temp = temp_sibling(destination)?;
             if fs::symlink_metadata(&temp).is_ok() {
                 let _ = fs::remove_file(destination);
@@ -1031,11 +1121,17 @@ impl ProductionBuildContext {
                     "DEX transform staging path already exists".into(),
                 ));
             }
-            match rebuild_zip_with_asset_renames(destination, &temp, &rename_map)
-                .and_then(|()| verify_asset_renamed_apk(destination, &temp, &rename_map))
+            match rename_zip_entries(destination, &temp, &rename_map)
+                .and_then(|()| verify_zip_entry_renames(destination, &temp, &rename_map))
+                .and_then(|hash| verify_resource_consistency(&temp, &resource_plan).map(|()| hash))
             {
                 Ok(hash) => {
-                    verifications_passed.push("asset-rename".to_owned());
+                    if !asset_renames.is_empty() {
+                        verifications_passed.push("asset-rename".to_owned());
+                    }
+                    if !resource_plan.renames.is_empty() {
+                        verifications_passed.push("resource-rename".to_owned());
+                    }
                     if let Err(error) = fs::rename(&temp, destination) {
                         let _ = fs::remove_file(&temp);
                         let _ = fs::remove_file(destination);
@@ -1100,6 +1196,9 @@ impl ProductionBuildContext {
             } else {
                 ObfuscationLevel::Off
             },
+            resources_renamed,
+            resource_rename_disabled_reason: resource_disabled_reason,
+            resource_exclusions: resource_plan.excluded.clone(),
         })
     }
 
@@ -1344,6 +1443,99 @@ impl ProductionBuildContext {
             .as_ref()
             .map(|rename| rename.excluded_classes.iter().cloned().collect())
             .unwrap_or_default();
+        // Phase F task 4 (production lane): asset + resource renames
+        // run only when obfuscation was provisioned — a rename or
+        // flow config supplied from diversity material. Standard
+        // provisions neither and records the reason instead. Both
+        // layers are filename-only: the minSdk 28 floor in
+        // `runtime_assets.rs` covers the encrypted-asset *stream*,
+        // never filenames, so they run below 28 as well.
+        let obfuscation_provisioned = config.rename.is_some() || config.flow.is_some();
+        let entry_seed = config
+            .flow
+            .as_ref()
+            .map(|flow| flow.seed)
+            .or_else(|| config.rename.as_ref().map(|rename| rename.seed))
+            .unwrap_or(0);
+        if !obfuscation_provisioned {
+            result.asset_rename_disabled_reason = Some(
+                "obfuscation not provisioned (no rename/flow seed); asset renaming off".into(),
+            );
+            result.resource_rename_disabled_reason = Some(
+                "obfuscation not provisioned (no rename/flow seed); resource renaming off".into(),
+            );
+        }
+        // Parse the staged units once when the flow layers or the
+        // entry-rename planners need them.
+        let staged_units: Option<Vec<(String, nexora_shield_dex::DexFile)>> =
+            if config.flow.is_some() || obfuscation_provisioned {
+                let mut unit_names: Vec<&String> = replacements
+                    .keys()
+                    .filter(|name| canonical_dex_index(name).is_some())
+                    .collect();
+                unit_names.sort_by_key(|name| canonical_dex_index(name).unwrap_or(u32::MAX));
+                Some(
+                    unit_names
+                        .iter()
+                        .map(|name| {
+                            let bytes = replacements.get(*name).ok_or_else(|| {
+                                CoreError::InvalidRequest(format!("DEX staging lost unit '{name}'"))
+                            })?;
+                            DexParser::parse(bytes)
+                                .map(|dex| ((*name).clone(), dex))
+                                .map_err(|error| {
+                                    CoreError::InvalidRequest(format!(
+                                        "DEX staging re-parse for flow layers: {error}"
+                                    ))
+                                })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            } else {
+                None
+            };
+        let empty_units: Vec<(String, nexora_shield_dex::DexFile)> = Vec::new();
+        let units_ref = staged_units.as_ref().unwrap_or(&empty_units);
+        // Layer 3 (assets) + task 4 (resources) planning. Asset
+        // filenames are excluded from string encoding downstream, so
+        // the two layers never fight over one string index.
+        let (asset_renames, asset_excluded) = if obfuscation_provisioned {
+            plan_asset_renames(&source, &directory, units_ref, entry_seed)?
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
+        let mut resource_plan = crate::resource_rename::ResourceRenamePlan::default();
+        if obfuscation_provisioned {
+            let dex_values: BTreeSet<String> = staged_units
+                .as_ref()
+                .map(|units| {
+                    units
+                        .iter()
+                        .flat_map(|(_, dex)| dex.strings.iter().map(|string| string.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            resource_plan = crate::resource_rename::plan_resource_renames(
+                &source,
+                &directory,
+                &dex_values,
+                &inventory.resource_names,
+                entry_seed,
+            )?;
+            if !resource_plan.arsc_present {
+                result.resource_rename_disabled_reason =
+                    Some("no resources.arsc in APK; resource renaming skipped".into());
+            }
+        }
+        result.assets_renamed_count = asset_renames
+            .iter()
+            .map(|rename| rename.old_entry.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        result.resources_renamed = resource_plan.renamed_entry_count();
+        result
+            .resource_exclusions
+            .clone_from(&resource_plan.excluded);
         // Layers 1b + 2 (round 6): the same flow + string layers the
         // diagnostic runs, over the staged (renamed) units. `config.flow`
         // carries the seeds provisioned by the executor from diversity
@@ -1353,34 +1545,15 @@ impl ProductionBuildContext {
         // `config.flow.excluded_methods`, so their literals are never
         // encoded and they are reported as skipped, not rewritten.
         if let Some(flow) = &config.flow {
-            let mut unit_names: Vec<&String> = replacements
-                .keys()
-                .filter(|name| canonical_dex_index(name).is_some())
-                .collect();
-            unit_names.sort_by_key(|name| canonical_dex_index(name).unwrap_or(u32::MAX));
-            let units: Vec<(String, nexora_shield_dex::DexFile)> = unit_names
-                .iter()
-                .map(|name| {
-                    let bytes = replacements.get(*name).ok_or_else(|| {
-                        CoreError::InvalidRequest(format!("DEX staging lost unit '{name}'"))
-                    })?;
-                    DexParser::parse(bytes)
-                        .map(|dex| ((*name).clone(), dex))
-                        .map_err(|error| {
-                            CoreError::InvalidRequest(format!(
-                                "DEX staging re-parse for flow layers: {error}"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let units = units_ref;
             let manifest_excluded = manifest_excluded_string_values(&source, &directory);
             let outcome = apply_flow_and_string_layers(
-                &units,
+                units,
                 &selected,
                 &mut replacements,
                 flow,
-                &[],
-                &BTreeMap::new(),
+                &asset_renames,
+                &asset_excluded,
                 effective_config.reflection_allowlist.as_ref(),
                 &manifest_excluded,
                 &mut result.opaque_blobs_copied,
@@ -1404,6 +1577,11 @@ impl ProductionBuildContext {
                 "flow and string layers need a provisioned diversity seed; none was supplied"
                     .into(),
             );
+            // No flow layers: asset filename literals still patch
+            // through the fixed-width writer on their own.
+            if !asset_renames.is_empty() {
+                apply_asset_string_patches(units_ref, &asset_renames, &mut replacements)?;
+            }
         }
         // The flow layers change bytes even when renaming is off, so
         // re-count changed units against the originals after they run.
@@ -1415,7 +1593,33 @@ impl ProductionBuildContext {
         // Commit verified DEX and compiled Manifest XML changes through one
         // exclusive staging ZIP transaction, not multiple APK writes.
         replacements.extend(linked.entries);
-        if result.changed_dex_units == 0 {
+        // Phase F task 4: apply the resource renames on top of the
+        // effective arsc (the linked alias rewrite when present), so
+        // both rewrites compose in one committed table.
+        if !resource_plan.renames.is_empty() {
+            let arsc_name = directory
+                .entries
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case("resources.arsc"))
+                .map(|entry| entry.name.clone())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("resources.arsc vanished during staging".into())
+                })?;
+            let effective_arsc = match replacements.get(&arsc_name) {
+                Some(bytes) => bytes.clone(),
+                None => crate::resource_rename::read_resources_arsc(&source, &directory)?
+                    .ok_or_else(|| {
+                        CoreError::InvalidRequest("resources.arsc vanished during staging".into())
+                    })?,
+            };
+            let rewritten =
+                crate::resource_rename::apply_resource_renames(&effective_arsc, &resource_plan)?;
+            replacements.insert(arsc_name, rewritten);
+        }
+        if result.changed_dex_units == 0
+            && asset_renames.is_empty()
+            && resource_plan.renames.is_empty()
+        {
             return Err(CoreError::InvalidRequest(
                 "requested DEX rewrite changed no bytes; no protection claimed".into(),
             ));
@@ -1432,7 +1636,49 @@ impl ProductionBuildContext {
         let reconstruction =
             self.verify_staged_apk(&source, destination, &directory, &replacements);
         match reconstruction {
-            Ok(output_hash) => {
+            Ok(mut output_hash) => {
+                // Phase F task 4: second verified pass renaming the
+                // asset/resource zip entries themselves (their bytes
+                // are already committed above; only names change).
+                let mut rename_map: BTreeMap<String, String> = asset_renames
+                    .iter()
+                    .map(|rename| (rename.old_entry.clone(), rename.new_entry.clone()))
+                    .collect();
+                rename_map.extend(resource_plan.zip_rename_map());
+                if !rename_map.is_empty() {
+                    let temp = temp_sibling(destination)?;
+                    if fs::symlink_metadata(&temp).is_ok() {
+                        let _ = fs::remove_file(destination);
+                        return Err(CoreError::InvalidRequest(
+                            "DEX staging path already exists".into(),
+                        ));
+                    }
+                    match rename_zip_entries(destination, &temp, &rename_map)
+                        .and_then(|()| verify_zip_entry_renames(destination, &temp, &rename_map))
+                        .and_then(|hash| {
+                            verify_resource_consistency(&temp, &resource_plan).map(|()| hash)
+                        }) {
+                        Ok(hash) => {
+                            if let Err(error) = fs::rename(&temp, destination) {
+                                let _ = fs::remove_file(&temp);
+                                let _ = fs::remove_file(destination);
+                                return Err(CoreError::Io(error));
+                            }
+                            output_hash = hash;
+                            if !result
+                                .verifications_passed
+                                .contains(&"entry-rename".to_owned())
+                            {
+                                result.verifications_passed.push("entry-rename".to_owned());
+                            }
+                        }
+                        Err(error) => {
+                            let _ = fs::remove_file(&temp);
+                            let _ = fs::remove_file(destination);
+                            return Err(error);
+                        }
+                    }
+                }
                 if let Some((map_path, schedule)) = retrace {
                     if let Err(error) = seal_and_store_retrace(
                         map_path,
@@ -1563,6 +1809,11 @@ fn collect_staged_outputs(
         obfuscation_inventory: None,
         obfuscation_exclusions: Vec::new(),
         obfuscation_level: ObfuscationLevel::Off,
+        assets_renamed_count: 0,
+        asset_rename_disabled_reason: None,
+        resources_renamed: 0,
+        resource_rename_disabled_reason: None,
+        resource_exclusions: Vec::new(),
     };
     let mut replacements = BTreeMap::new();
     let mut retrace_records = Vec::new();
@@ -1641,6 +1892,11 @@ fn dedup_labels(labels: Vec<String>) -> Vec<String> {
 const MAX_ASSET_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSET_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ASSET_NAME_LEN: usize = 256;
+/// Per-entry cap for the entry-rename pass (Phase F task 4): renamed
+/// entries are `res/*` / `assets/*` files, loaded whole to be
+/// re-added under their new name. 64 MiB is far above any res/asset
+/// payload while bounding the load.
+const MAX_RENAMED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct RenameDecision {
     pub(crate) enabled: bool,
@@ -2387,124 +2643,51 @@ fn temp_sibling(destination: &Path) -> Result<PathBuf> {
     )))
 }
 
-/// Rebuild a ZIP with asset entries renamed. shield-package exposes no
-/// entry-removal API, so this stage writes the renamed archive itself with
-/// stored entries; `verify_asset_renamed_apk` proves every entry's decoded
-/// bytes are unchanged.
-fn rebuild_zip_with_asset_renames(
+/// Rename ZIP entries in place (asset + resource renames, Phase F
+/// task 4): each renamed entry keeps its decoded bytes; only its
+/// name changes. Uses shield-package's verified rewrite (delete +
+/// STORE-add), so every other entry is preserved byte-for-byte and
+/// legacy signature entries are stripped, exactly as in the staging
+/// commit. `verify_zip_entry_renames` proves the result.
+fn rename_zip_entries(
     source: &Path,
     destination: &Path,
     renames: &BTreeMap<String, String>,
 ) -> Result<()> {
     let directory = read_zip_directory(source)?;
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    let mut central: Vec<(String, u32, u32, u32)> = Vec::new();
-    let mut total: u64 = 0;
-    for entry in &directory.entries {
-        if is_legacy_signature_entry(&entry.name) {
-            continue;
-        }
-        let bytes = read_decoded_entry(source, entry, MAX_ASSET_ENTRY_BYTES)?;
-        total = total
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| CoreError::InvalidRequest("asset rebuild size overflow".into()))?;
-        if total > MAX_ASSET_TOTAL_BYTES {
-            return Err(CoreError::InvalidRequest(
-                "asset rebuild exceeds the bounded size budget".into(),
-            ));
-        }
-        let name = renames
-            .get(&entry.name)
-            .cloned()
-            .unwrap_or_else(|| entry.name.clone());
-        write_zip_stored_entry(&mut file, &name, &bytes, &mut central)?;
+    let mut additions: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut deletions: BTreeSet<String> = BTreeSet::new();
+    for (old, new) in renames {
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == *old)
+            .ok_or_else(|| {
+                CoreError::InvalidRequest(format!("renamed APK entry '{old}' is missing"))
+            })?;
+        let bytes = read_decoded_entry(source, entry, MAX_RENAMED_ENTRY_BYTES)?;
+        additions.insert(new.clone(), bytes);
+        deletions.insert(old.clone());
     }
-    let central_offset = u32::try_from(file.stream_position().map_err(CoreError::Io)?)
-        .map_err(|_| CoreError::InvalidRequest("renamed APK exceeds ZIP32 offsets".into()))?;
-    for (name, crc, size, offset) in &central {
-        write_u32(&mut file, 0x0201_4b50)?;
-        write_u16(&mut file, 20)?;
-        write_u16(&mut file, 20)?;
-        write_u16(&mut file, 0x0800)?;
-        write_u16(&mut file, 0)?;
-        write_u16(&mut file, 0)?;
-        write_u16(&mut file, 0)?;
-        write_u32(&mut file, *crc)?;
-        write_u32(&mut file, *size)?;
-        write_u32(&mut file, *size)?;
-        write_u16(
-            &mut file,
-            u16::try_from(name.len())
-                .map_err(|_| CoreError::InvalidRequest("renamed APK entry name too long".into()))?,
-        )?;
-        write_u16(&mut file, 0)?;
-        write_u16(&mut file, 0)?;
-        write_u16(&mut file, 0)?;
-        write_u16(&mut file, 0)?;
-        write_u32(&mut file, 0)?;
-        write_u32(&mut file, *offset)?;
-        file.write_all(name.as_bytes())?;
-    }
-    let central_end = u32::try_from(file.stream_position().map_err(CoreError::Io)?)
-        .map_err(|_| CoreError::InvalidRequest("renamed APK exceeds ZIP32 offsets".into()))?;
-    let central_size = central_end.checked_sub(central_offset).ok_or_else(|| {
-        CoreError::InvalidRequest("renamed APK central directory underflow".into())
-    })?;
-    let count = u16::try_from(central.len())
-        .map_err(|_| CoreError::InvalidRequest("renamed APK has too many entries".into()))?;
-    write_u32(&mut file, 0x0605_4b50)?;
-    write_u16(&mut file, 0)?;
-    write_u16(&mut file, 0)?;
-    write_u16(&mut file, count)?;
-    write_u16(&mut file, count)?;
-    write_u32(&mut file, central_size)?;
-    write_u32(&mut file, central_offset)?;
-    write_u16(&mut file, 0)?;
-    file.sync_all()?;
+    rewrite_with_additions_and_deletions(
+        source,
+        destination,
+        &BTreeMap::new(),
+        &additions,
+        &deletions,
+    )?;
     Ok(())
 }
 
-fn write_zip_stored_entry(
-    file: &mut File,
-    name: &str,
-    bytes: &[u8],
-    central: &mut Vec<(String, u32, u32, u32)>,
-) -> Result<()> {
-    use std::io::Seek;
-    let offset = u32::try_from(file.stream_position().map_err(CoreError::Io)?)
-        .map_err(|_| CoreError::InvalidRequest("renamed APK exceeds ZIP32 offsets".into()))?;
-    let crc = crc32_ieee(bytes);
-    let size = u32::try_from(bytes.len())
-        .map_err(|_| CoreError::InvalidRequest("renamed APK entry exceeds ZIP32 size".into()))?;
-    let name_len = u16::try_from(name.len())
-        .map_err(|_| CoreError::InvalidRequest("renamed APK entry name too long".into()))?;
-    write_u32(file, 0x0403_4b50)?;
-    write_u16(file, 20)?;
-    write_u16(file, 0x0800)?;
-    write_u16(file, 0)?;
-    write_u16(file, 0)?;
-    write_u16(file, 0)?;
-    write_u32(file, crc)?;
-    write_u32(file, size)?;
-    write_u32(file, size)?;
-    write_u16(file, name_len)?;
-    write_u16(file, 0)?;
-    file.write_all(name.as_bytes())?;
-    file.write_all(bytes)?;
-    central.push((name.to_owned(), crc, size, offset));
-    Ok(())
-}
-
-/// Verify a ZIP rebuilt with renamed asset entries: inventory matches the
-/// staged APK with renames applied, every entry's decoded bytes are equal,
-/// DEX units still parse and validate, no stale signatures remain.
-fn verify_asset_renamed_apk(
+/// Verify a ZIP rebuilt with renamed entries: the inventory is the
+/// source inventory with renames applied (legacy signature entries
+/// stripped), every entry's decoded bytes equal its source
+/// counterpart, DEX units still parse and validate, and no stale
+/// signature data remains.
+fn verify_zip_entry_renames(
     source: &Path,
     renamed: &Path,
-    rename_map: &BTreeMap<String, String>,
+    renames: &BTreeMap<String, String>,
 ) -> Result<String> {
     let source_dir = read_zip_directory(source)?;
     let final_dir = read_zip_directory(renamed)?;
@@ -2513,7 +2696,7 @@ fn verify_asset_renamed_apk(
         if is_legacy_signature_entry(&entry.name) {
             continue;
         }
-        let final_name = rename_map
+        let final_name = renames
             .get(&entry.name)
             .cloned()
             .unwrap_or_else(|| entry.name.clone());
@@ -2521,13 +2704,13 @@ fn verify_asset_renamed_apk(
     }
     if final_dir.entries.len() != expected.len() {
         return Err(CoreError::InvalidRequest(
-            "asset-renamed APK entry inventory mismatch".into(),
+            "entry-renamed APK entry inventory mismatch".into(),
         ));
     }
     for entry in &final_dir.entries {
         if is_legacy_signature_entry(&entry.name) {
             return Err(CoreError::InvalidRequest(
-                "asset-renamed APK contains stale signature data".into(),
+                "entry-renamed APK contains stale signature data".into(),
             ));
         }
         let source_name = expected.get(&entry.name).ok_or_else(|| {
@@ -2540,32 +2723,89 @@ fn verify_asset_renamed_apk(
             .ok_or_else(|| {
                 CoreError::InvalidRequest(format!("source APK entry '{source_name}' is missing"))
             })?;
-        let before = read_decoded_entry(source, source_entry, MAX_ASSET_ENTRY_BYTES)?;
-        let after = read_decoded_entry(renamed, entry, MAX_ASSET_ENTRY_BYTES)?;
-        if before != after {
-            return Err(CoreError::InvalidRequest(format!(
-                "asset-renamed APK entry '{}' content differs",
-                entry.name
-            )));
+        if source_name == &entry.name {
+            // Unrenamed: payload preservation is proven streaming by
+            // shield-package (no whole-entry load for large `.so`).
+            verify_preserved_entry_payload(source, source_entry, renamed, entry)?;
+        } else {
+            let before = read_decoded_entry(source, source_entry, MAX_RENAMED_ENTRY_BYTES)?;
+            let after = read_decoded_entry(renamed, entry, MAX_RENAMED_ENTRY_BYTES)?;
+            if before != after {
+                return Err(CoreError::InvalidRequest(format!(
+                    "entry-renamed APK entry '{}' content differs",
+                    entry.name
+                )));
+            }
         }
         if canonical_dex_index(&entry.name).is_some() {
-            let dex = DexParser::parse(&after).map_err(|error| {
-                CoreError::InvalidRequest(format!("asset-renamed DEX unparsable: {error}"))
+            let dex_bytes = read_decoded_entry(renamed, entry, MAX_DEX_BYTES)?;
+            let dex = DexParser::parse(&dex_bytes).map_err(|error| {
+                CoreError::InvalidRequest(format!("entry-renamed DEX unparsable: {error}"))
             })?;
             let _ = DexValidator::validate(&dex).map_err(|error| {
-                CoreError::InvalidRequest(format!("asset-renamed DEX invalid: {error}"))
+                CoreError::InvalidRequest(format!("entry-renamed DEX invalid: {error}"))
             })?;
         }
     }
     Ok(sha256_file(renamed)?)
 }
 
-fn write_u16(file: &mut File, value: u16) -> Result<()> {
-    file.write_all(&value.to_le_bytes()).map_err(CoreError::Io)
+/// Phase F task 4 cross-check on the entry-renamed APK: every renamed
+/// `res/` entry is present in the zip and in the rewritten arsc file
+/// paths, and no old name survives in either. Delegates to
+/// `apk_compat::verify_resource_rename_consistency`.
+fn verify_resource_consistency(
+    apk: &Path,
+    plan: &crate::resource_rename::ResourceRenamePlan,
+) -> Result<()> {
+    if plan.renames.is_empty() {
+        return Ok(());
+    }
+    let directory = read_zip_directory(apk)?;
+    let names: BTreeSet<String> = directory
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let arsc = crate::resource_rename::read_resources_arsc(apk, &directory)?
+        .ok_or_else(|| CoreError::InvalidRequest("entry-renamed APK lost resources.arsc".into()))?;
+    let pairs: Vec<(String, String)> = plan
+        .renames
+        .iter()
+        .flat_map(|rename| rename.entries.iter().cloned())
+        .collect();
+    crate::apk_compat::verify_resource_rename_consistency(&arsc, &names, &pairs)
 }
 
-fn write_u32(file: &mut File, value: u32) -> Result<()> {
-    file.write_all(&value.to_le_bytes()).map_err(CoreError::Io)
+/// Apply asset filename literal patches without the flow layers
+/// (production lane when no diversity seed provisioned flow): the
+/// fixed-width string patcher only, re-parsed after patching. The
+/// producer guarantees same-length replacements by construction.
+fn apply_asset_string_patches(
+    units: &[(String, nexora_shield_dex::DexFile)],
+    asset_renames: &[PlannedAssetRename],
+    replacements: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    for (name, dex) in units {
+        let mut patches: BTreeMap<u32, String> = BTreeMap::new();
+        for rename in asset_renames
+            .iter()
+            .filter(|rename| rename.unit_name == *name)
+        {
+            patches.insert(rename.string_idx, rename.new_value.clone());
+        }
+        if patches.is_empty() {
+            continue;
+        }
+        let patched = DexWriter::patch_strings(dex, &patches).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX staging asset patch refused: {error}"))
+        })?;
+        let _ = DexParser::parse(&patched).map_err(|error| {
+            CoreError::InvalidRequest(format!("DEX staging re-parse after asset patch: {error}"))
+        })?;
+        replacements.insert(name.clone(), patched);
+    }
+    Ok(())
 }
 
 fn validate_retrace_destination(
