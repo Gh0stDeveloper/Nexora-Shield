@@ -296,6 +296,9 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I
 .end method
 
+.method public static native nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
+.end method
+
 .method public static constant(I)Ljava/lang/Object;
     .registers 1
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nConstant(I)Ljava/lang/Object;

@@ -23,6 +23,7 @@ mod integrity;
 mod jni_bridge;
 mod jni_onload;
 mod load_guard;
+mod native_load;
 // The message table is consumed by the Android-gated JNI surface
 // (`runtime_jni` and its `#[path]` submodules) as well as by the
 // portable modules; in host builds without `android-runtime` the
@@ -53,6 +54,11 @@ pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
 pub use hardening::{HardeningFeature, HardeningProfile, PRODUCTION_LINKER_ARGS};
 pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};
+pub use native_load::{
+    load_verified_libraries, open_native_container_for_preload,
+    open_native_container_with_schedule, parse_native_directory, verify_plaintext_digest,
+    NativeContainerDirectory, NativeDirectoryEntry, VerifiedNativeLibrary,
+};
 #[cfg(feature = "android-runtime")]
 pub use play_integrity::{
     install_play_integrity_provider, play_integrity_error_code, play_integrity_provider,

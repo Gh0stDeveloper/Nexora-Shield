@@ -41,6 +41,7 @@ fn o11_frozen_selection_drives_real_staging_and_preserves_excluded_dex() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let mut rules = DexSelectorPolicy::default();
     rules
@@ -242,6 +243,7 @@ fn stage_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     }
 }
 
@@ -415,6 +417,7 @@ fn unsigned_no_align_pipeline_is_transactional_and_reports_are_written() {
         apksigner: None,
         public_report: Some(public_report.clone()),
         private_report: Some(private_report.clone()),
+        native_library_selection: None,
     };
 
     let result = protect_apk(&request).expect("Phase A pipeline");
@@ -479,6 +482,7 @@ fn report_destinations_cannot_clobber_source_or_output() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let source_collision = ProtectionRequest {
         public_report: Some(directory.join(".").join("input.apk")),
@@ -490,6 +494,7 @@ fn report_destinations_cannot_clobber_source_or_output() {
 
     let output_collision = ProtectionRequest {
         private_report: Some(directory.join(".").join("output.apk")),
+        native_library_selection: None,
         ..base
     };
     assert!(protect_apk(&output_collision).is_err());
@@ -522,6 +527,7 @@ fn dex_staging_refuses_aliases_of_source_and_planned_output() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let context = nexora_shield_core::ProductionBuildContext::prepare(&request)
         .expect("read-only production plan");
@@ -567,6 +573,7 @@ fn staging_rejects_symlink_parent_then_dotdot_alias_of_planned_output() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let context = nexora_shield_core::ProductionBuildContext::prepare(&request)
         .expect("valid read-only plan");
@@ -600,6 +607,7 @@ fn o11_policy_resolution_precedes_source_access_and_never_writes() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let mut overrides = ProductionOverrides::default();
     assert!(overrides
@@ -639,6 +647,7 @@ fn o11_rejects_directory_destinations_before_writes() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     assert!(ProductionBuildContext::prepare(&request).is_err());
     assert!(output.is_dir());
@@ -675,6 +684,7 @@ fn o11_refuses_hardlink_aliases_even_when_force_is_enabled() {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     let failure = ProductionBuildContext::prepare(&request).expect_err("reject alias");
     assert!(failure.to_string().contains("hard-link collision"));
@@ -730,6 +740,7 @@ fn ordinary_protect_fails_closed_and_creates_nothing() {
         apksigner: None,
         public_report: Some(public_report.clone()),
         private_report: Some(private_report.clone()),
+        native_library_selection: None,
     };
     let error = protect_production_apk(&request).expect_err("ordinary protect must fail closed");
     let message = error.to_string();

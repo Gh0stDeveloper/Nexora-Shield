@@ -129,7 +129,7 @@ fn export_policy_contains_only_registered_jni_surface() {
     // static export list plus a present `JNI_OnLoad`, and rejects
     // any static `Java_*` export or a missing `JNI_OnLoad`.
     let policy = ExportPolicy::default();
-    assert_eq!(policy.registered.len(), 12);
+    assert_eq!(policy.registered.len(), 13);
     assert!(policy.is_satisfied_by(&[], true));
     assert!(!policy.is_satisfied_by(
         &["Java_dev_nexora_shield_NativeShield_nBind".to_string()],

@@ -1,6 +1,8 @@
 //! JNI owns Android references; all cryptography and VM execution stay in safe Rust.
 use crate::content_decrypt;
 use crate::jni_onload::Registration;
+use crate::native_load;
+use crate::obfuscated_messages::MSG_NATIVE_LIBRARY_PRELOAD_FAILED;
 use crate::obfuscated_messages::{
     MSG_INVALID_CONSTANT_SLOT, MSG_INVALID_RUNTIME_SLOT, MSG_INVALID_VM_ARGUMENTS,
     MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE, MSG_REWRAPPED_RUNTIME_IMAGE_IS_MALFORMED,
@@ -16,7 +18,7 @@ mod content;
 #[path = "runtime_guard_jni.rs"]
 mod guard;
 use jni::{
-    objects::{JByteArray, JClass, JIntArray, JObject, JString, JValue},
+    objects::{JByteArray, JClass, JIntArray, JObject, JObjectArray, JString, JValue},
     sys::{jbyteArray, jint, jobject, jstring},
     JNIEnv,
 };
@@ -85,6 +87,11 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             name: "nInstallPlayIntegrity",
             signature: "(Landroid/content/Context;J)I",
             func: crate::play_integrity::nx_install_play_integrity as *mut c_void,
+        },
+        Registration {
+            name: "nPreloadNativeLibraries",
+            signature: "([[B[BLjava/lang/String;ILjava/lang/String;)V",
+            func: nx_preload_native as *mut c_void,
         },
     ]
 }
@@ -213,6 +220,107 @@ pub(crate) extern "system" fn nx_bind(
     if !valid {
         reject(&mut env);
     }
+}
+
+/// JNI entry for the encrypted-native-library preload (round 11
+/// Fase B task 2): `NativeShield.nPreloadNativeLibraries([[B[B
+/// Ljava/lang/String;ILjava/lang/String;)V` receives the signing
+/// lineage, the device-ABI container bytes, the device ABI string,
+/// `Build.VERSION.SDK_INT` and the code-cache path (empty on the
+/// memfd path). It decrypts and digest-verifies every entry
+/// BEFORE loading any of them, then preloads in recorded load
+/// order (memfd + `android_dlopen_ext` on API 26+, temp file +
+/// `dlopen` + unlink on API 24–25). Every failure throws the one
+/// generic preload `SecurityException`; no partial load happens
+/// because loading starts only after the whole container opened.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_preload_native(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    certificates: JObjectArray<'_>,
+    container: JByteArray<'_>,
+    abi: JString<'_>,
+    sdk_int: jint,
+    code_cache_dir: JString<'_>,
+) {
+    let generic = RuntimeError::obfuscated(MSG_NATIVE_LIBRARY_PRELOAD_FAILED);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        preload_native(
+            &mut env,
+            &certificates,
+            &container,
+            &abi,
+            sdk_int,
+            &code_cache_dir,
+        )
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new("java/lang/SecurityException", &error.0);
+            }
+        }
+        Err(_) => {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new("java/lang/SecurityException", &generic.0);
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn preload_native(
+    env: &mut JNIEnv<'_>,
+    certificates: &JObjectArray<'_>,
+    container: &JByteArray<'_>,
+    abi: &JString<'_>,
+    sdk_int: jint,
+    code_cache_dir: &JString<'_>,
+) -> Result<(), RuntimeError> {
+    let generic = RuntimeError::obfuscated(MSG_NATIVE_LIBRARY_PRELOAD_FAILED);
+    let abi_str: String = env.get_string(abi).map_err(|_| generic.clone())?.into();
+    let code_cache: String = env
+        .get_string(code_cache_dir)
+        .map_err(|_| generic.clone())?
+        .into();
+    let container_bytes = env
+        .convert_byte_array(container)
+        .map_err(|_| generic.clone())?;
+    let count = env
+        .get_array_length(certificates)
+        .map_err(|_| generic.clone())?;
+    if count <= 0
+        || count > i32::try_from(content_decrypt::MAX_LINEAGE_CERTIFICATES).unwrap_or(i32::MAX)
+    {
+        return Err(generic);
+    }
+    let mut lineage = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for index in 0..count {
+        let element = env
+            .get_object_array_element(certificates, index)
+            .map_err(|_| generic.clone())?;
+        let bytes = env
+            .convert_byte_array(JByteArray::from(element))
+            .map_err(|_| generic.clone())?;
+        let hash: [u8; 32] = bytes.try_into().map_err(|_| generic.clone())?;
+        lineage.push(hash);
+    }
+    // Reveal the sealed image with the same lineage first (the
+    // preload runs before the first packed-DEX open, which would
+    // otherwise be the reveal point); a reveal failure keeps its
+    // exact reason, as in the DEX open.
+    if let Err(error) = reveal_image(&lineage) {
+        let _ = env.throw_new("java/lang/SecurityException", &error.0);
+        return Err(error);
+    }
+    let verified = native_load::open_native_container_for_preload(
+        image()?,
+        &lineage,
+        &container_bytes,
+        &abi_str,
+    )?;
+    native_load::load_verified_libraries(&verified, sdk_int, &code_cache)
 }
 
 /// JNI entry for the first-boot rewrap export (round 10 phase B):

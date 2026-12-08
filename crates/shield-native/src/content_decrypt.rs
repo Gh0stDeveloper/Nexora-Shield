@@ -270,7 +270,7 @@ fn append_component(output: &mut Vec<u8>, component: &[u8]) {
 /// FNV-1a 32-bit checksum. Must match the packer: the v2 header
 /// carries the checksum of the plaintext, checked after the AEAD
 /// open as a post-decryption length/content check.
-fn fnv1a32(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv1a32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for &byte in bytes {
         hash ^= u32::from(byte);

@@ -55,6 +55,15 @@ pub struct ProtectionRequest {
     /// (`--signing-cert`). `None` is the default: the signature of
     /// the input APK, with the explicit warning in the evidence.
     pub signing_cert: Option<crate::SigningCertSource>,
+    /// Round 11 Fase B task 2: the user's per-library native
+    /// encryption selection (`--exclude-native-lib` /
+    /// `--protect-native-lib`), threaded to the production
+    /// executor material. `None` keeps the profile default —
+    /// protect every foreign library in Hardened/Maximum,
+    /// passthrough in Standard/Custom (PLAN §12.2). A decision
+    /// naming a library outside the input inventory refuses
+    /// fail-closed in the executor plan (B1 behaviour, unchanged).
+    pub native_library_selection: Option<crate::NativeLibrarySelection>,
 }
 
 /// Successful pipeline output.

@@ -181,6 +181,7 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     }
 }
 

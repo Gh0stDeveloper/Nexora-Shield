@@ -1,0 +1,1023 @@
+//! Runtime preload of encrypted foreign `.so` libraries (round 11
+//! Fase B task 2, PLAN-ROUND-11.md §4.2 points 3–6 + §4.4 task 4):
+//! at startup the stub hands this module the device-ABI container
+//! (`assets/nexora-shield/native/native-<abi>.dat`, sealed by B1),
+//! the signing lineage and the device facts (ABI string, SDK level,
+//! code-cache dir). This module opens ONLY that container, decrypts
+//! ONLY its entries, verifies every plaintext SHA-256 against the
+//! directory BEFORE any library is loaded (any mismatch fails the
+//! whole preload closed — no partial load), and preloads the
+//! libraries in the recorded `DT_NEEDED` load order so the app's
+//! later `System.loadLibrary` resolves through the linker soname
+//! cache. No `loadLibrary` interception; `JNI_OnLoad` of a foreign
+//! library runs normally through `dlopen`.
+//!
+//! The directory parser and the per-entry AAD below are a second
+//! implementation of the format `shield-core::native_container`
+//! seals (`NXPK0002` + section kind 1 + `NXSO0001`, directory in
+//! load order, per-entry v2 blobs under `KeyDomain::NativeLibrary`
+//! with the full entry name as logical id). The two implementations
+//! are kept byte-compatible by construction: the host-side tests in
+//! this module seal containers with an independently written AAD
+//! builder (from the documented layout, not by calling the
+//! production AAD fn) and open them here, and the protector-side
+//! round-trip is pinned by `shield-core`'s own tests and the
+//! executor e2e. Sharing the code instead would mean linking
+//! `shield-core` into the runtime `.so`, which the runtime crate
+//! deliberately does not do (it mirrors `packer` the same way in
+//! `content_decrypt`).
+//!
+//! # Loading mechanisms (facts derived from the pinned NDK r27d headers)
+//!
+//! * `android_dlopen_ext` + `android_dlextinfo` and
+//!   `ANDROID_DLEXT_USE_LIBRARY_FD` (0x10): `<android/dlext.h>` —
+//!   "Use `library_fd` instead of opening the file by name. The
+//!   filename parameter is still used to identify the library."
+//!   Available on the API 26+ path this module uses it on.
+//! * `memfd_create` libc wrapper: `<sys/mman.h>` declares it
+//!   `__INTRODUCED_IN(30)`, so on API 26–29 this module invokes the
+//!   syscall directly through `syscall()` (`<unistd.h>`, declared
+//!   without an introduction guard). Syscall numbers from the NDK
+//!   asm headers: aarch64 `__NR_memfd_create 279`
+//!   (`asm-generic/unistd.h:333`), arm `(__NR_SYSCALL_BASE + 385)`
+//!   with `__NR_SYSCALL_BASE 0` (`asm/unistd-eabi.h:349`,
+//!   `asm/unistd.h:11`) = 385, i686 356 (`asm/unistd_32.h:361`),
+//!   x86_64 319 (`asm/unistd_64.h:328`). `MFD_CLOEXEC 0x0001U`:
+//!   `<linux/memfd.h>:10`.
+//! * `RTLD_NOW`: `<dlfcn.h>` defines `0x00002` on LP64 and redefines
+//!   it to `0x00000` on LP32 (historical ABI breakage note); Android
+//!   always resolves `RTLD_NOW` semantics. The flag passed below
+//!   follows the header per pointer width.
+//! * API 24–25 has no fd-based load: the verified plaintext is
+//!   written to `<codeCache>/nexora-shield-native/nxshield-*.so`,
+//!   loaded with plain `dlopen`, and unlinked right after the load
+//!   returns (the mapping is established synchronously by
+//!   `dlopen`, unlike the DEX disk loader whose async `dex2oat`
+//!   pass needs the file alive). A crash between write and unlink
+//!   leaves a stale file the stub's sweep removes at the next
+//!   boot. The disk window on API 24–25 is accepted by Pedro's
+//!   §12.3 decision (2026-12-05) and is documented in the evidence
+//!   trail (PHASE-B-NOTES §B2).
+//!
+//! The runtime's own `.so` is never encrypted (bootstrap) — this
+//! module only ever loads FOREIGN libraries from the container.
+//!
+//! Emulator proof (foreign `.so` fixture booting on API 35 memfd /
+//! API 24 temp path) is B3, a later task: nothing here claims a boot.
+
+use crate::content_decrypt::{
+    build_constants, content_derivation_poisoned, fnv1a32, MAX_LINEAGE_CERTIFICATES,
+    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC,
+    PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+};
+use crate::obfuscated_messages::MSG_NATIVE_LIBRARY_PRELOAD_FAILED;
+use crate::runtime_image::{RuntimeError, RuntimeImage};
+use nexora_shield_crypto::{
+    derive_content_root, open_aead, sha256, unwrap_wrapped_content_key, BuildIdentity, KeyDomain,
+    KeySchedule, WhiteBoxTables,
+};
+use zeroize::Zeroizing;
+
+/// Section discriminator byte in the container header (must match
+/// `shield-core::native_container::NATIVE_SECTION_KIND`).
+pub const NATIVE_SECTION_KIND: u8 = 1;
+/// Section magic at container bytes 10..18 (must match
+/// `shield-core::native_container::NATIVE_SECTION_MAGIC`).
+pub const NATIVE_SECTION_MAGIC: &[u8; 8] = b"NXSO0001";
+/// Maximum size of one foreign library accepted here (mirrors the
+/// host-side `MAX_NATIVE_LIBRARY_BYTES`).
+pub const MAX_NATIVE_LIBRARY_BYTES: usize = 64 * 1024 * 1024;
+/// Fixed container header prefix: magic (8) + version (1) +
+/// section kind (1) + section magic (8).
+const CONTAINER_HEADER_PREFIX_LEN: usize = 18;
+
+fn generic() -> RuntimeError {
+    RuntimeError::obfuscated(MSG_NATIVE_LIBRARY_PRELOAD_FAILED)
+}
+
+/// One directory record of a native container (cleartext section).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeDirectoryEntry {
+    /// Full APK entry name, e.g. `lib/arm64-v8a/libfoo.so`.
+    pub entry: String,
+    /// ABI directory name.
+    pub abi: String,
+    /// Effective SONAME.
+    pub soname: String,
+    /// Position in load order (== directory position).
+    pub load_index: u32,
+    /// Plaintext size in bytes.
+    pub plaintext_len: u64,
+    /// SHA-256 of the plaintext `.so`.
+    pub plaintext_sha256: [u8; 32],
+    /// Sealed blob length in bytes (v2 header + ciphertext + tag).
+    pub ciphertext_len: u64,
+    /// SHA-256 of the sealed blob.
+    pub ciphertext_sha256: [u8; 32],
+    /// `DT_NEEDED` names from the ELF, in ELF order.
+    pub dt_needed: Vec<String>,
+}
+
+/// A parsed native container directory (no decryption performed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeContainerDirectory {
+    /// ABI from the container header.
+    pub abi: String,
+    /// Directory records, in load order.
+    pub entries: Vec<NativeDirectoryEntry>,
+    /// `(start, end)` byte range of each sealed blob.
+    pub blob_ranges: Vec<(usize, usize)>,
+}
+
+/// One decrypted library whose plaintext digest verified against
+/// the directory. Returned only as a complete set: the caller
+/// loads nothing until the whole container opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNativeLibrary {
+    /// Full APK entry name.
+    pub entry: String,
+    /// Effective SONAME (the name the linker caches by).
+    pub soname: String,
+    /// The verified plaintext `.so` bytes.
+    pub plaintext: Vec<u8>,
+}
+
+/// Bounds-checked little-endian cursor over container bytes.
+/// Byte-compatible with the host-side parser in
+/// `shield-core::native_container`.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], RuntimeError> {
+        let end = self.offset.checked_add(len).ok_or_else(generic)?;
+        let slice = self.bytes.get(self.offset..end).ok_or_else(generic)?;
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self) -> Result<u16, RuntimeError> {
+        let raw = self.take(2)?;
+        Ok(u16::from_le_bytes([raw[0], raw[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, RuntimeError> {
+        let raw = self.take(4)?;
+        Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, RuntimeError> {
+        let raw = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]))
+    }
+
+    fn array32(&mut self) -> Result<[u8; 32], RuntimeError> {
+        let raw = self.take(32)?;
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(raw);
+        Ok(out)
+    }
+
+    fn string(&mut self) -> Result<String, RuntimeError> {
+        let len = usize::from(self.u16()?);
+        let raw = self.take(len)?;
+        String::from_utf8(raw.to_vec()).map_err(|_| generic())
+    }
+}
+
+/// Parse a native container's cleartext directory WITHOUT
+/// decrypting: header, per-entry fields and blob ranges. Same
+/// structural rules as the host parser: v2 magic/version, section
+/// kind/magic, entry ABI == header ABI, sequential load indices,
+/// load-order count == entry count, blobs exactly tile the rest.
+/// Any defect fails closed with the one generic preload error.
+pub fn parse_native_directory(bytes: &[u8]) -> Result<NativeContainerDirectory, RuntimeError> {
+    if bytes.len() < CONTAINER_HEADER_PREFIX_LEN
+        || &bytes[0..8] != PACKED_DEX_V2_MAGIC
+        || bytes[8] != PACKED_DEX_V2_VERSION
+        || bytes[9] != NATIVE_SECTION_KIND
+        || &bytes[10..18] != NATIVE_SECTION_MAGIC
+    {
+        return Err(generic());
+    }
+    let mut cursor = Cursor {
+        bytes,
+        offset: CONTAINER_HEADER_PREFIX_LEN,
+    };
+    let abi = cursor.string()?;
+    let entry_count = cursor.u32()?;
+    let load_order_count = cursor.u32()?;
+    if entry_count == 0 || entry_count != load_order_count {
+        return Err(generic());
+    }
+    let mut entries = Vec::new();
+    let mut blob_lengths: Vec<usize> = Vec::new();
+    for position in 0..entry_count {
+        let entry = cursor.string()?;
+        let entry_abi = cursor.string()?;
+        let soname = cursor.string()?;
+        let load_index = cursor.u32()?;
+        let plaintext_len = cursor.u64()?;
+        let plaintext_sha256 = cursor.array32()?;
+        let ciphertext_len = cursor.u64()?;
+        let ciphertext_sha256 = cursor.array32()?;
+        let needed_count = cursor.u16()?;
+        let mut dt_needed = Vec::with_capacity(usize::from(needed_count));
+        for _ in 0..needed_count {
+            dt_needed.push(cursor.string()?);
+        }
+        if entry_abi != abi || load_index != position {
+            return Err(generic());
+        }
+        let blob_len = usize::try_from(ciphertext_len).map_err(|_| generic())?;
+        blob_lengths.push(blob_len);
+        entries.push(NativeDirectoryEntry {
+            entry,
+            abi: entry_abi,
+            soname,
+            load_index,
+            plaintext_len,
+            plaintext_sha256,
+            ciphertext_len,
+            ciphertext_sha256,
+            dt_needed,
+        });
+    }
+    let mut blob_ranges = Vec::with_capacity(blob_lengths.len());
+    let mut blob_cursor = cursor.offset;
+    for blob_len in &blob_lengths {
+        let blob_end = blob_cursor.checked_add(*blob_len).ok_or_else(generic)?;
+        if blob_end > bytes.len() {
+            return Err(generic());
+        }
+        blob_ranges.push((blob_cursor, blob_end));
+        blob_cursor = blob_end;
+    }
+    if blob_cursor != bytes.len() {
+        return Err(generic());
+    }
+    Ok(NativeContainerDirectory {
+        abi,
+        entries,
+        blob_ranges,
+    })
+}
+
+/// Verify one decrypted plaintext against its directory digest.
+/// This is the check the preload runs on every entry BEFORE any
+/// load; a mismatch refuses the whole preload.
+/// # Errors
+/// Fails closed on digest mismatch.
+pub fn verify_plaintext_digest(
+    plaintext: &[u8],
+    expected_sha256: &[u8; 32],
+) -> Result<(), RuntimeError> {
+    if sha256(plaintext) == *expected_sha256 {
+        Ok(())
+    } else {
+        Err(generic())
+    }
+}
+
+/// Associated data for one entry open. Must match
+/// `shield-core::native_container::native_entry_aad` byte for byte:
+/// v2 magic + version, salt, entry/ABI/SONAME (each u64
+/// length-prefixed), plaintext length (u32 LE), plaintext SHA-256,
+/// load index (u32 LE), `DT_NEEDED` list (count u64 LE, then each
+/// name length-prefixed), and the wrapped key (length-prefixed) on
+/// the wrapped layout.
+fn native_entry_aad(
+    salt: &[u8; PACKED_DEX_V2_SALT_LEN],
+    entry: &NativeDirectoryEntry,
+    plaintext_len: u32,
+    wrapped_key: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    fn push_field(aad: &mut Vec<u8>, bytes: &[u8]) {
+        aad.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        aad.extend_from_slice(bytes);
+    }
+    let mut aad = Vec::new();
+    aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    aad.push(PACKED_DEX_V2_VERSION);
+    aad.extend_from_slice(salt);
+    push_field(&mut aad, entry.entry.as_bytes());
+    push_field(&mut aad, entry.abi.as_bytes());
+    push_field(&mut aad, entry.soname.as_bytes());
+    aad.extend_from_slice(&plaintext_len.to_le_bytes());
+    aad.extend_from_slice(&entry.plaintext_sha256);
+    aad.extend_from_slice(&entry.load_index.to_le_bytes());
+    aad.extend_from_slice(&(entry.dt_needed.len() as u64).to_le_bytes());
+    for needed in &entry.dt_needed {
+        push_field(&mut aad, needed.as_bytes());
+    }
+    if let Some(wrapped) = wrapped_key {
+        push_field(&mut aad, wrapped);
+    }
+    aad
+}
+
+/// Open one entry's sealed blob under `schedule`, mirroring the
+/// host-side open checks in order: ciphertext digest, v2 header,
+/// salt against this schedule, AEAD tag over the directory-bound
+/// AAD, plaintext length + FNV-1a-32, deterministic nonce, and
+/// finally the plaintext SHA-256 against the directory (via
+/// [`verify_plaintext_digest`]). Any mismatch fails closed.
+fn open_native_entry(
+    blob: &[u8],
+    entry: &NativeDirectoryEntry,
+    schedule: &KeySchedule,
+    tables: Option<&WhiteBoxTables>,
+) -> Result<Vec<u8>, RuntimeError> {
+    if blob.len() < PACKED_DEX_V2_HEADER_LEN
+        || &blob[0..8] != PACKED_DEX_V2_MAGIC
+        || blob[8] != PACKED_DEX_V2_VERSION
+    {
+        return Err(generic());
+    }
+    let plaintext_len = u32::from_le_bytes([blob[49], blob[50], blob[51], blob[52]]) as usize;
+    if plaintext_len as u64 != entry.plaintext_len || plaintext_len > MAX_NATIVE_LIBRARY_BYTES {
+        return Err(generic());
+    }
+    // Layout dispatch by total length, exactly as the DEX opener
+    // and the host-side native opener.
+    let header_len = if blob.len()
+        == PACKED_DEX_V2_HEADER_LEN + plaintext_len + PACKED_DEX_V2_TAG_LEN
+    {
+        PACKED_DEX_V2_HEADER_LEN
+    } else if blob.len() == PACKED_DEX_V2_HEADER_LEN_WB + plaintext_len + PACKED_DEX_V2_TAG_LEN {
+        PACKED_DEX_V2_HEADER_LEN_WB
+    } else {
+        return Err(generic());
+    };
+    let mut salt = [0_u8; PACKED_DEX_V2_SALT_LEN];
+    salt.copy_from_slice(&blob[9..25]);
+    let mut nonce = [0_u8; PACKED_DEX_V2_NONCE_LEN];
+    nonce.copy_from_slice(&blob[25..49]);
+    let expected_fnv = u32::from_le_bytes([blob[53], blob[54], blob[55], blob[56]]);
+    let expected_salt = schedule
+        .salt_for(KeyDomain::NativeLibrary, &entry.entry)
+        .map_err(|_| generic())?;
+    if salt != expected_salt {
+        return Err(generic());
+    }
+    let wrapped: Option<[u8; 32]> = if header_len == PACKED_DEX_V2_HEADER_LEN_WB {
+        let mut raw = [0_u8; 32];
+        raw.copy_from_slice(&blob[PACKED_DEX_V2_HEADER_LEN..PACKED_DEX_V2_HEADER_LEN_WB]);
+        Some(raw)
+    } else {
+        None
+    };
+    let len_u32 = u32::try_from(plaintext_len).map_err(|_| generic())?;
+    let aad = native_entry_aad(&salt, entry, len_u32, wrapped.as_ref());
+    let body = &blob[header_len..];
+    let plain = match (&wrapped, tables) {
+        (Some(wrapped_key), Some(tables)) => {
+            let key: Zeroizing<[u8; 32]> = unwrap_wrapped_content_key(wrapped_key, tables);
+            open_aead(&key, &nonce, &aad, body).map_err(|_| generic())?
+        }
+        (Some(_), None) => return Err(generic()),
+        (None, _) => {
+            let key = schedule
+                .content_key_for(KeyDomain::NativeLibrary, &entry.entry)
+                .map_err(|_| generic())?;
+            open_aead(&key, &nonce, &aad, body).map_err(|_| generic())?
+        }
+    };
+    if plain.len() != plaintext_len || fnv1a32(&plain) != expected_fnv {
+        return Err(generic());
+    }
+    // The plaintext-digest verification the task pins: after
+    // decryption, before any load, against the directory.
+    verify_plaintext_digest(&plain, &entry.plaintext_sha256)?;
+    let expected_nonce = schedule
+        .nonce_for(KeyDomain::NativeLibrary, &entry.entry, &sha256(&plain))
+        .map_err(|_| generic())?;
+    if nonce != expected_nonce {
+        return Err(generic());
+    }
+    Ok(plain)
+}
+
+/// Open (decrypt and verify) every entry of the container for
+/// `expected_abi` under one schedule. The container header ABI
+/// must equal `expected_abi` — the device ABI the stub selected —
+/// so a container sealed for another ABI never opens here (the
+/// no-work property: other ABIs' containers are not even passed
+/// to this function by the stub, and a mismatched one refuses).
+/// On success returns every verified plaintext in recorded load
+/// order; on any mismatch returns Err and NO plaintext — the
+/// caller cannot partially load.
+///
+/// This is the exact verification the runtime preload runs (the
+/// lineage wrapper below only derives the schedule per
+/// certificate), so host tests exercise the production check.
+pub fn open_native_container_with_schedule(
+    container: &[u8],
+    expected_abi: &str,
+    schedule: &KeySchedule,
+    tables: Option<&WhiteBoxTables>,
+) -> Result<Vec<VerifiedNativeLibrary>, RuntimeError> {
+    if expected_abi.is_empty() || expected_abi.as_bytes().contains(&0) {
+        return Err(generic());
+    }
+    let directory = parse_native_directory(container)?;
+    if directory.abi != expected_abi {
+        return Err(generic());
+    }
+    let mut verified = Vec::with_capacity(directory.entries.len());
+    for (entry, &(start, end)) in directory.entries.iter().zip(&directory.blob_ranges) {
+        let blob = &container[start..end];
+        if sha256(blob) != entry.ciphertext_sha256 {
+            return Err(generic());
+        }
+        let plaintext = open_native_entry(blob, entry, schedule, tables)?;
+        verified.push(VerifiedNativeLibrary {
+            entry: entry.entry.clone(),
+            soname: entry.soname.clone(),
+            plaintext,
+        });
+    }
+    Ok(verified)
+}
+
+/// Lineage wrapper: try each signing-certificate hash until one
+/// derives a schedule that opens the whole container — the same
+/// discipline as `open_packed_dex_v2`. The content root and every
+/// per-entry key live only in `Zeroizing` buffers dropped on
+/// return; nothing is cached. Every failure reports the one
+/// generic preload error.
+pub fn open_native_container_for_preload(
+    image: &RuntimeImage,
+    certificate_sha256s: &[[u8; 32]],
+    container: &[u8],
+    expected_abi: &str,
+) -> Result<Vec<VerifiedNativeLibrary>, RuntimeError> {
+    if content_derivation_poisoned() {
+        return Err(generic());
+    }
+    // No total-size cap here: a container aggregates several
+    // libraries (the Hex Custom evidence containers exceed
+    // 100 MiB), each capped at MAX_NATIVE_LIBRARY_BYTES by the
+    // per-entry length check in the opener, and the bytes are
+    // already resident (the stub read them). The lineage bound
+    // is the real input guard, as in the DEX open.
+    if certificate_sha256s.is_empty() || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES {
+        return Err(generic());
+    }
+    let constants = build_constants(image)?;
+    let identity =
+        BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| generic())?;
+    for certificate_sha256 in certificate_sha256s {
+        if let Ok(verified) = try_open_once_for_preload(
+            &constants,
+            &identity,
+            certificate_sha256,
+            container,
+            expected_abi,
+        ) {
+            return Ok(verified);
+        }
+    }
+    Err(generic())
+}
+
+fn try_open_once_for_preload(
+    constants: &[u8],
+    identity: &BuildIdentity,
+    certificate_sha256: &[u8; 32],
+    container: &[u8],
+    expected_abi: &str,
+) -> Result<Vec<VerifiedNativeLibrary>, RuntimeError> {
+    let root =
+        derive_content_root(certificate_sha256, constants, identity).map_err(|_| generic())?;
+    let schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
+    // Tables are rebuilt per attempt (never cached), exactly as
+    // the DEX open does for a wrapped unit; a legacy-layout
+    // container ignores them.
+    let tables = schedule
+        .white_box_tables(constants)
+        .map_err(|_| generic())?;
+    open_native_container_with_schedule(container, expected_abi, &schedule, Some(&tables))
+}
+
+/// Load every verified library in order: API 26+ through an
+/// anonymous memfd + `android_dlopen_ext` (nothing decrypted
+/// touches disk); API 24–25 through a temporary file in the
+/// code-cache dir + plain `dlopen` + unlink (the §12.3 accepted
+/// disk window). `sdk_int` and `code_cache_dir` come from the
+/// stub (`Build.VERSION.SDK_INT`, `Context.getCodeCacheDir()`);
+/// the ABI equality check already happened at open time against
+/// the same stub-selected device ABI.
+///
+/// On a non-Android target this is a fail-closed stub: the JNI
+/// surface only exists on device, and host tests exercise the
+/// open/verify path above, never a load.
+pub fn load_verified_libraries(
+    libraries: &[VerifiedNativeLibrary],
+    sdk_int: i32,
+    code_cache_dir: &str,
+) -> Result<(), RuntimeError> {
+    #[cfg(target_os = "android")]
+    {
+        android_load::load(libraries, sdk_int, code_cache_dir)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (libraries, sdk_int, code_cache_dir);
+        Err(generic())
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_load {
+    use super::{generic, VerifiedNativeLibrary};
+    use crate::runtime_image::RuntimeError;
+    use std::ffi::{c_char, c_void, CString};
+
+    /// `RTLD_NOW` per `<dlfcn.h>`: 0x2 on LP64, redefined to 0x0
+    /// on LP32. Android always resolves with RTLD_NOW semantics.
+    #[cfg(target_pointer_width = "64")]
+    const RTLD_NOW: i32 = 0x2;
+    #[cfg(not(target_pointer_width = "64"))]
+    const RTLD_NOW: i32 = 0x0;
+    /// `ANDROID_DLEXT_USE_LIBRARY_FD` (`<android/dlext.h>`).
+    const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
+    /// `MFD_CLOEXEC` (`<linux/memfd.h>`).
+    const MFD_CLOEXEC: u32 = 0x0001;
+    /// `SEEK_SET` for the pre-load rewind.
+    const SEEK_SET: i32 = 0;
+
+    /// `__NR_memfd_create` per ABI, from the NDK asm headers
+    /// (see the module docs for the exact header lines).
+    #[cfg(target_arch = "aarch64")]
+    const SYS_MEMFD_CREATE: i64 = 279;
+    #[cfg(target_arch = "arm")]
+    const SYS_MEMFD_CREATE: i64 = 385;
+    #[cfg(target_arch = "x86")]
+    const SYS_MEMFD_CREATE: i64 = 356;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_MEMFD_CREATE: i64 = 319;
+
+    /// `struct android_dlextinfo` (`<android/dlext.h>`), field for
+    /// field: flags, reserved_addr, reserved_size, relro_fd,
+    /// library_fd, library_fd_offset, library_namespace.
+    #[repr(C)]
+    struct AndroidDlopenExtInfo {
+        flags: u64,
+        reserved_addr: *mut c_void,
+        reserved_size: usize,
+        relro_fd: i32,
+        library_fd: i32,
+        library_fd_offset: i64,
+        library_namespace: *mut c_void,
+    }
+
+    // Declarations mirror the NDK headers cited in the module
+    // docs; no libc crate is linked for these (the runtime `.so`
+    // resolves them from bionic at load). `syscall` is the
+    // variadic bionic wrapper (`<unistd.h>`).
+    #[allow(unsafe_code)]
+    extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+        fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn android_dlopen_ext(
+            filename: *const c_char,
+            flags: i32,
+            info: *const AndroidDlopenExtInfo,
+        ) -> *mut c_void;
+        fn unlink(path: *const c_char) -> i32;
+        fn getpid() -> i32;
+    }
+
+    pub(super) fn load(
+        libraries: &[VerifiedNativeLibrary],
+        sdk_int: i32,
+        code_cache_dir: &str,
+    ) -> Result<(), RuntimeError> {
+        if sdk_int >= 26 {
+            for library in libraries {
+                load_from_memfd(library)?;
+            }
+        } else {
+            if code_cache_dir.is_empty() {
+                return Err(generic());
+            }
+            for library in libraries {
+                load_from_temp_file(library, code_cache_dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn load_from_memfd(library: &VerifiedNativeLibrary) -> Result<(), RuntimeError> {
+        let name = CString::new(library.soname.as_str()).map_err(|_| generic())?;
+        // SAFETY: `name` is a valid NUL-terminated string for the
+        // duration of the call; flags is MFD_CLOEXEC only.
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), i64::from(MFD_CLOEXEC)) };
+        if fd < 0 || fd > i32::MAX as i64 {
+            return Err(generic());
+        }
+        let fd = fd as i32;
+        let written = write_all(fd, &library.plaintext);
+        let loaded = if written.is_ok() {
+            // Rewind: the linker reads the image from the fd.
+            // SAFETY: fd is the live memfd just written.
+            let _ = unsafe { lseek(fd, 0, SEEK_SET) };
+            let info = AndroidDlopenExtInfo {
+                flags: ANDROID_DLEXT_USE_LIBRARY_FD,
+                reserved_addr: std::ptr::null_mut(),
+                reserved_size: 0,
+                relro_fd: -1,
+                library_fd: fd,
+                library_fd_offset: 0,
+                library_namespace: std::ptr::null_mut(),
+            };
+            // SAFETY: filename is the SONAME CString (the linker
+            // uses it to identify/cache the library, per the
+            // header); info points at the fd above.
+            let handle = unsafe { android_dlopen_ext(name.as_ptr(), RTLD_NOW, &raw const info) };
+            if handle.is_null() {
+                Err(generic())
+            } else {
+                Ok(())
+            }
+        } else {
+            Err(generic())
+        };
+        // SAFETY: fd is ours and still open on both paths.
+        unsafe {
+            let _ = close(fd);
+        }
+        loaded
+    }
+
+    #[allow(unsafe_code)]
+    fn write_all(fd: i32, bytes: &[u8]) -> Result<(), RuntimeError> {
+        let mut offset = 0_usize;
+        while offset < bytes.len() {
+            // SAFETY: the slice is valid for the count passed.
+            let written = unsafe {
+                write(
+                    fd,
+                    bytes[offset..].as_ptr().cast::<c_void>(),
+                    bytes.len() - offset,
+                )
+            };
+            if written <= 0 {
+                return Err(generic());
+            }
+            offset += written as usize;
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn load_from_temp_file(
+        library: &VerifiedNativeLibrary,
+        code_cache_dir: &str,
+    ) -> Result<(), RuntimeError> {
+        let dir = std::path::Path::new(code_cache_dir).join("nexora-shield-native");
+        std::fs::create_dir_all(&dir).map_err(|_| generic())?;
+        let safe_soname: String = library
+            .soname
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        // SAFETY: getpid has no arguments and cannot fail here.
+        let pid = unsafe { getpid() };
+        let path = dir.join(format!("nxshield-{}-{}.so", pid, safe_soname));
+        std::fs::write(&path, &library.plaintext).map_err(|_| generic())?;
+        let c_path = CString::new(path.to_string_lossy().into_owned()).map_err(|_| generic())?;
+        // SAFETY: c_path is a valid NUL-terminated path.
+        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+        // Unlink immediately: dlopen has mapped the image
+        // synchronously (unlike the async DEX disk loader), so
+        // the file can go now; a crash before this point leaves
+        // a stale file for the stub sweep at the next boot.
+        // SAFETY: c_path is still valid.
+        unsafe {
+            let _ = unlink(c_path.as_ptr());
+        }
+        if handle.is_null() {
+            Err(generic())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::cast_possible_truncation
+    )]
+    use super::*;
+    use nexora_shield_crypto::{seal_aead, BuildIdentity};
+
+    fn test_schedule() -> KeySchedule {
+        let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
+        let root = derive_content_root(&[0x42_u8; 32], &[7_u8; 32], &identity).expect("root");
+        KeySchedule::new(root.as_ref(), identity).expect("schedule")
+    }
+
+    struct Spec {
+        entry: &'static str,
+        soname: &'static str,
+        needed: Vec<&'static str>,
+        plaintext: Vec<u8>,
+    }
+
+    /// Seal one entry with an AAD built INDEPENDENTLY from the
+    /// documented layout (magic+version, salt, len-prefixed
+    /// entry/abi/soname, plaintext len u32, plaintext sha256,
+    /// load index u32, needed count u64 + len-prefixed names,
+    /// wrapped key len-prefixed) — not by calling the production
+    /// `native_entry_aad`. If the two drift, these tests fail,
+    /// which is what pins byte-compatibility with the host-side
+    /// sealer in `shield-core::native_container`.
+    fn seal_entry_independent(
+        spec: &Spec,
+        abi: &str,
+        load_index: u32,
+        schedule: &KeySchedule,
+        tables: Option<&WhiteBoxTables>,
+    ) -> Vec<u8> {
+        let plaintext_sha256 = sha256(&spec.plaintext);
+        let len = spec.plaintext.len() as u32;
+        let key = schedule
+            .content_key_for(KeyDomain::NativeLibrary, spec.entry)
+            .expect("key");
+        let salt = schedule
+            .salt_for(KeyDomain::NativeLibrary, spec.entry)
+            .expect("salt");
+        let nonce = schedule
+            .nonce_for(KeyDomain::NativeLibrary, spec.entry, &plaintext_sha256)
+            .expect("nonce");
+        let wrapped = tables.map(|tables| {
+            schedule
+                .wrapped_content_key_for(KeyDomain::NativeLibrary, spec.entry, tables)
+                .expect("wrapped")
+        });
+        let mut aad = Vec::new();
+        aad.extend_from_slice(b"NXPK0002");
+        aad.push(2_u8);
+        aad.extend_from_slice(&salt);
+        for field in [
+            spec.entry.as_bytes(),
+            abi.as_bytes(),
+            spec.soname.as_bytes(),
+        ] {
+            aad.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            aad.extend_from_slice(field);
+        }
+        aad.extend_from_slice(&len.to_le_bytes());
+        aad.extend_from_slice(&plaintext_sha256);
+        aad.extend_from_slice(&load_index.to_le_bytes());
+        aad.extend_from_slice(&(spec.needed.len() as u64).to_le_bytes());
+        for needed in &spec.needed {
+            aad.extend_from_slice(&(needed.len() as u64).to_le_bytes());
+            aad.extend_from_slice(needed.as_bytes());
+        }
+        if let Some(wrapped) = &wrapped {
+            aad.extend_from_slice(&(wrapped.len() as u64).to_le_bytes());
+            aad.extend_from_slice(wrapped);
+        }
+        let body = seal_aead(&key, &nonce, &aad, &spec.plaintext).expect("seal");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"NXPK0002");
+        blob.push(2_u8);
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&len.to_le_bytes());
+        blob.extend_from_slice(&fnv1a32(&spec.plaintext).to_le_bytes());
+        if let Some(wrapped) = &wrapped {
+            blob.extend_from_slice(wrapped);
+        }
+        blob.extend_from_slice(&body);
+        blob
+    }
+
+    fn build_container(
+        abi: &str,
+        specs: &[Spec],
+        schedule: &KeySchedule,
+        tables: Option<&WhiteBoxTables>,
+    ) -> Vec<u8> {
+        let mut blobs = Vec::new();
+        for (index, spec) in specs.iter().enumerate() {
+            blobs.push(seal_entry_independent(
+                spec,
+                abi,
+                index as u32,
+                schedule,
+                tables,
+            ));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"NXPK0002");
+        out.push(2_u8);
+        out.push(NATIVE_SECTION_KIND);
+        out.extend_from_slice(NATIVE_SECTION_MAGIC);
+        let push_str = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        };
+        push_str(&mut out, abi);
+        out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        for (index, spec) in specs.iter().enumerate() {
+            push_str(&mut out, spec.entry);
+            push_str(&mut out, abi);
+            push_str(&mut out, spec.soname);
+            out.extend_from_slice(&(index as u32).to_le_bytes());
+            out.extend_from_slice(&(spec.plaintext.len() as u64).to_le_bytes());
+            out.extend_from_slice(&sha256(&spec.plaintext));
+            out.extend_from_slice(&(blobs[index].len() as u64).to_le_bytes());
+            out.extend_from_slice(&sha256(&blobs[index]));
+            out.extend_from_slice(&(spec.needed.len() as u16).to_le_bytes());
+            for needed in &spec.needed {
+                push_str(&mut out, needed);
+            }
+        }
+        for blob in &blobs {
+            out.extend_from_slice(blob);
+        }
+        out
+    }
+
+    fn two_specs() -> Vec<Spec> {
+        vec![
+            Spec {
+                entry: "lib/arm64-v8a/libdep.so",
+                soname: "libdep.so",
+                needed: vec!["libc.so"],
+                plaintext: b"ELF-dep-bytes".to_vec(),
+            },
+            Spec {
+                entry: "lib/arm64-v8a/libmain.so",
+                soname: "libmain.so",
+                needed: vec!["libdep.so", "liblog.so"],
+                plaintext: b"ELF-main-bytes-longer".to_vec(),
+            },
+        ]
+    }
+
+    #[test]
+    fn legacy_round_trip_opens_in_recorded_order() {
+        let schedule = test_schedule();
+        let specs = two_specs();
+        let container = build_container("arm64-v8a", &specs, &schedule, None);
+        let opened = open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None)
+            .expect("open");
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].entry, "lib/arm64-v8a/libdep.so");
+        assert_eq!(opened[0].soname, "libdep.so");
+        assert_eq!(opened[0].plaintext, specs[0].plaintext);
+        assert_eq!(opened[1].entry, "lib/arm64-v8a/libmain.so");
+        assert_eq!(opened[1].plaintext, specs[1].plaintext);
+    }
+
+    #[test]
+    fn wrapped_round_trip_opens_with_tables() {
+        let schedule = test_schedule();
+        let tables = schedule.white_box_tables(&[7_u8; 32]).expect("tables");
+        let specs = two_specs();
+        let container = build_container("arm64-v8a", &specs, &schedule, Some(&tables));
+        let opened =
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, Some(&tables))
+                .expect("open wrapped");
+        assert_eq!(opened[1].plaintext, specs[1].plaintext);
+        // A wrapped container without tables refuses closed.
+        assert!(
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err()
+        );
+    }
+
+    #[test]
+    fn wrong_device_abi_refuses() {
+        let schedule = test_schedule();
+        let container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        assert!(
+            open_native_container_with_schedule(&container, "x86_64", &schedule, None).is_err()
+        );
+    }
+
+    #[test]
+    fn tampered_ciphertext_refused() {
+        let schedule = test_schedule();
+        let mut container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        let last = container.len() - 1;
+        container[last] ^= 0xFF;
+        assert!(
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err()
+        );
+    }
+
+    #[test]
+    fn tampered_plaintext_digest_in_directory_refused() {
+        let schedule = test_schedule();
+        let mut container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        // Locate the first entry's plaintext_sha256 in the
+        // directory via the parser offsets: flip one byte of it
+        // in the raw bytes (header 18 + abi string + 8 counts,
+        // then entry/abi/soname strings + load_index + len).
+        let dir = parse_native_directory(&container).expect("parse");
+        assert_eq!(dir.entries.len(), 2);
+        // Recompute the digest field offset by walking the same
+        // layout the parser reads.
+        let mut offset = CONTAINER_HEADER_PREFIX_LEN;
+        let read_u16 =
+            |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+        offset += 2 + read_u16(&container, offset); // header abi
+        offset += 8; // entry_count + load_order_count
+        for field in 0..3 {
+            let _ = field;
+            offset += 2 + read_u16(&container, offset);
+        }
+        offset += 4; // load_index
+        offset += 8; // plaintext_len
+        container[offset] ^= 0xFF;
+        assert!(
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err(),
+            "a transplanted plaintext digest must fail the AEAD/digest check"
+        );
+    }
+
+    #[test]
+    fn second_entry_tamper_refuses_whole_container_no_partial() {
+        let schedule = test_schedule();
+        let specs = two_specs();
+        let mut container = build_container("arm64-v8a", &specs, &schedule, None);
+        let dir = parse_native_directory(&container).expect("parse");
+        let (start, end) = dir.blob_ranges[1];
+        let at = start + (end - start) / 2;
+        container[at] ^= 0x01;
+        // Entry 1 is intact, entry 2 is not: the open must fail
+        // as a whole (no partial plaintext handed to a loader).
+        assert!(
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err()
+        );
+    }
+
+    #[test]
+    fn verify_plaintext_digest_accepts_match_and_refuses_mismatch() {
+        let digest = sha256(b"library-bytes");
+        assert!(verify_plaintext_digest(b"library-bytes", &digest).is_ok());
+        assert!(verify_plaintext_digest(b"library-bytes!", &digest).is_err());
+        assert!(verify_plaintext_digest(b"", &digest).is_err());
+    }
+
+    #[test]
+    fn truncated_and_garbage_containers_refused() {
+        let schedule = test_schedule();
+        let container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        assert!(open_native_container_with_schedule(
+            &container[..container.len() / 2],
+            "arm64-v8a",
+            &schedule,
+            None
+        )
+        .is_err());
+        assert!(open_native_container_with_schedule(
+            b"not a container at all........",
+            "arm64-v8a",
+            &schedule,
+            None
+        )
+        .is_err());
+        assert!(open_native_container_with_schedule(&[], "arm64-v8a", &schedule, None).is_err());
+    }
+
+    #[test]
+    fn directory_parse_tiles_blobs_and_keeps_order() {
+        let schedule = test_schedule();
+        let container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        let dir = parse_native_directory(&container).expect("parse");
+        assert_eq!(dir.abi, "arm64-v8a");
+        assert_eq!(dir.entries.len(), 2);
+        assert_eq!(dir.entries[0].load_index, 0);
+        assert_eq!(dir.entries[1].load_index, 1);
+        assert_eq!(dir.entries[1].dt_needed, vec!["libdep.so", "liblog.so"]);
+        let total: usize = dir.blob_ranges.iter().map(|(a, b)| b - a).sum();
+        let (_, last_end) = *dir.blob_ranges.last().expect("last");
+        assert_eq!(last_end, container.len());
+        assert_eq!(total + dir.blob_ranges[0].0, container.len());
+    }
+}

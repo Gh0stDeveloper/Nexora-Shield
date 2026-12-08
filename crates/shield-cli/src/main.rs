@@ -20,9 +20,9 @@ use phase_k_cli::{
 use nexora_shield_core::{
     apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
     protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
-    ProductionBuildContext, ProductionControl, ProductionOverrides, ProtectionProfile,
-    ProtectionRequest, SigningCertSource, CONFIG_SCHEMA_VERSION, GENERATED_KEYSTORE_PASSWORD_ENV,
-    INPUT_SIGNATURE_WARNING,
+    NativeLibrarySelection, ProductionBuildContext, ProductionControl, ProductionOverrides,
+    ProtectionProfile, ProtectionRequest, SigningCertSource, CONFIG_SCHEMA_VERSION,
+    GENERATED_KEYSTORE_PASSWORD_ENV, INPUT_SIGNATURE_WARNING,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -456,6 +456,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
     let mut integrated_config = None;
     let mut overrides = ProductionOverrides::default();
     let mut dex_selectors = DexSelectorPolicy::default();
+    let mut native_selection: Option<NativeLibrarySelection> = None;
     let mut index = 1_usize;
 
     while index < args.len() {
@@ -538,6 +539,15 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
                     dex_selectors.add_include(selector)
                 }
                 .map_err(|error| error.to_string())?;
+                index += 2;
+            }
+            "--exclude-native-lib" | "--protect-native-lib" => {
+                let option = args[index].as_str();
+                let value = require_value(args, index, option)?;
+                let (entry, abi) = parse_native_lib_entry(value, option)?;
+                native_selection
+                    .get_or_insert_with(NativeLibrarySelection::new)
+                    .set(&entry, &abi, option == "--protect-native-lib");
                 index += 2;
             }
             "--force" => {
@@ -743,6 +753,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         apksigner,
         public_report,
         private_report,
+        native_library_selection: native_selection,
     };
 
     if let Some(configuration) = integrated_config {
@@ -750,8 +761,9 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             || plan_only
             || overrides != ProductionOverrides::default()
             || !dex_selectors.is_empty()
+            || request.native_library_selection.is_some()
         {
-            return Err("--engine-config cannot be combined with legacy packaging, plan-only or separate control/selector overrides".into());
+            return Err("--engine-config cannot be combined with legacy packaging, plan-only or separate control/selector/native-library overrides".into());
         }
         let result = protect_integrated_apk(&request, &configuration).map_err(|e| e.to_string())?;
         println!("O.1 integrated experimental protection; production_protected=false");
@@ -1079,6 +1091,8 @@ OPTIONS:\n\
   --exclude-class <glob>     Exclude matching classes\n\
   --exclude-method <c#m>     Exclude matching methods\n\
   --exclude-field <c#f>      Exclude matching fields\n\
+  --exclude-native-lib <lib/<abi>/<file>.so>  Leave this native library unencrypted (repeatable; Hardened/Maximum)\n\
+  --protect-native-lib <lib/<abi>/<file>.so>  Encrypt this native library (repeatable; Hardened/Maximum)\n\
   --public-report <file>      Write non-sensitive JSON report\n\
   --private-report <file>     Write private build JSON report"
     );
@@ -1111,9 +1125,98 @@ OPTIONS:\n\
     );
 }
 
+/// Parse one `--exclude-native-lib` / `--protect-native-lib`
+/// value into its `(entry, ABI)` pair (round 11 Fase B task 2).
+/// The value must be the full APK entry name
+/// `lib/<abi>/<file>.so`; the ABI segment is carried alongside so
+/// a decision can never silently apply across ABIs (B1 selection
+/// contract). A malformed value refuses here, before any work;
+/// a well-formed value naming a library outside the input
+/// inventory refuses fail-closed later in the executor plan.
+#[allow(clippy::case_sensitive_file_extension_comparisons)] // APK entry names are case-sensitive; a ".SO" value fails inventory validation downstream.
+fn parse_native_lib_entry(value: &str, option: &str) -> Result<(String, String), String> {
+    let malformed =
+        || format!("{option} expects a library entry 'lib/<abi>/<file>.so', got '{value}'");
+    let mut parts = value.split('/');
+    let root = parts.next().ok_or_else(malformed)?;
+    let abi = parts.next().ok_or_else(malformed)?;
+    let file = parts.next().ok_or_else(malformed)?;
+    if root != "lib"
+        || abi.is_empty()
+        || parts.next().is_some()
+        || file.len() <= 3
+        || !file.ends_with(".so")
+    {
+        return Err(malformed());
+    }
+    Ok((value.to_owned(), abi.to_owned()))
+}
+
 fn print_dex_multidex_help() {
     println!(
         "USAGE:\n  nexora-shield dex-multidex-verify <classes.dex> [classes2.dex ...]\n\n\
 Validates canonical numbering and every DEX in the set."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn native_lib_entry_parses_entry_and_abi() {
+        let (entry, abi) =
+            parse_native_lib_entry("lib/arm64-v8a/libfoo.so", "--exclude-native-lib")
+                .expect("valid entry");
+        assert_eq!(entry, "lib/arm64-v8a/libfoo.so");
+        assert_eq!(abi, "arm64-v8a");
+        let (entry, abi) = parse_native_lib_entry("lib/x86_64/libbar.so", "--protect-native-lib")
+            .expect("valid entry");
+        assert_eq!(entry, "lib/x86_64/libbar.so");
+        assert_eq!(abi, "x86_64");
+    }
+
+    #[test]
+    fn native_lib_entry_refuses_malformed_values() {
+        for value in [
+            "libfoo.so",
+            "lib/libfoo.so",
+            "lib/arm64-v8a/",
+            "lib/arm64-v8a/libfoo",
+            "lib/arm64-v8a/sub/libfoo.so",
+            "assets/libfoo.so",
+            "",
+        ] {
+            assert!(
+                parse_native_lib_entry(value, "--exclude-native-lib").is_err(),
+                "must refuse: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_lib_selection_threads_entry_abi_and_decision() {
+        let mut selection = NativeLibrarySelection::new();
+        for (option, value) in [
+            ("--exclude-native-lib", "lib/arm64-v8a/libfoo.so"),
+            ("--protect-native-lib", "lib/arm64-v8a/libbar.so"),
+        ] {
+            let (entry, abi) = parse_native_lib_entry(value, option).expect("valid entry");
+            selection.set(&entry, &abi, option == "--protect-native-lib");
+        }
+        assert_eq!(
+            selection.decision("lib/arm64-v8a/libfoo.so", "arm64-v8a"),
+            Some(false)
+        );
+        assert_eq!(
+            selection.decision("lib/arm64-v8a/libbar.so", "arm64-v8a"),
+            Some(true)
+        );
+        // A decision never applies across ABIs.
+        assert_eq!(
+            selection.decision("lib/arm64-v8a/libfoo.so", "x86_64"),
+            None
+        );
+    }
 }

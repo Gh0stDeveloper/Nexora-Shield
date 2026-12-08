@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             apksigner: None,
             public_report: None,
             private_report: None,
+            native_library_selection: None,
         },
         &ProductionOverrides::default(),
         &selection,

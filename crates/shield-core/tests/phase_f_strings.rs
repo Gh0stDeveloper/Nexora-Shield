@@ -63,6 +63,7 @@ fn context_for(input: &Path, directory: &Path) -> ProductionBuildContext {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     ProductionBuildContext::prepare_with_selection(
         &request,

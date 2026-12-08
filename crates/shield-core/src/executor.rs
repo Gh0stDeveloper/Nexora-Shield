@@ -2651,6 +2651,7 @@ mod tests {
             apksigner: None,
             public_report: None,
             private_report: None,
+            native_library_selection: None,
         };
         let context = ProductionBuildContext::prepare_with_selection(
             &request,

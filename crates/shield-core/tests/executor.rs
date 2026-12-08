@@ -221,6 +221,7 @@ fn request_for(input: &Path, output: &Path, profile: ProtectionProfile) -> Prote
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     }
 }
 
@@ -470,6 +471,7 @@ impl ProductionExecutor for FakeExecutor {
             apksigner: None,
             public_report: None,
             private_report: None,
+            native_library_selection: None,
         };
         let runtime_context = ProductionBuildContext::prepare_with_resolved_policy(
             &request,

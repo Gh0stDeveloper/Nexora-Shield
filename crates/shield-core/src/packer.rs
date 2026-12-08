@@ -1386,6 +1386,17 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// `NEXORA_REWRAP_FIRST_BOOT:backing=…` and stored in the marker
 /// file — it is not known at build time.
 ///
+/// Round 11 Fase B task 2 (B2): `loadPackedDex` also preloads the
+/// encrypted foreign native libraries (`preloadNativeLibraries`,
+/// called right after the certificate hashes and before the
+/// rewrap branch, so both boot paths preload): it opens only the
+/// device ABI's container asset and hands it to
+/// `NativeShield.nPreloadNativeLibraries`, which verifies every
+/// plaintext digest before loading any library (memfd on API 26+,
+/// temp file + sweep on API 24–25 — see
+/// `shield-native::native_load`). A missing container for the
+/// device ABI is a no-op; a present-but-broken one fails closed.
+///
 /// NOTE: this is generated source text, not assembled here. The rebuild stage
 /// assembles it with the pinned smali toolchain (`SmaliTools`) and the
 /// round-trip check in `android_runtime` verifies the assembled DEX.
@@ -1463,6 +1474,17 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     move-result-object v0
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->certificateHashes(Landroid/content/Context;)[[B
     move-result-object v8
+    # Round 11 Fase B task 2 (B2): preload the encrypted foreign
+    # native libraries for THIS device's ABI before anything
+    # else loads — before the rewrap branch below (both boot
+    # paths must preload), before any packed DEX installs, and
+    # therefore before any app code runs. A missing container
+    # asset for this ABI is a no-op (passthrough-only APK, or
+    # nothing sealed for this ABI); a present container that
+    # fails to open or load throws out of loadPackedDex
+    # (fail-closed, no partial load — the native side verifies
+    # every plaintext digest before loading any library).
+    invoke-static {p0, v8}, Ldev/nexora/shield/PackedDexLoader;->preloadNativeLibraries(Landroid/content/Context;[[B)V
     invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
     move-result v10
     # Round 11 Paso 0, attempt 6: this branch was INVERTED since
@@ -1541,6 +1563,70 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     :catch_0
     const/4 v0, 0x0
     return v0
+.end method
+
+# Round 11 Fase B task 2: preload the encrypted foreign native
+# libraries of THIS device's ABI. The device ABI is
+# Build.SUPPORTED_ABIS[0] (falling back to Build.CPU_ABI); only
+# that ABI's container asset (nexora-shield/native/native-<abi>.dat)
+# is opened — other ABIs' containers are never touched. A missing
+# asset (FileNotFoundException) means nothing is sealed for this
+# ABI: return silently. Any other failure propagates (fail-closed).
+# The native side re-checks the container header ABI against the
+# ABI string passed here, decrypts and digest-verifies EVERY
+# entry, and only then loads them in recorded order (memfd on
+# API 26+, temp file on API 24-25 — the code-cache path is passed
+# only for the disk path, empty string otherwise).
+.method private static preloadNativeLibraries(Landroid/content/Context;[[B)V
+    .registers 9
+    sget-object v0, Landroid/os/Build;->SUPPORTED_ABIS:[Ljava/lang/String;
+    if-eqz v0, :cpu_abi
+    array-length v1, v0
+    if-lez v1, :cpu_abi
+    const/4 v1, 0x0
+    aget-object v0, v0, v1
+    goto :have_abi
+    :cpu_abi
+    sget-object v0, Landroid/os/Build;->CPU_ABI:Ljava/lang/String;
+    :have_abi
+    if-eqz v0, :no_abi
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "nexora-shield/native/native-"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ".dat"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    :try_open
+    invoke-virtual {p0}, Landroid/content/Context;->getAssets()Landroid/content/res/AssetManager;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;
+    move-result-object v2
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B
+    move-result-object v3
+    :try_open_end
+    .catch Ljava/io/FileNotFoundException; {:try_open .. :try_open_end} :missing_asset
+    sget v4, Landroid/os/Build$VERSION;->SDK_INT:I
+    const-string v5, ""
+    const/16 v6, 0x1a
+    if-ge v4, v6, :have_cache
+    invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    move-result-object v5
+    if-eqz v5, :have_cache
+    invoke-virtual {v5}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    move-result-object v5
+    :have_cache
+    invoke-static {p1, v3, v0, v4, v5}, Ldev/nexora/shield/NativeShield;->nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
+    return-void
+    :no_abi
+    return-void
+    :missing_asset
+    return-void
 .end method
 
 .method private static readAll(Ljava/io/InputStream;)[B
@@ -1971,6 +2057,13 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepDexDir(Ljava/io/File;)V
     invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->sweepDexDir(Ljava/io/File;)V
+    # Round 11 Fase B task 2: the same sweep covers the native
+    # preload temp dir (API 24-25 ".so" leftovers from a crash
+    # between write and unlink live there).
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-native"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepNativeLibDir(Ljava/io/File;)V
     :sweep_done
     return-void
     :try_sweep_end
@@ -1998,6 +2091,41 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     move-result v0
     if-eqz v0, :sweep_next
     const-string v0, ".dex"
+    invoke-virtual {v5, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :sweep_next
+    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    move-result v0
+    :sweep_next
+    add-int/lit8 v3, v3, 0x1
+    goto :sweep_loop
+    :sweep_done
+    return-void
+    :try_sweep_end
+    .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
+    :sweep_swallow
+    return-void
+.end method
+
+.method private static sweepNativeLibDir(Ljava/io/File;)V
+    .registers 7
+    :try_sweep
+    if-eqz p0, :sweep_done
+    invoke-virtual {p0}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    move-result-object v1
+    if-eqz v1, :sweep_done
+    array-length v2, v1
+    const/4 v3, 0x0
+    :sweep_loop
+    if-ge v3, v2, :sweep_done
+    aget-object v4, v1, v3
+    invoke-virtual {v4}, Ljava/io/File;->getName()Ljava/lang/String;
+    move-result-object v5
+    const-string v0, "nxshield-"
+    invoke-virtual {v5, v0}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :sweep_next
+    const-string v0, ".so"
     invoke-virtual {v5, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
     move-result v0
     if-eqz v0, :sweep_next
@@ -3390,6 +3518,59 @@ mod tests {
                 "invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V"
             ),
             "the progress markers must go through logRewrap"
+        );
+    }
+
+    #[test]
+    fn loader_preloads_native_libraries_before_any_install() {
+        // Round 11 Fase B task 2: loadPackedDex must call the
+        // native preload after the certificate hashes and BEFORE
+        // the rewrap branch (both boot paths preload) and before
+        // any DEX install; the preload helper opens only the
+        // device ABI's container, treats a missing asset as a
+        // no-op, and the stale sweep covers the native temp dir.
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let preload_at = load
+            .find("preloadNativeLibraries(Landroid/content/Context;[[B)V")
+            .expect("loadPackedDex must call the native preload");
+        let rewrap_at = load
+            .find("tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z")
+            .expect("loadPackedDex must try the rewrapped copies");
+        assert!(
+            preload_at < rewrap_at,
+            "the native preload must run before the rewrap branch so both boot paths preload"
+        );
+        let helper = generated_method_body(&loader, "preloadNativeLibraries")
+            .expect("loader must define preloadNativeLibraries");
+        assert!(
+            helper.contains("SUPPORTED_ABIS"),
+            "the device ABI must come from Build.SUPPORTED_ABIS"
+        );
+        assert!(
+            helper.contains("nexora-shield/native/native-"),
+            "only the device ABI's container asset may be opened"
+        );
+        assert!(
+            helper.contains("FileNotFoundException"),
+            "a missing container for this ABI must be a silent no-op"
+        );
+        assert!(
+            helper.contains("nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V"),
+            "the verified preload must go through the native entry"
+        );
+        let sweep = generated_method_body(&loader, "sweepStaleDexFiles")
+            .expect("loader must define sweepStaleDexFiles");
+        assert!(
+            sweep.contains("nexora-shield-native") && sweep.contains("sweepNativeLibDir"),
+            "the stale sweep must cover the native temp dir leftovers"
+        );
+        let native_sweep = generated_method_body(&loader, "sweepNativeLibDir")
+            .expect("loader must define sweepNativeLibDir");
+        assert!(
+            native_sweep.contains("\".so\""),
+            "the native sweep must delete only .so leftovers"
         );
     }
 

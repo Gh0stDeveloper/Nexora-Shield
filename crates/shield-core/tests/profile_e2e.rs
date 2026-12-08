@@ -253,6 +253,7 @@ fn protection_request(
         apksigner: None,
         public_report: Some(report_dir.join("public-report.json")),
         private_report: Some(report_dir.join("private-report.json")),
+        native_library_selection: None,
     }
 }
 

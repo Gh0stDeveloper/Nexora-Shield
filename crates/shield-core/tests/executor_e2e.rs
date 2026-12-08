@@ -108,6 +108,7 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     }
 }
 
@@ -468,6 +469,7 @@ fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
         apksigner: None,
         public_report: Some(public_report),
         private_report: Some(private_report.clone()),
+        native_library_selection: None,
     };
     let input_sha_before =
         nexora_shield_package::sha256_file(&input).expect("hash variant fixture before run");

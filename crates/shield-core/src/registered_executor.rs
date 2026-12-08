@@ -167,7 +167,7 @@ impl OrdinaryExecutorMaterial {
             smali_java: None,
             zipalign: request.zipalign.clone(),
             apksigner: request.apksigner.clone(),
-            native_library_selection: None,
+            native_library_selection: request.native_library_selection.clone(),
         }
     }
 }
@@ -865,6 +865,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             apksigner: None,
             public_report: None,
             private_report: None,
+            native_library_selection: None,
         };
         // Eligible methods first (fail-closed when nothing is covered),
         // then the explicit selector policy the runtime context requires.
@@ -1347,8 +1348,44 @@ mod tests {
             apksigner: None,
             public_report: None,
             private_report: None,
+            native_library_selection: None,
         };
         OrdinaryProductionExecutor::from_request_and_environment(&request)
+    }
+
+    #[test]
+    fn native_selection_threads_from_request_into_executor_material() {
+        // Round 11 Fase B task 2: the CLI selection rides
+        // ProtectionRequest into the executor material; no flags
+        // means None (profile default, behaviour unchanged).
+        let mut selection = crate::NativeLibrarySelection::new();
+        selection.set("lib/arm64-v8a/libfoo.so", "arm64-v8a", false);
+        let request = ProtectionRequest {
+            input: PathBuf::from("input.apk"),
+            output: PathBuf::from("output.apk"),
+            profile: crate::ProtectionProfile::Hardened,
+            align: false,
+            allow_unsigned: true,
+            overwrite: false,
+            signing: None,
+            signing_cert: None,
+            zipalign: None,
+            apksigner: None,
+            public_report: None,
+            private_report: None,
+            native_library_selection: Some(selection),
+        };
+        let executor = OrdinaryProductionExecutor::from_request_and_environment(&request);
+        assert_eq!(
+            executor.material.native_library_selection,
+            request.native_library_selection
+        );
+        let plain = ProtectionRequest {
+            native_library_selection: None,
+            ..request
+        };
+        let executor = OrdinaryProductionExecutor::from_request_and_environment(&plain);
+        assert_eq!(executor.material.native_library_selection, None);
     }
 
     #[test]

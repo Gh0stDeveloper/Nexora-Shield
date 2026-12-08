@@ -179,6 +179,7 @@ fn request_for(input: &Path, output: &Path, profile: ProtectionProfile) -> Prote
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     }
 }
 

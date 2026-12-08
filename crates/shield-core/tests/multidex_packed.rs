@@ -171,6 +171,7 @@ fn context_for(
         apksigner: None,
         public_report: None,
         private_report: None,
+        native_library_selection: None,
     };
     ProductionBuildContext::prepare_with_selection(
         &request,
