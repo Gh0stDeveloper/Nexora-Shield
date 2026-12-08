@@ -88,6 +88,19 @@ pub struct MultiDexRewriteConfig {
     /// the rename decision (including the scoped reflection rule),
     /// so the cross-DEX reflection skip below does not re-decide it.
     pub rename_selection: Option<Vec<Selection>>,
+    /// Zip-entry paths (`assets/...`) the engine selected for
+    /// encryption in this run (Phase F task 4 fix, Phase O run
+    /// 47987786468). The production asset renamer must never rename
+    /// one of these entries: the encryption stage looks the asset up
+    /// by its ORIGINAL path in the post-stage snapshot, so renaming
+    /// it first makes the selected asset "missing" and fails the
+    /// whole protect. Empty (the default, and every lane that
+    /// selects no assets for encryption) keeps the rename planner's
+    /// behaviour unchanged. Populated by the integrated lane from
+    /// its engine config and propagated by the executor lane from
+    /// its base config; the diagnostic lane leaves it empty
+    /// (staging only, no encryption follows).
+    pub protected_asset_paths: BTreeSet<String>,
 }
 
 impl Default for MultiDexRewriteConfig {
@@ -99,6 +112,7 @@ impl Default for MultiDexRewriteConfig {
             flow: None,
             reflection_allowlist: None,
             rename_selection: None,
+            protected_asset_paths: BTreeSet::new(),
         }
     }
 }

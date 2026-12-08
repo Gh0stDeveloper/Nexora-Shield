@@ -56,6 +56,7 @@ fn explicit_selection_intersects_inventory_rename_selection() {
         flow: None,
         reflection_allowlist: None,
         rename_selection: Some(inventory),
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let outputs = set.rewrite_selected(&config, &selected).expect("rewrite");
     let renamed = DexParser::parse(&outputs[0].bytes).expect("parse output");
@@ -119,6 +120,7 @@ fn explicit_selection_intersects_inventory_rename_selection_linked() {
         flow: None,
         reflection_allowlist: None,
         rename_selection: Some(inventory),
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let outputs = set
         .rewrite_selected(&config, &selected)
@@ -170,6 +172,7 @@ fn default_all_selection_keeps_inventory_rename_selection() {
         flow: None,
         reflection_allowlist: None,
         rename_selection: Some(inventory),
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let outputs = set.rewrite_selected(&config, &selected).expect("rewrite");
     let renamed = DexParser::parse(&outputs[0].bytes).expect("parse output");

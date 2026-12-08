@@ -60,6 +60,7 @@ pub(crate) fn rewrite_linked_classes(
                 flow: None,
                 reflection_allowlist: config.reflection_allowlist.clone(),
                 rename_selection: None,
+                protected_asset_paths: config.protected_asset_paths.clone(),
             },
             selected,
         )?;

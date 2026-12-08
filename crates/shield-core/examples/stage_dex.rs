@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         flow: None,
         // Round 7 (R3, analyst A): no reflection allowlist in this example.
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
 
     let summary = if let Some((map_path, key_path, application_id, build_id)) = protected {

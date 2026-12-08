@@ -180,6 +180,7 @@ fn real_dex_metadata_only_rewrite() {
 
                 flow: None,
                 reflection_allowlist: None,
+                protected_asset_paths: BTreeSet::new(),
             },
             &[selection],
         )

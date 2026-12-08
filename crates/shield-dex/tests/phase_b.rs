@@ -155,6 +155,7 @@ fn canonical_multidex_round_trip_rewrites_every_unit() {
 
             flow: None,
             reflection_allowlist: None,
+            protected_asset_paths: std::collections::BTreeSet::new(),
         })
         .expect("multidex rewrite");
 
@@ -338,6 +339,7 @@ fn o13_linked_class_only_remapping_updates_cross_dex_type_references() {
 
             flow: None,
             reflection_allowlist: None,
+            protected_asset_paths: std::collections::BTreeSet::new(),
         })
         .expect("class-only binding updates both DEX units");
     assert_eq!(outputs.len(), 2);
@@ -384,6 +386,7 @@ fn o13_linked_class_remapping_is_deterministic() {
 
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let once = original.rewrite(&config).expect("first rewrite");
     let twice = original.rewrite(&config).expect("second rewrite");
@@ -417,6 +420,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
 
             flow: None,
             reflection_allowlist: None,
+            protected_asset_paths: std::collections::BTreeSet::new(),
         })
         .expect("cross-DEX method and field IDs link by identity and signature");
     assert_eq!(outputs.len(), 2);
@@ -457,6 +461,7 @@ fn o13_multidex_rewrites_signature_bound_method_and_field_imports() {
 
             flow: None,
             reflection_allowlist: None,
+            protected_asset_paths: std::collections::BTreeSet::new(),
         })
         .expect("repeat");
     assert_eq!(outputs, repeated);
@@ -942,6 +947,7 @@ fn o13_resolved_selection_preserves_excluded_dex_bytes_and_metadata() {
 
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let outputs = set
         .rewrite_selected(&config, &selected)
@@ -991,6 +997,7 @@ fn o13_resolved_owner_selection_updates_imports_without_renaming_consumer_defini
 
                 flow: None,
                 reflection_allowlist: None,
+                protected_asset_paths: std::collections::BTreeSet::new(),
             },
             &selected,
         )
@@ -1305,6 +1312,7 @@ fn linked_class_variable_length_rename_goes_through_emitter() {
 
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let outputs = set.rewrite(&config).expect("linked rewrite");
     let once = outputs.clone();
@@ -2494,6 +2502,7 @@ fn multidex_load_order_and_three_unit_rewrite() {
 
             flow: None,
             reflection_allowlist: None,
+            protected_asset_paths: std::collections::BTreeSet::new(),
         })
         .expect("multidex rewrite");
 

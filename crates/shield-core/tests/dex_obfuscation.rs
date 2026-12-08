@@ -369,6 +369,46 @@ fn build_const_string_dex(literal: &str) -> Vec<u8> {
     )
 }
 
+/// DEX whose one method loads two asset filename literals with
+/// `const-string` (`secret-data.bin` at string 10, `config.json` at
+/// string 11) and returns. Both literals are genuine
+/// literal-only const-string sites, so both assets are rename
+/// candidates unless the caller protects one of them.
+fn build_two_asset_dex() -> Vec<u8> {
+    let strings = vec![
+        "Lcom/test/S;",
+        "Ljava/lang/Object;",
+        "V",
+        "show",
+        "S.java",
+        "[C",
+        "Ljava/lang/String;",
+        "<init>",
+        "VL",
+        "([C)V",
+        "secret-data.bin",
+        "config.json",
+    ];
+    build_dex(
+        &strings,
+        &[0, 1, 2, 5, 6],
+        &[(2, 2, vec![]), (8, 2, vec![3])],
+        &[(0, 0, 3), (4, 1, 7)],
+        0,
+        1,
+        4,
+        0,
+        0,
+        &MethodCode {
+            registers: 2,
+            // const-string v0, string 10; const-string v0, string 11;
+            // return-void.
+            insns: vec![0x001a, 10, 0x001a, 11, 0x000e],
+            tries: None,
+        },
+    )
+}
+
 /// DEX whose one method has four basic blocks (if-eqz + two returns), the
 /// minimal shape control-flow flattening needs.
 fn build_flow_dex() -> Vec<u8> {
@@ -512,6 +552,7 @@ fn rename_is_reversible_through_the_retrace_map() {
                 // Round 7 field (analyst A): `None` keeps the
                 // pre-round-7 behaviour this test pins.
                 reflection_allowlist: None,
+                protected_asset_paths: std::collections::BTreeSet::new(),
             },
             &[selection],
         )
@@ -710,6 +751,72 @@ fn embedded_asset_filename_is_renamed_and_content_untouched() {
     );
     let reparsed = DexParser::parse(&output).unwrap();
     assert!(DexValidator::validate(&reparsed).is_ok());
+    cleanup(&directory);
+}
+
+#[test]
+fn protected_asset_is_excluded_from_production_asset_renaming() {
+    // Phase F task 4 fix (Phase O run 47987786468): an asset the
+    // engine selected for encryption is looked up by its ORIGINAL
+    // zip path after staging, so the production asset renamer must
+    // exclude it (with the reason recorded) while still renaming
+    // other eligible assets.
+    let directory = test_directory("protected-assets");
+    let input = directory.join("input.apk");
+    let dex = build_two_asset_dex();
+    write_stored_zip(
+        &input,
+        &[
+            ("AndroidManifest.xml", b"<manifest/>"),
+            ("classes.dex", &dex),
+            ("assets/secret-data.bin", b"top-secret-payload"),
+            ("assets/config.json", b"{\"mode\":\"demo\"}"),
+        ],
+    );
+    let context = context_for(&input, &directory);
+    let staging = directory.join("staging.apk");
+    let config = MultiDexRewriteConfig {
+        rename: Some(RenameConfig::default()),
+        strip_metadata: true,
+        protected_asset_paths: ["assets/secret-data.bin".to_owned()].into_iter().collect(),
+        ..MultiDexRewriteConfig::default()
+    };
+    let (result, _retrace) = context.stage_dex_for_executor(&staging, &config).unwrap();
+    assert_eq!(
+        result.assets_renamed_count, 1,
+        "only the unprotected asset may be renamed: {result:?}"
+    );
+    assert_eq!(
+        result.asset_exclusions_by_reason.get("protected-asset"),
+        Some(&1),
+        "the protected exclusion must be recorded, not silent: {:?}",
+        result.asset_exclusions_by_reason
+    );
+    let final_directory = read_zip_directory(&staging).unwrap();
+    assert!(
+        final_directory
+            .entries
+            .iter()
+            .any(|entry| entry.name == "assets/secret-data.bin"),
+        "protected asset must keep its original zip path"
+    );
+    assert!(
+        !final_directory
+            .entries
+            .iter()
+            .any(|entry| entry.name == "assets/config.json"),
+        "unprotected asset must be renamed"
+    );
+    let output = read_dex_from_apk(&staging, "classes.dex");
+    let strings = dex_strings(&output);
+    assert!(
+        strings.iter().any(|value| value == "secret-data.bin"),
+        "protected asset literal must stay untouched in the DEX"
+    );
+    assert!(
+        !strings.iter().any(|value| value == "config.json"),
+        "renamed asset literal must be patched in the DEX"
+    );
     cleanup(&directory);
 }
 
@@ -1032,6 +1139,7 @@ fn shared_member_name_collision_still_rejected_by_the_planner() {
                 conservative_cross_dex_reflection: true,
                 flow: None,
                 reflection_allowlist: None,
+                protected_asset_paths: std::collections::BTreeSet::new(),
             },
             &selected,
         )
@@ -1112,6 +1220,7 @@ fn staging_retries_without_rename_on_shared_member_name() {
         conservative_cross_dex_reflection: true,
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let (result, _retrace) = context.stage_dex_for_executor(&staging, &config).unwrap();
     assert_eq!(

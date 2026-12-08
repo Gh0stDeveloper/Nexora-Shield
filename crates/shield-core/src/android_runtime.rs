@@ -627,6 +627,26 @@ impl AndroidRuntimePlan {
         Ok(self)
     }
 
+    /// The zip-entry paths this plan selected for encryption (the
+    /// keys of the protected-asset map, in canonical order).
+    ///
+    /// Phase F task 4 fix (Phase O run 47987786468): these are
+    /// exactly the paths the production asset renamer must exclude
+    /// from renaming, because encryption looks each asset up by its
+    /// original path. The integrated lane feeds its config's asset
+    /// list into the staging config directly (it knows the selection
+    /// before staging); the executor lane builds its runtime plan
+    /// only AFTER the DEX transform, so this accessor is the
+    /// queryable source of the same set for any lane that selects
+    /// assets before staging. Today the executor lane selects none
+    /// (`protect_data_and_runtime` never calls
+    /// `with_protected_assets_for_executor`), so the propagated set
+    /// is empty there.
+    #[must_use]
+    pub fn protected_asset_paths(&self) -> Vec<String> {
+        self.assets.keys().cloned().collect()
+    }
+
     /// Attach a packed-DEX delivery to the plan (round 4, data-protection).
     ///
     /// The delivery comes from `AndroidRuntimePlan::pack_transformed_dex`

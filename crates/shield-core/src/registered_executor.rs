@@ -755,6 +755,16 @@ impl OrdinaryProductionExecutor {
                 conservative_cross_dex_reflection: base.conservative_cross_dex_reflection,
                 flow,
                 reflection_allowlist: decision.reflection_allowlist,
+                // Phase F task 4 fix (Phase O run 47987786468): carry
+                // the base config's protected-asset set through
+                // provisioning so the staging asset renamer excludes
+                // exactly the assets this run selected for
+                // encryption. The executor lane selects none today
+                // (`protect_data_and_runtime` never calls
+                // `with_protected_assets_for_executor`), so this is
+                // empty in practice and propagates verbatim if a
+                // future lane populates the base config.
+                protected_asset_paths: base.protected_asset_paths.clone(),
             },
             rename_disabled_reason,
         ))

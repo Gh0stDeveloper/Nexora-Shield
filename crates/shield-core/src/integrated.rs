@@ -275,6 +275,13 @@ fn rewrite_configuration(
         rename_selection: None,
         rename,
         strip_metadata: c.dex.strip_metadata,
+        // Phase F task 4 fix (Phase O run 47987786468): the assets
+        // this config selects for encryption (`with_protected_assets`
+        // below, by original zip path) must be excluded from the
+        // production asset renaming in the staging pass that runs
+        // BEFORE that encryption, or the post-stage lookup by
+        // original name fails with "selected asset is missing".
+        protected_asset_paths: c.assets.iter().cloned().collect(),
         ..MultiDexRewriteConfig::default()
     })
 }

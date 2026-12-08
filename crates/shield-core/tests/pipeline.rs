@@ -70,6 +70,7 @@ fn o11_frozen_selection_drives_real_staging_and_preserves_excluded_dex() {
         flow: None,
         // Round 7 (R3, analyst A): no reflection allowlist in this test.
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     };
     let result = context.stage_dex_rewrite(&staging, &config).unwrap();
     assert_eq!(result.changed_dex_units, 1);
@@ -223,6 +224,7 @@ fn stage_config() -> nexora_shield_dex::MultiDexRewriteConfig {
         conservative_cross_dex_reflection: true,
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     }
 }
 

@@ -814,6 +814,7 @@ pub fn default_transform_config() -> MultiDexRewriteConfig {
         conservative_cross_dex_reflection: true,
         flow: None,
         reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
     }
 }
 
@@ -2702,6 +2703,7 @@ mod tests {
                 obfuscation_level: ObfuscationLevel::Off,
                 assets_renamed_count: 0,
                 asset_rename_disabled_reason: None,
+                asset_exclusions_by_reason: BTreeMap::new(),
                 resources_renamed: 0,
                 resource_rename_disabled_reason: None,
                 manifest_hygiene_disabled_reason: None,
@@ -3005,6 +3007,7 @@ mod tests {
             obfuscation_level: ObfuscationLevel::Off,
             assets_renamed_count: 0,
             asset_rename_disabled_reason: None,
+            asset_exclusions_by_reason: BTreeMap::new(),
             resources_renamed: 0,
             resource_rename_disabled_reason: None,
             manifest_hygiene_disabled_reason: None,

@@ -113,6 +113,13 @@ pub struct StagedDexResult {
     /// Why asset renaming did not run (`None` when it was eligible;
     /// Standard — no obfuscation provisioned — records its reason).
     pub asset_rename_disabled_reason: Option<String>,
+    /// Asset exclusions by reason (Phase F task 4 fix): entries the
+    /// planner deliberately did not rename, counted per reason —
+    /// currently `protected-asset` for entries the engine selected
+    /// for encryption in this run (looked up by original path after
+    /// staging). Recorded, never silent; empty when nothing was
+    /// excluded for a recorded reason.
+    pub asset_exclusions_by_reason: BTreeMap<String, usize>,
     /// Phase F task 4: file-backed `res/*` entries renamed (zip
     /// entry + arsc key pool + arsc file path; ids unchanged).
     pub resources_renamed: usize,
@@ -988,6 +995,9 @@ impl ProductionBuildContext {
             conservative_cross_dex_reflection: true,
             flow: None,
             reflection_allowlist: rename.reflection_allowlist.clone(),
+            // Diagnostic lane: staging only, no encryption follows,
+            // so no asset is protected from renaming here.
+            protected_asset_paths: BTreeSet::new(),
         };
         let outputs = set
             .rewrite_selected(&rewrite_config, &selected)
@@ -1023,10 +1033,12 @@ impl ProductionBuildContext {
 
         // Layer 3 planning first: asset filenames are excluded from string
         // encoding, so the two layers never fight over one string.
-        let (asset_renames, asset_excluded) = if options.obfuscate_assets {
-            plan_asset_renames(&source, &directory, &units, options.seed)?
+        let (asset_renames, asset_excluded, _asset_exclusions) = if options.obfuscate_assets {
+            // Diagnostic lane: staging only, no encryption follows,
+            // so no asset is protected from renaming here.
+            plan_asset_renames(&source, &directory, &units, options.seed, &BTreeSet::new())?
         } else {
-            (Vec::new(), BTreeMap::new())
+            (Vec::new(), BTreeMap::new(), BTreeMap::new())
         };
 
         // Phase F task 4: resource renames (diagnostic lane). Planned
@@ -1586,11 +1598,24 @@ impl ProductionBuildContext {
         // Layer 3 (assets) + task 4 (resources) planning. Asset
         // filenames are excluded from string encoding downstream, so
         // the two layers never fight over one string index.
-        let (asset_renames, asset_excluded) = if obfuscation_provisioned {
-            plan_asset_renames(&source, &directory, units_ref, entry_seed)?
+        let (asset_renames, asset_excluded, asset_exclusions) = if obfuscation_provisioned {
+            // Phase F task 4 fix (Phase O run 47987786468): assets
+            // selected for encryption in this run (the config's
+            // protected set — integrated lane from its engine
+            // config, executor lane propagated from its base) are
+            // excluded from renaming with the reason recorded in
+            // the evidence below.
+            plan_asset_renames(
+                &source,
+                &directory,
+                units_ref,
+                entry_seed,
+                &effective_config.protected_asset_paths,
+            )?
         } else {
-            (Vec::new(), BTreeMap::new())
+            (Vec::new(), BTreeMap::new(), BTreeMap::new())
         };
+        result.asset_exclusions_by_reason = asset_exclusions;
         let mut resource_plan = crate::resource_rename::ResourceRenamePlan::default();
         if obfuscation_provisioned {
             let dex_values: BTreeSet<String> = staged_units
@@ -1916,6 +1941,7 @@ fn collect_staged_outputs(
         obfuscation_level: ObfuscationLevel::Off,
         assets_renamed_count: 0,
         asset_rename_disabled_reason: None,
+        asset_exclusions_by_reason: BTreeMap::new(),
         resources_renamed: 0,
         resource_rename_disabled_reason: None,
         manifest_hygiene_disabled_reason: None,
@@ -2427,6 +2453,7 @@ fn rewrite_with_rename_off_retry(
                 conservative_cross_dex_reflection: config.conservative_cross_dex_reflection,
                 flow: config.flow.clone(),
                 reflection_allowlist: config.reflection_allowlist.clone(),
+                protected_asset_paths: config.protected_asset_paths.clone(),
             };
             let outputs = set
                 .rewrite_selected(&retry_config, selected)
@@ -2484,8 +2511,18 @@ struct PlannedAssetRename {
 /// An `assets/*` file is renamed only when its name is referenced by the DEX
 /// exclusively through `const-string` literals — never by a type, method or
 /// Planned asset renames plus, per unit name, the string indices the
-/// string-encoding plan must leave alone.
-type PlannedAssetRenames = (Vec<PlannedAssetRename>, BTreeMap<String, BTreeSet<u32>>);
+/// string-encoding plan must leave alone, plus exclusions by reason
+/// (counts only; currently `protected-asset`).
+type PlannedAssetRenames = (
+    Vec<PlannedAssetRename>,
+    BTreeMap<String, BTreeSet<u32>>,
+    BTreeMap<String, usize>,
+);
+
+/// Exclusion reason recorded when an asset the engine selected for
+/// encryption in this run is kept out of the asset renaming
+/// (Phase F task 4 fix, Phase O run 47987786468).
+const ASSET_EXCLUSION_PROTECTED: &str = "protected-asset";
 
 /// field name, never by an annotation, static value or debug-info name, and
 /// never by any other ZIP entry (scanned as UTF-8 and UTF-16LE, including
@@ -2502,9 +2539,11 @@ fn plan_asset_renames(
     directory: &ZipDirectory,
     units: &[(String, nexora_shield_dex::DexFile)],
     seed: u64,
+    protected: &BTreeSet<String>,
 ) -> Result<PlannedAssetRenames> {
     let mut renames = Vec::new();
     let mut excluded: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut exclusions_by_reason: BTreeMap<String, usize> = BTreeMap::new();
     // String value -> every (unit, index) that holds it.
     let mut by_value: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
     for (name, dex) in units {
@@ -2536,6 +2575,18 @@ fn plan_asset_renames(
         .collect();
     for entry in &directory.entries {
         if !entry.name.starts_with("assets/") || entry.name.ends_with('/') {
+            continue;
+        }
+        // Phase F task 4 fix (Phase O run 47987786468): an asset the
+        // engine selected for encryption in this run is looked up by
+        // its ORIGINAL zip path after staging (`runtime_assets.rs`),
+        // so renaming it here would make that lookup fail with
+        // "selected asset is missing". Exclude it and record the
+        // reason — never silently.
+        if protected.contains(&entry.name) {
+            *exclusions_by_reason
+                .entry(ASSET_EXCLUSION_PROTECTED.to_owned())
+                .or_default() += 1;
             continue;
         }
         if entry.name.len() > MAX_ASSET_NAME_LEN {
@@ -2612,7 +2663,7 @@ fn plan_asset_renames(
             break;
         }
     }
-    Ok((renames, excluded))
+    Ok((renames, excluded, exclusions_by_reason))
 }
 
 /// The two spellings a DEX literal may use for an asset entry.

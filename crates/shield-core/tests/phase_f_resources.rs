@@ -154,6 +154,7 @@ fn provisioned_config() -> MultiDexRewriteConfig {
         }),
         reflection_allowlist: None,
         rename_selection: None,
+        protected_asset_paths: BTreeSet::new(),
     }
 }
 

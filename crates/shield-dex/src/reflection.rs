@@ -3211,6 +3211,7 @@ mod tests {
             conservative_cross_dex_reflection: true,
             flow: None,
             reflection_allowlist: Some(allowlist),
+            protected_asset_paths: BTreeSet::new(),
         };
         let outputs = set.rewrite_selected(&config, &selected).expect("rewrite");
         assert_eq!(outputs.len(), 2);
