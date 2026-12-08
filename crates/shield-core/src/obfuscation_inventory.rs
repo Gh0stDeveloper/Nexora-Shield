@@ -14,10 +14,21 @@
 //! them verbatim, and the rename/string/resource/manifest passes
 //! (tasks 2–5) consume the same variants. One class carries exactly
 //! one reason — the first match in precedence order
-//! `ManifestComponent > NativeLibrary > NativeMethod > RoomDatabase >
-//! RoomEntity > JsonModel > Serialization > Reflection` — so exclusion
-//! counts stay additive. The precedence is a reporting rule only:
-//! every matching reason excludes the class.
+//! `NativeLibrary > NativeMethod > RoomDatabase > RoomEntity >
+//! JsonModel > Serialization > Reflection` — so exclusion counts
+//! stay additive. The precedence is a reporting rule only: every
+//! matching reason excludes the class.
+//!
+//! Manifest components are NOT an exclusion (Phase F task 2
+//! correction): the system resolves them by name, but the O.1.3
+//! relinker rewrites every compiled-XML class reference and the
+//! resolution check in `verify_apk_compatibility` fails closed when
+//! a rewritten reference does not resolve in the output DEX set —
+//! the pre-Phase-F behaviour the boot fixture proves. They are
+//! recorded separately (`manifest_component_classes`, count in the
+//! summary) so the evidence still shows how many renamable classes
+//! the manifest names; a manifest component that also matches
+//! another reason above is excluded by that reason.
 //!
 //! The public evidence carries counts plus up to
 //! [`MAX_EXCLUSION_EXAMPLES`] example names per reason — never full
@@ -54,7 +65,11 @@ pub const MAX_EXCLUSION_EXAMPLES: usize = 5;
 pub enum ExclusionReason {
     /// Named in `AndroidManifest.xml` (application, activity,
     /// service, receiver, provider, activity-alias target): the
-    /// system resolves it by name.
+    /// system resolves it by name. No longer assigned as an
+    /// exclusion (Phase F task 2 correction): manifest components
+    /// rename with the O.1.3 relink under the resolution check;
+    /// the variant is kept so historical evidence labels stay
+    /// readable.
     ManifestComponent,
     /// Named by a native library: a static JNI binding
     /// (`Java_<class>_<method>`) or a `FindClass` string in the
@@ -153,6 +168,11 @@ pub struct ObfuscationInventorySummary {
     pub renamable_classes: usize,
     /// Own classes with at least one exclusion.
     pub excluded_classes: usize,
+    /// Own classes named by the manifest (components): renamable
+    /// with the O.1.3 relink unless another exclusion applies
+    /// (Phase F task 2 correction). Recorded so the evidence shows
+    /// how many renamed classes the manifest binds by name.
+    pub manifest_component_classes: usize,
     /// Methods on renamable classes that may be renamed (excludes
     /// native methods, contract names, and reflectively named
     /// methods).
@@ -219,6 +239,11 @@ pub struct ObfuscationInventory {
     /// Excluded own classes, by (single, precedence-resolved)
     /// reason.
     pub excluded: BTreeMap<ExclusionReason, BTreeSet<String>>,
+    /// Own classes named by the manifest (components), whether or
+    /// not another reason also excludes them: the evidence count
+    /// for the renamable-with-relink set (Phase F task 2
+    /// correction).
+    pub manifest_component_classes: BTreeSet<String>,
     /// Reflectively named methods/fields as `(owner descriptor,
     /// member name)`: subtracted from the renamable member counts.
     pub reflected_members: BTreeSet<(String, String)>,
@@ -305,12 +330,19 @@ impl ObfuscationInventory {
         let unresolved_reflection_sites = allowlist.unresolved_descriptions().len();
         let resource_names = allowlist.naming_resource_names();
 
+        // Phase F task 2 correction: manifest components are
+        // renamable-with-relink (the O.1.3 relinker + resolution
+        // check), not excluded. Recorded for the evidence; another
+        // reason below can still exclude the same class.
+        let manifest_component_classes: BTreeSet<String> = own_classes
+            .intersection(manifest_classes)
+            .cloned()
+            .collect();
+
         let mut excluded: BTreeMap<ExclusionReason, BTreeSet<String>> = BTreeMap::new();
         let mut renamable_classes = BTreeSet::new();
         for descriptor in &own_classes {
-            let reason = if manifest_classes.contains(descriptor) {
-                Some(ExclusionReason::ManifestComponent)
-            } else if native_named_classes.contains(descriptor) {
+            let reason = if native_named_classes.contains(descriptor) {
                 Some(ExclusionReason::NativeLibrary)
             } else if native_method_classes.contains(descriptor) {
                 Some(ExclusionReason::NativeMethod)
@@ -355,6 +387,7 @@ impl ObfuscationInventory {
             third_party_classes,
             renamable_classes,
             excluded,
+            manifest_component_classes,
             reflected_members,
             unresolved_reflection_sites,
             resource_names,
@@ -382,6 +415,7 @@ impl ObfuscationInventory {
             third_party_classes_total: self.third_party_classes.len(),
             renamable_classes: self.renamable_classes.len(),
             excluded_classes: self.excluded.values().map(BTreeSet::len).sum(),
+            manifest_component_classes: self.manifest_component_classes.len(),
             renamable_methods: self.renamable_methods_count(),
             renamable_fields: self.renamable_fields_count(),
             reflected_members: self.reflected_members.len(),
@@ -833,22 +867,33 @@ mod tests {
             assert!(item.examples.len() <= MAX_EXCLUSION_EXAMPLES);
             assert_eq!(item.examples.len(), item.count.min(MAX_EXCLUSION_EXAMPLES));
         }
-        // Manifest components are excluded: application, activity,
-        // service. The reflectively named class is excluded too.
-        let manifest = first
-            .excluded
-            .get(&ExclusionReason::ManifestComponent)
-            .expect("manifest exclusions");
+        // Phase F task 2 correction: manifest components are
+        // recorded, not excluded — application, activity, service
+        // are renamable-with-relink (no other reason matches them
+        // in this fixture). The reflectively named class stays
+        // excluded by reflection.
+        assert!(
+            first
+                .excluded
+                .get(&ExclusionReason::ManifestComponent)
+                .is_none_or(BTreeSet::is_empty),
+            "manifest components must not be excluded any more"
+        );
         for class in [
             "Ldev/nexora/shield/reflect/ReflectApp;",
             "Ldev/nexora/shield/reflect/ReflectActivity;",
             "Ldev/nexora/shield/reflect/ReflectService;",
         ] {
             assert!(
-                manifest.contains(class),
-                "missing manifest exclusion {class}"
+                first.manifest_component_classes.contains(class),
+                "missing recorded manifest component {class}"
+            );
+            assert!(
+                first.renamable_classes.contains(class),
+                "manifest component {class} must be renamable-with-relink"
             );
         }
+        assert_eq!(summary.manifest_component_classes, 3);
         let reflection = first
             .excluded
             .get(&ExclusionReason::Reflection)

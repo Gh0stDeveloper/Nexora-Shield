@@ -788,7 +788,7 @@ impl ProductionBuildContext {
         destination: &Path,
         config: &MultiDexRewriteConfig,
     ) -> Result<StagedDexResult> {
-        self.stage_dex_rewrite_internal(destination, config, None)
+        self.stage_dex_rewrite_internal(destination, config, None, true)
             .map(|(result, _)| result)
     }
 
@@ -1121,6 +1121,7 @@ impl ProductionBuildContext {
             destination,
             config,
             Some((retrace_destination, key_schedule)),
+            true,
         )
         .map(|(result, _)| result)
     }
@@ -1153,7 +1154,11 @@ impl ProductionBuildContext {
         destination: &Path,
         config: &MultiDexRewriteConfig,
     ) -> Result<(StagedDexResult, Vec<RetraceRecord>)> {
-        self.stage_dex_rewrite_internal(destination, config, None)
+        // Production lane: an unparseable `.so` disables renaming
+        // with the reason recorded (the executor already refused
+        // structurally corrupt foreign libraries up front); the
+        // diagnostic gate below is for `stage_dex_rewrite` only.
+        self.stage_dex_rewrite_internal(destination, config, None, false)
     }
 
     pub(crate) fn stage_dex_for_engine(
@@ -1173,6 +1178,7 @@ impl ProductionBuildContext {
         destination: &Path,
         config: &MultiDexRewriteConfig,
         retrace: Option<(&Path, &KeySchedule)>,
+        diagnostic_gate: bool,
     ) -> Result<(StagedDexResult, Vec<RetraceRecord>)> {
         if config.rename.is_none() && !config.strip_metadata {
             return Err(CoreError::InvalidRequest(
@@ -1241,6 +1247,28 @@ impl ProductionBuildContext {
         let mut staging_rename_disabled_reason: Option<String> = None;
         if let Some(candidate) = effective_config.rename.clone() {
             let decision = decide_rename(&set, &directory, &source, Some(&candidate), &selected);
+            // Phase F task 2 correction (diagnostic gate): the
+            // diagnostic staging lane refuses the stage outright
+            // when a `.so` cannot be parsed as an ELF — its JNI
+            // surface is unverifiable, so no renamed output may be
+            // produced from it (the O.1.3 contract the Phase O
+            // preflight asserts). The production executor lane
+            // (`diagnostic_gate == false`) keeps the recorded
+            // rename-off degradation instead: it already refused
+            // structurally corrupt foreign libraries up front, and
+            // shipping unrenamed names breaks no JNI binding.
+            if diagnostic_gate {
+                if let Some(inventory) = &decision.inventory {
+                    if inventory.native_unparseable {
+                        return Err(CoreError::InvalidRequest(format!(
+                            "O.1.3 {}",
+                            inventory.native_audit_blocked.as_deref().unwrap_or(
+                                "native library cannot be parsed as an ELF; renaming refused"
+                            )
+                        )));
+                    }
+                }
+            }
             staging_inventory.clone_from(&decision.inventory);
             if decision.enabled {
                 if let Some(rename) = &mut effective_config.rename {
@@ -1632,6 +1660,22 @@ pub(crate) struct RenameDecision {
     pub(crate) rename_selection: Option<Vec<Selection>>,
 }
 
+/// Class descriptors the effective selection covers, per unit:
+/// the legacy-mode native audit's rename candidate set (Phase F
+/// task 2 correction). `Selection::classes` holds `class_idx`
+/// type indices of defined classes.
+fn selected_class_descriptors(set: &MultiDexSet, selected: &[Selection]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (unit, selection) in set.units.iter().zip(selected.iter()) {
+        for class_idx in &selection.classes {
+            if let Some(descriptor) = unit.dex.type_descriptor(*class_idx) {
+                out.insert(descriptor.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Decide whether DEX renaming may run (Phase F, task 2: the
 /// inventory-driven gate that replaces the old blanket native gate).
 ///
@@ -1641,20 +1685,27 @@ pub(crate) struct RenameDecision {
 /// now exclude exactly the affected classes:
 ///
 /// * classes declaring `ACC_NATIVE` methods, classes named by a
-///   `.so` (static JNI binding or `FindClass` bytes), manifest
-///   components, Room database pairs, serialization/JSON classes
-///   and reflectively named classes never rename — the inventory
-///   carries each with its reason, and the caller threads both the
-///   exclusion set (`RenameConfig::excluded_classes`) and the
-///   renamable selection into the rewrite.
+///   `.so` (static JNI binding or `FindClass` bytes), Room
+///   database pairs, serialization/JSON classes and reflectively
+///   named classes never rename — the inventory carries each with
+///   its reason, and the caller threads both the exclusion set
+///   (`RenameConfig::excluded_classes`) and the renamable
+///   selection into the rewrite. Manifest components DO rename
+///   (Phase F task 2 correction): the O.1.3 relinker rewrites
+///   every compiled-XML class reference and the resolution check
+///   fails closed when a rewritten reference dangles.
 /// * a `.so` that cannot be parsed as an ELF (including a hollow
 ///   dynamic export) or cannot be read still disables renaming
 ///   outright: its JNI surface is unverifiable at any granularity.
 /// * `JNI_OnLoad` (dynamic registration) alone no longer disables
-///   renaming. Dynamic registration can only bind native methods,
-///   and renamable classes declare none; `FindClass` references are
-///   byte-scanned per class. The dynamic libraries are recorded in
-///   the inventory evidence as the residual-risk caveat.
+///   renaming on the inventory path. Dynamic registration can
+///   only bind native methods, and renamable classes declare
+///   none; `FindClass` references are byte-scanned per class. The
+///   dynamic libraries are recorded in the inventory evidence as
+///   the residual-risk caveat. On the legacy no-manifest path
+///   (below) the per-class exclusions cannot be scoped, so
+///   `JNI_OnLoad` — or any library naming a selected class —
+///   disables renaming blanket-style instead.
 /// * a renamable `NativeActivity` subclass still disables renaming
 ///   (the framework loads its library at startup by name).
 ///
@@ -1737,6 +1788,36 @@ pub(crate) fn decide_rename(
             )),
             None,
         );
+    }
+    if legacy {
+        // Phase F task 2 correction (legacy/no-manifest mode): the
+        // inventory cannot scope own classes without a readable
+        // manifest, so its per-class native exclusions cannot be
+        // trusted to cover the classes the context selection would
+        // rename. Fail closed the blanket way instead — dynamic
+        // registration (`JNI_OnLoad`) or any library naming a
+        // selected class disables renaming with the reason
+        // recorded; the other layers still run. Real APKs (readable
+        // binary manifest) take the per-class path below.
+        if let Some(library) = inventory.dynamic_libraries.first() {
+            return make(
+                false,
+                Some(format!(
+                    "DEX renaming disabled: native library {library} has JNI_OnLoad (dynamic registration); without a readable manifest the dynamically bound classes cannot be excluded per class, so renaming is refused in legacy mode"
+                )),
+                None,
+            );
+        }
+        let selected_descriptors = selected_class_descriptors(set, selected);
+        if let Some(reason) =
+            renamed_classes_blocked_by_native(set, directory, source, &selected_descriptors)
+        {
+            return make(
+                false,
+                Some(format!("DEX renaming disabled: {reason}")),
+                None,
+            );
+        }
     }
     if !legacy {
         let blockers = unresolvable_reflection_blockers(set, &allowlist, &inventory.own_classes);

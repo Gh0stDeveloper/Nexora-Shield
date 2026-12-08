@@ -65,6 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         context.stage_dex_rewrite(&staging, &config)?
     };
     println!("DEX STAGING ONLY — NOT FULL PROTECTION");
+    if let Some(reason) = &summary.rename_disabled_reason {
+        println!("Rename disabled: {reason}");
+    }
     println!("DEX units: {}", summary.dex_units);
     println!("Changed DEX units: {}", summary.changed_dex_units);
     println!("Renamed strings: {}", summary.name_records);

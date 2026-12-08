@@ -361,7 +361,7 @@ fn obfuscation_applies_to_every_dex_unit() {
 
     // Phase F, task 2: the inventory exclusion set for the input,
     // re-derived independently of the transform report.
-    let excluded_classes: BTreeSet<String> = {
+    let (excluded_classes, manifest_components): (BTreeSet<String>, BTreeSet<String>) = {
         let directory = read_zip_directory(&input_apk).unwrap();
         let mut inputs = Vec::new();
         for entry in &directory.entries {
@@ -375,11 +375,19 @@ fn obfuscation_applies_to_every_dex_unit() {
             });
         }
         let set = MultiDexSet::parse(inputs).unwrap();
-        build_inventory_for_apk(&set, &directory, &input_apk, None).excluded_descriptors()
+        let inventory = build_inventory_for_apk(&set, &directory, &input_apk, None);
+        (
+            inventory.excluded_descriptors(),
+            inventory.manifest_component_classes.clone(),
+        )
     };
+    // Phase F task 2 correction: manifest components are recorded
+    // and renamable-with-relink, not excluded — the fixture
+    // inventory must still name them (the exclusion set itself may
+    // be empty when no other reason matches).
     assert!(
-        !excluded_classes.is_empty(),
-        "fixture inventory must exclude at least the manifest components"
+        !manifest_components.is_empty(),
+        "fixture inventory must record its manifest components"
     );
 
     // Per-DEX measurement, independent of the report: parse each
@@ -453,10 +461,11 @@ fn obfuscation_applies_to_every_dex_unit() {
         // Phase F, task 2 semantics: renamable class descriptors of
         // this unit must be gone from the output unit (they live
         // only in the retrace map, never in the shipped DEX), while
-        // inventory-excluded classes (manifest components such as
-        // MainActivity) survive under their original names by
-        // design. The exclusion set is re-derived from the input
-        // inventory, not taken from the report.
+        // inventory-excluded classes survive under their original
+        // names by design. Manifest components rename too (task 2
+        // correction: relinked in the manifest, not excluded). The
+        // exclusion set is re-derived from the input inventory,
+        // not taken from the report.
         let output_strings = string_values(&output_dex);
         for class in classes {
             if excluded_classes.contains(*class) {

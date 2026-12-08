@@ -812,6 +812,53 @@ fn expected_dex_classes(set: &MultiDexSet, changed: &[ChangedName]) -> BTreeSet<
     out
 }
 
+/// Whether a dotted class name resolves without a rename: in the
+/// renamed DEX set, in a framework package, or as the Shield stub.
+fn class_reference_resolves(resolved: &str, expected: &BTreeSet<String>) -> bool {
+    FRAMEWORK_CLASS_PREFIXES
+        .iter()
+        .any(|prefix| resolved.starts_with(prefix))
+        || resolved == "dev.nexora.shield.PackedApplication"
+        || expected.contains(resolved)
+}
+
+/// Verify that every class reference a relink actually rewrote
+/// resolves in the output DEX set (Phase F task 2 correction).
+/// Schema slots are already covered by
+/// [`verify_xml_class_bindings`] on the rewritten bytes, but
+/// candidate slots (meta-data values, CDATA text) are data unless
+/// rewritten — a rewritten candidate that does not resolve
+/// dangles, so it fails closed here. The alias-name exemption
+/// mirrors the bindings check. Scoped to references whose old
+/// name was a defined DEX class: in the real flow every renamed
+/// class is defined, so a rewritten reference to one must resolve
+/// under its new name; a synthetic rename map naming a class the
+/// set never defined has no binding to break.
+fn verify_rewritten_class_references(
+    diff: &[(String, String, String)],
+    package: &str,
+    expected: &BTreeSet<String>,
+    defined_before: &BTreeSet<String>,
+    source: &str,
+) -> Result<()> {
+    for (field, old, new) in diff {
+        if field == "activity-alias android:name" {
+            continue;
+        }
+        let old_resolved = crate::android_binary_xml::resolve_xml_class_name(package, old);
+        if !defined_before.contains(&old_resolved) {
+            continue;
+        }
+        let resolved = crate::android_binary_xml::resolve_xml_class_name(package, new);
+        if !class_reference_resolves(&resolved, expected) {
+            return Err(CoreError::InvalidRequest(format!(
+                "O.1.3 {source} relinked class reference '{resolved}' ({field}) is not in the renamed DEX set, the framework or the Shield stub; the reference would dangle after renaming"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Framework packages: a manifest/resource class reference to one of
 /// these is not a DEX class and needs no rename.
 const FRAMEWORK_CLASS_PREFIXES: [&str; 8] = [
@@ -832,11 +879,22 @@ const FRAMEWORK_CLASS_PREFIXES: [&str; 8] = [
 /// closed with the exact field. Candidate slots (meta-data values,
 /// CDATA text) are data unless they name a class, so an unresolvable
 /// candidate is left alone.
+///
+/// Scoped (Phase F task 2 correction) to references whose resolved
+/// name was a defined class before renaming (`defined_before`): a
+/// schema-classified slot can also carry non-class strings (a
+/// vector `<path android:name>`, a shortcut category) and classes
+/// from splits this set does not carry — none of those is a binding
+/// this rename could have dangled. A defined class the relinker
+/// failed to rewrite still fails here (old name in
+/// `defined_before`, absent from `expected`); a wrong respelling
+/// fails in [`verify_rewritten_class_references`].
 fn verify_xml_class_bindings(
     bytes: &[u8],
     package: &str,
     kind: crate::android_binary_xml::XmlClassKind,
     expected: &BTreeSet<String>,
+    defined_before: &BTreeSet<String>,
     source: &str,
 ) -> Result<()> {
     let refs = crate::android_binary_xml::binary_xml_class_references(bytes, package, kind)?;
@@ -852,15 +910,13 @@ fn verify_xml_class_bindings(
             continue;
         }
         let resolved = reference.resolved.as_str();
-        if FRAMEWORK_CLASS_PREFIXES
-            .iter()
-            .any(|prefix| resolved.starts_with(prefix))
-            || resolved == "dev.nexora.shield.PackedApplication"
-            || expected.contains(&reference.resolved)
-        {
+        if class_reference_resolves(resolved, expected) {
             continue;
         }
         if !reference.schema_class {
+            continue;
+        }
+        if !defined_before.contains(resolved) {
             continue;
         }
         return Err(CoreError::InvalidRequest(format!(
@@ -1444,6 +1500,19 @@ fn verify_non_dex_entries(
     let aliases = checked_aliases(changed, &package)?;
     let dotted = dotted_renames(changed);
     let expected = expected_dex_classes(set, changed);
+    // Defined classes under their pre-rename dotted names: the
+    // scope for the rewritten-reference check at the relink sites.
+    let defined_before: BTreeSet<String> = set
+        .units
+        .iter()
+        .flat_map(|unit| {
+            unit.dex
+                .classes
+                .iter()
+                .filter_map(|class| unit.dex.type_descriptor(class.class_idx))
+        })
+        .map(descriptor_to_dotted)
+        .collect();
     // A manifest value can only bind a class: `android:name` (and
     // the other component attributes) always name a class. A member
     // name (method/field) can never be a manifest binding, so
@@ -1551,6 +1620,14 @@ fn verify_non_dex_entries(
                     &package,
                     crate::android_binary_xml::XmlClassKind::Manifest,
                     &expected,
+                    &defined_before,
+                    name,
+                )?;
+                verify_rewritten_class_references(
+                    &diff,
+                    &package,
+                    &expected,
+                    &defined_before,
                     name,
                 )?;
                 let strings = crate::android_binary_xml::inspect_binary_xml(&rewritten)?;
@@ -1587,6 +1664,14 @@ fn verify_non_dex_entries(
                     &package,
                     crate::android_binary_xml::XmlClassKind::Resource,
                     &expected,
+                    &defined_before,
+                    name,
+                )?;
+                verify_rewritten_class_references(
+                    &diff,
+                    &package,
+                    &expected,
+                    &defined_before,
                     name,
                 )?;
                 let strings = crate::android_binary_xml::inspect_binary_xml(&rewritten)?;
@@ -1635,6 +1720,7 @@ fn verify_non_dex_entries(
             // Plain-text resource XML: only complete quoted attribute
             // values are replaced (see `rewrite_text_xml_classes`).
             let (rewritten, diff) = rewrite_text_xml_classes(text, &package, &dotted);
+            verify_rewritten_class_references(&diff, &package, &expected, &defined_before, name)?;
             for (field, old, new) in diff {
                 linked.resource_diff.push(ClassReferenceChange {
                     entry: name.to_owned(),
@@ -1666,8 +1752,9 @@ mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::{
-        guard_text_reference, rewrite_text_xml_classes, verify_non_dex_entries,
-        verify_xml_class_bindings, ChangedName, NameKind,
+        audit_native_library_names, guard_text_reference, rewrite_text_xml_classes,
+        verify_non_dex_entries, verify_rewritten_class_references, verify_xml_class_bindings,
+        ChangedName, NameKind,
     };
     use nexora_shield_package::{crc32_ieee, read_decoded_entry, read_zip_directory};
     use std::fs;
@@ -1712,11 +1799,15 @@ mod tests {
         // Positive control: every schema reference resolves.
         let expected: std::collections::BTreeSet<String> =
             schema_refs.iter().map(|r| r.resolved.clone()).collect();
+        // Pre-rename defined set: the fixture manifest's own
+        // classes (the scope of the dangling check).
+        let defined_before = expected.clone();
         verify_xml_class_bindings(
             &bytes,
             &package,
             crate::android_binary_xml::XmlClassKind::Manifest,
             &expected,
+            &defined_before,
             "AndroidManifest.xml",
         )
         .expect("resolving manifest verifies");
@@ -1730,6 +1821,7 @@ mod tests {
             &package,
             crate::android_binary_xml::XmlClassKind::Manifest,
             &broken,
+            &defined_before,
             "AndroidManifest.xml",
         )
         .expect_err("dangling manifest component must be rejected");
@@ -1737,6 +1829,68 @@ mod tests {
         assert!(
             message.contains(&victim) && message.contains("would dangle"),
             "rejection must name the dangling class: {message}"
+        );
+    }
+
+    /// Phase F task 2 correction (CI step 14, `native-jni` variant):
+    /// a 4-byte truncated ELF must audit as unparseable — never as
+    /// "parseable with no named symbols", which would let renaming
+    /// proceed past an unverifiable JNI surface.
+    #[test]
+    fn truncated_elf_stub_is_unparseable_not_empty() {
+        let audit = audit_native_library_names(
+            b"\x7fELF\x02\x01",
+            "lib/arm64-v8a/libexample.so",
+            &["Lcom/test/A;"],
+        );
+        assert!(audit.unparseable, "truncated ELF must be unparseable");
+        let reason = audit.blocked_reason.expect("blocked reason recorded");
+        assert!(
+            reason.contains("not a complete ELF shared object"),
+            "reason must carry the inspector detail: {reason}"
+        );
+        assert!(audit.named.is_empty());
+        assert!(!audit.has_jni_onload);
+    }
+
+    /// Phase F task 2 correction: a candidate reference (meta-data
+    /// value) that the relinker rewrote must resolve in the output
+    /// DEX set; a rewritten-to-dangling candidate fails closed.
+    #[test]
+    fn rewritten_candidate_reference_must_resolve() {
+        let expected: std::collections::BTreeSet<String> =
+            ["com.example.New".to_owned()].into_iter().collect();
+        let defined_before: std::collections::BTreeSet<String> =
+            ["com.example.Old".to_owned()].into_iter().collect();
+        let resolving = vec![(
+            "meta-data android:value (key)".to_owned(),
+            "com.example.Old".to_owned(),
+            "com.example.New".to_owned(),
+        )];
+        verify_rewritten_class_references(
+            &resolving,
+            "com.example",
+            &expected,
+            &defined_before,
+            "AndroidManifest.xml",
+        )
+        .expect("resolving rewrite verifies");
+        let dangling = vec![(
+            "meta-data android:value (key)".to_owned(),
+            "com.example.Old".to_owned(),
+            "com.example.Gone".to_owned(),
+        )];
+        let error = verify_rewritten_class_references(
+            &dangling,
+            "com.example",
+            &expected,
+            &defined_before,
+            "AndroidManifest.xml",
+        )
+        .expect_err("dangling rewritten candidate must be rejected");
+        assert!(
+            error.to_string().contains("com.example.Gone"),
+            "rejection must name the dangling class: {error}"
         );
     }
 
@@ -1990,11 +2144,15 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// Round 7 (R4): a manifest that names a class no DEX in the set
-    /// defines fails closed with the exact field, instead of leaving
-    /// a dangling reference behind.
+    /// Round 7 (R4), scoped by the Phase F task 2 correction: a
+    /// manifest that names classes no DEX in the set defines is
+    /// pre-existing dangling (a split this set does not carry), not
+    /// a binding this rename broke — the relink proceeds and is
+    /// recorded. A DEFINED class left dangling by a mis-rename
+    /// still fails closed (see
+    /// `f2_misrenamed_manifest_component_is_rejected_by_resolution_check`).
     #[test]
-    fn r7_manifest_dangling_class_reference_fails_closed() {
+    fn r7_manifest_undefined_classes_are_out_of_scope() {
         let manifest = fixture_apk_bytes(
             "multidex_delegating/multidex_delegating.apk",
             "AndroidManifest.xml",
@@ -2011,11 +2169,15 @@ mod tests {
             new: "Ldev/nexora/shield/multidex/psh;".into(),
             kind: NameKind::Class,
         }];
-        let error = verify_non_dex_entries(&apk, &zip, &changed, &set)
-            .expect_err("a manifest naming an undefined class must fail closed");
+        let linked = verify_non_dex_entries(&apk, &zip, &changed, &set)
+            .expect("undefined manifest classes are out of the rename scope");
         assert!(
-            error.to_string().contains("dev.nexora.shield.multidex.psh"),
-            "unexpected error: {error}"
+            linked
+                .manifest_diff
+                .iter()
+                .any(|change| { change.field.contains("application") && change.new == ".psh" }),
+            "manifest relink recorded: {:?}",
+            linked.manifest_diff
         );
         let _ = fs::remove_dir_all(&directory);
     }

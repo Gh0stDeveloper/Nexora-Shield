@@ -282,22 +282,35 @@ fn executor_e2e_fixture_full_cycle() {
             .unwrap_or_else(|| panic!("protected APK is missing entry {name}"))
     };
 
-    // 1. The output classes.dex is the stub DEX. Phase F task 2:
-    // the inventory excludes the manifest-component MainActivity
-    // from renaming, so on this minSdk<28 fixture mechanism D
-    // ships it unpacked in the stub DEX — the evidence records
-    // exactly that one class, and only it is permitted here.
-    // (Before task 2 the blanket rename renamed MainActivity too,
-    // so no exemption was recorded.)
+    // 1. The output classes.dex is the stub DEX. Phase F task 2
+    // correction: the manifest-component MainActivity renames
+    // again (with the manifest relink), and mechanism D exempts
+    // exactly that one class — under its new, seed-derived
+    // descriptor — from packing on this minSdk<28 fixture. The
+    // rename token is ephemeral per run, so pin the shape instead
+    // of the string: exactly one exempt class, in the fixture
+    // package, never the original name.
     let exempt = launcher_exempt_classes(&private_report);
     assert_eq!(
-        exempt,
-        ["Ldev/nexora/shield/fixture/MainActivity;".to_owned()],
-        "launcher exemption is not the known minimal closure for this fixture"
+        exempt.len(),
+        1,
+        "launcher exemption is not the known minimal closure for this fixture: {exempt:?}"
+    );
+    assert!(
+        exempt[0].starts_with("Ldev/nexora/shield/fixture/")
+            && exempt[0] != "Ldev/nexora/shield/fixture/MainActivity;",
+        "exempt launcher must be the renamed MainActivity: {exempt:?}"
     );
     let stub_dex = read_decoded_entry(&output, entry("classes.dex"), MAX_DECODED_ENTRY_BYTES)
         .expect("decode stub DEX");
     assert_stub_dex(&stub_dex, &exempt);
+    assert!(
+        stub_dex
+            .windows(exempt[0].len())
+            .any(|window| window == exempt[0].as_bytes()),
+        "exempt renamed launcher {} must ship unpacked in the stub DEX",
+        exempt[0]
+    );
 
     // 2. The real DEX is hidden in assets as a packed .dat.
     let packed = read_decoded_entry(

@@ -94,6 +94,93 @@ fn utf16_length(data: &[u8], at: &mut usize) -> Result<usize> {
     Ok((usize::from(first & 0x7fff) << 16) | usize::from(next))
 }
 
+/// Decode a UTF-8 pool entry's bytes. AAPT2 transcodes UTF-16
+/// units into UTF-8 pools, so a supplementary-plane character
+/// arrives as two CESU-8 surrogate halves (`ED A0..BF ..` +
+/// `ED B0..BF ..`), which `str::from_utf8` rejects (measured:
+/// Nexora Player `resources.arsc` global pool, emoji-prefixed
+/// strings). Combine each surrogate pair into its scalar value
+/// and decode the rest as strict UTF-8; a lone surrogate half is
+/// rejected exactly like an unpaired UTF-16 surrogate.
+fn decode_pool_utf8(bytes: &[u8]) -> Result<String> {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let first = rest[0];
+        if first < 0x80 {
+            units.push(u16::from(first));
+            rest = &rest[1..];
+            continue;
+        }
+        // Next scalar as (codepoint, width); overlong forms and
+        // stray continuations fall through to the strict decoder
+        // below via the error return.
+        let (mut cp, width) = if (0xc2..0xe0).contains(&first) {
+            (u32::from(first & 0x1f), 2_usize)
+        } else if (0xe0..0xf0).contains(&first) {
+            (u32::from(first & 0x0f), 3_usize)
+        } else if (0xf0..0xf5).contains(&first) {
+            (u32::from(first & 0x07), 4_usize)
+        } else {
+            return Err(reject("invalid UTF-8 string pool entry"));
+        };
+        if rest.len() < width {
+            return Err(reject("invalid UTF-8 string pool entry"));
+        }
+        for byte in &rest[1..width] {
+            if !(0x80..0xc0).contains(byte) {
+                return Err(reject("invalid UTF-8 string pool entry"));
+            }
+            cp = (cp << 6) | u32::from(byte & 0x3f);
+        }
+        // Canonical ranges only: no overlong forms, nothing past
+        // the Unicode ceiling.
+        let minimum = match width {
+            2 => 0x80,
+            3 => 0x800,
+            _ => 0x1_0000,
+        };
+        if cp < minimum || cp > 0x10_ffff {
+            return Err(reject("invalid UTF-8 string pool entry"));
+        }
+        rest = &rest[width..];
+        if (0xd800..0xdc00).contains(&cp) {
+            // High surrogate: a CESU-8 low half must follow.
+            let (low, low_width) = if rest.len() >= 3 && (0xe0..0xf0).contains(&rest[0]) {
+                let mut low = u32::from(rest[0] & 0x0f);
+                for byte in &rest[1..3] {
+                    if !(0x80..0xc0).contains(byte) {
+                        return Err(reject("unpaired UTF-16 surrogate"));
+                    }
+                    low = (low << 6) | u32::from(byte & 0x3f);
+                }
+                (low, 3_usize)
+            } else {
+                return Err(reject("unpaired UTF-16 surrogate"));
+            };
+            if !(0xdc00..0xe000).contains(&low) {
+                return Err(reject("unpaired UTF-16 surrogate"));
+            }
+            rest = &rest[low_width..];
+            units.push(u16::try_from(cp).unwrap_or(0));
+            units.push(u16::try_from(low).unwrap_or(0));
+        } else if (0xdc00..0xe000).contains(&cp) {
+            return Err(reject("unpaired UTF-16 surrogate"));
+        } else if cp < 0x10000 {
+            units.push(u16::try_from(cp).unwrap_or(0));
+        } else {
+            match char::from_u32(cp) {
+                Some(ch) => {
+                    let mut pair = [0_u16; 2];
+                    units.extend(ch.encode_utf16(&mut pair).iter().copied());
+                }
+                None => return Err(reject("invalid UTF-8 string pool entry")),
+            }
+        }
+    }
+    String::from_utf16(&units).map_err(|_| reject("unpaired UTF-16 surrogate"))
+}
+
 fn decode_pool_string(bytes: &[u8], at: usize, utf8: bool) -> Result<String> {
     let mut cursor = at;
     if utf8 {
@@ -102,8 +189,7 @@ fn decode_pool_string(bytes: &[u8], at: usize, utf8: bool) -> Result<String> {
         if length > MAX_STRING_UNITS || utf16_units > MAX_STRING_UNITS {
             return Err(reject("string exceeds character budget"));
         }
-        let text = std::str::from_utf8(slice(bytes, cursor, length)?)
-            .map_err(|_| reject("invalid UTF-8 string pool entry"))?;
+        let text = decode_pool_utf8(slice(bytes, cursor, length)?)?;
         cursor = cursor
             .checked_add(length)
             .ok_or_else(|| reject("length overflow"))?;
@@ -112,7 +198,7 @@ fn decode_pool_string(bytes: &[u8], at: usize, utf8: bool) -> Result<String> {
                 "UTF-8 entry has invalid terminator or UTF-16 length",
             ));
         }
-        return Ok(text.to_owned());
+        return Ok(text);
     }
     let length = utf16_length(bytes, &mut cursor)?;
     if length > MAX_STRING_UNITS {
@@ -301,7 +387,22 @@ fn validate_node(data: &[u8], at: usize, item: Chunk, count: usize) -> Result<()
                 return Err(reject("truncated CDATA"));
             }
             string_index(data, at + 16, count, true)?;
-            typed_value(data, at + 20, count)?;
+            // AAPT2 emits text nodes whose typed value is fully
+            // zeroed (TYPE_NULL): the string lives in the data
+            // reference alone (measured: Nexora Player res/VZ.xml,
+            // hundreds of CDATA chunks). The platform parser
+            // tolerates it; only a non-null typed value must be a
+            // well-formed ResTable_type.
+            let mut null_typed = true;
+            for off in 20..28 {
+                if u8_at(data, at + off)? != 0 {
+                    null_typed = false;
+                    break;
+                }
+            }
+            if !null_typed {
+                typed_value(data, at + 20, count)?;
+            }
         }
         _ => return Err(reject("unknown XML tree node type")),
     }
@@ -726,7 +827,22 @@ fn walk_xml_string_uses(
                                 // every other resource `android:name`
                                 // slot (fragment, view, dialog, …)
                                 // binds one.
-                                (android_ns && name == "name" && tag != "locale")
+                                //
+                                // Phase F task 2 correction:
+                                // `android:targetClass` (shortcut
+                                // `<intent android:targetClass>`) and
+                                // `android:configure` (appwidget
+                                // provider's configuration activity)
+                                // also name classes unambiguously —
+                                // schema slots, so the relinker
+                                // rewrites them and the resolution
+                                // check covers them, instead of the
+                                // relinker failing closed on the
+                                // whole stage.
+                                (android_ns
+                                    && ((name == "name" && tag != "locale")
+                                        || name == "targetClass"
+                                        || name == "configure"))
                                     || (ns == u32::MAX && name == "class")
                             }
                         };
@@ -1167,6 +1283,70 @@ mod tests {
         root.extend(start);
         root.extend(end);
         root
+    }
+
+    /// Measured on Nexora Player `res/VZ.xml`: AAPT2 emits CDATA
+    /// text nodes whose typed value is fully zeroed (`TYPE_NULL`);
+    /// the string lives in the data reference alone.
+    #[test]
+    fn cdata_zeroed_typed_value_is_accepted() {
+        fn with_cdata(typed: [u8; 8]) -> Vec<u8> {
+            let base = sample(false, "text");
+            let mut payload = Vec::new();
+            payload.extend(le32(0));
+            payload.extend(le32(u32::MAX));
+            payload.extend(le32(0));
+            payload.extend(typed);
+            let cdata = chunk(0x0104, 16, &payload);
+            // Splice the CDATA chunk before the final END chunk and
+            // fix the root size.
+            let mut out = base[..base.len() - 24].to_vec();
+            out.extend(cdata);
+            out.extend_from_slice(&base[base.len() - 24..]);
+            let size = u32::try_from(out.len()).unwrap_or(u32::MAX);
+            out[4..8].copy_from_slice(&size.to_le_bytes());
+            out
+        }
+        inspect_binary_xml(&with_cdata([0; 8])).expect("zeroed CDATA typed value accepted");
+        inspect_binary_xml(&with_cdata([8, 0, 0, 3, 0, 0, 0, 0]))
+            .expect("well-formed CDATA typed value accepted");
+        assert!(
+            inspect_binary_xml(&with_cdata([8, 0, 1, 3, 0, 0, 0, 0])).is_err(),
+            "malformed non-null CDATA typed value must be rejected"
+        );
+    }
+
+    /// Measured on Nexora Player `resources.arsc`: AAPT2 writes
+    /// supplementary-plane characters into UTF-8 pools as CESU-8
+    /// surrogate halves (U+1F600 as `ED A0 BD ED B8 80`).
+    #[test]
+    fn utf8_pool_cesu8_surrogate_pair_decodes() {
+        fn pool(entry: &[u8]) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend(le32(1));
+            payload.extend(le32(0));
+            payload.extend(le32(0x100));
+            payload.extend(le32(32));
+            payload.extend(le32(0));
+            payload.extend(le32(0));
+            payload.extend(entry);
+            chunk(1, 28, &payload)
+        }
+        let pair = pool(&[2, 6, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80, 0]);
+        assert_eq!(
+            super::inspect_string_pool(&pair).expect("CESU-8 pair decodes"),
+            ["\u{1f600}"]
+        );
+        let lone = pool(&[1, 3, 0xed, 0xa0, 0xbd, 0]);
+        assert!(
+            super::inspect_string_pool(&lone).is_err(),
+            "lone surrogate half must be rejected"
+        );
+        let bad = pool(&[1, 2, 0xed, 0x28, 0]);
+        assert!(
+            super::inspect_string_pool(&bad).is_err(),
+            "invalid continuation must be rejected"
+        );
     }
 
     fn class_manifest(utf8: bool, shared: bool, android_namespace: bool) -> Vec<u8> {

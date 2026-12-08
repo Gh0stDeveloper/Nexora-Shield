@@ -100,12 +100,18 @@ fn player_inventory_is_the_r8_fact() {
         "renamable + excluded must cover every own class"
     );
     let counts = exclusion_counts(&inventory);
+    // Phase F task 2 correction: manifest components are recorded
+    // (renamable-with-relink), not excluded.
     assert_eq!(
         counts
             .get(&ExclusionReason::ManifestComponent)
             .copied()
             .unwrap_or(0),
-        4,
+        0,
+        "manifest components no longer exclude"
+    );
+    assert_eq!(
+        summary.manifest_component_classes, 4,
         "Player manifest components: MainActivity, NexoraApplication, PlayerService, widget provider"
     );
     assert_eq!(
@@ -163,12 +169,14 @@ fn player_inventory_is_the_r8_fact() {
             .unwrap_or(0),
         0
     );
-    // Every own class is excluded (manifest 4 + native-method 1 +
-    // Room pair 2), so Player renames nothing — recorded, not
-    // silent (task 2 acceptance: Player ≥ 0 with the reason).
-    assert_eq!(summary.renamable_classes, 0);
-    assert_eq!(summary.renamable_methods, 0);
-    assert_eq!(summary.renamable_fields, 0);
+    // Phase F task 2 correction: the 4 manifest components are
+    // renamable-with-relink (MainActivity, NexoraApplication,
+    // PlayerService, widget provider); native-method 1 + Room pair
+    // 2 stay excluded. Player renames 4 classes (16 methods,
+    // 15 fields) under the O.1.3 relink + resolution check.
+    assert_eq!(summary.renamable_classes, 4);
+    assert_eq!(summary.renamable_methods, 16);
+    assert_eq!(summary.renamable_fields, 15);
     // 50 reflectively named members (on third-party classes) and 5
     // `getIdentifier` resource names; both are member/resource
     // counts, not class exclusions.
@@ -212,12 +220,18 @@ fn vpn_inventory_is_the_r8_fact() {
         "renamable + excluded must cover every own class"
     );
     let counts = exclusion_counts(&inventory);
+    // Phase F task 2 correction: manifest components are recorded
+    // (renamable-with-relink), not excluded.
     assert_eq!(
         counts
             .get(&ExclusionReason::ManifestComponent)
             .copied()
             .unwrap_or(0),
-        4,
+        0,
+        "manifest components no longer exclude"
+    );
+    assert_eq!(
+        summary.manifest_component_classes, 4,
         "VPN manifest components"
     );
     assert_eq!(
@@ -273,9 +287,13 @@ fn vpn_inventory_is_the_r8_fact() {
         2,
         "VPN reflection exclusions: TlsVerificationMode + VpnProfileJson, named by array-descriptor literals ('[L...;') the JSch config-driven forName can load"
     );
-    assert_eq!(summary.renamable_classes, 12);
-    assert_eq!(summary.renamable_methods, 136);
-    assert_eq!(summary.renamable_fields, 55);
+    // Phase F task 2 correction: the 4 manifest components join
+    // the renamable set (GhostNexoraApp, MainActivity,
+    // FloatingWindowService, GhostVpnService): 12 + 4 = 16
+    // classes, 181 methods, 114 fields (measured).
+    assert_eq!(summary.renamable_classes, 16);
+    assert_eq!(summary.renamable_methods, 181);
+    assert_eq!(summary.renamable_fields, 114);
     assert_eq!(summary.reflected_members, 42);
     assert_eq!(summary.resource_names, 0);
     // 28 unresolvable reflective sites, all third-party-owned
