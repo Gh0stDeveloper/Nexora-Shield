@@ -1934,10 +1934,16 @@ fn promote_runtime_stages(
         ProductionStage::IntegrityGraph,
         Some(&runtime.output_sha256),
         &format!(
-            "graph_checks_verified={} signer_sha256={} foreign_libraries={}",
+            "graph_checks_verified={} signer_sha256={} foreign_libraries={} native_protected={} native_containers={}",
             verification.graph_checks_verified,
             verification.signer_sha256.as_deref().unwrap_or("none"),
-            runtime.foreign_libraries.len()
+            runtime.foreign_libraries.len(),
+            runtime
+                .foreign_libraries
+                .iter()
+                .filter(|record| record.protected)
+                .count(),
+            runtime.native_containers.len()
         ),
         details,
     )?;
@@ -2763,6 +2769,7 @@ mod tests {
             component_factory_delegate: None,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
+            native_containers: Vec::new(),
             diversity: None,
         };
         let rebuild = RebuildOutcome {

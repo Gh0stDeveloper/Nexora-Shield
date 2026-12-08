@@ -394,7 +394,16 @@ fn verify_payloads(
     }
     let mut abis = BTreeSet::new();
     for e in &directory.entries {
-        let bytes = read_decoded_entry(apk, e, 64 * 1024 * 1024)?;
+        // Native containers aggregate many libraries, so one
+        // container can exceed the single-library 64 MiB bound;
+        // give containers a larger host-read cap. The probe scan
+        // still runs over the full decoded bytes.
+        let cap = if crate::native_container::is_native_container_asset(&e.name) {
+            512 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        let bytes = read_decoded_entry(apk, e, cap)?;
         for value in &strings {
             for p in string_encodings(value) {
                 if p.len() >= 8 && bytes.windows(p.len()).any(|v| v == p.as_slice()) {

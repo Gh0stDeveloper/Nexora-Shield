@@ -141,6 +141,12 @@ pub struct OrdinaryExecutorMaterial {
     pub zipalign: Option<PathBuf>,
     /// `apksigner` override (`None` → `PATH` discovery).
     pub apksigner: Option<PathBuf>,
+    /// Per-library native encryption selection (round 11 Fase B,
+    /// tarea 1): the user's protect/exclude marks per
+    /// `(entry, ABI)`. `None` keeps the profile default — protect
+    /// every foreign library in Hardened/Maximum, passthrough in
+    /// Standard/Custom (PLAN §12.2).
+    pub native_library_selection: Option<crate::NativeLibrarySelection>,
 }
 
 impl OrdinaryExecutorMaterial {
@@ -161,6 +167,7 @@ impl OrdinaryExecutorMaterial {
             smali_java: None,
             zipalign: request.zipalign.clone(),
             apksigner: request.apksigner.clone(),
+            native_library_selection: None,
         }
     }
 }
@@ -215,6 +222,23 @@ impl OrdinaryProductionExecutor {
     #[must_use]
     pub fn with_attestation_verifier(mut self, verifier: Rc<dyn AttestationVerifier>) -> Self {
         self.attestation = Some(verifier);
+        self
+    }
+
+    /// Attach the user's per-library native encryption selection
+    /// (round 11 Fase B, tarea 1) to this executor's material:
+    /// which foreign `.so` files (per entry + ABI) to seal into
+    /// the per-ABI native containers in Hardened/Maximum.
+    /// Unlisted libraries keep the profile default (protect).
+    /// Standard/Custom keep the round-5 passthrough regardless
+    /// (PLAN §12.2); the selection is still validated against the
+    /// input inventory and recorded in the evidence reasons.
+    #[must_use]
+    pub fn with_native_library_selection(
+        mut self,
+        selection: crate::NativeLibrarySelection,
+    ) -> Self {
+        self.material.native_library_selection = Some(selection);
         self
     }
 
@@ -893,6 +917,30 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             )?;
             plan = plan.with_packed_dex_for_executor(delivery)?;
             plan = plan.with_content_packing_for_executor(packing)?;
+            // Round 11 Fase B, tarea 1 (PLAN §4.2 points 1–3, 8;
+            // §12.2): resolve the per-library native encryption
+            // plan against the TRANSFORMED APK's foreign-library
+            // inventory and attach it — staging seals the selected
+            // libraries into per-ABI containers under the same
+            // schedule. The profile gate encrypts only in
+            // Hardened/Maximum; Standard/Custom keep the round-5
+            // passthrough (recorded per library in the evidence).
+            // The DT_NEEDED graph is validated here, over the full
+            // graph per ABI, so a cycle or a missing app library
+            // refuses the run with its exact reason before any
+            // native build starts. Runtime loading is B2.
+            let gate_encrypts = matches!(
+                context.profile(),
+                crate::ProtectionProfile::Hardened | crate::ProtectionProfile::Maximum
+            );
+            let inventory = crate::foreign_native_libraries(transformed_apk)?;
+            let native_plan = crate::plan_native_encryption(
+                &inventory,
+                gate_encrypts,
+                self.material.native_library_selection.as_ref(),
+                &package,
+            )?;
+            plan = plan.with_native_encryption_for_executor(native_plan)?;
         }
         Ok(plan)
     }

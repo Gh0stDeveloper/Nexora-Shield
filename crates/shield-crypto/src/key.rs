@@ -88,6 +88,14 @@ pub enum KeyDomain {
     /// or purpose derives a different wrapping key, so the tables of
     /// one schedule never unwrap another schedule's wrapped keys.
     WhiteBoxWrap = 7,
+    /// One encrypted foreign native library (round 11 Fase B, tarea 1):
+    /// the per-entry content key for a `.so` sealed into the per-ABI
+    /// native container (`.dat` v2 section, see
+    /// `shield-core::native_container`), derived with this domain and
+    /// the full APK entry name as the logical id (e.g.
+    /// `lib/arm64-v8a/libfoo.so`), so the key of one library never
+    /// opens another and never collides with a DEX unit key.
+    NativeLibrary = 8,
     Generic = 255,
 }
 
@@ -102,6 +110,7 @@ impl KeyDomain {
             Self::DexUnit => b"dex-unit",
             Self::RuntimeImage => b"runtime-image",
             Self::WhiteBoxWrap => b"whitebox-wrap",
+            Self::NativeLibrary => b"native-library",
             Self::Generic => b"generic",
         }
     }

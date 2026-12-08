@@ -437,9 +437,11 @@ fn read_entry_bytes(apk: &Path, name: &str) -> Vec<u8> {
 }
 
 /// Round 5, analyst 3: an APK with two foreign libraries protects
-/// end to end — both `.so` files ship byte-identical, the guard binds
-/// them (final-verify would fail otherwise), and the rich evidence
-/// records both with their digests.
+/// end to end — the guard binds them (final-verify would fail
+/// otherwise), and the rich evidence records both with their
+/// digests. Round 11 B1 superseded the round-5 byte-identical
+/// passthrough at Hardened: both `.so` files are now sealed into
+/// their per-ABI native containers (see assertions inside).
 #[test]
 fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
     if std::env::var_os("NEXORA_SHIELD_EXECUTOR_E2E").is_none() {
@@ -473,20 +475,32 @@ fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
         .expect("executor must protect the fixture with foreign libraries");
     assert!(output.is_file(), "protected APK was not created");
 
-    // 1. Both foreign libraries ship byte-identical to the input.
-    assert_eq!(
-        read_entry_bytes(&output, "lib/arm64-v8a/libforeign_arm.so"),
-        arm,
-        "arm64 foreign library changed bytes"
-    );
-    assert_eq!(
-        read_entry_bytes(&output, "lib/x86_64/libforeign_x86.so"),
-        x86,
-        "x86_64 foreign library changed bytes"
-    );
+    // 1. Round 11 B1: at Hardened the foreign libraries are sealed
+    // into the per-ABI native containers
+    // (`assets/nexora-shield/native/native-<abi>.dat`) and no
+    // longer ship in clear under lib/. (Round 5 asserted
+    // byte-identical passthrough; §12.2 superseded that contract
+    // for Hardened/Maximum.)
+    let zip = read_zip_directory(&output).expect("read protected ZIP directory");
+    for entry in [
+        "lib/arm64-v8a/libforeign_arm.so",
+        "lib/x86_64/libforeign_x86.so",
+    ] {
+        assert!(
+            !zip.entries.iter().any(|candidate| candidate.name == entry),
+            "protected foreign library {entry} still ships in clear under lib/"
+        );
+    }
+    for abi in ["arm64-v8a", "x86_64"] {
+        assert!(
+            zip.entries
+                .iter()
+                .any(|entry| entry.name == format!("assets/nexora-shield/native/native-{abi}.dat")),
+            "native container for {abi} missing from the protected APK"
+        );
+    }
 
     // 2. The discreet runtime library is present alongside them.
-    let zip = read_zip_directory(&output).expect("read protected ZIP directory");
     assert!(
         zip.entries
             .iter()
@@ -541,6 +555,22 @@ fn executor_e2e_fixture_with_foreign_libraries_full_cycle() {
         rich.contains("foreign_libraries=2"),
         "integrity-graph evidence does not name the foreign-library count"
     );
+    // B1: both libraries are recorded protected, sealed into their
+    // per-ABI containers, and the integrity detail names both counts.
+    assert!(
+        rich.contains("native_protected=2"),
+        "integrity-graph evidence does not name the protected native-library count"
+    );
+    assert!(
+        rich.contains("native_containers=2"),
+        "integrity-graph evidence does not name the native-container count"
+    );
+    for abi in ["arm64-v8a", "x86_64"] {
+        assert!(
+            rich.contains(&format!("native-{abi}.dat")),
+            "rich evidence does not record the native container for {abi}"
+        );
+    }
 
     // The input variant is untouched by the run.
     assert_eq!(

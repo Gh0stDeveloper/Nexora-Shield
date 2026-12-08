@@ -112,6 +112,29 @@
 //! no-regression check) but the executor never emits it when
 //! encryption is requested.
 //!
+//! # Format v2 with a per-ABI native-library section (round 11 Fase B)
+//!
+//! The same `NXPK0002` v2 format gains a per-ABI section for
+//! encrypted foreign `.so` libraries (PLAN-ROUND-11.md §4.2 point
+//! 1; there is no v3). The section lives in its own asset per ABI
+//! (`assets/nexora-shield/native/native-<abi>.dat`): a cleartext
+//! header (v2 magic + version + section kind `1` + section magic
+//! `NXSO0001` + ABI + entry/load-order counts) and a cleartext
+//! directory (entry, ABI, SONAME, load index, plaintext length and
+//! SHA-256, ciphertext length and SHA-256, `DT_NEEDED` list), followed
+//! by one v2-sealed blob per library — each blob is a v2 unit in
+//! exactly the layout above (57-byte legacy or 89-byte wrapped
+//! header, XChaCha20-Poly1305 body), sealed under
+//! `KeyDomain::NativeLibrary` with the entry name as logical id and
+//! an AAD that additionally binds ABI, SONAME, plaintext digest,
+//! load index and the `DT_NEEDED` list. The full byte layout, the
+//! AAD field order, the reconciled `DT_NEEDED` dependency rule and
+//! the per-library selection defaults are documented in
+//! `crate::native_container`; `final_verify` checks the section's
+//! ciphertext digests from the cleartext directory without
+//! decrypting (the plaintext digests are re-verified on device in
+//! Fase B task 4).
+//!
 //! The packed DEX is delivered as an asset (`assets/nexora-shield/packed/
 //! <stem>.dat`) and is loaded by the generated stub Application through
 //! one of two loaders, chosen **at runtime** from `Build.VERSION.SDK_INT`

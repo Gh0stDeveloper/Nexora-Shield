@@ -613,6 +613,7 @@ impl ProductionExecutor for FakeExecutor {
             component_factory_delegate: None,
             native_sha256: native_libraries,
             foreign_libraries: Vec::new(),
+            native_containers: Vec::new(),
             diversity: if self.diversity_mismatch {
                 Some(RuntimeDiversityEvidence {
                     mode: "fake",

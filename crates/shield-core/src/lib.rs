@@ -20,6 +20,7 @@ mod executor;
 mod input_snapshot;
 mod integrated;
 mod keystore_rewrap;
+pub mod native_container;
 mod obfuscation_inventory;
 // The packer is wired into data-protection by the registered executor
 // (round 4): `AndroidRuntimePlan::pack_transformed_dex` packs the
@@ -41,9 +42,10 @@ use core::fmt;
 use core::str::FromStr;
 
 pub use android_runtime::{
-    foreign_native_libraries, resolve_executor_runtime_selection, verify_foreign_libraries,
-    AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence, DiversitySeedSource,
-    ForeignNativeLibrary, GuardKeySource, RuntimeDiversityEvidence, RuntimeStageEvidence,
+    foreign_native_libraries, plan_native_encryption, resolve_executor_runtime_selection,
+    verify_foreign_libraries, AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence,
+    DiversitySeedSource, ForeignNativeLibrary, GuardKeySource, NativeContainerEvidence,
+    NativeEncryptionPlan, NativeLibraryDecision, RuntimeDiversityEvidence, RuntimeStageEvidence,
     SmaliTools,
 };
 pub use attestation_executor::{
@@ -79,6 +81,13 @@ pub use keystore_rewrap::{
     RewrapLoad, RewrapStore, HARDWARE_REQUIRED_NO_KEYSTORE_REASON,
     HARDWARE_REQUIRED_SOFTWARE_REASON, REWRAP_DIR_NAME, REWRAP_FILE_SUFFIX, REWRAP_GCM_IV_LEN,
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
+};
+pub use native_container::{
+    elf_dynamic_info, is_native_container_asset, is_system_library, native_container_asset_name,
+    native_load_order, open_native_container, pack_native_container, parse_native_container,
+    suggest_classification, validate_selection_against, ElfDynamicInfo, NativeContainerDirectory,
+    NativeContainerEntryInfo, NativeContainerError, NativeLibraryNode, NativeLibrarySealInput,
+    NativeLibrarySelection, OpenedNativeLibrary, PackedNativeContainer, SuggestedClassification,
 };
 pub use obfuscation_inventory::{
     build_inventory_for_apk, inventory_rename_selection, ExclusionReason,

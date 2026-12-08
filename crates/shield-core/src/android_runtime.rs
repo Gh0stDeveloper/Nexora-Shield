@@ -20,6 +20,12 @@ use crate::{
     },
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
+    native_container::{
+        effective_soname, elf_dynamic_info, is_native_container_asset, native_container_asset_name,
+        native_load_order, pack_native_container, parse_native_container, suggest_classification,
+        validate_selection_against, NativeLibraryNode, NativeLibrarySealInput,
+        NativeLibrarySelection,
+    },
     packer::{
         pack_dex, packed_asset_file_name, unpack_dex, PackedDexDelivery, PackingSchedule,
         CORE_COMPONENT_FACTORY_BINARY_NAME, CORE_COMPONENT_FACTORY_CLASS,
@@ -207,6 +213,16 @@ pub struct AndroidRuntimePlan {
     /// lane, which has no content schedule, and any executor run
     /// whose profile did not ask for encryption).
     packing: Option<PackingSchedule>,
+    /// Encrypted foreign-library plan (round 11 Fase B, tarea 1):
+    /// the per-library selection decisions, the per-ABI `DT_NEEDED`
+    /// load order and the container contents staging must seal.
+    /// `None` is the round-5 passthrough lane (the integrated lane,
+    /// and any run whose plan never attached one): every foreign
+    /// library ships byte-identical in `lib/<abi>/`. Attaching
+    /// requires the encrypted packing schedule (the same schedule
+    /// that seals the DEX units) whenever any library is selected
+    /// for protection.
+    native_encryption: Option<NativeEncryptionPlan>,
 }
 impl fmt::Debug for AndroidRuntimePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -271,9 +287,33 @@ pub struct RuntimeStageEvidence {
     /// guard binds each of these digests (see `add_guard`), and
     /// `final_verify` recomputes this inventory from the finished APK,
     /// so the evidence can never disagree with the shipped APK. Empty
-    /// when the input carries no foreign libraries.
+    /// when the input carries no foreign libraries. Round 11 Fase B:
+    /// a selected (protected) library is recorded here with its
+    /// ciphertext digest and container asset instead of a `lib/`
+    /// entry — it does not ship in `lib/<abi>/` at all (see
+    /// `native_containers`); an unselected one keeps the round-5
+    /// passthrough record, byte-identical in `lib/<abi>/`.
     pub foreign_libraries: Vec<ForeignNativeLibrary>,
+    /// Per-ABI encrypted native containers staged into the APK
+    /// (round 11 Fase B, tarea 1): the container asset, its ABI and
+    /// its entries in `DT_NEEDED` load order. Empty on the passthrough
+    /// lane. Runtime decryption/loading of these containers is
+    /// Fase B task 4 (B2) — staging only seals them.
+    pub native_containers: Vec<NativeContainerEvidence>,
     pub diversity: Option<RuntimeDiversityEvidence>,
+}
+
+/// Evidence record of one staged per-ABI native container
+/// (round 11 Fase B, tarea 1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeContainerEvidence {
+    /// Container asset path, e.g.
+    /// `assets/nexora-shield/native/native-arm64-v8a.dat`.
+    pub asset: String,
+    /// ABI directory name.
+    pub abi: String,
+    /// Entries in `DT_NEEDED` load order (dependencies first).
+    pub entries: Vec<String>,
 }
 
 impl ProductionBuildContext {
@@ -518,6 +558,7 @@ impl ProductionBuildContext {
             diversity,
             packed: None,
             packing: None,
+            native_encryption: None,
         })
     }
 }
@@ -777,6 +818,68 @@ impl AndroidRuntimePlan {
         self.packing.as_ref()
     }
 
+    /// Attach an encrypted-native-library plan to the plan
+    /// (round 11 Fase B, tarea 1). Staging then seals every
+    /// selected library into its per-ABI native container under
+    /// the run's content schedule, deletes the selected `lib/`
+    /// entries, and records the ciphertext digests in the staged
+    /// evidence. Unselected libraries keep the round-5 passthrough.
+    ///
+    /// Attach order mirrors the packed lane: after the packed
+    /// delivery and the content-packing schedule, before the
+    /// integrity guard is bound (the guard manifest must cover the
+    /// containers and must not list the deleted `lib/` entries).
+    ///
+    /// # Errors
+    /// Rejects attaching after the guard is bound, attaching
+    /// twice, a plan whose decisions do not exactly cover the
+    /// plan snapshot's foreign inventory, and a plan that protects
+    /// any library without an encrypted packing schedule attached
+    /// (there would be no key to seal under — fail closed instead
+    /// of silently shipping plaintext).
+    pub fn with_native_encryption_for_executor(
+        mut self,
+        plan: NativeEncryptionPlan,
+    ) -> Result<Self> {
+        if self.guard.is_some() {
+            return Err(refuse(
+                "native library encryption plan must attach before the integrity guard is bound",
+            ));
+        }
+        if self.native_encryption.is_some() {
+            return Err(refuse("native library encryption plan is already attached"));
+        }
+        if plan.protected_count() > 0 && self.packing.is_none() {
+            return Err(refuse(
+                "native library encryption requires an encrypted packing schedule (attach the content packing first)",
+            ));
+        }
+        let snapshot_path = self.snapshot.path();
+        let inventory = foreign_native_libraries(&snapshot_path)?;
+        let planned: BTreeSet<(&str, &str)> = plan
+            .decisions
+            .iter()
+            .map(|decision| (decision.entry.as_str(), decision.abi.as_str()))
+            .collect();
+        let actual: BTreeSet<(&str, &str)> = inventory
+            .iter()
+            .map(|record| (record.entry.as_str(), record.abi.as_str()))
+            .collect();
+        if planned != actual {
+            return Err(refuse(
+                "native library encryption plan decisions do not match the plan snapshot's foreign library inventory",
+            ));
+        }
+        self.native_encryption = Some(plan);
+        Ok(self)
+    }
+
+    /// The encrypted-native-library plan, when attached.
+    #[must_use]
+    pub fn native_encryption_plan(&self) -> Option<&NativeEncryptionPlan> {
+        self.native_encryption.as_ref()
+    }
+
     /// Per-build derivation constants for `derive_content_root`
     /// (plan §3.1, ingredient 2): the material the runtime stub
     /// re-derives the content root from, so packer and stub must
@@ -942,7 +1045,29 @@ impl AndroidRuntimePlan {
         // guard binds (`add_guard` digests every `lib/` payload as a
         // Native artifact), so the record below is the record the
         // final APK must match.
-        let foreign_libraries = foreign_native_libraries(&source)?;
+        let mut foreign_libraries = foreign_native_libraries(&source)?;
+        // Round 11 Fase B, tarea 1: merge the attached encryption
+        // plan's decisions into the evidence records. The plan was
+        // built (and graph-validated) against this same snapshot
+        // inventory at attach time; a record with no decision
+        // keeps the passthrough defaults. The sealing itself
+        // happens below, just before the guard is computed, so
+        // the ciphertext digests land in these records before the
+        // evidence is built.
+        if let Some(plan) = &self.native_encryption {
+            for record in &mut foreign_libraries {
+                if let Some(decision) = plan.decision_for(&record.entry, &record.abi) {
+                    record.protected = decision.protected;
+                    record.selection_reason = decision.reason.clone();
+                    record.suggested_classification = decision.suggested_classification.clone();
+                    record.load_order_index = decision.load_order_index;
+                    if decision.protected {
+                        record.container_entry = Some(native_container_asset_name(&record.abi));
+                    }
+                }
+            }
+        }
+        let mut native_containers: Vec<NativeContainerEvidence> = Vec::new();
         let root = source
             .parent()
             .ok_or_else(|| refuse("invalid runtime workspace"))?;
@@ -1152,6 +1277,75 @@ impl AndroidRuntimePlan {
             );
         }
         replacements.extend(self.assets.clone());
+        // Round 11 Fase B, tarea 1: seal every selected foreign
+        // library into its per-ABI native container (under the
+        // run's content schedule, the same schedule that seals
+        // the DEX units), delete the selected `lib/` entries, and
+        // record each ciphertext digest in the evidence. This
+        // runs BEFORE `add_guard`, so the guard manifest binds
+        // the container assets and never lists the deleted
+        // plaintext libraries. Unselected libraries are untouched:
+        // byte-identical passthrough in `lib/<abi>/`, still bound
+        // by the guard and still checked by `final_verify`.
+        // Runtime decryption/loading is Fase B task 4 (B2); until
+        // then an APK with sealed libraries does not boot — this
+        // stage only produces and proves the sealed bytes.
+        if let Some(plan) = &self.native_encryption {
+            if !plan.containers.is_empty() {
+                let packing = self.packing.as_ref().ok_or_else(|| {
+                    refuse("native library encryption requires an encrypted packing schedule")
+                })?;
+                for (abi, entries) in &plan.containers {
+                    let mut inputs: Vec<NativeLibrarySealInput> = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let record = foreign_libraries
+                            .iter()
+                            .find(|record| &record.entry == entry)
+                            .ok_or_else(|| {
+                                refuse("native encryption plan entry is missing from the inventory")
+                            })?;
+                        let zip_entry = directory
+                            .entries
+                            .iter()
+                            .find(|candidate| &candidate.name == entry)
+                            .ok_or_else(|| {
+                                refuse("native library entry is missing from the APK")
+                            })?;
+                        let plaintext = read_decoded_entry(&source, zip_entry, 64 * 1024 * 1024)?;
+                        inputs.push(NativeLibrarySealInput {
+                            entry: entry.clone(),
+                            abi: abi.clone(),
+                            soname: record.soname.clone(),
+                            dt_needed: record.dt_needed.clone(),
+                            plaintext,
+                        });
+                    }
+                    let packed = pack_native_container(
+                        abi,
+                        &inputs,
+                        &packing.schedule,
+                        packing.white_box_tables.as_ref(),
+                    )
+                    .map_err(|error| refuse(&error.to_string()))?;
+                    let asset = native_container_asset_name(abi);
+                    additions.insert(asset.clone(), packed.bytes);
+                    for info in &packed.entries {
+                        deletions.insert(info.entry.clone());
+                        if let Some(record) = foreign_libraries
+                            .iter_mut()
+                            .find(|record| record.entry == info.entry)
+                        {
+                            record.ciphertext_sha256 = Some(hex_lower(&info.ciphertext_sha256));
+                        }
+                    }
+                    native_containers.push(NativeContainerEvidence {
+                        asset,
+                        abi: abi.clone(),
+                        entries: entries.clone(),
+                    });
+                }
+            }
+        }
         self.add_guard(&mut replacements, &mut additions, &deletions)?;
         self.context.verify_input_unchanged()?;
         rewrite_with_additions_and_deletions(
@@ -1199,6 +1393,7 @@ impl AndroidRuntimePlan {
                 component_factory_delegate,
                 native_sha256: native_hashes,
                 foreign_libraries,
+                native_containers,
                 diversity: self
                     .diversity
                     .as_ref()
@@ -1683,7 +1878,14 @@ fn verify_runtime_output(
             .get(&entry.name)
             .or_else(|| additions.get(&entry.name))
         {
-            let actual = read_decoded_entry(output, entry, 64 * 1024 * 1024)?;
+            // Native containers aggregate many libraries and can
+            // exceed the single-entry 64 MiB bound (round 11 B1).
+            let cap = if is_native_container_asset(&entry.name) {
+                512 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            let actual = read_decoded_entry(output, entry, cap)?;
             if &actual != expected {
                 return Err(refuse("final runtime payload differs from verified input"));
             }
@@ -1989,14 +2191,51 @@ pub struct ForeignNativeLibrary {
     pub entry: String,
     /// ABI directory name, e.g. `arm64-v8a`.
     pub abi: String,
-    /// SHA-256 (hex, lowercase) of the decoded `.so` bytes.
+    /// SHA-256 (hex, lowercase) of the decoded plaintext `.so`
+    /// bytes (round 11 Fase B: the plaintext digest — for a
+    /// protected library it is verified against the decrypted
+    /// bytes at runtime in B2; `final_verify` checks it against
+    /// the container directory without decrypting).
     pub sha256: String,
-    /// Decoded size in bytes.
+    /// Decoded plaintext size in bytes.
     pub size_bytes: u64,
     /// ELF `e_ident[EI_CLASS]` (1 = 32-bit, 2 = 64-bit).
     pub elf_class: u8,
     /// ELF `e_machine` (183 = `AArch64`, 62 = `x86-64`, 40 = `ARM`, 3 = `x86`).
     pub elf_machine: u16,
+    /// Effective SONAME (`DT_SONAME`, or the file name when the ELF
+    /// carries none): the name the linker resolves this library by.
+    pub soname: String,
+    /// `DT_NEEDED` names from the ELF, in ELF order.
+    pub dt_needed: Vec<String>,
+    /// Whether this library is sealed into the per-ABI native
+    /// container instead of shipping in `lib/<abi>/` (round 11
+    /// Fase B). `false` is the round-5 passthrough: byte-identical
+    /// in `lib/<abi>/`, still in the integrity manifest, still
+    /// checked record by record by `final_verify`.
+    pub protected: bool,
+    /// Why this selection was made (evidence): `default-protect-all`,
+    /// `user-selected-protect`, `user-selected-exclude`,
+    /// `profile-passthrough-standard-custom`, or
+    /// `unprotected-passthrough` (no encryption plan attached).
+    pub selection_reason: String,
+    /// The protector's suggested own/third-party classification
+    /// (`own` / `third-party`, or `unknown` when no plan computed
+    /// one). A suggestion only — `selection_reason` records the
+    /// decision that actually governed.
+    pub suggested_classification: String,
+    /// SHA-256 (hex, lowercase) of the sealed blob in the native
+    /// container, when protected. `final_verify` recomputes it
+    /// from the final APK's container directory without
+    /// decrypting anything.
+    pub ciphertext_sha256: Option<String>,
+    /// Native container asset holding this library, when protected.
+    pub container_entry: Option<String>,
+    /// Position in the per-ABI `DT_NEEDED` topological order over
+    /// the FULL graph (selected and unselected libraries), when
+    /// the graph was validated for encryption. `None` on the
+    /// passthrough lane.
+    pub load_order_index: Option<u32>,
 }
 
 /// Inventory every foreign native library in an APK, validating each
@@ -2055,6 +2294,17 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
         }
         let bytes = read_decoded_entry(path, entry, 64 * 1024 * 1024)?;
         let (elf_class, elf_machine) = validate_foreign_library_bytes(&bytes, abi)?;
+        // Round 11 Fase B: read the dynamic-linking facts the
+        // `DT_NEEDED` graph needs. A structurally valid ELF whose
+        // dynamic section cannot be resolved refuses here,
+        // fail-closed, naming the entry.
+        let dynamic = elf_dynamic_info(&bytes).map_err(|error| {
+            refuse(&format!(
+                "foreign native library '{}' dynamic section cannot be read: {error}",
+                entry.name
+            ))
+        })?;
+        let soname = effective_soname(&entry.name, &dynamic);
         let size_bytes = u64::try_from(bytes.len())
             .map_err(|_| refuse("foreign native library exceeds host size limits"))?;
         libraries.push(ForeignNativeLibrary {
@@ -2064,29 +2314,317 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
             size_bytes,
             elf_class,
             elf_machine,
+            soname,
+            dt_needed: dynamic.dt_needed,
+            // Inventory records are passthrough by default; the
+            // encryption plan (when attached) rewrites these at
+            // staging time. `suggested_classification` stays
+            // `unknown` until a plan computes the heuristic.
+            protected: false,
+            selection_reason: "unprotected-passthrough".to_owned(),
+            suggested_classification: "unknown".to_owned(),
+            ciphertext_sha256: None,
+            container_entry: None,
+            load_order_index: None,
         });
     }
     libraries.sort_by(|left, right| left.entry.cmp(&right.entry));
     Ok(libraries)
 }
 
-/// Recompute the foreign-library inventory of an APK and compare it
+/// Recompute the foreign-library state of an APK and compare it
 /// record-for-record against the staged evidence. The final-verify
 /// stage calls this on the finished APK: a library dropped, added,
 /// renamed or changed after staging fails closed here, so the
 /// evidence can never disagree with the shipped APK.
 ///
+/// Round 11 Fase B splits the comparison in two, without ever
+/// decrypting: unselected (passthrough) libraries must be present
+/// in `lib/<abi>/` with identical core fields (entry, ABI,
+/// plaintext digest and size, ELF class/machine, SONAME,
+/// `DT_NEEDED`); selected (protected) libraries must be ABSENT from
+/// `lib/` and present, in load order, in their per-ABI native
+/// container, whose cleartext directory must match the evidence
+/// record for record — plaintext digest and size, ciphertext
+/// digest, SONAME, `DT_NEEDED`. The selection reason, the suggested
+/// classification and the full-graph load-order index are
+/// evidence-only fields (they describe the protect-time decision,
+/// not bytes in the final APK) and are not compared against the
+/// recomputed inventory.
+///
 /// # Errors
-/// Rejects an unreadable APK, a structurally invalid foreign library,
-/// and any difference from the expected inventory.
+/// Rejects an unreadable APK, a structurally invalid foreign
+/// library or container, and any difference from the expected
+/// inventory.
 pub fn verify_foreign_libraries(apk: &Path, expected: &[ForeignNativeLibrary]) -> Result<()> {
+    let mismatch = "foreign native libraries in the final APK differ from the staged evidence; a third-party library was dropped, added or changed after staging";
     let actual = foreign_native_libraries(apk)?;
-    if actual != expected {
-        return Err(refuse(
-            "foreign native libraries in the final APK differ from the staged evidence; a third-party library was dropped, added or changed after staging",
-        ));
+    // Passthrough subset: same records, core fields compared.
+    let expected_plain: Vec<&ForeignNativeLibrary> =
+        expected.iter().filter(|record| !record.protected).collect();
+    if actual.len() != expected_plain.len() {
+        return Err(refuse(mismatch));
+    }
+    for expected_record in &expected_plain {
+        let actual_record = actual
+            .iter()
+            .find(|record| record.entry == expected_record.entry)
+            .ok_or_else(|| refuse(mismatch))?;
+        if actual_record.abi != expected_record.abi
+            || actual_record.sha256 != expected_record.sha256
+            || actual_record.size_bytes != expected_record.size_bytes
+            || actual_record.elf_class != expected_record.elf_class
+            || actual_record.elf_machine != expected_record.elf_machine
+            || actual_record.soname != expected_record.soname
+            || actual_record.dt_needed != expected_record.dt_needed
+            || expected_record.ciphertext_sha256.is_some()
+            || expected_record.container_entry.is_some()
+        {
+            return Err(refuse(mismatch));
+        }
+    }
+    // Protected subset, grouped by ABI.
+    let mut protected_by_abi: BTreeMap<&str, Vec<&ForeignNativeLibrary>> = BTreeMap::new();
+    for record in expected.iter().filter(|record| record.protected) {
+        if actual
+            .iter()
+            .any(|candidate| candidate.entry == record.entry)
+        {
+            return Err(refuse(mismatch));
+        }
+        if record.ciphertext_sha256.is_none() || record.container_entry.is_none() {
+            return Err(refuse(mismatch));
+        }
+        protected_by_abi
+            .entry(record.abi.as_str())
+            .or_default()
+            .push(record);
+    }
+    if protected_by_abi.is_empty() {
+        // No encryption this run: also refuse stray containers.
+        let directory = read_zip_directory(apk)?;
+        if directory
+            .entries
+            .iter()
+            .any(|entry| is_native_container_asset(&entry.name))
+        {
+            return Err(refuse(mismatch));
+        }
+        return Ok(());
+    }
+    let directory = read_zip_directory(apk)?;
+    let expected_assets: BTreeSet<String> = protected_by_abi
+        .keys()
+        .map(|abi| native_container_asset_name(abi))
+        .collect();
+    for entry in &directory.entries {
+        if is_native_container_asset(&entry.name) && !expected_assets.contains(&entry.name) {
+            return Err(refuse(mismatch));
+        }
+    }
+    for (abi, records) in &protected_by_abi {
+        let asset = native_container_asset_name(abi);
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == asset)
+            .ok_or_else(|| refuse(mismatch))?;
+        // 512 MiB decoded cap: a container holds whole libraries
+        // (each ≤ 64 MiB by the inventory cap); the cap only
+        // bounds the host read, the digests below do the proving.
+        let bytes = read_decoded_entry(apk, entry, 512 * 1024 * 1024)?;
+        let parsed = parse_native_container(&bytes)
+            .map_err(|error| refuse(&format!("{mismatch} ({error})")))?;
+        if parsed.abi != *abi || parsed.entries.len() != records.len() {
+            return Err(refuse(mismatch));
+        }
+        // The directory order must be the expected selected
+        // subsequence of the full-graph load order.
+        let mut ordered: Vec<&ForeignNativeLibrary> = records.clone();
+        ordered.sort_by_key(|record| record.load_order_index.unwrap_or(u32::MAX));
+        for ((info, expected_record), (start, end)) in
+            parsed.entries.iter().zip(&ordered).zip(&parsed.blob_ranges)
+        {
+            // The ciphertext digest is recomputed over the blob
+            // bytes themselves — hashing ciphertext is not
+            // decrypting, and it is what pins the sealed bytes to
+            // the evidence (a flipped ciphertext byte fails here
+            // even though the directory still parses).
+            if sha256(&bytes[*start..*end]) != info.ciphertext_sha256 {
+                return Err(refuse(mismatch));
+            }
+            if info.entry != expected_record.entry
+                || info.abi != expected_record.abi
+                || info.soname != expected_record.soname
+                || hex_lower(&info.plaintext_sha256) != expected_record.sha256
+                || info.plaintext_len != expected_record.size_bytes
+                || expected_record.ciphertext_sha256.as_deref()
+                    != Some(hex_lower(&info.ciphertext_sha256).as_str())
+                || info.dt_needed != expected_record.dt_needed
+                || expected_record.container_entry.as_deref() != Some(asset.as_str())
+            {
+                return Err(refuse(mismatch));
+            }
+        }
     }
     Ok(())
+}
+
+/// One library's resolved encryption decision (round 11 Fase B,
+/// tarea 1): what staging must do with it and why. Merged into the
+/// staged `ForeignNativeLibrary` evidence records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeLibraryDecision {
+    /// Full APK entry name.
+    pub entry: String,
+    /// ABI directory name.
+    pub abi: String,
+    /// Whether the library is sealed into the native container.
+    pub protected: bool,
+    /// Why: `default-protect-all`, `user-selected-protect`,
+    /// `user-selected-exclude` or
+    /// `profile-passthrough-standard-custom`.
+    pub reason: String,
+    /// Suggested own/third-party classification (`own` /
+    /// `third-party`): a heuristic suggestion, never the decision.
+    pub suggested_classification: String,
+    /// Position in the per-ABI full-graph topological order, when
+    /// the ABI's graph was validated (some library protected).
+    pub load_order_index: Option<u32>,
+}
+
+/// The encrypted-native-library plan attached to a runtime plan
+/// (round 11 Fase B, tarea 1): per-library decisions plus, per
+/// ABI with at least one protected library, the container entries
+/// in `DT_NEEDED` load order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeEncryptionPlan {
+    /// One decision per foreign library in the input inventory.
+    pub decisions: Vec<NativeLibraryDecision>,
+    /// ABI → protected entries in container load order (the
+    /// selected subsequence of the full topological order).
+    pub containers: BTreeMap<String, Vec<String>>,
+}
+
+impl NativeEncryptionPlan {
+    /// The decision for one `(entry, ABI)`, when planned.
+    #[must_use]
+    pub fn decision_for(&self, entry: &str, abi: &str) -> Option<&NativeLibraryDecision> {
+        self.decisions
+            .iter()
+            .find(|decision| decision.entry == entry && decision.abi == abi)
+    }
+
+    /// Number of libraries selected for protection.
+    #[must_use]
+    pub fn protected_count(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.protected)
+            .count()
+    }
+}
+
+/// Resolve the per-library encryption decisions for one run
+/// (round 11 Fase B, tarea 1, PLAN §4.2 point 8 + §12.2):
+///
+/// * `gate_encrypts` is the profile gate — true only for
+///   Hardened/Maximum. When false (Standard/Custom), every library
+///   is passthrough with reason
+///   `profile-passthrough-standard-custom`, whatever the selection
+///   says (the round-5 behaviour, §12.2).
+/// * When the gate encrypts, an explicit user decision wins
+///   (`user-selected-protect` / `user-selected-exclude`); an
+///   unlisted library is protected by default
+///   (`default-protect-all`).
+///
+/// For every ABI carrying at least one protected library, the
+/// `DT_NEEDED` graph over the FULL inventory of that ABI is
+/// validated and ordered (see `native_container` module docs for
+/// the reconciled rule); the container order is the protected
+/// subsequence. ABIs with no protected library skip graph
+/// validation and keep passthrough load order `None`.
+///
+/// # Errors
+/// Refuses a selection naming a library outside the inventory,
+/// and any graph refusal (missing non-system dependency, cycle,
+/// ambiguous SONAME) with its exact reason.
+pub fn plan_native_encryption(
+    inventory: &[ForeignNativeLibrary],
+    gate_encrypts: bool,
+    selection: Option<&NativeLibrarySelection>,
+    application_id: &str,
+) -> Result<NativeEncryptionPlan> {
+    if let Some(selection) = selection {
+        let known: Vec<(String, String)> = inventory
+            .iter()
+            .map(|record| (record.entry.clone(), record.abi.clone()))
+            .collect();
+        validate_selection_against(selection, &known)
+            .map_err(|error| refuse(&error.to_string()))?;
+    }
+    let mut decisions: Vec<NativeLibraryDecision> = Vec::with_capacity(inventory.len());
+    for record in inventory {
+        let suggested = suggest_classification(&record.entry, application_id);
+        let (protected, reason) = if gate_encrypts {
+            match selection.and_then(|sel| sel.decision(&record.entry, &record.abi)) {
+                Some(true) => (true, "user-selected-protect".to_owned()),
+                Some(false) => (false, "user-selected-exclude".to_owned()),
+                None => (true, "default-protect-all".to_owned()),
+            }
+        } else {
+            (false, "profile-passthrough-standard-custom".to_owned())
+        };
+        decisions.push(NativeLibraryDecision {
+            entry: record.entry.clone(),
+            abi: record.abi.clone(),
+            protected,
+            reason,
+            suggested_classification: suggested.as_str().to_owned(),
+            load_order_index: None,
+        });
+    }
+    // Per-ABI graph validation + order, only where encryption is
+    // actually happening.
+    let mut containers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut abis: BTreeSet<String> = BTreeSet::new();
+    for decision in &decisions {
+        if decision.protected {
+            abis.insert(decision.abi.clone());
+        }
+    }
+    for abi in &abis {
+        let nodes: Vec<NativeLibraryNode> = inventory
+            .iter()
+            .filter(|record| &record.abi == abi)
+            .map(|record| NativeLibraryNode {
+                entry: record.entry.clone(),
+                abi: record.abi.clone(),
+                soname: record.soname.clone(),
+                dt_needed: record.dt_needed.clone(),
+            })
+            .collect();
+        let order = native_load_order(&nodes).map_err(|error| refuse(&error.to_string()))?;
+        let mut container_entries: Vec<String> = Vec::new();
+        for (position, node_index) in order.iter().enumerate() {
+            let node = &nodes[*node_index];
+            if let Some(decision) = decisions
+                .iter_mut()
+                .find(|decision| decision.entry == node.entry && &decision.abi == abi)
+            {
+                decision.load_order_index =
+                    Some(u32::try_from(position).map_err(|_| refuse("too many native libraries"))?);
+                if decision.protected {
+                    container_entries.push(node.entry.clone());
+                }
+            }
+        }
+        containers.insert(abi.clone(), container_entries);
+    }
+    Ok(NativeEncryptionPlan {
+        decisions,
+        containers,
+    })
 }
 
 /// Structural ELF check for one foreign library: enough to prove the
@@ -2741,6 +3279,556 @@ mod tests {
                 "corrupt library was not refused as a foreign library: {error}"
             );
         }
+    }
+
+    // --- Round 11 Fase B, tarea 1: native encryption plan +
+    // mixed-selection final verification (host side; runtime
+    // loading is B2) ---
+
+    /// Minimal ELF64 (`AArch64`, `ET_DYN`) with `PT_LOAD` + `PT_DYNAMIC`,
+    /// `SONAME` and `DT_NEEDED` — passes both the structural foreign
+    /// validation and the DT parser. Virtual addresses equal file
+    /// offsets (identity `PT_LOAD`).
+    fn elf64_with_dynamic(soname: Option<&str>, needed: &[&str]) -> Vec<u8> {
+        let mut strtab: Vec<u8> = vec![0];
+        let intern = |value: &str, strtab: &mut Vec<u8>| -> u64 {
+            let offset = strtab.len() as u64;
+            strtab.extend_from_slice(value.as_bytes());
+            strtab.push(0);
+            offset
+        };
+        let soname_offset = soname.map(|value| intern(value, &mut strtab));
+        let needed_offsets: Vec<u64> = needed
+            .iter()
+            .map(|name| intern(name, &mut strtab))
+            .collect();
+        let dynamic_offset = 64 + 2 * 56;
+        let dyn_count = needed.len() + usize::from(soname.is_some()) + 3;
+        let strtab_offset = dynamic_offset + dyn_count * 16;
+        let total_len = strtab_offset + strtab.len();
+        let mut out = vec![0_u8; total_len];
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 1;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&3_u16.to_le_bytes());
+        out[18..20].copy_from_slice(&183_u16.to_le_bytes());
+        out[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        out[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        out[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        out[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        out[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        let put64 = |out: &mut Vec<u8>, at: usize, value: u64| {
+            out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |out: &mut Vec<u8>, at: usize, value: u32| {
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put32(&mut out, 64, 1);
+        put64(&mut out, 64 + 32, total_len as u64);
+        put64(&mut out, 64 + 40, total_len as u64);
+        put64(&mut out, 64 + 48, 0x1000);
+        put32(&mut out, 120, 2);
+        put64(&mut out, 120 + 8, dynamic_offset as u64);
+        put64(&mut out, 120 + 16, dynamic_offset as u64);
+        put64(&mut out, 120 + 24, dynamic_offset as u64);
+        put64(&mut out, 120 + 32, (dyn_count * 16) as u64);
+        put64(&mut out, 120 + 40, (dyn_count * 16) as u64);
+        put64(&mut out, 120 + 48, 8);
+        let mut at = dynamic_offset;
+        for offset in &needed_offsets {
+            put64(&mut out, at, 1);
+            put64(&mut out, at + 8, *offset);
+            at += 16;
+        }
+        if let Some(offset) = soname_offset {
+            put64(&mut out, at, 14);
+            put64(&mut out, at + 8, offset);
+            at += 16;
+        }
+        put64(&mut out, at, 5);
+        put64(&mut out, at + 8, strtab_offset as u64);
+        at += 16;
+        put64(&mut out, at, 10);
+        put64(&mut out, at + 8, strtab.len() as u64);
+        at += 16;
+        put64(&mut out, at, 0);
+        put64(&mut out, at + 8, 0);
+        out[strtab_offset..strtab_offset + strtab.len()].copy_from_slice(&strtab);
+        out
+    }
+
+    fn native_record(
+        entry: &str,
+        soname: &str,
+        needed: &[&str],
+        plaintext: &[u8],
+    ) -> ForeignNativeLibrary {
+        ForeignNativeLibrary {
+            entry: entry.to_owned(),
+            abi: "arm64-v8a".to_owned(),
+            sha256: hex_lower(&sha256(plaintext)),
+            size_bytes: plaintext.len() as u64,
+            elf_class: 2,
+            elf_machine: 183,
+            soname: soname.to_owned(),
+            dt_needed: needed.iter().map(|name| (*name).to_owned()).collect(),
+            protected: false,
+            selection_reason: "unprotected-passthrough".to_owned(),
+            suggested_classification: "unknown".to_owned(),
+            ciphertext_sha256: None,
+            container_entry: None,
+            load_order_index: None,
+        }
+    }
+
+    fn native_plan_inventory() -> Vec<ForeignNativeLibrary> {
+        vec![
+            native_record(
+                "lib/arm64-v8a/libcore.so",
+                "libcore.so",
+                &["libc.so", "libm.so"],
+                &elf64_with_dynamic(Some("libcore.so"), &["libc.so", "libm.so"]),
+            ),
+            native_record(
+                "lib/arm64-v8a/libb.so",
+                "libb.so",
+                &["libcore.so", "libc.so"],
+                &elf64_with_dynamic(Some("libb.so"), &["libcore.so", "libc.so"]),
+            ),
+            native_record(
+                "lib/arm64-v8a/liba.so",
+                "liba.so",
+                &["libb.so"],
+                &elf64_with_dynamic(Some("liba.so"), &["libb.so"]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn native_plan_defaults_protect_all_and_orders_dependencies_first() {
+        let inventory = native_plan_inventory();
+        let plan = plan_native_encryption(&inventory, true, None, "com.example.app")
+            .expect("plan with gate on");
+        assert_eq!(plan.protected_count(), 3);
+        assert!(plan
+            .decisions
+            .iter()
+            .all(|decision| decision.reason == "default-protect-all"));
+        // Container order is the full topological order here (all
+        // selected): core, b, a.
+        assert_eq!(
+            plan.containers.get("arm64-v8a").expect("container"),
+            &vec![
+                "lib/arm64-v8a/libcore.so".to_owned(),
+                "lib/arm64-v8a/libb.so".to_owned(),
+                "lib/arm64-v8a/liba.so".to_owned(),
+            ]
+        );
+        assert_eq!(
+            plan.decision_for("lib/arm64-v8a/libcore.so", "arm64-v8a")
+                .expect("core decision")
+                .load_order_index,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn native_plan_standard_gate_is_passthrough() {
+        let inventory = native_plan_inventory();
+        let mut selection = NativeLibrarySelection::new();
+        selection.set("lib/arm64-v8a/liba.so", "arm64-v8a", true);
+        let plan = plan_native_encryption(&inventory, false, Some(&selection), "com.example.app")
+            .expect("plan with gate off");
+        assert_eq!(plan.protected_count(), 0);
+        assert!(plan.containers.is_empty());
+        assert!(plan
+            .decisions
+            .iter()
+            .all(|decision| decision.reason == "profile-passthrough-standard-custom"));
+    }
+
+    #[test]
+    fn native_plan_user_exclusion_keeps_selected_dependents() {
+        // libb excluded (passthrough); liba (selected) depends on
+        // libb (unselected): the order is over the FULL graph, so
+        // libb still precedes liba and the container carries only
+        // the selected subsequence [libcore, liba].
+        let inventory = native_plan_inventory();
+        let mut selection = NativeLibrarySelection::new();
+        selection.set("lib/arm64-v8a/libb.so", "arm64-v8a", false);
+        let plan = plan_native_encryption(&inventory, true, Some(&selection), "com.example.app")
+            .expect("plan with exclusion");
+        assert_eq!(plan.protected_count(), 2);
+        let excluded = plan
+            .decision_for("lib/arm64-v8a/libb.so", "arm64-v8a")
+            .expect("libb decision");
+        assert!(!excluded.protected);
+        assert_eq!(excluded.reason, "user-selected-exclude");
+        assert_eq!(excluded.load_order_index, Some(1));
+        assert_eq!(
+            plan.containers.get("arm64-v8a").expect("container"),
+            &vec![
+                "lib/arm64-v8a/libcore.so".to_owned(),
+                "lib/arm64-v8a/liba.so".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_plan_refuses_cycle_missing_and_unknown_selection() {
+        // Cycle: a <-> b.
+        let cyclic = vec![
+            native_record("lib/arm64-v8a/liba.so", "liba.so", &["libb.so"], b"a"),
+            native_record("lib/arm64-v8a/libb.so", "libb.so", &["liba.so"], b"b"),
+        ];
+        let error = plan_native_encryption(&cyclic, true, None, "com.example.app")
+            .expect_err("cycle must refuse");
+        assert!(error.to_string().contains("cycle"), "{error}");
+        // Missing non-system dependency.
+        let missing = vec![native_record(
+            "lib/arm64-v8a/liba.so",
+            "liba.so",
+            &["libghost.so", "libc.so"],
+            b"a",
+        )];
+        let error = plan_native_encryption(&missing, true, None, "com.example.app")
+            .expect_err("missing dependency must refuse");
+        assert!(error.to_string().contains("libghost.so"), "{error}");
+        assert!(
+            error.to_string().contains("missing from the APK"),
+            "{error}"
+        );
+        // Selection naming a library outside the inventory.
+        let inventory = native_plan_inventory();
+        let mut selection = NativeLibrarySelection::new();
+        selection.set("lib/arm64-v8a/libghost.so", "arm64-v8a", true);
+        let error = plan_native_encryption(&inventory, true, Some(&selection), "com.example.app")
+            .expect_err("unknown selection must refuse");
+        assert!(error.to_string().contains("libghost.so"), "{error}");
+    }
+
+    fn native_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use nexora_shield_package::crc32_ieee;
+        use std::io::Seek as _;
+        fn w16(file: &mut fs::File, value: u16) {
+            file.write_all(&value.to_le_bytes()).expect("write u16");
+        }
+        fn w32(file: &mut fs::File, value: u32) {
+            file.write_all(&value.to_le_bytes()).expect("write u32");
+        }
+        let mut file = fs::File::create(path).expect("create zip fixture");
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = file.stream_position().expect("offset");
+            let crc = crc32_ieee(data);
+            let size = u32::try_from(data.len()).expect("size");
+            w32(&mut file, 0x0403_4b50);
+            w16(&mut file, 20);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0x0021);
+            w32(&mut file, crc);
+            w32(&mut file, size);
+            w32(&mut file, size);
+            w16(&mut file, u16::try_from(name.len()).expect("name len"));
+            w16(&mut file, 0);
+            file.write_all(name.as_bytes()).expect("name");
+            file.write_all(data).expect("payload");
+            central.push((
+                (*name).to_owned(),
+                size,
+                crc,
+                u32::try_from(offset).expect("offset"),
+            ));
+        }
+        let central_offset = file.stream_position().expect("central offset");
+        for (name, size, crc, offset) in &central {
+            w32(&mut file, 0x0201_4b50);
+            w16(&mut file, 20);
+            w16(&mut file, 20);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0x0021);
+            w32(&mut file, *crc);
+            w32(&mut file, *size);
+            w32(&mut file, *size);
+            w16(&mut file, u16::try_from(name.len()).expect("name len"));
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w16(&mut file, 0);
+            w32(&mut file, 0);
+            w32(&mut file, *offset);
+            file.write_all(name.as_bytes()).expect("name");
+        }
+        let central_end = file.stream_position().expect("central end");
+        w32(&mut file, 0x0605_4b50);
+        w16(&mut file, 0);
+        w16(&mut file, 0);
+        w16(&mut file, u16::try_from(central.len()).expect("count"));
+        w16(&mut file, u16::try_from(central.len()).expect("count"));
+        w32(
+            &mut file,
+            u32::try_from(central_end - central_offset).expect("central size"),
+        );
+        w32(
+            &mut file,
+            u32::try_from(central_offset).expect("central offset"),
+        );
+        w16(&mut file, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn verify_foreign_libraries_passes_with_mixed_selection() -> Result<()> {
+        use nexora_shield_crypto::{derive_content_root, KeySchedule};
+        let dir =
+            std::env::temp_dir().join(format!("nexora-shield-native-mixed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let lib_core = elf64_with_dynamic(Some("libcore.so"), &["libc.so", "libm.so"]);
+        let lib_b = elf64_with_dynamic(Some("libb.so"), &["libcore.so", "libc.so"]);
+        let lib_a = elf64_with_dynamic(Some("liba.so"), &["libb.so"]);
+        let input = dir.join("input.apk");
+        native_test_zip(
+            &input,
+            &[
+                ("AndroidManifest.xml", b"manifest".as_slice()),
+                ("classes.dex", b"dex".as_slice()),
+                ("lib/arm64-v8a/libcore.so", lib_core.as_slice()),
+                ("lib/arm64-v8a/libb.so", lib_b.as_slice()),
+                ("lib/arm64-v8a/liba.so", lib_a.as_slice()),
+            ],
+        );
+        let inventory = foreign_native_libraries(&input)?;
+        assert_eq!(inventory.len(), 3);
+        // Inventory order is entry-sorted (liba < libb < libcore).
+        let core_record = inventory
+            .iter()
+            .find(|record| record.entry == "lib/arm64-v8a/libcore.so")
+            .expect("core record");
+        assert_eq!(core_record.soname, "libcore.so");
+        let b_record = inventory
+            .iter()
+            .find(|record| record.entry == "lib/arm64-v8a/libb.so")
+            .expect("libb record");
+        assert_eq!(b_record.dt_needed, vec!["libcore.so", "libc.so"]);
+        // Exclude libb; protect libcore + liba (default).
+        let mut selection = NativeLibrarySelection::new();
+        selection.set("lib/arm64-v8a/libb.so", "arm64-v8a", false);
+        let plan = plan_native_encryption(&inventory, true, Some(&selection), "com.example.app")?;
+        // Seal the container exactly as staging does, and merge
+        // the decisions into evidence records the same way.
+        let identity =
+            BuildIdentity::new("com.example.app", "build-1").map_err(|_| refuse("identity"))?;
+        let root = derive_content_root(&[0x42_u8; 32], &[7_u8; 32], &identity)
+            .map_err(|_| refuse("root"))?;
+        let schedule = KeySchedule::new(root.as_ref(), identity).map_err(|_| refuse("schedule"))?;
+        let plaintexts: BTreeMap<&str, &[u8]> = BTreeMap::from([
+            ("lib/arm64-v8a/libcore.so", lib_core.as_slice()),
+            ("lib/arm64-v8a/liba.so", lib_a.as_slice()),
+        ]);
+        let inputs: Vec<NativeLibrarySealInput> = plan
+            .containers
+            .get("arm64-v8a")
+            .expect("container entries")
+            .iter()
+            .map(|entry| {
+                let record = inventory
+                    .iter()
+                    .find(|record| &record.entry == entry)
+                    .expect("record");
+                NativeLibrarySealInput {
+                    entry: entry.clone(),
+                    abi: "arm64-v8a".to_owned(),
+                    soname: record.soname.clone(),
+                    dt_needed: record.dt_needed.clone(),
+                    plaintext: plaintexts[entry.as_str()].to_vec(),
+                }
+            })
+            .collect();
+        let packed = pack_native_container("arm64-v8a", &inputs, &schedule, None)
+            .map_err(|error| refuse(&error.to_string()))?;
+        let mut evidence = inventory.clone();
+        for record in &mut evidence {
+            if let Some(decision) = plan.decision_for(&record.entry, &record.abi) {
+                record.protected = decision.protected;
+                record.selection_reason = decision.reason.clone();
+                record.suggested_classification = decision.suggested_classification.clone();
+                record.load_order_index = decision.load_order_index;
+                if decision.protected {
+                    record.container_entry = Some(native_container_asset_name(&record.abi));
+                }
+            }
+        }
+        for info in &packed.entries {
+            let record = evidence
+                .iter_mut()
+                .find(|record| record.entry == info.entry)
+                .expect("evidence record");
+            record.ciphertext_sha256 = Some(hex_lower(&info.ciphertext_sha256));
+        }
+        let asset = native_container_asset_name("arm64-v8a");
+        let final_apk = dir.join("final.apk");
+        native_test_zip(
+            &final_apk,
+            &[
+                ("AndroidManifest.xml", b"manifest".as_slice()),
+                ("classes.dex", b"dex".as_slice()),
+                // Unselected libb: byte-identical passthrough.
+                ("lib/arm64-v8a/libb.so", lib_b.as_slice()),
+                (asset.as_str(), packed.bytes.as_slice()),
+            ],
+        );
+        // Produced output shape: no plaintext selected .so in
+        // lib/, the unselected one byte-identical.
+        let directory = read_zip_directory(&final_apk)?;
+        let names: Vec<&str> = directory
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(!names.contains(&"lib/arm64-v8a/libcore.so"));
+        assert!(!names.contains(&"lib/arm64-v8a/liba.so"));
+        assert!(names.contains(&"lib/arm64-v8a/libb.so"));
+        // Mixed selection verifies.
+        verify_foreign_libraries(&final_apk, &evidence)?;
+        // Tamper 1: a protected library reappears in lib/.
+        let tampered = dir.join("tampered-lib.apk");
+        native_test_zip(
+            &tampered,
+            &[
+                ("AndroidManifest.xml", b"manifest".as_slice()),
+                ("lib/arm64-v8a/libb.so", lib_b.as_slice()),
+                ("lib/arm64-v8a/liba.so", lib_a.as_slice()),
+                (asset.as_str(), packed.bytes.as_slice()),
+            ],
+        );
+        assert!(verify_foreign_libraries(&tampered, &evidence).is_err());
+        // Tamper 2: flip a ciphertext byte in the container.
+        let mut bad_container = packed.bytes.clone();
+        let last = bad_container.len() - 1;
+        bad_container[last] ^= 0x01;
+        let tampered = dir.join("tampered-container.apk");
+        native_test_zip(
+            &tampered,
+            &[
+                ("AndroidManifest.xml", b"manifest".as_slice()),
+                ("lib/arm64-v8a/libb.so", lib_b.as_slice()),
+                (asset.as_str(), bad_container.as_slice()),
+            ],
+        );
+        assert!(verify_foreign_libraries(&tampered, &evidence).is_err());
+        // Tamper 3: passthrough library changed after staging.
+        let mut changed_b = lib_b.clone();
+        let at = changed_b.len() - 1;
+        changed_b[at] ^= 0x01;
+        let tampered = dir.join("tampered-passthrough.apk");
+        native_test_zip(
+            &tampered,
+            &[
+                ("AndroidManifest.xml", b"manifest".as_slice()),
+                ("lib/arm64-v8a/libb.so", changed_b.as_slice()),
+                (asset.as_str(), packed.bytes.as_slice()),
+            ],
+        );
+        assert!(verify_foreign_libraries(&tampered, &evidence).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Real-APK evidence for Fase B tarea 1 (host side): inventory
+    /// a real APK, resolve its `DT_NEEDED` graph, seal every ABI's
+    /// containers with a throwaway schedule and re-open them,
+    /// checking every plaintext digest. Run with
+    /// `NEXORA_TEST_REAL_APK=<path>` and `--ignored`. Prints the
+    /// per-ABI counts, the suggested classifications and the load
+    /// order head for the evidence notes.
+    #[test]
+    #[ignore = "real-APK evidence: set NEXORA_TEST_REAL_APK to an APK path"]
+    fn real_apk_native_graph_evidence() -> Result<()> {
+        use nexora_shield_crypto::{derive_content_root, KeySchedule};
+        let Ok(apk) = std::env::var("NEXORA_TEST_REAL_APK") else {
+            return Ok(());
+        };
+        let apk = Path::new(&apk);
+        let inventory = foreign_native_libraries(apk)?;
+        let directory = read_zip_directory(apk)?;
+        let manifest_entry = directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == "AndroidManifest.xml")
+            .ok_or_else(|| refuse("missing manifest"))?;
+        let manifest = read_decoded_entry(apk, manifest_entry, 16 * 1024 * 1024)?;
+        let (package, _) = runtime_manifest_contract(&manifest)?;
+        let plan = plan_native_encryption(&inventory, true, None, &package)?;
+        eprintln!(
+            "REAL_APK_EVIDENCE apk={} package={} foreign_libraries={} protected={}",
+            apk.display(),
+            package,
+            inventory.len(),
+            plan.protected_count()
+        );
+        for record in &inventory {
+            eprintln!(
+                "REAL_APK_LIB entry={} soname={} needed={:?} suggested={}",
+                record.entry,
+                record.soname,
+                record.dt_needed,
+                suggest_classification(&record.entry, &package).as_str()
+            );
+        }
+        // Seal + re-open every ABI container; plaintext digests
+        // must round-trip exactly.
+        let identity =
+            BuildIdentity::new(&package, "fase-b-evidence").map_err(|_| refuse("identity"))?;
+        let root = derive_content_root(&[0x42_u8; 32], &[7_u8; 32], &identity)
+            .map_err(|_| refuse("root"))?;
+        let schedule = KeySchedule::new(root.as_ref(), identity).map_err(|_| refuse("schedule"))?;
+        for (abi, entries) in &plan.containers {
+            let mut inputs = Vec::new();
+            for entry in entries {
+                let record = inventory
+                    .iter()
+                    .find(|record| &record.entry == entry)
+                    .expect("record");
+                let zip_entry = directory
+                    .entries
+                    .iter()
+                    .find(|candidate| &candidate.name == entry)
+                    .expect("entry");
+                let plaintext = read_decoded_entry(apk, zip_entry, 64 * 1024 * 1024)?;
+                inputs.push(NativeLibrarySealInput {
+                    entry: entry.clone(),
+                    abi: abi.clone(),
+                    soname: record.soname.clone(),
+                    dt_needed: record.dt_needed.clone(),
+                    plaintext,
+                });
+            }
+            let packed = pack_native_container(abi, &inputs, &schedule, None)
+                .map_err(|error| refuse(&error.to_string()))?;
+            let opened =
+                crate::native_container::open_native_container(&packed.bytes, &schedule, None)
+                    .map_err(|error| refuse(&error.to_string()))?;
+            assert_eq!(opened.len(), inputs.len());
+            for (opened_lib, input) in opened.iter().zip(&inputs) {
+                assert_eq!(opened_lib.entry, input.entry);
+                assert_eq!(opened_lib.plaintext, input.plaintext);
+            }
+            eprintln!(
+                "REAL_APK_CONTAINER abi={} entries={} container_bytes={} first={} last={}",
+                abi,
+                entries.len(),
+                packed.bytes.len(),
+                entries.first().map_or("-", String::as_str),
+                entries.last().map_or("-", String::as_str)
+            );
+        }
+        Ok(())
     }
 
     // --- Round 6: the runtime classifier agrees with the selector

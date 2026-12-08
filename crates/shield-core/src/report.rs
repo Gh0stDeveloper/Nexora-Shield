@@ -704,6 +704,7 @@ mod tests {
             component_factory_delegate: None,
             native_sha256: BTreeMap::new(),
             foreign_libraries: Vec::new(),
+            native_containers: Vec::new(),
             diversity: None,
         }));
         let native_libraries = Box::leak(Box::new(BTreeMap::new()));
