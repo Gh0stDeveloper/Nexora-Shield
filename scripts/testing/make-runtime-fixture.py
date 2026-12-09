@@ -20,6 +20,18 @@ parser.add_argument('--android-jar', type=Path, required=True)
 # 24 emulator (a minSdk 28 baseline cannot install there:
 # INSTALL_FAILED_OLDER_SDK). Default 28 preserves the existing leg.
 parser.add_argument('--min-sdk', type=int, default=28)
+# Round 11 Fase B task 3 (B3): opt-in foreign native libraries. When
+# set, the fixture also ships two REAL foreign .so files per ABI
+# (arm64-v8a + x86_64, compiled here with the pinned NDK):
+# libforeigna.so exports the JNI method the fixture calls and has a
+# DT_NEEDED edge on libforeignb.so, proving the B2 preload order and
+# soname-cache resolution on the emulator legs. When unset (every
+# existing leg), the output is byte-identical to before this flag
+# existed: no NativeProbe class, no lib/ entries, no native check.
+parser.add_argument('--with-foreign-libs', action='store_true')
+parser.add_argument('--ndk', type=Path, default=None,
+                    help='Android NDK root (default: $ANDROID_NDK_HOME); '
+                         'required with --with-foreign-libs')
 args = parser.parse_args()
 args.output.mkdir(parents=True, exist_ok=False)
 source = args.output / 'smali/dev/nexora/runtime'
@@ -259,6 +271,36 @@ for a,b,expected in [(1,2,3),(-18,9,-9),(-2147483648,-1,2147483647)]:
 ''')
 activity.write_text(activity.read_text().replace('    const-string v0, "NEXORA_RUNTIME_OK"',''.join(checks)+'    const-string v0, "NEXORA_RUNTIME_OK"'))
 
+# B3: with foreign libs, MainActivity also calls the foreign JNI
+# method and asserts its exact return value (22 + 20 = 42 = 0x2a;
+# the 20 comes from libforeignb through libforeigna's DT_NEEDED, so
+# the marker proves preload order, soname-cache resolution and the
+# foreign JNI binding in one boot). Inserted last, before the same
+# anchor every other check uses; a mismatch throws AssertionError,
+# which the catch maps to NEXORA_RUNTIME_UNEXPECTED_FAILURE.
+if args.with_foreign_libs:
+    (source / 'NativeProbe.smali').write_text('''.class public final Ldev/nexora/runtime/NativeProbe;
+.super Ljava/lang/Object;
+.source "NativeProbe.java"
+
+.method static constructor <clinit>()V
+    .registers 1
+    const-string v0, "foreigna"
+    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
+    return-void
+.end method
+
+.method public static native nativeValue()I
+.end method
+''')
+    native_check = '''    invoke-static {}, Ldev/nexora/runtime/NativeProbe;->nativeValue()I
+    move-result v0
+    const/16 v1, 0x2a
+    if-ne v0, v1, :failed
+'''
+    activity.write_text(activity.read_text().replace(
+        '    const-string v0, "NEXORA_RUNTIME_OK"', native_check + '    const-string v0, "NEXORA_RUNTIME_OK"'))
+
 # NOTE (O.1.3, run 47374479765): the application label must NOT contain the
 # word "QA". The O.1.3 gate (crates/shield-core/src/apk_compat.rs,
 # guard_text_reference) scans every manifest pool string as a reference value
@@ -278,10 +320,69 @@ manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/
 subprocess.run([str(args.aapt2), 'link', '-o', str(args.output / 'resources.apk'), '--manifest', str(manifest), '-I', str(args.android_jar)], check=True)
 classpath = os.pathsep.join(str(p) for p in sorted(args.smali.glob('*.jar')))
 subprocess.run([args.java, '-cp', classpath, 'com.android.tools.smali.smali.Main', 'assemble', str(args.output/'smali'), '--jobs', '1', '--api', '24', '--output', str(args.output/'classes.dex')], check=True)
+# B3: compile the two foreign libraries per ABI with the pinned NDK
+# clang. libforeignb.so is the dependency (DT_NEEDED target);
+# libforeigna.so links against it and exports the fixture's JNI
+# method. Segments are 16 KB-aligned (-z max-page-size=16384) so the
+# API 35 leg proves the linker accepts the memfd-loaded bytes.
+foreign_libs = {}
+if args.with_foreign_libs:
+    ndk = args.ndk
+    if ndk is None and os.environ.get('ANDROID_NDK_HOME'):
+        ndk = Path(os.environ['ANDROID_NDK_HOME'])
+    if ndk is None:
+        parser.error('--with-foreign-libs requires --ndk or ANDROID_NDK_HOME')
+    clang = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin/clang'
+    if not clang.exists():
+        parser.error(f'pinned NDK clang not found at {clang}')
+    native_src = args.output / 'foreign-native'
+    native_src.mkdir(parents=True)
+    (native_src / 'libforeignb.c').write_text('''/* B3 foreign fixture lib B: DT_NEEDED dependency of libforeigna. */
+#include <jni.h>
+__attribute__((visibility("default"))) int foreign_b_value(void) { return 20; }
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    return JNI_VERSION_1_6;
+}
+''')
+    (native_src / 'libforeigna.c').write_text('''/* B3 foreign fixture lib A: JNI entry, depends on libforeignb. */
+#include <jni.h>
+extern int foreign_b_value(void);
+JNIEXPORT jint JNICALL
+Java_dev_nexora_runtime_NativeProbe_nativeValue(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return 22 + foreign_b_value();
+}
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)vm; (void)reserved;
+    return JNI_VERSION_1_6;
+}
+''')
+    for abi, target in (('arm64-v8a', 'aarch64-linux-android24'),
+                        ('x86_64', 'x86_64-linux-android24')):
+        abi_dir = native_src / abi
+        abi_dir.mkdir()
+        page = ['-Wl,-z,max-page-size=16384']
+        subprocess.run([str(clang), f'--target={target}', '-shared', '-fPIC',
+                        '-Wl,-soname,libforeignb.so', *page,
+                        '-o', str(abi_dir / 'libforeignb.so'),
+                        str(native_src / 'libforeignb.c')], check=True)
+        subprocess.run([str(clang), f'--target={target}', '-shared', '-fPIC',
+                        '-Wl,-soname,libforeigna.so', *page,
+                        '-o', str(abi_dir / 'libforeigna.so'),
+                        str(native_src / 'libforeigna.c'),
+                        str(abi_dir / 'libforeignb.so')], check=True)
+        for name in ('libforeigna.so', 'libforeignb.so'):
+            foreign_libs[f'lib/{abi}/{name}'] = (abi_dir / name).read_bytes()
+
 with zipfile.ZipFile(args.output/'resources.apk') as original, zipfile.ZipFile(args.output/'baseline-unsigned.apk', 'w') as output:
     for entry in original.infolist(): output.writestr(entry, original.read(entry))
     output.writestr('classes.dex', (args.output/'classes.dex').read_bytes())
     for name,data in asset_cases: output.writestr('assets/'+name,data)
+    for entry_name, data in sorted(foreign_libs.items()):
+        output.writestr(entry_name, data)
 fd = os.open(args.output/'root.key', os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
 with os.fdopen(fd, 'wb') as handle: handle.write(os.urandom(32))
 print('Installable runtime fixture built; private root not printed')
+if args.with_foreign_libs:
+    print(f'Foreign native fixture libs built: {sorted(foreign_libs)}')

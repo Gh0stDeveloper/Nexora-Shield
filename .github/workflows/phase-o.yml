@@ -249,6 +249,41 @@ jobs:
             --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
           python scripts/testing/runtime_signing.py build/o1-runtime-24
           python scripts/testing/runtime_diversity.py prepare build/o1-runtime-24
+      - name: Phase B task 3 — build foreign-lib fixture baselines
+        run: |
+          set -euo pipefail
+          # B3: the runtime fixture plus two REAL foreign .so per ABI
+          # (arm64-v8a + x86_64, compiled with the pinned NDK):
+          # libforeigna.so exports the JNI method MainActivity calls
+          # and carries a DT_NEEDED edge on libforeignb.so; segments
+          # are 16 KB-aligned. The boot marker asserts the exact
+          # return value (42 = 22 + libforeignb's 20), proving
+          # preload order, soname-cache resolution and the foreign
+          # JNI binding in one boot. The baselines above are built
+          # WITHOUT the flag and stay byte-identical.
+          python scripts/testing/make-runtime-fixture.py build/o1-runtime-foreign \
+            --with-foreign-libs --ndk "$ANDROID_NDK_HOME" \
+            --smali build/tools/smali --aapt2 "$BUILD_TOOLS/aapt2" \
+            --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
+          python scripts/testing/runtime_signing.py build/o1-runtime-foreign
+          python scripts/testing/runtime_diversity.py prepare build/o1-runtime-foreign
+          python scripts/testing/make-runtime-fixture.py build/o1-runtime-foreign-24 \
+            --min-sdk 24 --with-foreign-libs --ndk "$ANDROID_NDK_HOME" \
+            --smali build/tools/smali --aapt2 "$BUILD_TOOLS/aapt2" \
+            --android-jar "$SDK_ROOT/platforms/android-35/android.jar"
+          python scripts/testing/runtime_signing.py build/o1-runtime-foreign-24
+          python scripts/testing/runtime_diversity.py prepare build/o1-runtime-foreign-24
+          # Maximum carrier with the documented profile option off:
+          # the CI emulator has no hardware Keystore, so the default
+          # (require hardware) would refuse the boot before
+          # MainActivity ran and the native marker could never be
+          # reached. The override is recorded in the evidence
+          # (require_hardware_keystore=false) and asserted below;
+          # the default refusal path stays covered by the existing
+          # Hardened fail-closed leg.
+          printf 'profile: maximum\nprotections:\n  require-hardware-keystore: false\n' \
+            > build/o1-runtime-foreign/max-nokw.profile
+          cat build/o1-runtime-foreign/max-nokw.profile
       - name: Protect the baseline with the production executor
         shell: bash
         env:
@@ -454,6 +489,225 @@ jobs:
           assert "launcher_exempt_classes=3:[" in dp24["detail"], dp24["detail"]
           print('PROTECTED_OK_HARDENED_AND_API24')
           PY
+      - name: Phase B task 3 — protect foreign-lib fixtures (Maximum + selection + API 24)
+        shell: bash
+        env:
+          NEXORA_SHIELD_NATIVE_SOURCE: ${{ github.workspace }}
+          NEXORA_SHIELD_SMALI_DIR: ${{ github.workspace }}/build/tools/smali
+        run: |
+          set -euo pipefail
+          # B3 host-side assertions for the emulator boot legs below
+          # (plan §4.4 tasks 5-6). Legs:
+          #  1. Maximum (profile-file carrier, hardware-keystore
+          #     requirement explicitly off and recorded): both
+          #     foreign libs encrypted per ABI, B before A in the
+          #     container (DT_NEEDED order), no plaintext foreign
+          #     .so in lib/.
+          #  2. --exclude-native-lib libforeignb (both ABIs):
+          #     selected A depends on unselected B; B ships
+          #     byte-identical in lib/, A only in the container.
+          #  3. --exclude-native-lib libforeigna (both ABIs):
+          #     unselected A depends on selected B; B only in the
+          #     container, A byte-identical in lib/.
+          #  4. API 24 fixture under Standard + data-protection:
+          #     the on-disk DEX loader token is asserted. HONEST
+          #     SCOPE: this leg does NOT exercise B2's native
+          #     temp-file path — under Standard the native gate is
+          #     passthrough (native_protected=0, asserted), and
+          #     Hardened/Maximum refuse minSdk 24-25, so no
+          #     production-CLI APK with encrypted libs can install
+          #     on API 24 today (documented in PHASE-B-NOTES §B3).
+          mkdir -p build/o1-protected-foreign-max
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-foreign/baseline-unsigned.apk \
+            --output build/o1-protected-foreign-max/protected.apk \
+            --profile-file build/o1-runtime-foreign/max-nokw.profile \
+            --signing-cert keystore \
+            --keystore build/o1-runtime-foreign/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-foreign-max/evidence-public.json \
+            --private-report build/o1-protected-foreign-max/evidence-private.json \
+            > build/o1-protected-foreign-max/protect.log 2>&1 \
+            || { echo "FOREIGN_MAX_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-protected-foreign-max/protect.log; exit 1; }
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-protected-foreign-max")
+          public = json.loads((root / "evidence-public.json").read_text())
+          private = json.loads((root / "evidence-private.json").read_text())
+          assert public["production_protected"] is True
+          assert public["profile"] == "maximum", "leg protects with the Maximum carrier"
+          dp = next(s for s in public["stages"] if s["stage"] == "data-protection")
+          assert "packed_dex_loader=in-memory" in dp["detail"], dp["detail"]
+          assert "min_sdk=28" in dp["detail"] and "profile=maximum" in dp["detail"]
+          # The profile-file override that lets the boot reach
+          # MainActivity on the emulator (no hardware Keystore
+          # there) is recorded in the evidence, never hidden.
+          assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
+          ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
+          assert "foreign_libraries=4 native_protected=4 native_containers=2" in ig["detail"], ig["detail"]
+          def find(obj, key):
+              if isinstance(obj, dict):
+                  if key in obj: return obj[key]
+                  for v in obj.values():
+                      got = find(v, key)
+                      if got is not None: return got
+              return None
+          foreign = find(private, "foreign_libraries")
+          assert foreign is not None and len(foreign) == 4, foreign
+          assert all(x["protected"] for x in foreign), foreign
+          containers = {c["abi"]: c for c in find(private, "native_containers")}
+          assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeignb.so", "lib/x86_64/libforeigna.so"], containers
+          assert containers["arm64-v8a"]["entries"] == ["lib/arm64-v8a/libforeignb.so", "lib/arm64-v8a/libforeigna.so"], containers
+          with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
+              assert {n for n in zin.namelist() if n.startswith("lib/")} == {
+                  "lib/arm64-v8a/libforeigna.so", "lib/arm64-v8a/libforeignb.so",
+                  "lib/x86_64/libforeigna.so", "lib/x86_64/libforeignb.so"}, "input carries the foreign libs"
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert not any("libforeign" in n for n in names), "no plaintext foreign .so may ship"
+              assert "assets/nexora-shield/native/native-x86_64.dat" in names
+              assert z.read("assets/nexora-shield/native/native-x86_64.dat")[:8] == b"NXPK0002"
+          print("FOREIGN_MAX_OK")
+          PY
+          mkdir -p build/o1-protected-foreign-exclb
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-foreign/baseline-unsigned.apk \
+            --output build/o1-protected-foreign-exclb/protected.apk \
+            --profile-file build/o1-runtime-foreign/max-nokw.profile \
+            --exclude-native-lib lib/arm64-v8a/libforeignb.so \
+            --exclude-native-lib lib/x86_64/libforeignb.so \
+            --signing-cert keystore \
+            --keystore build/o1-runtime-foreign/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-foreign-exclb/evidence-public.json \
+            --private-report build/o1-protected-foreign-exclb/evidence-private.json \
+            > build/o1-protected-foreign-exclb/protect.log 2>&1 \
+            || { echo "FOREIGN_EXCLB_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-protected-foreign-exclb/protect.log; exit 1; }
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-protected-foreign-exclb")
+          public = json.loads((root / "evidence-public.json").read_text())
+          private = json.loads((root / "evidence-private.json").read_text())
+          ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
+          assert "native_protected=2 native_containers=2" in ig["detail"], ig["detail"]
+          def find(obj, key):
+              if isinstance(obj, dict):
+                  if key in obj: return obj[key]
+                  for v in obj.values():
+                      got = find(v, key)
+                      if got is not None: return got
+              return None
+          foreign = {x["entry"]: x for x in find(private, "foreign_libraries")}
+          for abi in ("arm64-v8a", "x86_64"):
+              b = foreign[f"lib/{abi}/libforeignb.so"]
+              assert b["protected"] is False and b["selection_reason"] == "user-selected-exclude", b
+              a = foreign[f"lib/{abi}/libforeigna.so"]
+              assert a["protected"] is True, a
+          containers = {c["abi"]: c for c in find(private, "native_containers")}
+          assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeigna.so"], containers
+          with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
+              want_b = {n: zin.read(n) for n in zin.namelist() if n.endswith("libforeignb.so")}
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert "lib/x86_64/libforeigna.so" not in names and "lib/arm64-v8a/libforeigna.so" not in names
+              for entry, data in want_b.items():
+                  assert z.read(entry) == data, f"excluded B must ship byte-identical: {entry}"
+              assert "assets/nexora-shield/native/native-x86_64.dat" in names
+          print("FOREIGN_EXCLB_OK")
+          PY
+          mkdir -p build/o1-protected-foreign-excla
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-foreign/baseline-unsigned.apk \
+            --output build/o1-protected-foreign-excla/protected.apk \
+            --profile-file build/o1-runtime-foreign/max-nokw.profile \
+            --exclude-native-lib lib/arm64-v8a/libforeigna.so \
+            --exclude-native-lib lib/x86_64/libforeigna.so \
+            --signing-cert keystore \
+            --keystore build/o1-runtime-foreign/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-foreign-excla/evidence-public.json \
+            --private-report build/o1-protected-foreign-excla/evidence-private.json \
+            > build/o1-protected-foreign-excla/protect.log 2>&1 \
+            || { echo "FOREIGN_EXCLA_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-protected-foreign-excla/protect.log; exit 1; }
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-protected-foreign-excla")
+          public = json.loads((root / "evidence-public.json").read_text())
+          private = json.loads((root / "evidence-private.json").read_text())
+          ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
+          assert "native_protected=2 native_containers=2" in ig["detail"], ig["detail"]
+          def find(obj, key):
+              if isinstance(obj, dict):
+                  if key in obj: return obj[key]
+                  for v in obj.values():
+                      got = find(v, key)
+                      if got is not None: return got
+              return None
+          foreign = {x["entry"]: x for x in find(private, "foreign_libraries")}
+          for abi in ("arm64-v8a", "x86_64"):
+              a = foreign[f"lib/{abi}/libforeigna.so"]
+              assert a["protected"] is False and a["selection_reason"] == "user-selected-exclude", a
+              b = foreign[f"lib/{abi}/libforeignb.so"]
+              assert b["protected"] is True, b
+          containers = {c["abi"]: c for c in find(private, "native_containers")}
+          assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeignb.so"], containers
+          with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
+              want_a = {n: zin.read(n) for n in zin.namelist() if n.endswith("libforeigna.so")}
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert "lib/x86_64/libforeignb.so" not in names and "lib/arm64-v8a/libforeignb.so" not in names
+              for entry, data in want_a.items():
+                  assert z.read(entry) == data, f"excluded A must ship byte-identical: {entry}"
+              assert "assets/nexora-shield/native/native-x86_64.dat" in names
+          print("FOREIGN_EXCLA_OK")
+          PY
+          mkdir -p build/o1-protected-foreign-24
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign-24/signing-password.nshield-private)" \ \
+            cargo run --locked -p nexora-shield -- \
+            protect build/o1-runtime-foreign-24/baseline-unsigned.apk \
+            --output build/o1-protected-foreign-24/protected.apk \
+            --profile standard --enable-control data-protection \
+            --signing-cert keystore \
+            --keystore build/o1-runtime-foreign-24/ephemeral-test.p12 --alias test \
+            --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
+            --public-report build/o1-protected-foreign-24/evidence-public.json \
+            --private-report build/o1-protected-foreign-24/evidence-private.json \
+            > build/o1-protected-foreign-24/protect.log 2>&1 \
+            || { echo "FOREIGN_24_PROTECT_FAILED — protect.log tail:"; tail -60 build/o1-protected-foreign-24/protect.log; exit 1; }
+          python - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          root = Path("build/o1-protected-foreign-24")
+          public = json.loads((root / "evidence-public.json").read_text())
+          assert public["production_protected"] is True
+          assert public["profile"] == "standard"
+          dp = next(s for s in public["stages"] if s["stage"] == "data-protection")
+          # The 24-25 window evidence the loader emits today: the
+          # on-disk packed-DEX loader token. There is NO native
+          # temp-file evidence token, because under Standard the
+          # native gate is passthrough (asserted just below) — see
+          # PHASE-B-NOTES §B3 for the reachability gap.
+          assert "packed_dex_loader=on-disk(code-cache-dir,deleted-after-install)" in dp["detail"], dp["detail"]
+          assert "min_sdk=24" in dp["detail"] and "profile=standard" in dp["detail"]
+          assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
+          ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
+          assert "native_protected=0 native_containers=0" in ig["detail"], ig["detail"]
+          with zipfile.ZipFile("build/o1-runtime-foreign-24/baseline-unsigned.apk") as zin:
+              want = {n: zin.read(n) for n in zin.namelist() if n.startswith("lib/")}
+          assert len(want) == 4, sorted(want)
+          with zipfile.ZipFile(root / "protected.apk") as z:
+              names = z.namelist()
+              assert not any(n.startswith("assets/nexora-shield/native/") for n in names)
+              for entry, data in want.items():
+                  assert z.read(entry) == data, f"Standard passthrough must be byte-identical: {entry}"
+          print("FOREIGN_24_OK")
+          PY
       - name: Phase F task 6 — Maximum protect of the real VPN APK (byte assertions)
         shell: bash
         env:
@@ -602,6 +856,21 @@ jobs:
           # job header comment).
           bash scripts/testing/launch-protected-apk.sh build/o1-protected/protected.apk build/o1-runtime build/o1-protected
           bash scripts/testing/launch-protected-apk.sh build/o1-protected-hardened/protected.apk build/o1-runtime build/o1-protected-hardened fail-closed
+      - name: Phase B task 3 — boot foreign-lib APKs on API 35 (memfd preload)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # B3 memfd proof (plan §4.4.6): Maximum + both selection
+          # directions, booted on the API 35 emulator while it is up.
+          # Boot success here means exactly this: the linker accepted
+          # the memfd-loaded, 16 KB-aligned foreign libs, the app's
+          # System.loadLibrary resolved them by soname from the
+          # preload cache, and the foreign JNI method returned the
+          # asserted value (42, through the DT_NEEDED edge). Nothing
+          # more: no claim about other devices or Android versions.
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-foreign-max/protected.apk build/o1-runtime-foreign build/o1-protected-foreign-max
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-foreign-exclb/protected.apk build/o1-runtime-foreign build/o1-protected-foreign-exclb
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-foreign-excla/protected.apk build/o1-runtime-foreign build/o1-protected-foreign-excla
       - name: Stop Android 35 emulator
         if: always()
         run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'
@@ -620,6 +889,20 @@ jobs:
           # verification that the temporary DEX was written, loaded
           # and deleted on a real API 24 device.
           bash scripts/testing/launch-protected-apk.sh build/o1-protected-24/protected.apk build/o1-runtime-24 build/o1-protected-24
+      - name: Phase B task 3 — boot foreign-lib APK on API 24 (Standard passthrough)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # B3 API 24 leg — HONEST SCOPE (see the protect step and
+          # PHASE-B-NOTES §B3): this boots the foreign-lib fixture on
+          # API 24 under Standard, where the foreign libs ship
+          # passthrough in lib/ and load from there; it proves the
+          # fixture boots on API 24 and the on-disk DEX loader runs.
+          # It does NOT exercise B2's native temp-file path, which no
+          # production-CLI APK can reach on API 24 today (Standard
+          # gate = passthrough; Hardened/Maximum refuse minSdk
+          # 24-25). The native temp path remains unproven in CI.
+          bash scripts/testing/launch-protected-apk.sh build/o1-protected-foreign-24/protected.apk build/o1-runtime-foreign-24 build/o1-protected-foreign-24
       - name: Publish protected-boot evidence
         if: always()
         uses: actions/upload-artifact@v4
