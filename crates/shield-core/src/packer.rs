@@ -1614,7 +1614,36 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     sget v4, Landroid/os/Build$VERSION;->SDK_INT:I
     const-string v5, ""
     const/16 v6, 0x1a
-    if-ge v4, v6, :have_cache
+    if-lt v4, v6, :disk_cache
+    # Round 11 Fase B2 fix (Phase O run 48261815001): on the
+    # memfd path the string passed natively is the placeholder
+    # dir, NOT "". The packed DEX runs under an
+    # InMemoryDexClassLoader whose nativeLibraryDirectories
+    # come from its librarySearchPath; System.loadLibrary from
+    # packed code gates on THAT loader's findLibrary, which
+    # only returns a path for a file that exists in one of
+    # those directories. The native preload therefore creates
+    # an empty placeholder file per sealed library in this dir
+    # and registers the FD load under the placeholder's
+    # absolute path, and installDex puts this dir (plus the
+    # app's real nativeLibraryDir, for passthrough libraries)
+    # on the loader's search path — so loadLibrary finds the
+    # placeholder path and the linker's loaded-library cache
+    # resolves it to the memfd-loaded image. v5 stays a precise
+    # String on every path into :have_cache (the "" initial
+    # and the disk branch below).
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;
+    move-result-object v5
+    # The memfd path calls the native entry and returns
+    # directly instead of `goto :have_cache`: baksmali emits
+    # one label per (offset, branch kind), so a label reached
+    # by both a goto and a conditional branch comes back as
+    # two labels and the Smali round-trip check fails
+    # (executor_e2e, this fix's first run). :have_cache below
+    # keeps only conditional refs, exactly as before this fix.
+    invoke-static {p1, v3, v0, v4, v5}, Ldev/nexora/shield/NativeShield;->nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
+    return-void
+    :disk_cache
     # The File intermediate lives in its own register (v7): v5
     # must stay a precise String on EVERY path into :have_cache
     # (the "" above, the null-File branch, and the absolute path
@@ -1887,8 +1916,67 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     throw v0
 .end method
 
-.method private static installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;
-    .registers 6
+# Round 11 Fase B2 fix (Phase O run 48261815001): the
+# placeholder dir for memfd-preloaded libraries, under the
+# code cache. Empty-string fallback when there is no code
+# cache (the preloaded libraries then stay unfindable by
+# loadLibrary from packed code — the same failure the
+# unprotected-shape loader would produce — instead of a crash
+# here). Register audit: v0 is File on the first path and
+# String after getAbsolutePath, but the two returns are
+# separate paths (no merge mixes them); v1/v2 stay File/String
+# respectively throughout.
+.method private static placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;
+    .registers 4
+    invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
+    move-result-object v0
+    if-eqz v0, :no_cache
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-placeholders"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-virtual {v1}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+    :no_cache
+    const-string v0, ""
+    return-object v0
+.end method
+
+# Round 11 Fase B2 fix (Phase O run 48261815001): the
+# librarySearchPath for the in-memory loader —
+# "<nativeLibraryDir>:<placeholderDir>". nativeLibraryDir is
+# where passthrough libraries physically live (the same dir
+# the platform PathClassLoader searches for an unprotected
+# app); the placeholder dir holds the empty marker files the
+# native preload registers its memfd loads under. The order
+# matters only if a name existed in both (it cannot: a
+# library is either passthrough or sealed), and the real file
+# winning is the safe direction. Register audit: v0 String
+# (iget, then toString), v1 String, v2 StringBuilder
+# throughout, v3 String; no merge mixes types.
+.method private static nativeLibrarySearchPath(Landroid/content/Context;)Ljava/lang/String;
+    .registers 5
+    invoke-virtual {p0}, Landroid/content/Context;->getApplicationInfo()Landroid/content/pm/ApplicationInfo;
+    move-result-object v0
+    iget-object v0, v0, Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, ":"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method private static installDex([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
+    .registers 7
     # Round 11 Paso 0, attempt 9: the constructor this called
     # never existed. InMemoryDexClassLoader has no
     # (ByteBuffer, String, ClassLoader) constructor on any API
@@ -1900,14 +1988,30 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # NoSuchMethodError for the single-ByteBuffer signature.
     # The single buffer is therefore wrapped in a 1-element
     # array before the constructor call.
+    #
+    # Round 11 Fase B2 fix (Phase O run 48261815001): the
+    # String argument is the library search path, computed by
+    # nativeLibrarySearchPath — it was "" before, which left
+    # the loader's nativeLibraryDirectories without the app's
+    # own lib dir, so System.loadLibrary from packed code
+    # failed with UnsatisfiedLinkError ("couldn't find") for
+    # every library, sealed or passthrough. The class is
+    # final (verified against the android-35 stub), so a
+    # findLibrary override subclass is impossible; the search
+    # path is the supported lever. Register audit: the
+    # locals hold the ByteBuffer, its 1-element array, the
+    # index-then-search-path String (sequential reuse, never
+    # merged) and the new loader; .registers 7 leaves four
+    # locals above the three parameters.
     invoke-static {p0}, Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;
     move-result-object v0
     const/4 v2, 0x1
     new-array v2, v2, [Ljava/nio/ByteBuffer;
     const/4 v3, 0x0
     aput-object v0, v2, v3
+    invoke-static {p2}, Ldev/nexora/shield/PackedDexLoader;->nativeLibrarySearchPath(Landroid/content/Context;)Ljava/lang/String;
+    move-result-object v3
     new-instance v1, Ldalvik/system/InMemoryDexClassLoader;
-    const-string v3, ""
     invoke-direct {v1, v2, v3, p1}, Ldalvik/system/InMemoryDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V
     sput-object v1, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     return-object v1
@@ -1922,7 +2026,7 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     move-result-object v0
     return-object v0
     :memory
-    invoke-static {p0, p1}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;
+    invoke-static {p0, p1, p2}, Ldev/nexora/shield/PackedDexLoader;->installDex([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;
     move-result-object v0
     return-object v0
 .end method
@@ -2073,6 +2177,16 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     const-string v2, "nexora-shield-native"
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepNativeLibDir(Ljava/io/File;)V
+    # Round 11 Fase B2 fix: the memfd placeholder dir holds
+    # empty "lib<name>.so" marker files from the previous
+    # boot; they are recreated by the preload right after
+    # this sweep, so stale ones (from a previous build whose
+    # sealed set differed) must not survive into the new
+    # loader's search path.
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-placeholders"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepPlaceholderLibDir(Ljava/io/File;)V
     :sweep_done
     return-void
     :try_sweep_end
@@ -2134,6 +2248,43 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-virtual {v5, v0}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
     move-result v0
     if-eqz v0, :sweep_next
+    const-string v0, ".so"
+    invoke-virtual {v5, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :sweep_next
+    invoke-virtual {v4}, Ljava/io/File;->delete()Z
+    move-result v0
+    :sweep_next
+    add-int/lit8 v3, v3, 0x1
+    goto :sweep_loop
+    :sweep_done
+    return-void
+    :try_sweep_end
+    .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
+    :sweep_swallow
+    return-void
+.end method
+
+# Round 11 Fase B2 fix: sweep the memfd placeholder dir.
+# Unlike sweepNativeLibDir (which only deletes its own
+# "nxshield-*.so" temp files), placeholders are named
+# "lib<soname>.so" by the native preload, so this sweep
+# deletes every ".so" file in the dir. Same never-throws
+# discipline and register layout as sweepNativeLibDir.
+.method private static sweepPlaceholderLibDir(Ljava/io/File;)V
+    .registers 7
+    :try_sweep
+    if-eqz p0, :sweep_done
+    invoke-virtual {p0}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    move-result-object v1
+    if-eqz v1, :sweep_done
+    array-length v2, v1
+    const/4 v3, 0x0
+    :sweep_loop
+    if-ge v3, v2, :sweep_done
+    aget-object v4, v1, v3
+    invoke-virtual {v4}, Ljava/io/File;->getName()Ljava/lang/String;
+    move-result-object v5
     const-string v0, ".so"
     invoke-virtual {v5, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
     move-result v0
@@ -3418,7 +3569,9 @@ mod tests {
         let loader = packed_dex_loader_smali(1, false);
         assert!(loader.contains(".field private static loader:Ljava/lang/ClassLoader;"));
         assert!(loader.contains("public static packedClassLoader()Ljava/lang/ClassLoader;"));
-        assert!(loader.contains("installDex([BLjava/lang/ClassLoader;)Ljava/lang/ClassLoader;"));
+        assert!(loader.contains(
+            "installDex([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;"
+        ));
         assert_generated_smali_registers_fit(&stub, "delegating-stub");
         assert_generated_smali_registers_fit(&loader, "loader-with-retained-loader");
     }
@@ -3611,6 +3764,100 @@ mod tests {
             native_sweep.contains("\".so\""),
             "the native sweep must delete only .so leftovers"
         );
+    }
+
+    /// Round 11 Fase B2 fix (Phase O run 48261815001): packed
+    /// code calling `System.loadLibrary` gates on the defining
+    /// loader's `findLibrary`. `InMemoryDexClassLoader` is
+    /// final (android-35 stub), so no override is possible —
+    /// the fix is the loader's `librarySearchPath`:
+    /// `<nativeLibraryDir>:<placeholderDir>`. Passthrough
+    /// libraries resolve to their real file in
+    /// `nativeLibraryDir`; memfd-preloaded libraries resolve
+    /// to the empty placeholder the native preload registers
+    /// the FD load under. The preload passes the same
+    /// placeholder dir natively on API 26+ (the code-cache
+    /// path only below 26, unchanged), and the stale sweep
+    /// covers the placeholder dir before the preload
+    /// recreates it.
+    #[test]
+    fn loader_in_memory_search_path_covers_passthrough_and_placeholders() {
+        let loader = packed_dex_loader_smali(2, false);
+        let install =
+            generated_method_body(&loader, "installDex").expect("loader must define installDex");
+        assert!(
+            install
+                .contains("nativeLibrarySearchPath(Landroid/content/Context;)Ljava/lang/String;"),
+            "installDex must pass the computed library search path"
+        );
+        assert!(
+            install.contains(
+                "InMemoryDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V"
+            ),
+            "the search path must reach the InMemoryDexClassLoader constructor"
+        );
+        assert!(
+            !install.contains("const-string v3, \"\""),
+            "the search path must no longer be the empty string"
+        );
+        let search_path = generated_method_body(&loader, "nativeLibrarySearchPath")
+            .expect("loader must define nativeLibrarySearchPath");
+        assert!(
+            search_path.contains(
+                "Landroid/content/pm/ApplicationInfo;->nativeLibraryDir:Ljava/lang/String;"
+            ),
+            "passthrough libraries must resolve via the app nativeLibraryDir"
+        );
+        assert!(
+            search_path.contains("placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;"),
+            "the placeholder dir must be part of the search path"
+        );
+        assert!(
+            search_path.contains("const-string v3, \":\""),
+            "the two dirs must be joined with the path separator"
+        );
+        let placeholder = generated_method_body(&loader, "placeholderLibDir")
+            .expect("loader must define placeholderLibDir");
+        assert!(
+            placeholder.contains("\"nexora-shield-placeholders\""),
+            "the placeholder dir must be the nexora-shield-placeholders subdir"
+        );
+        assert!(
+            placeholder.contains("getCodeCacheDir()Ljava/io/File;")
+                && placeholder.contains("getAbsolutePath()Ljava/lang/String;"),
+            "the placeholder dir must be an absolute code-cache path"
+        );
+        assert!(
+            placeholder.contains("const-string v0, \"\""),
+            "a missing code cache must degrade to the empty dir, not crash"
+        );
+        // The preload passes the SAME placeholder dir natively
+        // on the memfd path (SDK >= 26), so the registered FD
+        // load name and findLibrary's answer coincide; below
+        // 26 it still passes the code-cache path (disk path,
+        // unchanged).
+        let helper = generated_method_body(&loader, "preloadNativeLibraries")
+            .expect("loader must define preloadNativeLibraries");
+        assert!(
+            helper.contains("placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;"),
+            "the memfd preload must receive the placeholder dir"
+        );
+        // The stale sweep covers the placeholder dir (previous
+        // boot's markers) before the preload recreates them.
+        let sweep = generated_method_body(&loader, "sweepStaleDexFiles")
+            .expect("loader must define sweepStaleDexFiles");
+        assert!(
+            sweep.contains("\"nexora-shield-placeholders\"")
+                && sweep.contains("sweepPlaceholderLibDir"),
+            "the stale sweep must cover the placeholder dir"
+        );
+        let placeholder_sweep = generated_method_body(&loader, "sweepPlaceholderLibDir")
+            .expect("loader must define sweepPlaceholderLibDir");
+        assert!(
+            placeholder_sweep.contains("\".so\""),
+            "the placeholder sweep must delete the .so markers"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-findlibrary-search-path");
     }
 
     #[test]
@@ -3898,7 +4145,7 @@ mod tests {
             "dispatch calls the on-disk loader below 26"
         );
         assert!(
-            dispatch.contains("installDex([BLjava/lang/ClassLoader;)"),
+            dispatch.contains("installDex([BLjava/lang/ClassLoader;Landroid/content/Context;)"),
             "dispatch calls the in-memory loader on 26+"
         );
         // Per-unit code goes through the dispatch (with the Context),

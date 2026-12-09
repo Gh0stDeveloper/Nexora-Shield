@@ -8,9 +8,27 @@
 //! directory BEFORE any library is loaded (any mismatch fails the
 //! whole preload closed — no partial load), and preloads the
 //! libraries in the recorded `DT_NEEDED` load order so the app's
-//! later `System.loadLibrary` resolves through the linker soname
-//! cache. No `loadLibrary` interception; `JNI_OnLoad` of a foreign
+//! later `System.loadLibrary` resolves through the linker cache.
+//! No `loadLibrary` interception; `JNI_OnLoad` of a foreign
 //! library runs normally through `dlopen`.
+//!
+//! Round 11 Fase B2 fix (Phase O run 48261815001): `System.loadLibrary`
+//! from packed code gates on the DEFINING classloader's
+//! `findLibrary`, and the packed DEX's `InMemoryDexClassLoader`
+//! (a final class — no `findLibrary` override is possible)
+//! only returns a path for a file that exists in one of its
+//! `nativeLibraryDirectories`. The memfd preload therefore
+//! registers each library under an absolute PLACEHOLDER path
+//! (`<placeholderDir>/<soname>`, an empty marker file this
+//! module creates) instead of the bare soname, and the stub
+//! puts that dir plus the app's real `nativeLibraryDir` on the
+//! loader's `librarySearchPath`: `loadLibrary` then finds the
+//! placeholder path and `dlopen` of it resolves to the already
+//! loaded image by its registered name (`<android/dlext.h>`:
+//! "The filename parameter is still used to identify the
+//! library"), while `DT_NEEDED` resolution keeps matching by
+//! ELF `DT_SONAME` (the `ANDROID_DLEXT_FORCE_LOAD` note). On
+//! the API 24–25 temp-file path nothing changes.
 //!
 //! The directory parser and the per-entry AAD below are a second
 //! implementation of the format `shield-core::native_container`
@@ -504,14 +522,33 @@ fn try_open_once_for_preload(
     open_native_container_with_schedule(container, expected_abi, &schedule, Some(&tables))
 }
 
+/// The name a memfd preload registers the library under with
+/// the linker: the placeholder's absolute path when the stub
+/// passed a placeholder dir (API 26+), the bare soname
+/// otherwise (empty dir — no code cache; `loadLibrary` from
+/// packed code then fails exactly as it would for an
+/// unfindable library, but the preload itself still works for
+/// `DT_NEEDED` resolution by soname). Pure function so the
+/// host tests pin the shape without a device.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn memfd_registration_name(soname: &str, placeholder_dir: &str) -> String {
+    if placeholder_dir.is_empty() {
+        soname.to_owned()
+    } else {
+        format!("{}/{soname}", placeholder_dir.trim_end_matches('/'))
+    }
+}
+
 /// Load every verified library in order: API 26+ through an
 /// anonymous memfd + `android_dlopen_ext` (nothing decrypted
-/// touches disk); API 24–25 through a temporary file in the
-/// code-cache dir + plain `dlopen` + unlink (the §12.3 accepted
-/// disk window). `sdk_int` and `code_cache_dir` come from the
-/// stub (`Build.VERSION.SDK_INT`, `Context.getCodeCacheDir()`);
-/// the ABI equality check already happened at open time against
-/// the same stub-selected device ABI.
+/// touches disk; only empty placeholder marker files are
+/// created, per the module docs); API 24–25 through a
+/// temporary file in the code-cache dir + plain `dlopen` +
+/// unlink (the §12.3 accepted disk window). `sdk_int` and the
+/// dir string come from the stub (`Build.VERSION.SDK_INT`;
+/// the placeholder dir on API 26+, `Context.getCodeCacheDir()`
+/// below it); the ABI equality check already happened at open
+/// time against the same stub-selected device ABI.
 ///
 /// On a non-Android target this is a fail-closed stub: the JNI
 /// surface only exists on device, and host tests exercise the
@@ -626,7 +663,7 @@ mod android_load {
     ) -> Result<(), RuntimeError> {
         if sdk_int >= 26 {
             for library in libraries {
-                load_from_memfd(library)?;
+                load_from_memfd(library, code_cache_dir)?;
             }
         } else {
             if code_cache_dir.is_empty() {
@@ -640,11 +677,36 @@ mod android_load {
     }
 
     #[allow(unsafe_code)]
-    unsafe fn load_from_memfd(library: &VerifiedNativeLibrary) -> Result<(), RuntimeError> {
-        let name = CString::new(library.soname.as_str()).map_err(|_| generic())?;
-        // SAFETY: `name` is a valid NUL-terminated string for the
-        // duration of the call; flags is MFD_CLOEXEC only.
-        let fd = syscall(SYS_MEMFD_CREATE, name.as_ptr(), i64::from(MFD_CLOEXEC));
+    unsafe fn load_from_memfd(
+        library: &VerifiedNativeLibrary,
+        placeholder_dir: &str,
+    ) -> Result<(), RuntimeError> {
+        // Registration name (module docs): the placeholder's
+        // absolute path when the stub passed a placeholder dir.
+        // The empty marker file must exist BEFORE any app code
+        // can call loadLibrary (the preload runs before the
+        // packed DEX installs, so creating it here is early
+        // enough); a failure to create it fails the preload
+        // closed rather than surfacing later as an
+        // UnsatisfiedLinkError. The memfd's own name stays the
+        // bare soname (cosmetic, /proc only).
+        let registration = super::memfd_registration_name(&library.soname, placeholder_dir);
+        if !placeholder_dir.is_empty() {
+            let path = std::path::Path::new(&registration);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| generic())?;
+            }
+            std::fs::write(path, b"").map_err(|_| generic())?;
+        }
+        let name = CString::new(registration.as_str()).map_err(|_| generic())?;
+        let memfd_name = CString::new(library.soname.as_str()).map_err(|_| generic())?;
+        // SAFETY: `memfd_name` is a valid NUL-terminated string
+        // for the duration of the call; flags is MFD_CLOEXEC only.
+        let fd = syscall(
+            SYS_MEMFD_CREATE,
+            memfd_name.as_ptr(),
+            i64::from(MFD_CLOEXEC),
+        );
         if fd < 0 || fd > i32::MAX as i64 {
             return Err(generic());
         }
@@ -663,9 +725,12 @@ mod android_load {
                 library_fd_offset: 0,
                 library_namespace: std::ptr::null_mut(),
             };
-            // SAFETY: filename is the SONAME CString (the linker
-            // uses it to identify/cache the library, per the
-            // header); info points at the fd above.
+            // SAFETY: filename is the registration-name CString
+            // (the linker uses it to identify/cache the library,
+            // per the header — the placeholder path on API 26+,
+            // matching what the packed loader's findLibrary
+            // later returns for this soname); info points at
+            // the fd above.
             let handle = android_dlopen_ext(name.as_ptr(), RTLD_NOW, &raw const info);
             if handle.is_null() {
                 Err(generic())
@@ -748,6 +813,29 @@ mod tests {
     )]
     use super::*;
     use nexora_shield_crypto::{seal_aead, BuildIdentity};
+
+    #[test]
+    fn memfd_registration_name_shape() {
+        // Round 11 Fase B2 fix (Phase O run 48261815001): with a
+        // placeholder dir the registration name is the absolute
+        // placeholder path — byte-identical to what the packed
+        // loader's findLibrary constructs from the same dir and
+        // the mapped library name; without one (no code cache)
+        // it stays the bare soname (pre-fix behaviour).
+        assert_eq!(
+            memfd_registration_name("libforeigna.so", "/data/user/0/x/code_cache/ph"),
+            "/data/user/0/x/code_cache/ph/libforeigna.so"
+        );
+        assert_eq!(
+            memfd_registration_name("libforeigna.so", "/data/user/0/x/code_cache/ph/"),
+            "/data/user/0/x/code_cache/ph/libforeigna.so",
+            "a trailing slash on the dir must not double the separator"
+        );
+        assert_eq!(
+            memfd_registration_name("libforeigna.so", ""),
+            "libforeigna.so"
+        );
+    }
 
     fn test_schedule() -> KeySchedule {
         let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
