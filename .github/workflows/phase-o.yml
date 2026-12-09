@@ -518,7 +518,7 @@ jobs:
           #     production-CLI APK with encrypted libs can install
           #     on API 24 today (documented in PHASE-B-NOTES §B3).
           mkdir -p build/o1-protected-foreign-max
-          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \
             cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime-foreign/baseline-unsigned.apk \
             --output build/o1-protected-foreign-max/protected.apk \
@@ -572,7 +572,7 @@ jobs:
           print("FOREIGN_MAX_OK")
           PY
           mkdir -p build/o1-protected-foreign-exclb
-          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \
             cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime-foreign/baseline-unsigned.apk \
             --output build/o1-protected-foreign-exclb/protected.apk \
@@ -620,7 +620,7 @@ jobs:
           print("FOREIGN_EXCLB_OK")
           PY
           mkdir -p build/o1-protected-foreign-excla
-          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \ \
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign/signing-password.nshield-private)" \
             cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime-foreign/baseline-unsigned.apk \
             --output build/o1-protected-foreign-excla/protected.apk \
@@ -668,7 +668,7 @@ jobs:
           print("FOREIGN_EXCLA_OK")
           PY
           mkdir -p build/o1-protected-foreign-24
-          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign-24/signing-password.nshield-private)" \ \
+          NEXORA_RUNTIME_TEST_PASSWORD="$(cat build/o1-runtime-foreign-24/signing-password.nshield-private)" \
             cargo run --locked -p nexora-shield -- \
             protect build/o1-runtime-foreign-24/baseline-unsigned.apk \
             --output build/o1-protected-foreign-24/protected.apk \
