@@ -1485,6 +1485,10 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # (fail-closed, no partial load — the native side verifies
     # every plaintext digest before loading any library).
     invoke-static {p0, v8}, Ldev/nexora/shield/PackedDexLoader;->preloadNativeLibraries(Landroid/content/Context;[[B)V
+    # Round 11 Fase B2 fourth wall (Phase O run 48301555895):
+    # sample the placeholder dir from Java right after the
+    # preload, before any install — see diagnosePlaceholderLibs.
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosePlaceholderLibs(Landroid/content/Context;)V
     invoke-static {p0, v7}, Ldev/nexora/shield/PackedDexLoader;->tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z
     move-result v10
     # Round 11 Paso 0, attempt 6: this branch was INVERTED since
@@ -1525,7 +1529,7 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     // returning) or throw, so reaching this line means the packed
     // loader is installed and the factory will see it.
     out.push_str(
-        "    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n",
+        "    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosePlaceholderLibs(Landroid/content/Context;)V\n    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n",
     );
     out.push_str(r#"    :done
     return-void
@@ -2310,6 +2314,213 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     :try_sweep_end
     .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
     :sweep_swallow
+    return-void
+.end method
+
+# Round 11 Fase B2 fourth wall (Phase O run 48301555895):
+# Java-side diagnostics for the memfd placeholder dir,
+# sampled right after the native preload and again right
+# after the installs complete. The native preload logs
+# proved the symlinks exist, resolve by stat, and their
+# fds stay open, yet findLibrary still missed the library
+# about a hundred milliseconds later. AOSP findLibrary
+# does not stat: it opens the candidate path read-only
+# (the loadLibrary-only open check in libcore), so the
+# discriminating probe here is an actual open attempt per
+# placeholder, plus exists, isFile, the canonical path and
+# a listing of the directory. Outcomes on device: no
+# entries here means a deleter between the preload and
+# this sample; entries present but the open attempt
+# failing means the open-based findLibrary check is what
+# misses (a denial on the memfd target reached through
+# the symlink); everything succeeding here while
+# loadLibrary still misses means findLibrary does
+# something else again. Diagnostics only: the whole body
+# runs under one flat catch that logs and returns, so a
+# failure here can never break the boot. Register types
+# are single-typed at every merge: the directory string
+# register stays a String (or null) on every path, the
+# boolean results live in a register that only ever holds
+# ints, and every local is initialised before the try so
+# no merge ever sees an undefined register.
+.method private static diagnosePlaceholderLibs(Landroid/content/Context;)V
+    .registers 9
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const-string v6, ""
+    const/4 v7, 0x0
+    :try_diag
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;
+    move-result-object v0
+    if-eqz v0, :diag_done
+    invoke-virtual {v0}, Ljava/lang/String;->length()I
+    move-result v7
+    if-eqz v7, :diag_done
+    new-instance v1, Ljava/io/File;
+    invoke-direct {v1, v0}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v1}, Ljava/io/File;->listFiles()[Ljava/io/File;
+    move-result-object v2
+    if-eqz v2, :diag_missing
+    array-length v3, v2
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v6, "placeholder-diag dir="
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v1}, Ljava/io/File;->getPath()Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v6, " entries="
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0, v3}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    const-string v6, "NexoraShield"
+    invoke-static {v6, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v7
+    const/4 v4, 0x0
+    :diag_loop
+    if-ge v4, v3, :diag_done
+    aget-object v5, v2, v4
+    invoke-virtual {v5}, Ljava/io/File;->getName()Ljava/lang/String;
+    move-result-object v6
+    const-string v0, ".so"
+    invoke-virtual {v6, v0}, Ljava/lang/String;->endsWith(Ljava/lang/String;)Z
+    move-result v7
+    if-eqz v7, :diag_next
+    invoke-static {v5}, Ldev/nexora/shield/PackedDexLoader;->diagnoseOnePlaceholder(Ljava/io/File;)V
+    :diag_next
+    add-int/lit8 v4, v4, 0x1
+    goto :diag_loop
+    :diag_missing
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v6, "placeholder-diag dir="
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v1}, Ljava/io/File;->getPath()Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v6, " entries=null"
+    invoke-virtual {v0, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    const-string v6, "NexoraShield"
+    invoke-static {v6, v0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v7
+    :diag_done
+    return-void
+    :try_diag_end
+    .catch Ljava/lang/Throwable; {:try_diag .. :try_diag_end} :diag_swallow
+    :diag_swallow
+    move-exception v0
+    const-string v1, "NexoraShield"
+    const-string v2, "placeholder-diag failed"
+    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v3
+    return-void
+.end method
+
+# One placeholder entry, probed the way findLibrary
+# probes it: exists and isFile (the stat family the
+# native side already proved), the canonical path (what
+# a realpath-based check would see), and a real open
+# attempt (the open-based check AOSP findLibrary
+# actually performs). The open attempt gets its own flat
+# try region and the canonical path its own; the regions
+# are sequential, never nested, so the round-trip check
+# stays green. Register discipline: the exception
+# register only ever holds a throwable or null, the
+# stream register only ever holds a stream or null, and
+# the result string register is written on every path
+# before it is read, so every merge sees one type per
+# register.
+.method private static diagnoseOnePlaceholder(Ljava/io/File;)V
+    .registers 8
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const-string v2, ""
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const-string v6, ""
+    invoke-virtual {p0}, Ljava/io/File;->exists()Z
+    move-result v0
+    invoke-virtual {p0}, Ljava/io/File;->isFile()Z
+    move-result v1
+    :try_canon
+    invoke-virtual {p0}, Ljava/io/File;->getCanonicalPath()Ljava/lang/String;
+    move-result-object v2
+    :try_canon_end
+    .catch Ljava/io/IOException; {:try_canon .. :try_canon_end} :canon_failed
+    goto :canon_done
+    :canon_failed
+    move-exception v5
+    const-string v2, "<canonical-failed>"
+    :canon_done
+    :try_open
+    new-instance v4, Ljava/io/FileInputStream;
+    invoke-direct {v4, p0}, Ljava/io/FileInputStream;-><init>(Ljava/io/File;)V
+    invoke-virtual {v4}, Ljava/io/FileInputStream;->close()V
+    :try_open_end
+    .catch Ljava/lang/Exception; {:try_open .. :try_open_end} :open_failed
+    const-string v6, "open=ok"
+    goto :open_done
+    :open_failed
+    move-exception v5
+    new-instance v3, Ljava/lang/StringBuilder;
+    invoke-direct {v3}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v6, "open=FAIL:"
+    invoke-virtual {v3, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v5}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v6
+    invoke-virtual {v3, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v6
+    :open_done
+    new-instance v3, Ljava/lang/StringBuilder;
+    invoke-direct {v3}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v4, "placeholder-diag file="
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {p0}, Ljava/io/File;->getName()Ljava/lang/String;
+    move-result-object v4
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    const-string v4, " exists="
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3, v0}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;
+    move-result-object v3
+    const-string v4, " isFile="
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3, v1}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;
+    move-result-object v3
+    const-string v4, " canonical="
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    const-string v4, " "
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3, v6}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v4
+    const-string v5, "NexoraShield"
+    invoke-static {v5, v4}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v0
     return-void
 .end method
 "#);
@@ -3872,6 +4083,72 @@ mod tests {
             "the placeholder sweep must delete the .so markers"
         );
         assert_generated_smali_registers_fit(&loader, "loader-findlibrary-search-path");
+    }
+
+    #[test]
+    fn loader_diagnoses_placeholder_libs_from_java() {
+        // Round 11 Fase B2 fourth wall (Phase O run 48301555895):
+        // the native preload proved the placeholder symlinks
+        // exist, resolve by stat and keep their fds open, yet
+        // Java findLibrary still missed the library. AOSP
+        // findLibrary opens the candidate path read-only
+        // (libcore's loadLibrary-only check), so the stub now
+        // samples the placeholder dir from Java twice per boot
+        // — right after the preload and right after the
+        // installs — logging the directory listing and, per
+        // .so entry, exists/isFile/canonical path plus a real
+        // open attempt. Pinned here: exactly two call sites in
+        // loadPackedDex (after the preload invoke, before the
+        // installed marker), every probe present in the
+        // per-entry helper, and register fit over the whole
+        // generated loader.
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let preload_at = load
+            .find("preloadNativeLibraries(Landroid/content/Context;[[B)V")
+            .expect("loadPackedDex must preload");
+        let installed_at = load
+            .find("NEXORA_LOAD:installed")
+            .expect("loadPackedDex must log installed");
+        let calls: Vec<usize> = load
+            .match_indices("->diagnosePlaceholderLibs(Landroid/content/Context;)V")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "placeholder diagnostics must be sampled twice in loadPackedDex"
+        );
+        assert!(
+            calls[0] > preload_at && calls[0] < installed_at,
+            "the first sample must run after the preload, before the installs finish"
+        );
+        assert!(
+            calls[1] > calls[0] && calls[1] < installed_at,
+            "the second sample must run after the installs, before the installed marker"
+        );
+        let one = generated_method_body(&loader, "diagnoseOnePlaceholder")
+            .expect("loader must define diagnoseOnePlaceholder");
+        for probe in [
+            "Ljava/io/File;->exists()Z",
+            "Ljava/io/File;->isFile()Z",
+            "Ljava/io/File;->getCanonicalPath()Ljava/lang/String;",
+            "Ljava/io/FileInputStream;-><init>(Ljava/io/File;)V",
+        ] {
+            assert!(
+                one.contains(probe),
+                "diagnoseOnePlaceholder must probe {probe}"
+            );
+        }
+        let all = generated_method_body(&loader, "diagnosePlaceholderLibs")
+            .expect("loader must define diagnosePlaceholderLibs");
+        assert!(
+            all.contains("Ljava/io/File;->listFiles()[Ljava/io/File;")
+                && all.contains("diagnoseOnePlaceholder(Ljava/io/File;)V"),
+            "the dir sample must list the placeholder dir and probe each entry"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-placeholder-diagnostics");
     }
 
     #[test]
