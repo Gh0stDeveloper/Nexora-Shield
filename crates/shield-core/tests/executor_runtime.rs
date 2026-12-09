@@ -13,7 +13,7 @@ use nexora_shield_core::{
     ProductionBuildContext, ProductionOverrides, ProtectionProfile, ProtectionRequest,
 };
 use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity};
-use nexora_shield_dex::Selection;
+use nexora_shield_dex::{Selection, Selector, SelectorKind};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, rewrite_stored_entries};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -72,6 +72,29 @@ fn fixture_context(directory: &Path) -> (ProductionBuildContext, PathBuf) {
     (context, input)
 }
 
+/// Method-only selectors for the fixture's eligible methods: the three
+/// literal-only `Secrets` string getters and the three straight-line
+/// pure-int `Calc` methods (same set as `tests/executor.rs`).
+/// Class-kind selectors would select classes too, which the runtime
+/// plan refuses (`methods only`).
+fn fixture_selectors() -> DexSelectorPolicy {
+    let mut selectors = DexSelectorPolicy::default();
+    for (class, member) in [
+        ("Ldev/nexora/shield/fixture/Secrets;", "get*"),
+        ("Ldev/nexora/shield/fixture/Calc;", "add"),
+        ("Ldev/nexora/shield/fixture/Calc;", "mul"),
+        ("Ldev/nexora/shield/fixture/Calc;", "score"),
+    ] {
+        selectors
+            .add_include(
+                Selector::new(SelectorKind::Method, class, Some(member.to_owned()))
+                    .expect("fixture selector"),
+            )
+            .expect("add fixture selector");
+    }
+    selectors
+}
+
 fn identity() -> BuildIdentity {
     BuildIdentity::new("com.test.app", "executor-runtime-test").unwrap()
 }
@@ -107,6 +130,77 @@ fn absent_seed_fails_closed_when_diversity_is_required() {
     assert!(error
         .to_string()
         .contains("diversity is required but no build seed was provided"));
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn attestation_wiring_binds_both_slots_and_refuses_second_attach() {
+    // Round 11 Fase D, §6.5: the executor binds the attestation
+    // flag (slot 4101) and the Cloud project number (slot 4100)
+    // as Constant entries in the runtime image before the guard
+    // is bound, so the stub reads a uniform shape whether
+    // attestation is on or off — a pre-wiring image reads as
+    // disabled only if the slots are absent, never as enabled.
+    // A second attach is refused with the exact reason. Uses the
+    // executor fixture APK: the synthetic DEX's `run` method is
+    // not a covered runtime method, so no plan exists for it.
+    let directory = test_directory("attestation-wiring");
+    let input = directory.join("input.apk");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+    fs::copy(&source, &input).expect("copy executor fixture");
+    let request = ProtectionRequest {
+        input: input.clone(),
+        output: directory.join("planned.apk"),
+        profile: ProtectionProfile::Standard,
+        align: false,
+        allow_unsigned: true,
+        overwrite: false,
+        signing: None,
+        signing_cert: None,
+        zipalign: None,
+        apksigner: None,
+        public_report: None,
+        private_report: None,
+        native_library_selection: None,
+    };
+    let context = ProductionBuildContext::prepare_with_selection(
+        &request,
+        &ProductionOverrides::default(),
+        &fixture_selectors(),
+    )
+    .unwrap();
+    let plan = context
+        .prepare_android_runtime(
+            BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build").unwrap(),
+        )
+        .unwrap();
+    assert!(plan.attestation_wiring().is_none());
+    let plan = plan
+        .with_attestation_for_executor(true, 123_456_789_012)
+        .unwrap();
+    let wiring = plan.attestation_wiring().expect("wiring must be attached");
+    assert!(wiring.enabled);
+    assert_eq!(wiring.cloud_project_number, 123_456_789_012);
+    assert_eq!(plan.image().constant_bits(4101).unwrap(), 1);
+    assert_eq!(plan.image().constant_bits(4100).unwrap(), 123_456_789_012);
+    let error = plan.with_attestation_for_executor(false, 0).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("attestation install wiring is already attached"));
+    // The disabled defaults bind the same shape: flag 0, number 0.
+    let plan = context
+        .prepare_android_runtime(
+            BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build").unwrap(),
+        )
+        .unwrap()
+        .with_attestation_for_executor(false, 0)
+        .unwrap();
+    let wiring = plan.attestation_wiring().expect("wiring must be attached");
+    assert!(!wiring.enabled);
+    assert_eq!(wiring.cloud_project_number, 0);
+    assert_eq!(plan.image().constant_bits(4101).unwrap(), 0);
+    assert_eq!(plan.image().constant_bits(4100).unwrap(), 0);
     let _ = fs::remove_dir_all(&directory);
 }
 

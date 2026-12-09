@@ -147,6 +147,15 @@ pub struct OrdinaryExecutorMaterial {
     /// every foreign library in Hardened/Maximum, passthrough in
     /// Standard/Custom (PLAN §12.2).
     pub native_library_selection: Option<crate::NativeLibrarySelection>,
+    /// Google Cloud project number for the Play Integrity install
+    /// wiring (round 11 Fase D, §6.5): passed to
+    /// `nInstallPlayIntegrity` when the resolved profile enables
+    /// attestation. `None` → `NEXORA_SHIELD_CLOUD_PROJECT_NUMBER`
+    /// from the environment, absent → `0` (none: a
+    /// Play-distributed app needs no number). The number itself
+    /// is the protector user's Google Cloud project; it is never
+    /// invented and never stored in the repo.
+    pub cloud_project_number: Option<u64>,
 }
 
 impl OrdinaryExecutorMaterial {
@@ -168,6 +177,34 @@ impl OrdinaryExecutorMaterial {
             zipalign: request.zipalign.clone(),
             apksigner: request.apksigner.clone(),
             native_library_selection: request.native_library_selection.clone(),
+            cloud_project_number: None,
+        }
+    }
+
+    /// Resolve the Google Cloud project number for the Play
+    /// Integrity install wiring (round 11 Fase D, §6.5): the
+    /// explicit material override wins; otherwise
+    /// `NEXORA_SHIELD_CLOUD_PROJECT_NUMBER` from the
+    /// environment; absent → `0` (none). A present but
+    /// unparsable value fails closed with the exact reason —
+    /// a mistyped number must never silently become "none".
+    ///
+    /// # Errors
+    /// Rejects a present-but-unparsable environment value.
+    fn cloud_project_number(&self) -> Result<u64> {
+        if let Some(number) = self.cloud_project_number {
+            return Ok(number);
+        }
+        match std::env::var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER") {
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(CoreError::InvalidRequest(format!(
+                "NEXORA_SHIELD_CLOUD_PROJECT_NUMBER unreadable: {error}"
+            ))),
+            Ok(value) => value.trim().parse::<u64>().map_err(|_| {
+                CoreError::InvalidRequest(
+                    "NEXORA_SHIELD_CLOUD_PROJECT_NUMBER is not a valid project number".to_owned(),
+                )
+            }),
         }
     }
 }
@@ -894,6 +931,20 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             diversity_required,
             &selected,
         )?;
+        // Round 11 Fase D, §6.5 (first sub-task): bind the Play
+        // Integrity install wiring into the image — the resolved
+        // attestation flag and the Cloud project number — so the
+        // stub can invoke `nInstallPlayIntegrity` at startup when
+        // the profile enables attestation. Both slots are always
+        // written (flag `false` + number `0` when attestation is
+        // off); the number comes from the material override or
+        // the environment, never from the repo, and a malformed
+        // environment value fails the run closed here.
+        let cloud_project_number = self.material.cloud_project_number()?;
+        plan = plan.with_attestation_for_executor(
+            context.policy().enabled(ProductionControl::Attestation),
+            cloud_project_number,
+        )?;
         if context.policy().enabled(ProductionControl::DataProtection) {
             // Data-protection with encryption (round 10 phase A):
             // resolve the certificate binding and the per-unit content
@@ -1386,6 +1437,41 @@ mod tests {
         };
         let executor = OrdinaryProductionExecutor::from_request_and_environment(&plain);
         assert_eq!(executor.material.native_library_selection, None);
+    }
+
+    #[test]
+    fn cloud_project_number_resolves_override_env_and_fail_closed() -> Result<()> {
+        // Round 11 Fase D, §6.5: the Play Integrity install
+        // number is never invented — the explicit override wins,
+        // otherwise the environment, otherwise 0 (none); a
+        // present-but-unparsable value fails closed instead of
+        // silently becoming "none". The environment value is
+        // restored afterwards.
+        let mut executor = attestation_executor();
+        executor.material.cloud_project_number = Some(123_456_789_012);
+        assert_eq!(executor.material.cloud_project_number()?, 123_456_789_012);
+        executor.material.cloud_project_number = None;
+        let previous = std::env::var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER").ok();
+        std::env::remove_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER");
+        assert_eq!(executor.material.cloud_project_number()?, 0);
+        std::env::set_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER", "987654321");
+        assert_eq!(executor.material.cloud_project_number()?, 987_654_321);
+        std::env::set_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER", "not-a-number");
+        let error = executor
+            .material
+            .cloud_project_number()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER is not a valid project number"),
+            "unexpected error: {error}"
+        );
+        match previous {
+            Some(value) => std::env::set_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER", value),
+            None => std::env::remove_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER"),
+        }
+        Ok(())
     }
 
     #[test]

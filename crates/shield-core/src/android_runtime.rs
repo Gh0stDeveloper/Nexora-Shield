@@ -223,6 +223,27 @@ pub struct AndroidRuntimePlan {
     /// that seals the DEX units) whenever any library is selected
     /// for protection.
     native_encryption: Option<NativeEncryptionPlan>,
+    /// Play Integrity install wiring (round 11 Fase D, §6.5):
+    /// the resolved attestation-enabled flag and the Google Cloud
+    /// project number bound as `Constant` entries in the image
+    /// (see `with_attestation_for_executor`). `None` until the
+    /// executor attaches it — every integrated-lane run attaches
+    /// it (both slots are always written, even when attestation
+    /// is off).
+    attestation_wiring: Option<AttestationWiring>,
+}
+
+/// Play Integrity install wiring attached to a runtime plan
+/// (round 11 Fase D, §6.5): what the stub reads from the image
+/// to decide whether to call `nInstallPlayIntegrity` and with
+/// which Cloud project number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttestationWiring {
+    /// Whether the resolved profile enables attestation.
+    pub enabled: bool,
+    /// Google Cloud project number (`0` = none: a
+    /// Play-distributed app needs no number).
+    pub cloud_project_number: u64,
 }
 impl fmt::Debug for AndroidRuntimePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -559,6 +580,7 @@ impl ProductionBuildContext {
             packed: None,
             packing: None,
             native_encryption: None,
+            attestation_wiring: None,
         })
     }
 }
@@ -878,6 +900,66 @@ impl AndroidRuntimePlan {
     #[must_use]
     pub fn native_encryption_plan(&self) -> Option<&NativeEncryptionPlan> {
         self.native_encryption.as_ref()
+    }
+
+    /// Bind the Play Integrity install wiring into the runtime
+    /// image (round 11 Fase D, PLAN-ROUND-11.md §6.5): the
+    /// resolved attestation-enabled flag and the Google Cloud
+    /// project number, as `Constant` entries at the reserved
+    /// slots (`runtime_diversity::ATTESTATION_ENABLED_SLOT` /
+    /// `ATTESTATION_CLOUD_PROJECT_SLOT`). The stub reads them
+    /// with `NativeShield.constant(slot)` and only calls
+    /// `nInstallPlayIntegrity` when the flag reads `true`;
+    /// `cloud_project_number` is `0` (none) unless the
+    /// protector user supplied one — a Play-distributed app
+    /// needs no number, and no number is invented here. The
+    /// binding is unconditional (both slots are always written,
+    /// even when attestation is off), so the stub logic is
+    /// uniform and an image built before this wiring reads as
+    /// disabled instead of crashing.
+    ///
+    /// # Errors
+    /// Rejects attaching after the guard is bound, attaching
+    /// twice, and a duplicate slot (the image already carries
+    /// an entry at a reserved slot).
+    pub fn with_attestation_for_executor(
+        mut self,
+        enabled: bool,
+        cloud_project_number: u64,
+    ) -> Result<Self> {
+        if self.guard.is_some() {
+            return Err(refuse(
+                "attestation install wiring must attach before the integrity guard is bound",
+            ));
+        }
+        if self.attestation_wiring.is_some() {
+            return Err(refuse("attestation install wiring is already attached"));
+        }
+        self.image
+            .protect_constant(
+                diversity::RuntimeDiversity::ATTESTATION_ENABLED_SLOT,
+                &nexora_shield_crypto::ConstantValue::Bool(enabled),
+            )
+            .map_err(|_| refuse("attestation enabled binding failed"))?;
+        self.image
+            .protect_constant(
+                diversity::RuntimeDiversity::ATTESTATION_CLOUD_PROJECT_SLOT,
+                &nexora_shield_crypto::ConstantValue::I64(i64::from_le_bytes(
+                    cloud_project_number.to_le_bytes(),
+                )),
+            )
+            .map_err(|_| refuse("attestation cloud project binding failed"))?;
+        self.attestation_wiring = Some(AttestationWiring {
+            enabled,
+            cloud_project_number,
+        });
+        Ok(self)
+    }
+
+    /// The attached attestation install wiring, when present.
+    #[must_use]
+    pub fn attestation_wiring(&self) -> Option<&AttestationWiring> {
+        self.attestation_wiring.as_ref()
     }
 
     /// Per-build derivation constants for `derive_content_root`

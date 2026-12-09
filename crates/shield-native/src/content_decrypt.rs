@@ -137,6 +137,28 @@ pub const MAX_PACKED_DEX_BYTES: usize = 64 * 1024 * 1024;
 /// words (plan §3.1, ingredient 2). Must match the executor's
 /// binding (`shield-core::runtime_diversity::NATIVE_CONSTANT_SLOTS`).
 pub const NATIVE_CONSTANT_SLOTS: [u32; 4] = [4096, 4097, 4098, 4099];
+/// Reserved image slot for the Play Integrity install wiring
+/// (round 11 Fase D, PLAN-ROUND-11.md §6.5): the Google Cloud
+/// project number the stub passes to `nInstallPlayIntegrity`,
+/// as an `I64` `Constant` entry. `0` means none — a
+/// Play-distributed app needs no number
+/// (`play_integrity.rs`). The executor always binds this slot
+/// (default `0`); the number itself comes from the protector
+/// user, never from the repo. Must match the executor's
+/// binding (`shield-core::runtime_diversity::
+/// ATTESTATION_CLOUD_PROJECT_SLOT`).
+pub const ATTESTATION_CLOUD_PROJECT_SLOT: u32 = 4100;
+/// Reserved image slot for the Play Integrity install wiring
+/// (round 11 Fase D, PLAN-ROUND-11.md §6.5): whether the
+/// resolved profile enables attestation, as a `Bool` `Constant`
+/// entry. The stub only calls `nInstallPlayIntegrity` when this
+/// reads `true`; a missing slot (an image built before this
+/// wiring) reads as disabled — the stub treats a failed read as
+/// "attestation unavailable", never as a boot failure. The
+/// executor always binds this slot from the resolved policy.
+/// Must match the executor's binding
+/// (`shield-core::runtime_diversity::ATTESTATION_ENABLED_SLOT`).
+pub const ATTESTATION_ENABLED_SLOT: u32 = 4101;
 /// Maximum certificates in a v3 signing lineage the open will try.
 /// A lineage longer than this fails closed rather than looping
 /// unboundedly over stub-supplied input.
@@ -538,6 +560,25 @@ mod tests {
         // One-byte input pins the multiply step: the well-known
         // FNV-1a-32 of "a".
         assert_eq!(fnv1a32(b"a"), 0xe40c_292c);
+    }
+
+    #[test]
+    fn attestation_slots_are_reserved_and_do_not_collide() {
+        // Round 11 Fase D, §6.5: the Play Integrity install slots
+        // sit just above the diversified native-constant slots and
+        // must never overlap them — the executor binds them in
+        // `shield-core::runtime_diversity` under the same numbers,
+        // and the stub reads them with `NativeShield.constant`.
+        assert_eq!(ATTESTATION_CLOUD_PROJECT_SLOT, 4100);
+        assert_eq!(ATTESTATION_ENABLED_SLOT, 4101);
+        assert_ne!(
+            ATTESTATION_CLOUD_PROJECT_SLOT, ATTESTATION_ENABLED_SLOT,
+            "the two wiring slots must differ"
+        );
+        for slot in NATIVE_CONSTANT_SLOTS {
+            assert_ne!(slot, ATTESTATION_CLOUD_PROJECT_SLOT);
+            assert_ne!(slot, ATTESTATION_ENABLED_SLOT);
+        }
     }
 
     #[test]

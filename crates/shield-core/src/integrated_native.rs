@@ -633,6 +633,22 @@ pub fn verify_library(bytes: &[u8], abi: &str, image: &RuntimeImage) -> Result<(
             // hashes the whole image including every entry and must
             // occur exactly once.
             .any(|entry| {
+                // Round 11 Fase D, §6.5: Constant entries are typed
+                // numeric values read from the sealed image at
+                // runtime via `constant()` — they are NOT identifying
+                // shipped content. Small/default values encode to
+                // low-entropy patterns (the attestation Cloud
+                // project number `0` is `[0x03, 0, 0, 0, 0, 0, 0,
+                // 0, 0]`), which collide with zero padding anywhere
+                // in the library, so requiring exactly one
+                // occurrence rejects correct builds — the same
+                // reason short patterns are skipped above. Every
+                // entry, constants included, stays bound by the
+                // fingerprint marker, which hashes the whole image
+                // and must occur exactly once.
+                if entry.kind == RuntimeEntryKind::Constant {
+                    return false;
+                }
                 // Round 10 phase C: a sealed entry ships its
                 // ciphertext, not its plaintext — the shipped bytes
                 // to match are the seal. A schema-2 String entry
@@ -1127,6 +1143,56 @@ mod tests {
             b"api.fixture.nexora.dev".iter().copied(),
         );
         assert!(verify_library(&plaintext_blob, "arm64-v8a", &image).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_library_ignores_constant_entries() -> Result<()> {
+        // Round 11 Fase D, §6.5: the attestation wiring binds an
+        // I64 Cloud project number (slot 4100) and a Bool flag
+        // (slot 4101) in every image. The defaults — number `0`,
+        // flag `false` — encode to low-entropy bytes (`[0x03,
+        // 0, 0, 0, 0, 0, 0, 0, 0]` for the number) that collide
+        // with zero padding in any real library, so the
+        // exactly-once shipped-bytes check must not apply to
+        // Constant entries: a blob carrying only the fingerprint
+        // marker verifies. The marker still binds every entry,
+        // constants included.
+        let mut image = test_image()?;
+        image
+            .protect_constant(4100, &ConstantValue::I64(0))
+            .map_err(|_| refuse("protect project number"))?;
+        image
+            .protect_constant(4101, &ConstantValue::Bool(false))
+            .map_err(|_| refuse("protect enabled flag"))?;
+        let marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            image.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let mut blob = vec![0xAAu8; 32];
+        blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        blob.extend_from_slice(marker.as_bytes());
+        blob.extend_from_slice(&[0xBBu8; 16]);
+        blob.extend_from_slice(&[0xCCu8; 16]);
+        assert!(verify_library(&blob, "arm64-v8a", &image).is_ok());
+        // A non-zero project number is the same shape: the
+        // constant is bound by the marker, not by a byte search.
+        let mut numbered = test_image()?;
+        numbered
+            .protect_constant(4100, &ConstantValue::I64(123_456_789_012))
+            .map_err(|_| refuse("protect project number"))?;
+        let numbered_marker = format!(
+            "NEXORA_RUNTIME_V1:{}",
+            numbered.fingerprint().map_err(|_| refuse("fingerprint"))?
+        );
+        let mut numbered_blob = vec![0xAAu8; 32];
+        numbered_blob[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        numbered_blob[18..20].copy_from_slice(&183u16.to_le_bytes());
+        numbered_blob.extend_from_slice(numbered_marker.as_bytes());
+        numbered_blob.extend_from_slice(&[0xBBu8; 16]);
+        numbered_blob.extend_from_slice(&[0xCCu8; 16]);
+        assert!(verify_library(&numbered_blob, "arm64-v8a", &numbered).is_ok());
         Ok(())
     }
 

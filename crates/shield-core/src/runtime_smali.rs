@@ -229,6 +229,34 @@ pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
     code
 }
 
+/// Round 11 Fase D, §6.5: public wrapper over the private
+/// `nInstallPlayIntegrity` native (registered via
+/// `RegisterNatives`, 13 entries). The packed loader calls
+/// this — it cannot call the private native directly from
+/// another class. Returns 0 when the provider is installed
+/// (or was already installed); -1 with a pending
+/// `SecurityException` on failure, which the caller must
+/// catch: install failure is "attestation unavailable",
+/// never a boot failure. Kept out of `helper()` so that
+/// function stays under the clippy line limit.
+const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public wrapper over the private
+# `nInstallPlayIntegrity` native (registered via
+# `RegisterNatives`, 13 entries). The packed loader calls
+# this — it cannot call the private native directly from
+# another class. Returns 0 when the provider is installed
+# (or was already installed); -1 with a pending
+# `SecurityException` on failure, which the caller must
+# catch: install failure is "attestation unavailable",
+# never a boot failure.
+.method public static installPlayIntegrity(Landroid/content/Context;J)I
+    .registers 3
+    invoke-static {p0, p1, p2}, Ldev/nexora/shield/NativeShield;->nInstallPlayIntegrity(Landroid/content/Context;J)I
+    move-result p0
+    return p0
+.end method
+
+"#;
+
 pub(crate) fn helper(fingerprint: &str) -> String {
     format!(
         r#".class public final Ldev/nexora/shield/NativeShield;
@@ -319,6 +347,7 @@ pub(crate) fn helper(fingerprint: &str) -> String {
     return-void
 .end method
 
+{INSTALL_PLAY_INTEGRITY_WRAPPER}
 .method public static install(Landroid/content/Context;)V
     .registers 3
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
@@ -835,7 +864,9 @@ pub(crate) fn assert_generated_smali_registers_fit(source: &str, what: &str) {
 
 /// Count the parameter registers of a `.method` header: one per
 /// parameter type in the signature (arrays count once, `L...;`
-/// counts once).
+/// counts once), except the wide types `J` and `D`, which occupy
+/// two registers each — a `long` parameter is `pN`/`pN+1`, so a
+/// checker that counted it once would refuse the high half.
 #[cfg(test)]
 fn count_smali_parameters(header: &str) -> usize {
     let Some(start) = header.find('(') else {
@@ -872,6 +903,8 @@ fn count_smali_parameters(header: &str) -> usize {
                 }
                 count += 1;
             }
+            // Wide types occupy two registers (low + high half).
+            'J' | 'D' => count += 2,
             _ => count += 1,
         }
     }
@@ -1054,6 +1087,18 @@ mod tests {
                 "NativeShield must still declare {declaration}"
             );
         }
+        // Round 11 Fase D, §6.5: the packed loader (another
+        // class) cannot call the private native directly, so the
+        // public wrapper is the call path — it must exist and
+        // delegate to the native with the same signature.
+        assert!(
+            source.contains(
+                ".method public static installPlayIntegrity(Landroid/content/Context;J)I"
+            ) && source.contains(
+                "Ldev/nexora/shield/NativeShield;->nInstallPlayIntegrity(Landroid/content/Context;J)I"
+            ),
+            "NativeShield must expose the installPlayIntegrity wrapper over the native"
+        );
     }
 
     #[test]
@@ -1231,6 +1276,18 @@ mod tests {
         // register-fit check (which validates `pN` too) must run
         // over the generated helper, not just the stub/loader.
         assert_generated_smali_registers_fit(&helper("deadbeef"), "helper");
+    }
+
+    #[test]
+    fn register_fit_accepts_the_high_half_of_a_wide_parameter() {
+        // Round 11 Fase D, §6.5: a `long` parameter occupies two
+        // registers (`p1`/`p2` after a `Context p0`), so the
+        // checker must count it as two — the
+        // `installPlayIntegrity(Landroid/content/Context;J)I`
+        // wrapper passes the whole `long` to the native and the
+        // fit check over the helper must accept it.
+        let wide = ".class public Ltest/A;\n.method public static value(Landroid/content/Context;J)I\n.registers 3\ninvoke-static {p0, p1, p2}, Ltest/A;->nValue(Landroid/content/Context;J)I\nmove-result p0\nreturn p0\n.end method\n";
+        assert_generated_smali_registers_fit(wide, "wide-parameter");
     }
 
     #[test]

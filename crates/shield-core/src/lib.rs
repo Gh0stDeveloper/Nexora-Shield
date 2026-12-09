@@ -43,10 +43,10 @@ use core::str::FromStr;
 
 pub use android_runtime::{
     foreign_native_libraries, plan_native_encryption, resolve_executor_runtime_selection,
-    verify_foreign_libraries, AndroidAbi, AndroidRuntimePlan, DiversitySeedEvidence,
-    DiversitySeedSource, ForeignNativeLibrary, GuardKeySource, NativeContainerEvidence,
-    NativeEncryptionPlan, NativeLibraryDecision, RuntimeDiversityEvidence, RuntimeStageEvidence,
-    SmaliTools,
+    verify_foreign_libraries, AndroidAbi, AndroidRuntimePlan, AttestationWiring,
+    DiversitySeedEvidence, DiversitySeedSource, ForeignNativeLibrary, GuardKeySource,
+    NativeContainerEvidence, NativeEncryptionPlan, NativeLibraryDecision, RuntimeDiversityEvidence,
+    RuntimeStageEvidence, SmaliTools,
 };
 pub use attestation_executor::{
     verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,

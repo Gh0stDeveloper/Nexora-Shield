@@ -1485,6 +1485,15 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # (fail-closed, no partial load — the native side verifies
     # every plaintext digest before loading any library).
     invoke-static {p0, v8}, Ldev/nexora/shield/PackedDexLoader;->preloadNativeLibraries(Landroid/content/Context;[[B)V
+    # Round 11 Fase D, §6.5: install the Play Integrity provider
+    # when the resolved profile enables attestation (flag + Cloud
+    # project number from the runtime image). The natives are
+    # loaded by now (the preload above touches NativeShield), so
+    # the call can resolve; a missing slot, a failed install or
+    # any throw is swallowed inside as "attestation unavailable"
+    # and never breaks the boot — the profile's gating decides
+    # later whether that blocks the run.
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->installPlayIntegrityIfEnabled(Landroid/content/Context;)V
     # Round 11 Fase B2 fourth wall (Phase O run 48301555895):
     # sample the placeholder dir from Java right after the
     # preload, before any install — see diagnosePlaceholderLibs.
@@ -2315,6 +2324,73 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     :try_sweep_end
     .catch Ljava/lang/Exception; {:try_sweep .. :try_sweep_end} :sweep_swallow
     :sweep_swallow
+    return-void
+.end method
+
+# Round 11 Fase D, §6.5: install the Play Integrity provider
+# at startup when the resolved profile enables attestation.
+# The flag and the Cloud project number live as Constant
+# entries in the runtime image (reserved slots 4101 / 4100);
+# the stub reads them with NativeShield.constant(slot) — a
+# missing slot (an image built before this wiring) throws and
+# is swallowed below as "attestation unavailable". The native
+# install returns 0 when the provider is installed and -1
+# with a pending SecurityException on failure; both are
+# swallowed here too: install failure is "attestation
+# unavailable", never a boot failure — the profile's gating
+# decides later whether that blocks the run. Runs once per
+# process: the native install is idempotent, and
+# loadPackedDex itself is idempotent behind its loader guard.
+# Register discipline (the VerifyError lesson): every local
+# is initialised before the try, and each register holds one
+# type at every merge — the slot literals and the flag share
+# the int register, the Booleans/Longs stay objects in their
+# own registers, the project number stays in its wide pair
+# (even-aligned: v4/v5 — ART rejects an odd-aligned wide
+# pair), the tag/message stay objects, the caught exception
+# stays throwable/null. `.registers 11` leaves v0..v9 as
+# locals with the Context parameter at v10.
+.method private static installPlayIntegrityIfEnabled(Landroid/content/Context;)V
+    .registers 11
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const-wide v4, 0x0
+    const/4 v6, 0x0
+    const/4 v7, 0x0
+    const/4 v8, 0x0
+    const/4 v9, 0x0
+    :try_install
+    const v1, 0x1005
+    invoke-static {v1}, Ldev/nexora/shield/NativeShield;->constant(I)Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Ljava/lang/Boolean;
+    invoke-virtual {v0}, Ljava/lang/Boolean;->booleanValue()Z
+    move-result v1
+    if-eqz v1, :install_done
+    const v1, 0x1004
+    invoke-static {v1}, Ldev/nexora/shield/NativeShield;->constant(I)Ljava/lang/Object;
+    move-result-object v2
+    check-cast v2, Ljava/lang/Long;
+    invoke-virtual {v2}, Ljava/lang/Long;->longValue()J
+    move-result-wide v4
+    invoke-static {p0, v4, v5}, Ldev/nexora/shield/NativeShield;->installPlayIntegrity(Landroid/content/Context;J)I
+    move-result v3
+    const-string v6, "NexoraShield"
+    const-string v7, "play-integrity install result"
+    invoke-static {v6, v7}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v8
+    :install_done
+    return-void
+    :try_install_end
+    .catch Ljava/lang/Throwable; {:try_install .. :try_install_end} :install_swallow
+    :install_swallow
+    move-exception v9
+    const-string v6, "NexoraShield"
+    const-string v7, "play-integrity unavailable"
+    invoke-static {v6, v7}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v8
     return-void
 .end method
 
@@ -4151,6 +4227,60 @@ mod tests {
             "the dir sample must list the placeholder dir and probe each entry"
         );
         assert_generated_smali_registers_fit(&loader, "loader-placeholder-diagnostics");
+    }
+
+    #[test]
+    fn loader_installs_play_integrity_when_enabled() {
+        // Round 11 Fase D, §6.5: the stub invokes
+        // nInstallPlayIntegrity at startup when the resolved
+        // profile enables attestation. Pinned here: exactly one
+        // call site in loadPackedDex, right after the preload
+        // (the natives are loaded by then) and before the
+        // rewrap branch; the helper reads the enabled flag
+        // (slot 4101) and the Cloud project number (slot 4100)
+        // with NativeShield.constant, branches on the flag,
+        // calls the public installPlayIntegrity wrapper, and
+        // swallows every failure (missing slot, failed install)
+        // so the install can never break the boot; register fit
+        // over the whole generated loader.
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let preload_at = load
+            .find("preloadNativeLibraries(Landroid/content/Context;[[B)V")
+            .expect("loadPackedDex must preload");
+        let rewrap_at = load
+            .find("tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z")
+            .expect("loadPackedDex must try the rewrapped branch");
+        let calls: Vec<usize> = load
+            .match_indices("->installPlayIntegrityIfEnabled(Landroid/content/Context;)V")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one Play Integrity install call site per boot"
+        );
+        assert!(
+            calls[0] > preload_at && calls[0] < rewrap_at,
+            "the install must run after the preload, before the rewrap branch"
+        );
+        let helper = generated_method_body(&loader, "installPlayIntegrityIfEnabled")
+            .expect("loader must define installPlayIntegrityIfEnabled");
+        for probe in [
+            "const v1, 0x1005",
+            "Ljava/lang/Boolean;->booleanValue()Z",
+            "const v1, 0x1004",
+            "Ljava/lang/Long;->longValue()J",
+            "NativeShield;->installPlayIntegrity(Landroid/content/Context;J)I",
+            ".catch Ljava/lang/Throwable;",
+        ] {
+            assert!(
+                helper.contains(probe),
+                "the install helper must contain {probe}"
+            );
+        }
+        assert_generated_smali_registers_fit(&loader, "loader-play-integrity-install");
     }
 
     #[test]

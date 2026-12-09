@@ -258,6 +258,17 @@ impl RuntimeDiversity {
     /// never collide with a method or resource slot.
     pub(super) const NATIVE_CONSTANT_SLOTS: [u32; 4] = [4096, 4097, 4098, 4099];
 
+    /// Reserved image slots for the Play Integrity install wiring
+    /// (round 11 Fase D, PLAN-ROUND-11.md §6.5): the Google Cloud
+    /// project number (`I64`, `0` = none) and the resolved
+    /// attestation-enabled flag (`Bool`). Same reserved range as
+    /// `NATIVE_CONSTANT_SLOTS`, so they can never collide with a
+    /// method or resource slot. Must match the runtime side
+    /// (`shield-native::content_decrypt::ATTESTATION_CLOUD_PROJECT_SLOT`
+    /// / `ATTESTATION_ENABLED_SLOT`).
+    pub(super) const ATTESTATION_CLOUD_PROJECT_SLOT: u32 = 4100;
+    pub(super) const ATTESTATION_ENABLED_SLOT: u32 = 4101;
+
     /// Bind the per-build diversified native constants into the image.
     ///
     /// Option B: the constants are stored as *plaintext* `Constant`
