@@ -253,7 +253,9 @@ jobs:
         run: |
           set -euo pipefail
           # B3: the runtime fixture plus two REAL foreign .so per ABI
-          # (arm64-v8a + x86_64, compiled with the pinned NDK):
+          # (arm64-v8a + x86_64 + x86, compiled with the pinned NDK;
+          # x86 because the API 24 emulator is 32-bit — run
+          # 48239866473 died INSTALL_FAILED_NO_MATCHING_ABIS without it):
           # libforeigna.so exports the JNI method MainActivity calls
           # and carries a DT_NEEDED edge on libforeignb.so; segments
           # are 16 KB-aligned. The boot marker asserts the exact
@@ -503,10 +505,10 @@ jobs:
           #     foreign libs encrypted per ABI, B before A in the
           #     container (DT_NEEDED order), no plaintext foreign
           #     .so in lib/.
-          #  2. --exclude-native-lib libforeignb (both ABIs):
+          #  2. --exclude-native-lib libforeignb (all three ABIs):
           #     selected A depends on unselected B; B ships
           #     byte-identical in lib/, A only in the container.
-          #  3. --exclude-native-lib libforeigna (both ABIs):
+          #  3. --exclude-native-lib libforeigna (all three ABIs):
           #     unselected A depends on selected B; B only in the
           #     container, A byte-identical in lib/.
           #  4. API 24 fixture under Standard + data-protection:
@@ -546,7 +548,7 @@ jobs:
           # there) is recorded in the evidence, never hidden.
           assert "require_hardware_keystore=false" in dp["detail"], dp["detail"]
           ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
-          assert "foreign_libraries=4 native_protected=4 native_containers=2" in ig["detail"], ig["detail"]
+          assert "foreign_libraries=6 native_protected=6 native_containers=3" in ig["detail"], ig["detail"]
           def find(obj, key):
               if isinstance(obj, dict):
                   if key in obj: return obj[key]
@@ -555,15 +557,17 @@ jobs:
                       if got is not None: return got
               return None
           foreign = find(private, "foreign_libraries")
-          assert foreign is not None and len(foreign) == 4, foreign
+          assert foreign is not None and len(foreign) == 6, foreign
           assert all(x["protected"] for x in foreign), foreign
           containers = {c["abi"]: c for c in find(private, "native_containers")}
           assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeignb.so", "lib/x86_64/libforeigna.so"], containers
           assert containers["arm64-v8a"]["entries"] == ["lib/arm64-v8a/libforeignb.so", "lib/arm64-v8a/libforeigna.so"], containers
+          assert containers["x86"]["entries"] == ["lib/x86/libforeignb.so", "lib/x86/libforeigna.so"], containers
           with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
               assert {n for n in zin.namelist() if n.startswith("lib/")} == {
                   "lib/arm64-v8a/libforeigna.so", "lib/arm64-v8a/libforeignb.so",
-                  "lib/x86_64/libforeigna.so", "lib/x86_64/libforeignb.so"}, "input carries the foreign libs"
+                  "lib/x86_64/libforeigna.so", "lib/x86_64/libforeignb.so",
+                  "lib/x86/libforeigna.so", "lib/x86/libforeignb.so"}, "input carries the foreign libs"
           with zipfile.ZipFile(root / "protected.apk") as z:
               names = z.namelist()
               assert not any("libforeign" in n for n in names), "no plaintext foreign .so may ship"
@@ -579,6 +583,7 @@ jobs:
             --profile-file build/o1-runtime-foreign/max-nokw.profile \
             --exclude-native-lib lib/arm64-v8a/libforeignb.so \
             --exclude-native-lib lib/x86_64/libforeignb.so \
+            --exclude-native-lib lib/x86/libforeignb.so \
             --signing-cert keystore \
             --keystore build/o1-runtime-foreign/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
@@ -593,7 +598,7 @@ jobs:
           public = json.loads((root / "evidence-public.json").read_text())
           private = json.loads((root / "evidence-private.json").read_text())
           ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
-          assert "native_protected=2 native_containers=2" in ig["detail"], ig["detail"]
+          assert "native_protected=3 native_containers=3" in ig["detail"], ig["detail"]
           def find(obj, key):
               if isinstance(obj, dict):
                   if key in obj: return obj[key]
@@ -602,18 +607,19 @@ jobs:
                       if got is not None: return got
               return None
           foreign = {x["entry"]: x for x in find(private, "foreign_libraries")}
-          for abi in ("arm64-v8a", "x86_64"):
+          for abi in ("arm64-v8a", "x86_64", "x86"):
               b = foreign[f"lib/{abi}/libforeignb.so"]
               assert b["protected"] is False and b["selection_reason"] == "user-selected-exclude", b
               a = foreign[f"lib/{abi}/libforeigna.so"]
               assert a["protected"] is True, a
           containers = {c["abi"]: c for c in find(private, "native_containers")}
           assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeigna.so"], containers
+          assert containers["x86"]["entries"] == ["lib/x86/libforeigna.so"], containers
           with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
               want_b = {n: zin.read(n) for n in zin.namelist() if n.endswith("libforeignb.so")}
           with zipfile.ZipFile(root / "protected.apk") as z:
               names = z.namelist()
-              assert "lib/x86_64/libforeigna.so" not in names and "lib/arm64-v8a/libforeigna.so" not in names
+              assert "lib/x86_64/libforeigna.so" not in names and "lib/arm64-v8a/libforeigna.so" not in names and "lib/x86/libforeigna.so" not in names
               for entry, data in want_b.items():
                   assert z.read(entry) == data, f"excluded B must ship byte-identical: {entry}"
               assert "assets/nexora-shield/native/native-x86_64.dat" in names
@@ -627,6 +633,7 @@ jobs:
             --profile-file build/o1-runtime-foreign/max-nokw.profile \
             --exclude-native-lib lib/arm64-v8a/libforeigna.so \
             --exclude-native-lib lib/x86_64/libforeigna.so \
+            --exclude-native-lib lib/x86/libforeigna.so \
             --signing-cert keystore \
             --keystore build/o1-runtime-foreign/ephemeral-test.p12 --alias test \
             --ks-pass-env NEXORA_RUNTIME_TEST_PASSWORD \
@@ -641,7 +648,7 @@ jobs:
           public = json.loads((root / "evidence-public.json").read_text())
           private = json.loads((root / "evidence-private.json").read_text())
           ig = next(s for s in public["stages"] if s["stage"] == "integrity-graph")
-          assert "native_protected=2 native_containers=2" in ig["detail"], ig["detail"]
+          assert "native_protected=3 native_containers=3" in ig["detail"], ig["detail"]
           def find(obj, key):
               if isinstance(obj, dict):
                   if key in obj: return obj[key]
@@ -650,18 +657,19 @@ jobs:
                       if got is not None: return got
               return None
           foreign = {x["entry"]: x for x in find(private, "foreign_libraries")}
-          for abi in ("arm64-v8a", "x86_64"):
+          for abi in ("arm64-v8a", "x86_64", "x86"):
               a = foreign[f"lib/{abi}/libforeigna.so"]
               assert a["protected"] is False and a["selection_reason"] == "user-selected-exclude", a
               b = foreign[f"lib/{abi}/libforeignb.so"]
               assert b["protected"] is True, b
           containers = {c["abi"]: c for c in find(private, "native_containers")}
           assert containers["x86_64"]["entries"] == ["lib/x86_64/libforeignb.so"], containers
+          assert containers["x86"]["entries"] == ["lib/x86/libforeignb.so"], containers
           with zipfile.ZipFile("build/o1-runtime-foreign/baseline-unsigned.apk") as zin:
               want_a = {n: zin.read(n) for n in zin.namelist() if n.endswith("libforeigna.so")}
           with zipfile.ZipFile(root / "protected.apk") as z:
               names = z.namelist()
-              assert "lib/x86_64/libforeignb.so" not in names and "lib/arm64-v8a/libforeignb.so" not in names
+              assert "lib/x86_64/libforeignb.so" not in names and "lib/arm64-v8a/libforeignb.so" not in names and "lib/x86/libforeignb.so" not in names
               for entry, data in want_a.items():
                   assert z.read(entry) == data, f"excluded A must ship byte-identical: {entry}"
               assert "assets/nexora-shield/native/native-x86_64.dat" in names
@@ -700,7 +708,7 @@ jobs:
           assert "native_protected=0 native_containers=0" in ig["detail"], ig["detail"]
           with zipfile.ZipFile("build/o1-runtime-foreign-24/baseline-unsigned.apk") as zin:
               want = {n: zin.read(n) for n in zin.namelist() if n.startswith("lib/")}
-          assert len(want) == 4, sorted(want)
+          assert len(want) == 6, sorted(want)
           with zipfile.ZipFile(root / "protected.apk") as z:
               names = z.namelist()
               assert not any(n.startswith("assets/nexora-shield/native/") for n in names)
@@ -936,6 +944,30 @@ jobs:
             build/o1-protected-24/logcat.txt
             build/o1-runtime-24/emulator.log
             build/o1-protected-24-hardened/protect.log
+            build/o1-protected-foreign-max/evidence-public.json
+            build/o1-protected-foreign-max/evidence-private.json
+            build/o1-protected-foreign-max/protect.log
+            build/o1-protected-foreign-max/sign-verify.txt
+            build/o1-protected-foreign-max/launchable-activity.txt
+            build/o1-protected-foreign-max/logcat.txt
+            build/o1-protected-foreign-exclb/evidence-public.json
+            build/o1-protected-foreign-exclb/evidence-private.json
+            build/o1-protected-foreign-exclb/protect.log
+            build/o1-protected-foreign-exclb/sign-verify.txt
+            build/o1-protected-foreign-exclb/launchable-activity.txt
+            build/o1-protected-foreign-exclb/logcat.txt
+            build/o1-protected-foreign-excla/evidence-public.json
+            build/o1-protected-foreign-excla/evidence-private.json
+            build/o1-protected-foreign-excla/protect.log
+            build/o1-protected-foreign-excla/sign-verify.txt
+            build/o1-protected-foreign-excla/launchable-activity.txt
+            build/o1-protected-foreign-excla/logcat.txt
+            build/o1-protected-foreign-24/evidence-public.json
+            build/o1-protected-foreign-24/evidence-private.json
+            build/o1-protected-foreign-24/protect.log
+            build/o1-protected-foreign-24/sign-verify.txt
+            build/o1-protected-foreign-24/launchable-activity.txt
+            build/o1-protected-foreign-24/logcat.txt
           if-no-files-found: error
       - name: Stop Android emulator
         if: always()

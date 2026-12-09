@@ -162,7 +162,14 @@ for _ in $(seq 1 600); do
     exit 1
   fi
   if grep -q 'NEXORA_RUNTIME_UNEXPECTED_FAILURE' "$out_dir/logcat.txt"; then
-    echo 'Protected APK failed unexpectedly at startup' >&2
+    # Dump the marker lines too: the fixture logs the caught
+    # exception's toString + full stack trace under the
+    # NexoraRuntime tag (make-runtime-fixture.py), which is the
+    # only place the throw site is named. Without this dump the
+    # job log shows only the script's own message (Phase O run
+    # 48239866473, B3 memfd leg).
+    echo 'Protected APK failed unexpectedly at startup; last logcat:' >&2
+    dump_failure_logcat
     exit 1
   fi
   sleep 0.5

@@ -22,7 +22,10 @@ parser.add_argument('--android-jar', type=Path, required=True)
 parser.add_argument('--min-sdk', type=int, default=28)
 # Round 11 Fase B task 3 (B3): opt-in foreign native libraries. When
 # set, the fixture also ships two REAL foreign .so files per ABI
-# (arm64-v8a + x86_64, compiled here with the pinned NDK):
+# (arm64-v8a + x86_64 + x86, compiled here with the pinned NDK; the
+# x86 set exists because the API 24 emulator image is 32-bit x86 —
+# Phase O run 48239866473 died with INSTALL_FAILED_NO_MATCHING_ABIS
+# when only the two 64-bit ABIs shipped):
 # libforeigna.so exports the JNI method the fixture calls and has a
 # DT_NEEDED edge on libforeignb.so, proving the B2 preload order and
 # soname-cache resolution on the emulator legs. When unset (every
@@ -359,7 +362,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 }
 ''')
     for abi, target in (('arm64-v8a', 'aarch64-linux-android24'),
-                        ('x86_64', 'x86_64-linux-android24')):
+                        ('x86_64', 'x86_64-linux-android24'),
+                        ('x86', 'i686-linux-android24')):
         abi_dir = native_src / abi
         abi_dir.mkdir()
         page = ['-Wl,-z,max-page-size=16384']
