@@ -1623,13 +1623,19 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # packed code gates on THAT loader's findLibrary, which
     # only returns a path for a file that exists in one of
     # those directories. The native preload therefore creates
-    # an empty placeholder file per sealed library in this dir
-    # and registers the FD load under the placeholder's
-    # absolute path, and installDex puts this dir (plus the
-    # app's real nativeLibraryDir, for passthrough libraries)
-    # on the loader's search path — so loadLibrary finds the
-    # placeholder path and the linker's loaded-library cache
-    # resolves it to the memfd-loaded image. v5 stays a precise
+    # one placeholder per sealed library in this dir: a SYMLINK
+    # to the kept-open preload memfd (never an empty file, and
+    # never decrypted bytes under a real name on disk). The
+    # in-memory loader runs in its own isolated linker
+    # namespace, so the stub-namespace FD preload is invisible
+    # there (Phase O run 48277020659: an empty placeholder made
+    # that namespace's dlopen parse a zero-byte file); the
+    # symlink is what that namespace opens, and the linker
+    # follows it to the memfd image. installDex puts this dir
+    # (plus the app's real nativeLibraryDir, for passthrough
+    # libraries) on the loader's search path, so loadLibrary
+    # and DT_NEEDED resolution find the symlink. The String
+    # local below stays a precise
     # String on every path into :have_cache (the "" initial
     # and the disk branch below).
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->placeholderLibDir(Landroid/content/Context;)Ljava/lang/String;
@@ -1947,8 +1953,9 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 # "<nativeLibraryDir>:<placeholderDir>". nativeLibraryDir is
 # where passthrough libraries physically live (the same dir
 # the platform PathClassLoader searches for an unprotected
-# app); the placeholder dir holds the empty marker files the
-# native preload registers its memfd loads under. The order
+# app); the placeholder dir holds one symlink per sealed
+# library, pointing at the memfd the native preload keeps
+# open (see the preload comment). The order
 # matters only if a name existed in both (it cannot: a
 # library is either passthrough or sealed), and the real file
 # winning is the safe direction. Register audit: v0 String
@@ -2178,11 +2185,13 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->sweepNativeLibDir(Ljava/io/File;)V
     # Round 11 Fase B2 fix: the memfd placeholder dir holds
-    # empty "lib<name>.so" marker files from the previous
-    # boot; they are recreated by the preload right after
-    # this sweep, so stale ones (from a previous build whose
-    # sealed set differed) must not survive into the new
-    # loader's search path.
+    # one "lib<name>.so" symlink per sealed library from the
+    # previous boot; they are recreated by the preload right
+    # after this sweep, so stale ones (from a previous build
+    # whose sealed set differed) must not survive into the new
+    # loader's search path. Deleting a symlink never touches
+    # the memfd it pointed at (that fd died with the previous
+    # process anyway).
     new-instance v1, Ljava/io/File;
     const-string v2, "nexora-shield-placeholders"
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
@@ -2268,9 +2277,11 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 # Round 11 Fase B2 fix: sweep the memfd placeholder dir.
 # Unlike sweepNativeLibDir (which only deletes its own
 # "nxshield-*.so" temp files), placeholders are named
-# "lib<soname>.so" by the native preload, so this sweep
-# deletes every ".so" file in the dir. Same never-throws
-# discipline and register layout as sweepNativeLibDir.
+# "lib<soname>.so" by the native preload (symlinks to the
+# preload memfds since the run-48277020659 fix), so this
+# sweep deletes every ".so" entry in the dir. Same
+# never-throws discipline and register layout as
+# sweepNativeLibDir.
 .method private static sweepPlaceholderLibDir(Ljava/io/File;)V
     .registers 7
     :try_sweep
@@ -3774,8 +3785,11 @@ mod tests {
     /// `<nativeLibraryDir>:<placeholderDir>`. Passthrough
     /// libraries resolve to their real file in
     /// `nativeLibraryDir`; memfd-preloaded libraries resolve
-    /// to the empty placeholder the native preload registers
-    /// the FD load under. The preload passes the same
+    /// to a symlink in the placeholder dir pointing at the
+    /// kept-open preload memfd (run 48277020659: an empty
+    /// placeholder fails in the loader's isolated linker
+    /// namespace, which cannot see the stub-namespace FD
+    /// preload). The preload passes the same
     /// placeholder dir natively on API 26+ (the code-cache
     /// path only below 26, unchanged), and the stale sweep
     /// covers the placeholder dir before the preload

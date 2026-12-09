@@ -17,18 +17,48 @@
 //! `findLibrary`, and the packed DEX's `InMemoryDexClassLoader`
 //! (a final class — no `findLibrary` override is possible)
 //! only returns a path for a file that exists in one of its
-//! `nativeLibraryDirectories`. The memfd preload therefore
-//! registers each library under an absolute PLACEHOLDER path
-//! (`<placeholderDir>/<soname>`, an empty marker file this
-//! module creates) instead of the bare soname, and the stub
-//! puts that dir plus the app's real `nativeLibraryDir` on the
-//! loader's `librarySearchPath`: `loadLibrary` then finds the
-//! placeholder path and `dlopen` of it resolves to the already
-//! loaded image by its registered name (`<android/dlext.h>`:
-//! "The filename parameter is still used to identify the
-//! library"), while `DT_NEEDED` resolution keeps matching by
-//! ELF `DT_SONAME` (the `ANDROID_DLEXT_FORCE_LOAD` note). On
-//! the API 24–25 temp-file path nothing changes.
+//! `nativeLibraryDirectories`. The stub puts the app's real
+//! `nativeLibraryDir` plus a placeholder dir on the loader's
+//! `librarySearchPath`, so passthrough libraries resolve to
+//! their real files. On the API 24–25 temp-file path nothing
+//! changes.
+//!
+//! Round 11 Fase B2 second wall (Phase O run 48277020659): the
+//! placeholder dir then held EMPTY marker files, and the FD
+//! preload registered each library under the placeholder path
+//! in the STUB's linker namespace. On device both halves of
+//! that assumption failed: the 3-arg `InMemoryDexClassLoader`
+//! creates an ISOLATED namespace (`clns-8` in the logcat), so
+//! the stub-namespace FD loads are invisible there, and the
+//! linker parses the empty placeholder as a real file
+//! (`dlopen failed: file offset ... 0 >= 0`). Verified against
+//! the AOSP bionic linker source (`linker/linker.cpp`):
+//! `do_dlopen` picks the namespace from the CALLING library
+//! (`get_caller_namespace`), the already-loaded caches are
+//! per-namespace (`find_loaded_library_by_inode` /
+//! `find_loaded_library_by_realpath` scan only the target
+//! namespace's soinfo list), and an FD load's realpath is
+//! `realpath_fd(library_fd)` — the `/memfd:...` path — never
+//! the registration filename, so no name-based cache hit
+//! across namespaces is possible. The mechanism that does
+//! work in the app's namespace is a REAL file the linker can
+//! open there. The preload therefore makes each placeholder a
+//! SYMLINK to `/proc/self/fd/<memfd>` and keeps the memfd open
+//! for the process life (a static registry in `android_load`):
+//! `findLibrary` sees the symlink (it follows to a live memfd),
+//! the linker's `open()` follows it to the memfd inode, and
+//! `load_library` explicitly SKIPS the namespace accessibility
+//! (permitted-path) check for tmpfs-backed files — "do not
+//! check accessibility using realpath if fd is located on
+//! tmpfs // this enables use of memfd_create() for apps" — so
+//! the `/proc/self/fd/*` target is not blocked by
+//! `permitted_path=/data:/mnt/expand`. The FD preload itself
+//! stays (it link-checks every ELF fail-closed at boot in the
+//! stub namespace); the app-namespace load through the
+//! symlink is a second copy in that namespace, exactly like a
+//! passthrough library loaded under two classloaders. Nothing
+//! decrypted ever gets a NAME on disk: the only directory
+//! entry is the symlink, pointing at an anonymous memfd.
 //!
 //! The directory parser and the per-entry AAD below are a second
 //! implementation of the format `shield-core::native_container`
@@ -529,7 +559,11 @@ fn try_open_once_for_preload(
 /// packed code then fails exactly as it would for an
 /// unfindable library, but the preload itself still works for
 /// `DT_NEEDED` resolution by soname). Pure function so the
-/// host tests pin the shape without a device.
+/// host tests pin the shape without a device. Since the
+/// symlink fix (run 48277020659) this path is ALSO the symlink
+/// the app-namespace `dlopen` opens; the FD load's own
+/// registration name is only a fallback (the linker derives
+/// the realpath from the fd, per the module docs).
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 fn memfd_registration_name(soname: &str, placeholder_dir: &str) -> String {
     if placeholder_dir.is_empty() {
@@ -539,10 +573,20 @@ fn memfd_registration_name(soname: &str, placeholder_dir: &str) -> String {
     }
 }
 
+/// The symlink target for a kept-open preload memfd:
+/// `/proc/self/fd/<fd>` in the app process (the linker runs in
+/// this process, so `self` is the app). Pure function so the
+/// host tests pin the shape without a device.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn memfd_symlink_target(fd: i32) -> String {
+    format!("/proc/self/fd/{fd}")
+}
+
 /// Load every verified library in order: API 26+ through an
-/// anonymous memfd + `android_dlopen_ext` (nothing decrypted
-/// touches disk; only empty placeholder marker files are
-/// created, per the module docs); API 24–25 through a
+/// anonymous memfd + `android_dlopen_ext`, with a symlink in
+/// the placeholder dir pointing at the kept-open memfd for
+/// the app-namespace load (nothing decrypted gets a name on
+/// disk, per the module docs); API 24–25 through a
 /// temporary file in the code-cache dir + plain `dlopen` +
 /// unlink (the §12.3 accepted disk window). `sdk_int` and the
 /// dir string come from the stub (`Build.VERSION.SDK_INT`;
@@ -676,6 +720,27 @@ mod android_load {
         Ok(())
     }
 
+    /// Memfds backing the placeholder symlinks, kept open for
+    /// the process life: the app-namespace `dlopen` opens the
+    /// symlink (`/proc/self/fd/<fd>`) lazily, at first
+    /// `System.loadLibrary` / `DT_NEEDED` resolution, long
+    /// after this preload returns — closing the fd would leave
+    /// a dangling symlink and `findLibrary` would report the
+    /// library missing. The preload runs once per process
+    /// (the stub's idempotency guard), so the registry holds
+    /// exactly the sealed set; entries are never removed (the
+    /// symlinks they back must stay live as long as the packed
+    /// loaders do, i.e. the process life).
+    static MEMFD_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<i32>>> =
+        std::sync::OnceLock::new();
+
+    fn keep_memfd_open(fd: i32) {
+        let registry = MEMFD_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(mut held) = registry.lock() {
+            held.push(fd);
+        }
+    }
+
     #[allow(unsafe_code)]
     unsafe fn load_from_memfd(
         library: &VerifiedNativeLibrary,
@@ -683,21 +748,14 @@ mod android_load {
     ) -> Result<(), RuntimeError> {
         // Registration name (module docs): the placeholder's
         // absolute path when the stub passed a placeholder dir.
-        // The empty marker file must exist BEFORE any app code
-        // can call loadLibrary (the preload runs before the
-        // packed DEX installs, so creating it here is early
-        // enough); a failure to create it fails the preload
-        // closed rather than surfacing later as an
+        // The placeholder must exist BEFORE any app code can
+        // call loadLibrary (the preload runs before the packed
+        // DEX installs, so creating it here is early enough);
+        // a failure to create it fails the preload closed
+        // rather than surfacing later as an
         // UnsatisfiedLinkError. The memfd's own name stays the
         // bare soname (cosmetic, /proc only).
         let registration = super::memfd_registration_name(&library.soname, placeholder_dir);
-        if !placeholder_dir.is_empty() {
-            let path = std::path::Path::new(&registration);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| generic())?;
-            }
-            std::fs::write(path, b"").map_err(|_| generic())?;
-        }
         let name = CString::new(registration.as_str()).map_err(|_| generic())?;
         let memfd_name = CString::new(library.soname.as_str()).map_err(|_| generic())?;
         // SAFETY: `memfd_name` is a valid NUL-terminated string
@@ -711,8 +769,29 @@ mod android_load {
             return Err(generic());
         }
         let fd = fd as i32;
-        let written = write_all(fd, &library.plaintext);
-        let loaded = if written.is_ok() {
+        // From here the fd is ours to close on every failure
+        // path EXCEPT success with a placeholder dir, where it
+        // stays open in the registry behind the symlink (see
+        // MEMFD_REGISTRY). The symlink is created right after
+        // the write, before the FD load, so a load failure
+        // below removes it again (fail-closed: no dangling
+        // placeholder survives a failed preload).
+        let mut symlink_created = false;
+        let outcome: Result<(), RuntimeError> = (|| {
+            write_all(fd, &library.plaintext)?;
+            if !placeholder_dir.is_empty() {
+                let path = std::path::Path::new(&registration);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|_| generic())?;
+                }
+                // A stale entry (previous boot's marker the
+                // stub sweep could not delete, or a same-boot
+                // duplicate) must not block symlink creation.
+                let _ = std::fs::remove_file(path);
+                std::os::unix::fs::symlink(super::memfd_symlink_target(fd), path)
+                    .map_err(|_| generic())?;
+                symlink_created = true;
+            }
             // Rewind: the linker reads the image from the fd.
             // SAFETY: fd is the live memfd just written.
             let _ = lseek(fd, 0, SEEK_SET);
@@ -726,23 +805,42 @@ mod android_load {
                 library_namespace: std::ptr::null_mut(),
             };
             // SAFETY: filename is the registration-name CString
-            // (the linker uses it to identify/cache the library,
-            // per the header — the placeholder path on API 26+,
-            // matching what the packed loader's findLibrary
-            // later returns for this soname); info points at
-            // the fd above.
+            // (the placeholder path on API 26+ — the same path
+            // the packed loader's findLibrary returns for this
+            // soname; the linker derives the load's realpath
+            // from the fd itself, per the module docs); info
+            // points at the fd above.
             let handle = android_dlopen_ext(name.as_ptr(), RTLD_NOW, &raw const info);
             if handle.is_null() {
                 Err(generic())
             } else {
                 Ok(())
             }
-        } else {
-            Err(generic())
-        };
-        // SAFETY: fd is ours and still open on both paths.
-        let _ = close(fd);
-        loaded
+        })();
+        match outcome {
+            Ok(()) => {
+                if placeholder_dir.is_empty() {
+                    // No placeholder dir (no code cache): nothing
+                    // can open this memfd by name later, so the
+                    // pre-symlink behaviour stands — close it.
+                    // SAFETY: fd is ours and still open.
+                    let _ = close(fd);
+                } else {
+                    // Keep the fd open behind the symlink for
+                    // the process life (MEMFD_REGISTRY docs).
+                    keep_memfd_open(fd);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if symlink_created {
+                    let _ = std::fs::remove_file(&registration);
+                }
+                // SAFETY: fd is ours and still open.
+                let _ = close(fd);
+                Err(error)
+            }
+        }
     }
 
     #[allow(unsafe_code)]
@@ -835,6 +933,21 @@ mod tests {
             memfd_registration_name("libforeigna.so", ""),
             "libforeigna.so"
         );
+    }
+
+    #[test]
+    fn memfd_symlink_target_shape() {
+        // Round 11 Fase B2 second wall (Phase O run 48277020659):
+        // the placeholder is a symlink to the kept-open memfd,
+        // so the app-namespace dlopen opens a real ELF image
+        // (tmpfs — the linker skips its permitted-path check
+        // for tmpfs fds, linker.cpp load_library) instead of
+        // parsing an empty marker file in an isolated
+        // namespace that cannot see the stub-namespace FD
+        // preload. The target is this process's fd path.
+        assert_eq!(memfd_symlink_target(7), "/proc/self/fd/7");
+        assert_eq!(memfd_symlink_target(0), "/proc/self/fd/0");
+        assert_eq!(memfd_symlink_target(12345), "/proc/self/fd/12345");
     }
 
     fn test_schedule() -> KeySchedule {
