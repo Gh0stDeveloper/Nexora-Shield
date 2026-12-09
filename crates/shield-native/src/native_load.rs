@@ -100,6 +100,41 @@
 //! the `/proc/self/fd/*` target from Java, or a deleter outside
 //! the stub (the preload logs would show a healthy symlink,
 //! narrowing it to exactly those).
+//!
+//! Round 11 Fase B2 fourth wall (Phase O run 48343655420):
+//! the device proved the remaining suspect. The Java-side
+//! diagnostics (stub `diagnosePlaceholderLibs`, added in the
+//! fourth-wall round) reported `exists=true isFile=true` but
+//! `open=FAIL: FileNotFoundException ... EACCES (Permission
+//! denied)` on both placeholders, in both samples — while the
+//! native preload logs stayed perfect (memfds created and
+//! duplicated, symlinks resolving by stat, FD loads ok).
+//! `findLibrary` OPENS the candidate (`canOpenReadOnly`, see
+//! PHASE-B-NOTES §12), and SELinux denies `untrusted_app`
+//! opening a symlink to `/proc/self/fd/<memfd>` on API 35.
+//! The symlink→memfd route is DEAD on device (proven, not
+//! speculated). The only viable route is **(c): real decrypted
+//! files in the placeholder dir** — `findLibrary` opens a real
+//! file, `dlopen` loads it from disk in the app's isolated
+//! namespace (`clns-8`). **Pedro approved route (c) explicitly
+//! on 2026-12-09 ~08:28**, accepting that the on-disk
+//! plaintext window (§12.3, previously API 24–25 only) now
+//! covers API 26+ for the process life: the real files stay
+//! in `code_cache/nexora-shield-placeholders/` until the
+//! stub sweep removes them at the next boot (the sweep
+//! already deleted every `.so` entry there). The memfd +
+//! `android_dlopen_ext` preload is KEPT as a fail-closed
+//! link check in the stub namespace (it proves the verified
+//! bytes link before any file is written), and the digest
+//! verification still happens before anything is written:
+//! a file is only ever written from digest-verified
+//! plaintext, atomically (temp file in the same dir +
+//! rename) and read back byte-identical before the preload
+//! returns success. Any failure removes the file (or never
+//! creates it) and fails the preload closed — no dangling
+//! placeholder, no servable partial file. The API 24–25
+//! temp-file path is unchanged (Pedro's option (a):
+//! passthrough there, encryption from API 26 only).
 
 //! The directory parser and the per-entry AAD below are a second
 //! implementation of the format `shield-core::native_container`
@@ -146,7 +181,12 @@
 //!   leaves a stale file the stub's sweep removes at the next
 //!   boot. The disk window on API 24–25 is accepted by Pedro's
 //!   §12.3 decision (2026-12-05) and is documented in the evidence
-//!   trail (PHASE-B-NOTES §B2).
+//!   trail (PHASE-B-NOTES §B2). Route (c) (Phase O run
+//!   48343655420, approved by Pedro 2026-12-09 ~08:28) extends
+//!   that window to API 26+: the placeholder files there are
+//!   NOT unlinked after the load — they must stay for the
+//!   process life, so a later `System.loadLibrary` still finds
+//!   them — and the stub sweep removes them at the next boot.
 //!
 //! The runtime's own `.so` is never encrypted (bootstrap) — this
 //! module only ever loads FOREIGN libraries from the container.
@@ -600,9 +640,10 @@ fn try_open_once_for_preload(
 /// packed code then fails exactly as it would for an
 /// unfindable library, but the preload itself still works for
 /// `DT_NEEDED` resolution by soname). Pure function so the
-/// host tests pin the shape without a device. Since the
-/// symlink fix (run 48277020659) this path is ALSO the symlink
-/// the app-namespace `dlopen` opens; the FD load's own
+/// host tests pin the shape without a device. Since route (c)
+/// (Phase O run 48343655420) this path is ALSO the real
+/// decrypted file the app-namespace `dlopen` opens
+/// (`write_real_placeholder_file`); the FD load's own
 /// registration name is only a fallback (the linker derives
 /// the realpath from the fd, per the module docs).
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -614,26 +655,83 @@ fn memfd_registration_name(soname: &str, placeholder_dir: &str) -> String {
     }
 }
 
-/// The symlink target for a kept-open preload memfd:
-/// `/proc/self/fd/<fd>` in the app process (the linker runs in
-/// this process, so `self` is the app). Pure function so the
-/// host tests pin the shape without a device.
+/// Write digest-verified plaintext as a REAL file at
+/// `<placeholder_dir>/<soname>` (route (c), Phase O run
+/// 48343655420, approved by Pedro 2026-12-09 ~08:28 — the
+/// symlink→memfd route is dead on device: SELinux denies
+/// `untrusted_app` opening `/proc/self/fd/<memfd>`, so only a
+/// real file passes `findLibrary`'s open check in the app's
+/// isolated linker namespace). Atomic and fail-closed:
+/// the bytes go to a temp file in the SAME directory
+/// (`.nxshield-<pid>-<sanitized-soname>.tmp`), are fsynced,
+/// renamed over any stale entry, and then read back and
+/// compared byte-for-byte with the verified plaintext — only
+/// then is the write a success. Any failure removes the temp
+/// file, and a read-back mismatch also removes the final file,
+/// so a failed call never leaves a servable partial file
+/// behind. The caller keeps the file for the process life
+/// (it is NOT unlinked: a later `System.loadLibrary` must
+/// still find it); the stub sweep removes it at the next
+/// boot. Pure `std::fs`, so the host tests pin it without a
+/// device; the Android loader calls it after the memfd link
+/// check succeeds. The caller must only pass plaintext that
+/// `open_native_container_for_preload` already verified
+/// against the container directory.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-fn memfd_symlink_target(fd: i32) -> String {
-    format!("/proc/self/fd/{fd}")
+fn write_real_placeholder_file(
+    placeholder_dir: &str,
+    soname: &str,
+    plaintext: &[u8],
+) -> Result<(), RuntimeError> {
+    let dir = std::path::Path::new(placeholder_dir);
+    std::fs::create_dir_all(dir).map_err(|_| generic())?;
+    let safe_soname: String = soname
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let temp_path = dir.join(format!(
+        ".nxshield-{}-{safe_soname}.tmp",
+        std::process::id()
+    ));
+    let final_path = dir.join(soname);
+    let result: Result<(), RuntimeError> = (|| {
+        std::fs::write(&temp_path, plaintext).map_err(|_| generic())?;
+        std::fs::File::open(&temp_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| generic())?;
+        std::fs::rename(&temp_path, &final_path).map_err(|_| generic())?;
+        // Read-back: the file on disk must be byte-identical
+        // to the verified plaintext before the preload may
+        // report success (a torn or truncated write fails
+        // closed here, not later as a linker error).
+        let written = std::fs::read(&final_path).map_err(|_| generic())?;
+        if written.as_slice() != plaintext {
+            return Err(generic());
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            // A read-back mismatch means the rename already
+            // happened: remove the final file too, so no
+            // partial file stays servable. A failure before
+            // the rename leaves any stale entry untouched
+            // (the next boot's sweep owns it).
+            if std::fs::read(&final_path).is_ok_and(|bytes| bytes.as_slice() != plaintext) {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            Err(error)
+        }
+    }
 }
-
-/// `F_DUPFD_CLOEXEC` (`<asm-generic/fcntl.h>` in the pinned NDK:
-/// `F_LINUX_SPECIFIC_BASE` (1024) + 6 = 1030). Used to duplicate
-/// a preload memfd BEFORE handing the original to
-/// `android_dlopen_ext` (third wall, Phase O run 48285826980 —
-/// see the module docs): the placeholder symlink points at the
-/// duplicate, whose lifetime this process controls outright, so
-/// the symlink stays live whatever the linker does with the fd
-/// it was given.
-#[cfg(any(target_os = "android", all(test, unix)))]
-#[allow(dead_code)] // host tests no longer call the dup (std try_clone pins the mechanism)
-const F_DUPFD_CLOEXEC: i32 = 1030;
 
 #[cfg(any(target_os = "android", all(test, unix)))]
 #[allow(unsafe_code, dead_code)]
@@ -641,31 +739,14 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
-/// Duplicate `fd` with close-on-exec (same open file
-/// description, independent fd number): closing either number
-/// afterwards leaves the other valid. Returns `None` on
-/// failure. Unix-only like its callers (the Android loader;
-/// the host regression test pins the same dup-survives-close OS
-/// mechanism through std's `File::try_clone`, since the crate's
-/// unsafe-grep idiom keeps blocks out of test code).
-#[cfg(any(target_os = "android", all(test, unix)))]
-#[allow(unsafe_code, dead_code)] // used on Android; host tests pin the mechanism via std
-unsafe fn dup_fd_cloexec(fd: i32) -> Option<i32> {
-    // SAFETY: fcntl with F_DUPFD_CLOEXEC on a caller-owned fd
-    // (the caller contract of this unsafe fn).
-    let duplicated = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if duplicated < 0 {
-        None
-    } else {
-        Some(duplicated)
-    }
-}
-
 /// Load every verified library in order: API 26+ through an
-/// anonymous memfd + `android_dlopen_ext`, with a symlink in
-/// the placeholder dir pointing at the kept-open memfd for
-/// the app-namespace load (nothing decrypted gets a name on
-/// disk, per the module docs); API 24–25 through a
+/// anonymous memfd + `android_dlopen_ext` (fail-closed link
+/// check in the stub namespace), then as a REAL decrypted file
+/// in the placeholder dir for the app-namespace load (route
+/// (c), Phase O run 48343655420 — the symlink→memfd route is
+/// dead on device, SELinux denies the open; the on-disk
+/// plaintext window now covers API 26+ for the process life,
+/// approved by Pedro 2026-12-09 ~08:28); API 24–25 through a
 /// temporary file in the code-cache dir + plain `dlopen` +
 /// unlink (the §12.3 accepted disk window). `sdk_int` and the
 /// dir string come from the stub (`Build.VERSION.SDK_INT`;
@@ -817,21 +898,19 @@ mod android_load {
         Ok(())
     }
 
-    /// Memfds backing the placeholder symlinks, kept open for
-    /// the process life: the app-namespace `dlopen` opens the
-    /// symlink (`/proc/self/fd/<fd>`) lazily, at first
-    /// `System.loadLibrary` / `DT_NEEDED` resolution, long
-    /// after this preload returns — closing the fd would leave
-    /// a dangling symlink and `findLibrary` would report the
-    /// library missing. The preload runs once per process
-    /// (the stub's idempotency guard), so the registry holds
-    /// exactly the sealed set; entries are never removed (the
-    /// symlinks they back must stay live as long as the packed
-    /// loaders do, i.e. the process life). Since the third-wall
-    /// fix (Phase O run 48285826980) each sealed library rests
-    /// here TWICE: the duplicate the placeholder symlink points
-    /// at, and the original fd handed to `android_dlopen_ext`
-    /// (never closed by us after the call — module docs).
+    /// Memfds handed to `android_dlopen_ext`, kept open for
+    /// the process life: a fd given to the linker is never
+    /// closed by us afterwards — if the linker already closed
+    /// it, the number may have been reused in between, and a
+    /// close here could kill someone else's fd. The preload
+    /// runs once per process (the stub's idempotency guard),
+    /// so the registry holds exactly the sealed set; entries
+    /// are never removed. Since route (c) (Phase O run
+    /// 48343655420) the app-namespace load no longer depends
+    /// on these fds (it opens the real placeholder file), but
+    /// the never-close-a-linker-fd rule still holds, so the
+    /// registry stays: one fd per sealed library for the
+    /// process life, by design.
     static MEMFD_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<i32>>> =
         std::sync::OnceLock::new();
 
@@ -848,7 +927,7 @@ mod android_load {
     /// runtime `.so` gains no new `DT_NEEDED` and a missing
     /// liblog degrades to silence, never to a load failure.
     /// Operationally useful in production (names the sealed
-    /// set, fd ownership and symlink state at every boot), not
+    /// set, fd ownership and real-file state at every boot), not
     /// test scaffolding; failures here never affect the load.
     #[allow(unsafe_code)]
     unsafe fn log_preload(message: &str) {
@@ -929,26 +1008,22 @@ mod android_load {
         }
         let fd = fd as i32;
         // From here the fd is ours to close on every failure
-        // path EXCEPT success with a placeholder dir, where it
-        // stays open in the registry behind the symlink (see
-        // MEMFD_REGISTRY). The symlink is created right after
-        // the write, before the FD load, so a load failure
-        // below removes it again (fail-closed: no dangling
-        // placeholder survives a failed preload).
+        // path EXCEPT after an attempted FD load, where the
+        // number is left untouched (a linker that closed it
+        // could have let it be reused in between — module
+        // docs). On success it rests in MEMFD_REGISTRY.
         //
-        // Third wall (Phase O run 48285826980): the symlink
-        // previously pointed at THIS fd — the same number handed
-        // to `android_dlopen_ext` as `library_fd` — and
-        // `findLibrary` then missed the library on device. The
-        // memfd is now duplicated BEFORE the FD load and the
-        // symlink points at the duplicate; neither number is
-        // closed on the success path (both rest in the registry),
-        // so the symlink's target lifetime is entirely ours
-        // whatever the linker does with the fd it was given
-        // (module docs).
-        let mut symlink_created = false;
-        let mut keep_fd: Option<i32> = None;
+        // Route (c) (Phase O run 48343655420): the memfd +
+        // `android_dlopen_ext` load runs FIRST, as a fail-closed
+        // link check in the stub namespace — only if it
+        // succeeds is the verified plaintext written as a REAL
+        // file at the registration path, so a link failure
+        // never leaves a servable file behind. The real file
+        // is what the app-namespace `dlopen` (clns-8) opens:
+        // `findLibrary` opens it read-only, which SELinux
+        // denied for the old symlink→memfd placeholder.
         let mut dlopen_attempted = false;
+        let mut real_file_written = false;
         let outcome: Result<(), RuntimeError> = (|| {
             write_all(fd, &library.plaintext)?;
             log_preload(&format!(
@@ -956,59 +1031,6 @@ mod android_load {
                 library.soname,
                 library.plaintext.len()
             ));
-            if !placeholder_dir.is_empty() {
-                let duplicated = super::dup_fd_cloexec(fd).ok_or_else(|| {
-                    log_preload(&format!(
-                        "dup soname={} result=FAIL errno={}",
-                        library.soname,
-                        std::io::Error::last_os_error()
-                    ));
-                    generic()
-                })?;
-                keep_fd = Some(duplicated);
-                let path = std::path::Path::new(&registration);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|_| generic())?;
-                }
-                // A stale entry (previous boot's marker the
-                // stub sweep could not delete, or a same-boot
-                // duplicate) must not block symlink creation.
-                let _ = std::fs::remove_file(path);
-                let target = super::memfd_symlink_target(duplicated);
-                match std::os::unix::fs::symlink(&target, path) {
-                    Ok(()) => {
-                        symlink_created = true;
-                        // Verification right after creation
-                        // (diagnostics only, never fatal):
-                        // lstat sees the symlink itself,
-                        // readlink names its target, and stat
-                        // (std::fs::metadata) follows it to the
-                        // memfd — the same follow `File.exists`
-                        // performs in findLibrary.
-                        let lstat_ok = std::fs::symlink_metadata(path).is_ok();
-                        let readlink = std::fs::read_link(path)
-                            .map(|target| target.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| "<err>".to_owned());
-                        let stat_follows = std::fs::metadata(path)
-                            .map(|meta| meta.is_file())
-                            .unwrap_or(false);
-                        log_preload(&format!(
-                            "symlink soname={} path={registration} target={target} \
-                             keep_fd={duplicated} result=ok lstat={lstat_ok} \
-                             readlink={readlink} stat_follows={stat_follows}",
-                            library.soname
-                        ));
-                    }
-                    Err(error) => {
-                        log_preload(&format!(
-                            "symlink soname={} path={registration} target={target} \
-                             keep_fd={duplicated} result=FAIL errno={error}",
-                            library.soname
-                        ));
-                        return Err(generic());
-                    }
-                }
-            }
             // Rewind: the linker reads the image from the fd.
             // SAFETY: fd is the live memfd just written.
             let _ = lseek(fd, 0, SEEK_SET);
@@ -1033,57 +1055,48 @@ mod android_load {
             // linker that closes the `library_fd` it was given
             // (third wall) at the exact call that does it.
             log_preload(&format!(
-                "dlopen soname={} handle_null={} fd={fd} fd_open={} keep_fd={:?} keep_open={}",
+                "dlopen soname={} handle_null={} fd={fd} fd_open={}",
                 library.soname,
                 handle.is_null(),
                 fd_is_open(fd),
-                keep_fd,
-                keep_fd.is_some_and(|fd| fd_is_open(fd))
             ));
             if handle.is_null() {
-                Err(generic())
-            } else {
-                Ok(())
+                return Err(generic());
             }
+            if !placeholder_dir.is_empty() {
+                // Route (c): the real decrypted file. Written
+                // only after the FD link check above succeeded,
+                // atomically (temp + rename) and read back
+                // byte-identical; any failure here fails the
+                // preload closed and removes the file.
+                super::write_real_placeholder_file(
+                    placeholder_dir,
+                    &library.soname,
+                    &library.plaintext,
+                )?;
+                real_file_written = true;
+                log_preload(&format!(
+                    "realfile soname={} path={registration} bytes={} result=ok",
+                    library.soname,
+                    library.plaintext.len()
+                ));
+            }
+            Ok(())
         })();
         match outcome {
             Ok(()) => {
-                if placeholder_dir.is_empty() {
-                    // No placeholder dir (no code cache): nothing
-                    // can open this memfd by name later. The fd
-                    // was handed to `android_dlopen_ext`, so it
-                    // is NOT closed here either (see the
-                    // non-empty branch): if the linker closed
-                    // it, a close here could hit a reused
-                    // number; resting in the registry costs one
-                    // fd per sealed library for the process
-                    // life, by design.
-                    keep_memfd_open(fd);
-                } else {
-                    // Keep BOTH fds open for the process life
-                    // (MEMFD_REGISTRY docs): the duplicate backs
-                    // the symlink, and the fd handed to
-                    // `android_dlopen_ext` is never closed by us
-                    // — if the linker already closed it, a close
-                    // here could hit a reused number; if it did
-                    // not, one extra fd per sealed library rests
-                    // in the registry, by design.
-                    keep_memfd_open(fd);
-                    if let Some(duplicated) = keep_fd {
-                        keep_memfd_open(duplicated);
-                    }
-                }
+                // The fd was handed to `android_dlopen_ext`, so
+                // it is NOT closed here (see the note above):
+                // if the linker closed it, a close here could
+                // hit a reused number; resting in the registry
+                // costs one fd per sealed library for the
+                // process life, by design.
+                keep_memfd_open(fd);
                 Ok(())
             }
             Err(error) => {
-                if symlink_created {
+                if real_file_written {
                     let _ = std::fs::remove_file(&registration);
-                }
-                if let Some(duplicated) = keep_fd {
-                    // SAFETY: the duplicate was never handed to
-                    // anyone; it is ours and still open on this
-                    // failure path.
-                    let _ = close(duplicated);
                 }
                 if !dlopen_attempted {
                     // SAFETY: fd is ours and still open (never
@@ -1192,38 +1205,84 @@ mod tests {
         );
     }
 
+    /// Route (c) (Phase O run 48343655420, approved by Pedro
+    /// 2026-12-09 ~08:28): the placeholder is a REAL decrypted
+    /// file, not a symlink — SELinux denies `untrusted_app`
+    /// opening `/proc/self/fd/<memfd>`, so only a real file
+    /// passes `findLibrary`'s open check. The write is atomic
+    /// (temp file + rename) and read back byte-identical, and
+    /// no temp file is left behind.
     #[test]
-    fn memfd_symlink_target_shape() {
-        // Round 11 Fase B2 second wall (Phase O run 48277020659):
-        // the placeholder is a symlink to the kept-open memfd,
-        // so the app-namespace dlopen opens a real ELF image
-        // (tmpfs — the linker skips its permitted-path check
-        // for tmpfs fds, linker.cpp load_library) instead of
-        // parsing an empty marker file in an isolated
-        // namespace that cannot see the stub-namespace FD
-        // preload. The target is this process's fd path.
-        assert_eq!(memfd_symlink_target(7), "/proc/self/fd/7");
-        assert_eq!(memfd_symlink_target(0), "/proc/self/fd/0");
-        assert_eq!(memfd_symlink_target(12345), "/proc/self/fd/12345");
+    fn write_real_placeholder_file_writes_real_file_byte_identical() {
+        let dir = route_c_test_dir("real-file");
+        let plaintext = b"\x7fELF-real-placeholder-bytes";
+        write_real_placeholder_file(dir.to_str().expect("utf8 dir"), "libforeigna.so", plaintext)
+            .expect("write");
+        let final_path = dir.join("libforeigna.so");
+        let meta = std::fs::symlink_metadata(&final_path).expect("metadata");
+        assert!(meta.is_file(), "the placeholder must be a real file");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "route (c): the placeholder must not be a symlink"
+        );
+        assert_eq!(std::fs::read(&final_path).expect("read"), plaintext);
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("list").count(),
+            1,
+            "only the final file may remain in the dir (no temp left)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Third wall (Phase O run 48285826980): the placeholder
-    /// symlink must point at a DUPLICATE of the memfd — a
-    /// distinct fd number this process controls — never at the
-    /// fd handed to `android_dlopen_ext`, so closing the
-    /// original (what a linker closing `library_fd` would do)
-    /// cannot dangle the symlink. Host-side pin of the exact
-    /// mechanism: dup a real fd, symlink to
-    /// `/proc/self/fd/<dup>`, close the original, and the
-    /// symlink still resolves (lstat + readlink + stat-follows,
-    /// the same follow `File.exists` performs in findLibrary).
+    /// A stale symlink from a previous boot (the old route-(d)
+    /// placeholder, dangling after its process died) must be
+    /// REPLACED by the real file — never followed, never left
+    /// in place for `findLibrary` to open.
     #[test]
     #[cfg(unix)]
-    #[allow(unsafe_code)]
-    fn dup_fd_survives_original_close_and_symlink_resolves() {
-        use std::os::unix::io::AsRawFd;
+    fn write_real_placeholder_file_replaces_stale_symlink() {
+        let dir = route_c_test_dir("stale-symlink");
+        let link = dir.join("libforeigna.so");
+        std::os::unix::fs::symlink("/proc/self/fd/999999", &link).expect("stale symlink");
+        let plaintext = b"real-bytes-after-stale-symlink";
+        write_real_placeholder_file(dir.to_str().expect("utf8 dir"), "libforeigna.so", plaintext)
+            .expect("write");
+        let meta = std::fs::symlink_metadata(&link).expect("metadata");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "the stale symlink must be replaced by a real file"
+        );
+        assert_eq!(std::fs::read(&link).expect("read"), plaintext);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fail-closed: when the placeholder dir cannot be created
+    /// (the path is a regular file), the write fails and no
+    /// partial file is left anywhere.
+    #[test]
+    fn write_real_placeholder_file_fails_closed_without_partial_file() {
+        let dir = route_c_test_dir("unwritable");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker file");
+        let result = write_real_placeholder_file(
+            blocker.to_str().expect("utf8 dir"),
+            "libforeigna.so",
+            b"bytes",
+        );
+        assert!(
+            result.is_err(),
+            "an unwritable placeholder dir must fail closed"
+        );
+        assert!(
+            !blocker.join("libforeigna.so").exists(),
+            "no partial file may be left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn route_c_test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "nxshield-dup-test-{}-{}",
+            "nxshield-route-c-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1231,38 +1290,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("test dir");
-        let payload = dir.join("payload.so");
-        std::fs::write(&payload, b"ELF-bytes").expect("payload");
-        let file = std::fs::File::open(&payload).expect("open payload");
-        let original = file.as_raw_fd();
-        // The dup mechanism under test, via std's safe
-        // `try_clone` (dup + CLOEXEC on Unix — the same OS
-        // property production's unsafe `dup_fd_cloexec` relies
-        // on; test code stays block-free per the crate idiom).
-        let duplicated_file = file.try_clone().expect("dup");
-        let duplicated = duplicated_file.as_raw_fd();
-        assert_ne!(duplicated, original, "the dup must be a distinct number");
-        let target = memfd_symlink_target(duplicated);
-        let link = dir.join("libpayload.so");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        // Close the original — the third-wall event: whatever
-        // closed the fd handed to the linker must not be able
-        // to dangle the placeholder.
-        drop(file);
-        assert_eq!(
-            std::fs::read_link(&link).expect("readlink"),
-            std::path::Path::new(&target),
-            "the symlink must name the duplicate, not the dlopen fd"
-        );
-        let followed = std::fs::metadata(&link).expect("stat follows to the live dup");
-        assert!(
-            followed.is_file(),
-            "findLibrary's exists()/isFile() must pass"
-        );
-        drop(duplicated_file);
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_file(&payload);
-        let _ = std::fs::remove_dir(&dir);
+        dir
     }
 
     fn test_schedule() -> KeySchedule {
