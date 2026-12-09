@@ -840,8 +840,10 @@ jobs:
             | grep -q "^launchable-activity:" \
             && echo "REAL_PLAYER_BADGING_OK"
       - name: Boot representative Android device
+        if: always()
         run: bash scripts/testing/start-runtime-emulator.sh
       - name: Install protected APK, launch, assert boot marker
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -857,6 +859,7 @@ jobs:
           bash scripts/testing/launch-protected-apk.sh build/o1-protected/protected.apk build/o1-runtime build/o1-protected
           bash scripts/testing/launch-protected-apk.sh build/o1-protected-hardened/protected.apk build/o1-runtime build/o1-protected-hardened fail-closed
       - name: Phase B task 3 — boot foreign-lib APKs on API 35 (memfd preload)
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -875,12 +878,14 @@ jobs:
         if: always()
         run: '"$SDK_ROOT/platform-tools/adb" emu kill || true'
       - name: Boot Android 24 device
+        if: always()
         env:
           NEXORA_RUNTIME_IMAGE: system-images;android-24;google_apis;x86
           NEXORA_RUNTIME_AVD: nexora_o1_runtime_api24
           NEXORA_RUNTIME_LOG: build/o1-runtime-24/emulator.log
         run: bash scripts/testing/start-runtime-emulator.sh
       - name: Install protected API 24 APK, launch, assert boot marker
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -890,6 +895,7 @@ jobs:
           # and deleted on a real API 24 device.
           bash scripts/testing/launch-protected-apk.sh build/o1-protected-24/protected.apk build/o1-runtime-24 build/o1-protected-24
       - name: Phase B task 3 — boot foreign-lib APK on API 24 (Standard passthrough)
+        if: always()
         shell: bash
         run: |
           set -euo pipefail

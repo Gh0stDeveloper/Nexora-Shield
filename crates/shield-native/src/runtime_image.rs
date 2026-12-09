@@ -250,7 +250,7 @@ impl fmt::Debug for RuntimeEntry {
 /// tests assert the exact messages (`error.0 == "..."`), and the JNI
 /// layer still throws the same `SecurityException` text — so the
 /// observable behavior is unchanged; only the stored form moved.
-/// Construction is always through [`RuntimeError::obfuscated`]; there is
+/// Construction is always through `RuntimeError::obfuscated`; there is
 /// no constructor taking a plaintext literal anymore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError(pub std::borrow::Cow<'static, str>);

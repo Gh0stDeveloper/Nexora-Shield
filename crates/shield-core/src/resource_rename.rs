@@ -92,7 +92,7 @@ impl ResourceExclusionReason {
 }
 
 /// One exclusion reason in the evidence: exact count plus up to
-/// [`MAX_RESOURCE_EXAMPLES`] example `type/key` names.
+/// `MAX_RESOURCE_EXAMPLES` example `type/key` names.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ResourceExclusionSummary {
     pub reason: ResourceExclusionReason,
