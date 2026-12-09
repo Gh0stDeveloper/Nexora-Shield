@@ -1578,13 +1578,13 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 # API 26+, temp file on API 24-25 — the code-cache path is passed
 # only for the disk path, empty string otherwise).
 .method private static preloadNativeLibraries(Landroid/content/Context;[[B)V
-    .registers 9
+    .registers 10
     sget-object v0, Landroid/os/Build;->SUPPORTED_ABIS:[Ljava/lang/String;
     if-eqz v0, :cpu_abi
-    array-length v1, v0
-    if-lez v1, :cpu_abi
-    const/4 v1, 0x0
-    aget-object v0, v0, v1
+    array-length v6, v0
+    if-lez v6, :cpu_abi
+    const/4 v6, 0x0
+    aget-object v0, v0, v6
     goto :have_abi
     :cpu_abi
     sget-object v0, Landroid/os/Build;->CPU_ABI:Ljava/lang/String;
@@ -1615,10 +1615,19 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     const-string v5, ""
     const/16 v6, 0x1a
     if-ge v4, v6, :have_cache
+    # The File intermediate lives in its own register (v7): v5
+    # must stay a precise String on EVERY path into :have_cache
+    # (the "" above, the null-File branch, and the absolute path
+    # below). Reusing v5 for the File merged String/File into
+    # Object at :have_cache and ART rejected the whole class
+    # (VerifyError, Phase O run 48202977159). A null code-cache
+    # dir now passes "" — on the API 24-25 disk path the native
+    # side fails closed on the empty path exactly as it did on
+    # the null it could not convert before.
     invoke-virtual {p0}, Landroid/content/Context;->getCodeCacheDir()Ljava/io/File;
-    move-result-object v5
-    if-eqz v5, :have_cache
-    invoke-virtual {v5}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
+    move-result-object v7
+    if-eqz v7, :have_cache
+    invoke-virtual {v7}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;
     move-result-object v5
     :have_cache
     invoke-static {p1, v3, v0, v4, v5}, Ldev/nexora/shield/NativeShield;->nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
@@ -3559,6 +3568,36 @@ mod tests {
         assert!(
             helper.contains("nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V"),
             "the verified preload must go through the native entry"
+        );
+        // Regression pin (Phase O run 48202977159): the code-cache
+        // File intermediate must NOT share the register that
+        // carries the String path argument into
+        // nPreloadNativeLibraries. When both lived in v5, the
+        // paths into :have_cache merged Precise String (\"\")
+        // with File into Object and ART rejected the whole
+        // PackedDexLoader class at load (VerifyError:
+        // "[0x46] register v5 has type Reference: java.lang.Object
+        // but expected Precise Reference: java.lang.String") —
+        // every protected app died at startup, even though smali
+        // assembles the result happily. The File lives in v7;
+        // v5 is written only by String-returning instructions.
+        assert!(
+            helper.contains("move-result-object v7\n    if-eqz v7, :have_cache"),
+            "the code-cache File must be null-checked in its own register (v7)"
+        );
+        assert!(
+            helper.contains(
+                "invoke-virtual {v7}, Ljava/io/File;->getAbsolutePath()Ljava/lang/String;"
+            ),
+            "the absolute path must be read from the File register (v7)"
+        );
+        assert!(
+            !helper.contains("invoke-virtual {v5}, Ljava/io/File;"),
+            "v5 carries the String argument and must never hold the File intermediate"
+        );
+        assert!(
+            helper.contains(".registers 10"),
+            "the preload helper needs the dedicated v7 File register"
         );
         let sweep = generated_method_body(&loader, "sweepStaleDexFiles")
             .expect("loader must define sweepStaleDexFiles");
