@@ -183,7 +183,7 @@ pub(crate) fn cached_verdict_config() -> Option<([u8; 32], i64)> {
     let max_ttl = image
         .constant_bits(content_decrypt::CACHED_VERDICT_MAX_TTL_SLOT)
         .ok()
-        .map_or(0, |word| word as i64);
+        .map_or(0, u64::cast_signed);
     Some((pin, max_ttl))
 }
 

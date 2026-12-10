@@ -102,7 +102,9 @@ pub use production::{
     protect_production_apk_with_selection, PlannedStage, ProductionBuildContext, ProductionStage,
     StageIntegration, StageRequirement,
 };
-pub use profile::{parse_user_profile, ProfileBase, ResolvedUserProfile, UserProfile};
+pub use profile::{
+    default_dex_layers, parse_user_profile, ProfileBase, ResolvedUserProfile, UserProfile,
+};
 pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
 pub use report::{
     apk_inspection_json, applied_stage_names, build_production_evidence, derive_profile_evidence,

@@ -32,9 +32,7 @@ pub(crate) extern "system" fn nx_get_strong_gate_evidence(
     match result {
         Ok(Some(hash)) => env
             .byte_array_from_slice(&hash)
-            .map(JByteArray::into_raw)
-            .unwrap_or(std::ptr::null_mut()),
-        Ok(None) => std::ptr::null_mut(),
-        Err(_) => std::ptr::null_mut(),
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
     }
 }

@@ -131,6 +131,22 @@ pub struct ResolvedUserProfile {
     overrides: ProductionOverrides,
 }
 
+/// Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): the DEX-transform layer
+/// defaults per base profile. Maximum runs the full obfuscation
+/// (rename + control-flow/string layers); Hardened runs safe rename
+/// only by default — the user opts into the full obfuscation
+/// explicitly (`control-flow: true` in the profile file); Standard
+/// and Custom run neither layer. An explicit option in the profile
+/// file (or, for built-in profiles, the CLI) overrides its default.
+#[must_use]
+pub const fn default_dex_layers(profile: ProtectionProfile) -> (bool, bool) {
+    match profile {
+        ProtectionProfile::Maximum => (true, true),
+        ProtectionProfile::Hardened => (true, false),
+        ProtectionProfile::Standard => (false, false),
+    }
+}
+
 impl UserProfile {
     /// Resolve the profile to the effective policy.
     ///
@@ -185,11 +201,16 @@ impl UserProfile {
             overrides.require_hardware_keystore = Some(explicit);
         }
         let policy = EffectiveProductionPolicy::resolve(carrier, &overrides)?;
+        // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): the DEX layer
+        // toggles default from the base profile
+        // (`default_dex_layers`), not always on — an omitted entry
+        // keeps the base default, an explicit entry overrides it.
+        let (default_rename, default_control_flow) = default_dex_layers(carrier);
         Ok(ResolvedUserProfile {
             base: self.base,
             policy,
-            rename: self.rename.unwrap_or(true),
-            control_flow: self.control_flow.unwrap_or(true),
+            rename: self.rename.unwrap_or(default_rename),
+            control_flow: self.control_flow.unwrap_or(default_control_flow),
             require_hardware_keystore,
             carrier,
             overrides,
@@ -469,6 +490,43 @@ mod tests {
         assert!(resolved.policy.enabled(ProductionControl::Attestation));
         // No a-la-carte option maps to the native shield in this round.
         assert!(!resolved.policy.enabled(ProductionControl::NativeShield));
+    }
+
+    /// Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): the DEX-transform
+    /// layer defaults follow the base profile — Maximum full,
+    /// Hardened safe-rename-only, Standard/Custom off — and an
+    /// explicit option overrides its default.
+    #[test]
+    fn dex_layer_defaults_follow_the_base_profile() {
+        use super::default_dex_layers;
+        use crate::ProtectionProfile;
+        assert_eq!(default_dex_layers(ProtectionProfile::Maximum), (true, true));
+        assert_eq!(
+            default_dex_layers(ProtectionProfile::Hardened),
+            (true, false)
+        );
+        assert_eq!(
+            default_dex_layers(ProtectionProfile::Standard),
+            (false, false)
+        );
+        // An explicit `control-flow: true` under Hardened opts
+        // into the full obfuscation.
+        let full_hardened =
+            parse_user_profile("profile: hardened\nprotections:\n  control-flow: true\n")
+                .unwrap_or_else(|_| unreachable!())
+                .resolve()
+                .unwrap_or_else(|_| unreachable!());
+        assert!(full_hardened.rename);
+        assert!(full_hardened.control_flow);
+        // An explicit `rename: true` under Standard turns renaming
+        // on for that run (recorded in evidence).
+        let renamed_standard =
+            parse_user_profile("profile: standard\nprotections:\n  rename: true\n")
+                .unwrap_or_else(|_| unreachable!())
+                .resolve()
+                .unwrap_or_else(|_| unreachable!());
+        assert!(renamed_standard.rename);
+        assert!(!renamed_standard.control_flow);
     }
 
     /// Round 10 phase B: `require-hardware-keystore` parses as a

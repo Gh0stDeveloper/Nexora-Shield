@@ -207,7 +207,7 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
             .iter()
             .any(|value| hardware.contains(value)),
         sparse_sensor_profile: sensor_count(env, context)
-            .map_or(false, |count| count < SPARSE_SENSOR_THRESHOLD),
+            .is_some_and(|count| count < SPARSE_SENSOR_THRESHOLD),
         missing_telephony_profile: phone_type_none(env, context).unwrap_or(false),
     };
     Ok(ActiveGuard {

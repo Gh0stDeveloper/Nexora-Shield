@@ -18,7 +18,7 @@ use phase_k_cli::{
 };
 
 use nexora_shield_core::{
-    apk_inspection_json, check_o1_eligibility, parse_user_profile, protect_apk,
+    apk_inspection_json, check_o1_eligibility, default_dex_layers, parse_user_profile, protect_apk,
     protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
     NativeLibrarySelection, ProductionBuildContext, ProductionControl, ProductionOverrides,
     ProtectionProfile, ProtectionRequest, SigningCertSource, CONFIG_SCHEMA_VERSION,
@@ -653,6 +653,16 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         println!("DEX control-flow: {}", resolved.control_flow);
         profile = carrier;
         overrides = file_overrides;
+    } else {
+        // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): built-in
+        // profiles carry the same DEX-layer defaults as profile
+        // files — Maximum full, Hardened safe-rename-only,
+        // Standard/Custom off — instead of the always-on layers the
+        // selector policy defaults to. A Hardened user opts into
+        // the full obfuscation with a profile file
+        // (`control-flow: true`).
+        let (rename, control_flow) = default_dex_layers(profile);
+        dex_selectors.set_dex_layers(rename, control_flow);
     }
 
     let output = output.ok_or_else(|| "protect requires --output <apk>".to_owned())?;

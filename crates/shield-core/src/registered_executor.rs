@@ -712,13 +712,26 @@ impl OrdinaryProductionExecutor {
         // ride in the `PackingSchedule` so every `.dat` this run
         // emits carries the wrapped key; the constants are zeroed
         // right after, as before.
-        let white_box_tables = schedule.white_box_tables(&constants).map_err(|error| {
-            CoreError::InvalidRequest(format!("white-box tables failed: {error}"))
-        })?;
+        //
+        // Round 11 Fase E, tarea 1 (PLAN §7.1): white-box only in
+        // Maximum (`whitebox_applies_to`). Standard/Hardened keep
+        // the round-10 HKDF derivation, which is their documented
+        // guarantee — so their schedules carry no tables and pack
+        // the legacy v2 layout (`white_box_tables: None`). The
+        // runtime already opens both layouts (`try_open_once`
+        // dispatches on length) and the native containers dispatch
+        // on the same `Option`, so no other call site changes.
+        let white_box_tables = if whitebox_applies_to(context.policy().profile) {
+            Some(schedule.white_box_tables(&constants).map_err(|error| {
+                CoreError::InvalidRequest(format!("white-box tables failed: {error}"))
+            })?)
+        } else {
+            None
+        };
         constants.zeroize();
         Ok(PackingSchedule {
             schedule,
-            white_box_tables: Some(white_box_tables),
+            white_box_tables,
             binding,
             format: crate::packer::PACKER_VERSION_V2,
             sealed_image_entries: 0,
@@ -1409,6 +1422,14 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
 /// RASP mode for a run, from the frozen policy (round 8, R5: the
 /// executor executes only the stages the user chose).
 ///
+/// Round 11 Fase E, tarea 1 (PLAN §7.1): white-box wrapping of the
+/// content key applies only in Maximum. Standard/Hardened keep the
+/// round-10 HKDF derivation (their documented guarantee) and pack
+/// the legacy v2 layout; the runtime opens both layouts.
+fn whitebox_applies_to(profile: crate::ProtectionProfile) -> bool {
+    profile == crate::ProtectionProfile::Maximum
+}
+
 /// `Enforce` only when the `RaspRuntime` control is selected; otherwise
 /// `ReportOnly` — the guard still binds (integrity needs it), but it
 /// takes no enforcement action for a control the user did not choose.
@@ -1475,6 +1496,17 @@ mod tests {
             extract_der_certificate(&bannered).unwrap_or_default(),
             der.as_slice()
         );
+    }
+
+    /// Round 11 Fase E, tarea 1 (PLAN §7.1): white-box wrapping
+    /// applies only in Maximum; Standard/Hardened keep the
+    /// round-10 HKDF layout.
+    #[test]
+    fn whitebox_wrapping_applies_only_in_maximum() {
+        use crate::ProtectionProfile;
+        assert!(!whitebox_applies_to(ProtectionProfile::Standard));
+        assert!(!whitebox_applies_to(ProtectionProfile::Hardened));
+        assert!(whitebox_applies_to(ProtectionProfile::Maximum));
     }
 
     /// Round 8 (R5): the RASP mode follows the frozen policy — the

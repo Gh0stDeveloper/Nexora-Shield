@@ -272,6 +272,19 @@ fn executor_e2e_fixture_full_cycle() {
     protect_production_apk(&request).expect("executor must protect the eligible fixture");
     assert!(output.is_file(), "protected APK was not created");
 
+    // Round 11 Fase E, tarea 1 (PLAN §7.1): white-box wrapping
+    // applies only in Maximum — this Hardened run packs the legacy
+    // v2 layout, and the rich evidence says so.
+    let rich = fs::read_to_string(&private_report).expect("read rich evidence report");
+    assert!(
+        rich.contains("whitebox=legacy"),
+        "Hardened evidence must record the legacy packing layout, not a wrapped one"
+    );
+    assert!(
+        !rich.contains("whitebox=wrapped"),
+        "Hardened evidence must not claim a wrapped packing layout"
+    );
+
     // The output is a structurally valid APK.
     let inspection = verify_apk_structure(&output).expect("protected APK parses");
     assert_eq!(inspection.dex_files.len(), 1, "one stub DEX expected");

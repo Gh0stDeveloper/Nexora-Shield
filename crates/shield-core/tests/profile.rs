@@ -37,8 +37,11 @@ fn minimal_profile_is_valid_and_uses_the_hardened_base() {
     assert_eq!(parsed.rename, None);
     let resolved = parsed.resolve().expect("minimal profile resolves");
     assert_eq!(resolved.base, ProfileBase::Hardened);
+    // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): Hardened defaults
+    // to safe rename only — the control-flow/string layers stay
+    // off unless the user opts into the full obfuscation.
     assert!(resolved.rename);
-    assert!(resolved.control_flow);
+    assert!(!resolved.control_flow);
     let standard = EffectiveProductionPolicy::resolve(
         ProtectionProfile::Hardened,
         &ProductionOverrides::default(),
@@ -132,8 +135,10 @@ fn no_profile_means_the_standard_default() {
         .resolve()
         .expect("default profile resolves");
     assert_eq!(resolved.base, ProfileBase::Standard);
-    assert!(resolved.rename);
-    assert!(resolved.control_flow);
+    // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): Standard runs
+    // neither DEX layer by default.
+    assert!(!resolved.rename);
+    assert!(!resolved.control_flow);
     let standard = EffectiveProductionPolicy::resolve(
         ProtectionProfile::Standard,
         &ProductionOverrides::default(),

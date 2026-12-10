@@ -60,14 +60,13 @@ pub(crate) extern "system" fn nx_verify_cached_verdict(
         .ok()?;
         Some(())
     }));
-    match result {
-        Ok(Some(())) => 0,
-        Ok(None) | Err(_) => {
-            let _ = env.throw_new(
-                "java/lang/SecurityException",
-                "cached verdict verification failed",
-            );
-            -1
-        }
+    if let Ok(Some(())) = result {
+        0
+    } else {
+        let _ = env.throw_new(
+            "java/lang/SecurityException",
+            "cached verdict verification failed",
+        );
+        -1
     }
 }
