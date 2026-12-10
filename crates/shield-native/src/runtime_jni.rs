@@ -30,8 +30,9 @@ use std::{
 
 /// The Android entries of the `RegisterNatives` table (round 11
 /// Fase C tarea 2): the six natives defined here, one each from
-/// the `assets`, `content` and `guard` submodules, and the Play
-/// Integrity installer. The order matches the `symbols` contract
+/// the `assets`, `content` and `guard` submodules, the Play
+/// Integrity installer, and the local key attestation verifier
+/// (Fase D tarea 3). The order matches the `symbols` contract
 /// (bridge first, then this list in order); the table test in
 /// `jni_onload` fails if a (name, signature) pair drifts.
 #[must_use]
@@ -92,6 +93,11 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             name: "nPreloadNativeLibraries",
             signature: "([[B[BLjava/lang/String;ILjava/lang/String;)V",
             func: nx_preload_native as *mut c_void,
+        },
+        Registration {
+            name: "nVerifyLocalKeyAttestation",
+            signature: "([B[B)I",
+            func: crate::local_key_jni::nx_verify_local_key_attestation as *mut c_void,
         },
     ]
 }

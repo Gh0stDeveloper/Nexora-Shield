@@ -23,6 +23,9 @@ mod integrity;
 mod jni_bridge;
 mod jni_onload;
 mod load_guard;
+mod local_attestation;
+#[cfg(feature = "android-runtime")]
+mod local_key_jni;
 mod native_load;
 // The message table is consumed by the Android-gated JNI surface
 // (`runtime_jni` and its `#[path]` submodules) as well as by the
@@ -56,6 +59,10 @@ pub use error::{NativeError, Result};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
 pub use hardening::{HardeningFeature, HardeningProfile, PRODUCTION_LINKER_ARGS};
 pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};
+pub use local_attestation::{
+    verify_local_key_attestation, verify_local_key_attestation_with, MAX_LOCAL_KEY_CHAIN_BYTES,
+    MAX_LOCAL_KEY_CHALLENGE_BYTES,
+};
 pub use native_load::{
     load_verified_libraries, open_native_container_for_preload,
     open_native_container_with_schedule, parse_native_directory, verify_plaintext_digest,

@@ -27,7 +27,7 @@
 //! declares, and strict about failing closed when none match:
 //! `JNI_OnLoad` probes each table entry with
 //! `GetStaticMethodID` and registers only the methods the class
-//! actually declares. The real stub declares all twelve; the
+//! actually declares. The real stub declares all fourteen; the
 //! Phase O JNI fixture declares four (`nBind`, `nString`, `nInt`,
 //! `nConstant`) and must still load — a strict all-or-nothing
 //! registration would break that job. If no entry matches, the
@@ -169,7 +169,7 @@ mod tests {
         let table = registrations();
         let contract = registered_jni_methods();
         // In the Android build the table is the whole contract
-        // (twelve entries); without `android-runtime` it is only
+        // (fourteen entries); without `android-runtime` it is only
         // the two bridge entries — the runtime surface is not
         // compiled in.
         #[cfg(feature = "android-runtime")]

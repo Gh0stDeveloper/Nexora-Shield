@@ -128,8 +128,10 @@ fn export_policy_contains_only_registered_jni_surface() {
     // `RegisterNatives`. The policy is satisfied by an empty
     // static export list plus a present `JNI_OnLoad`, and rejects
     // any static `Java_*` export or a missing `JNI_OnLoad`.
+    // Round 11 Fase D tarea 3: the fourteenth entry is the local
+    // key attestation verifier (`nVerifyLocalKeyAttestation`).
     let policy = ExportPolicy::default();
-    assert_eq!(policy.registered.len(), 13);
+    assert_eq!(policy.registered.len(), 14);
     assert!(policy.is_satisfied_by(&[], true));
     assert!(!policy.is_satisfied_by(
         &["Java_dev_nexora_shield_NativeShield_nBind".to_string()],

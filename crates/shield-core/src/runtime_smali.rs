@@ -231,7 +231,7 @@ pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
 
 /// Round 11 Fase D, §6.5: public wrapper over the private
 /// `nInstallPlayIntegrity` native (registered via
-/// `RegisterNatives`, 13 entries). The packed loader calls
+/// `RegisterNatives`, 14 entries). The packed loader calls
 /// this — it cannot call the private native directly from
 /// another class. Returns 0 when the provider is installed
 /// (or was already installed); -1 with a pending
@@ -241,7 +241,7 @@ pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
 /// function stays under the clippy line limit.
 const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public wrapper over the private
 # `nInstallPlayIntegrity` native (registered via
-# `RegisterNatives`, 13 entries). The packed loader calls
+# `RegisterNatives`, 14 entries). The packed loader calls
 # this — it cannot call the private native directly from
 # another class. Returns 0 when the provider is installed
 # (or was already installed); -1 with a pending
@@ -257,6 +257,32 @@ const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public
 
 "#;
 
+/// Round 11 Fase D, tarea 3: public wrapper over the private
+/// `nVerifyLocalKeyAttestation` native (registered via
+/// `RegisterNatives`, 14 entries). The packed loader calls this
+/// — it cannot call the private native directly from another
+/// class. Returns 0 when the chain verifies and the evidence is
+/// registered; -1 with a pending `SecurityException` on failure,
+/// which the caller must catch: verification failure is "local
+/// attestation unavailable", never a boot failure.
+const VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER: &str = r#"# Round 11 Fase D, tarea 3: public wrapper over the private
+# `nVerifyLocalKeyAttestation` native (registered via
+# `RegisterNatives`, 14 entries). The packed loader calls this
+# — it cannot call the private native directly from another
+# class. Returns 0 when the chain verifies and the evidence is
+# registered; -1 with a pending `SecurityException` on failure,
+# which the caller must catch: verification failure is "local
+# attestation unavailable", never a boot failure.
+.method public static verifyLocalKeyAttestation([B[B)I
+    .registers 3
+    invoke-static {p0, p1}, Ldev/nexora/shield/NativeShield;->nVerifyLocalKeyAttestation([B[B)I
+    move-result p0
+    return p0
+.end method
+
+"#;
+
+#[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
 pub(crate) fn helper(fingerprint: &str) -> String {
     format!(
         r#".class public final Ldev/nexora/shield/NativeShield;
@@ -324,6 +350,9 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I
 .end method
 
+.method private static native nVerifyLocalKeyAttestation([B[B)I
+.end method
+
 .method public static native nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
 .end method
 
@@ -348,6 +377,7 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .end method
 
 {INSTALL_PLAY_INTEGRITY_WRAPPER}
+{VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER}
 .method public static install(Landroid/content/Context;)V
     .registers 3
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
@@ -1063,7 +1093,7 @@ mod tests {
         );
         // Every other native entry the `.so` exports stays declared.
         // Round 11 Fase C tarea 2: `JNI_OnLoad` registers all
-        // twelve natives with `RegisterNatives`, and registration
+        // fourteen natives with `RegisterNatives`, and registration
         // fails the whole call if any table entry has no matching
         // declaration — so the three entries that were never
         // declared (`nativeRuntimeApiVersion`, `nativeAbiCode`,
@@ -1081,6 +1111,7 @@ mod tests {
             ".method private static native nativeRuntimeApiVersion()I",
             ".method private static native nativeAbiCode()I",
             ".method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I",
+            ".method private static native nVerifyLocalKeyAttestation([B[B)I",
         ] {
             assert!(
                 source.contains(declaration),
@@ -1098,6 +1129,15 @@ mod tests {
                 "Ldev/nexora/shield/NativeShield;->nInstallPlayIntegrity(Landroid/content/Context;J)I"
             ),
             "NativeShield must expose the installPlayIntegrity wrapper over the native"
+        );
+        // Round 11 Fase D, tarea 3: same shape for the local key
+        // attestation verifier.
+        assert!(
+            source.contains(".method public static verifyLocalKeyAttestation([B[B)I")
+                && source.contains(
+                    "Ldev/nexora/shield/NativeShield;->nVerifyLocalKeyAttestation([B[B)I"
+                ),
+            "NativeShield must expose the verifyLocalKeyAttestation wrapper over the native"
         );
     }
 

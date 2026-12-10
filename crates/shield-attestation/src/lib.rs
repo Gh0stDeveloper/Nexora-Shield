@@ -17,18 +17,27 @@
 )]
 
 mod attestation;
+mod der;
+mod ec;
 mod error;
+mod local_key;
 mod play_integrity;
 mod policy;
 mod privacy;
+mod rsa;
 mod server;
 mod session;
+mod x509;
 
 pub use attestation::{
     AttestationEvidence, AttestationEvidenceVerifier, AttestationProvider, AttestationVerdict,
     AttestationVerification, EvidenceAvailability, NoAttestationProvider,
 };
 pub use error::{AttestationError, Result};
+pub use local_key::{
+    LocalKeyAttestationVerifier, LocalKeyEvidence, SecurityLevel, GOOGLE_ROOT_P384_SHA256,
+    GOOGLE_ROOT_PINS, GOOGLE_ROOT_RSA_SHA256,
+};
 pub use play_integrity::{
     play_integrity_nonce, PlayIntegrityEvidenceVerifier, PlayIntegrityVerdict,
     PlayIntegrityVerdictPolicy, PLAY_INTEGRITY_DEFAULT_CHALLENGE_TTL_MS,

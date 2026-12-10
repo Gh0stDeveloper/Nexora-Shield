@@ -1503,6 +1503,16 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # and never breaks the boot — the profile's gating decides
     # later whether that blocks the run.
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->installPlayIntegrityIfEnabled(Landroid/content/Context;)V
+    # Round 11 Fase D, tarea 3 (§6.5 option b, offline): verify
+    # the local key attestation when the same flag enables
+    # attestation. Runs on every boot — the first verification
+    # is the first boot, when the key is minted under the
+    # session challenge; later boots re-verify the existing
+    # chain and register the leaf binding as D2 gate evidence.
+    # Any failure is swallowed inside as "local key attestation
+    # unavailable" and never breaks the boot — the profile's
+    # gating decides later whether that blocks the run.
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->verifyLocalKeyAttestationIfEnabled(Landroid/content/Context;)V
     # Round 11 Fase B2 fourth wall (Phase O run 48301555895):
     # sample the placeholder dir from Java right after the
     # preload, before any install — see diagnosePlaceholderLibs.
@@ -2400,6 +2410,253 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     const-string v7, "play-integrity unavailable"
     invoke-static {v6, v7}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     move-result v8
+    return-void
+.end method
+
+# Round 11 Fase D, tarea 3: local key attestation (option b,
+# offline). The session challenge binds the attestation chain
+# to this device and app: SHA-256 over the Android ID, the
+# package name, and the domain label. The Android ID is
+# stable per device + signing key, so a chain generated for
+# this install re-verifies on later boots; a chain from
+# another device embeds another Android ID and is rejected
+# by the native verifier. A null Android ID still yields a
+# stable challenge (StringBuilder appends "null").
+# Any failure returns null — the caller treats that as
+# "local attestation unavailable", never as a boot failure.
+# Register discipline: every local is initialised before the
+# try; each register holds one type at every merge (all four
+# are objects here — resolver, strings, builder, digest).
+.method private static localAttestationChallenge(Landroid/content/Context;)[B
+    .registers 7
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    :try_challenge
+    invoke-virtual {p0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+    move-result-object v0
+    const-string v1, "android_id"
+    invoke-static {v0, v1}, Landroid/provider/Settings$Secure;->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {p0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, "nexora-shield/local-attestation/v1"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v2
+    const-string v3, "UTF-8"
+    invoke-virtual {v2, v3}, Ljava/lang/String;->getBytes(Ljava/lang/String;)[B
+    move-result-object v2
+    const-string v3, "SHA-256"
+    invoke-static {v3}, Ljava/security/MessageDigest;->getInstance(Ljava/lang/String;)Ljava/security/MessageDigest;
+    move-result-object v3
+    invoke-virtual {v3, v2}, Ljava/security/MessageDigest;->digest([B)[B
+    move-result-object v0
+    return-object v0
+    :try_challenge_end
+    .catch Ljava/lang/Exception; {:try_challenge .. :try_challenge_end} :challenge_failed
+    :challenge_failed
+    move-exception v5
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+# Round 11 Fase D, tarea 3: generate the attestation key
+# (EC, PURPOSE_SIGN) under the given challenge, StrongBox
+# when `strongBox` is true, TEE otherwise. Returns true when
+# the key pair was generated. Any failure (no StrongBox, no
+# TEE, Keystore error) returns false — the caller falls back
+# or degrades, it never throws out of here. The key is
+# regenerated per installation: the Keystore is wiped on
+# uninstall, so a fresh install always mints a fresh key
+# under the fresh challenge.
+.method private static generateAttestationKey(Landroid/content/Context;[BZ)Z
+    .registers 10
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const/4 v6, 0x0
+    :try_gen
+    const-string v0, "EC"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljava/security/KeyPairGenerator;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyPairGenerator;
+    move-result-object v0
+    new-instance v1, Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    const-string v2, "nexora-shield-attestation"
+    const/4 v3, 0x2
+    invoke-direct {v1, v2, v3}, Landroid/security/keystore/KeyGenParameterSpec$Builder;-><init>(Ljava/lang/String;I)V
+    invoke-virtual {v1, p1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setAttestationChallenge([B)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/lang/String;
+    const/4 v3, 0x0
+    const-string v4, "SHA-256"
+    aput-object v4, v2, v3
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setDigests([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    invoke-virtual {v1, p2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setIsStrongBoxBacked(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    invoke-virtual {v1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->build()Landroid/security/keystore/KeyGenParameterSpec;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/security/KeyPairGenerator;->initialize(Ljava/security/spec/AlgorithmParameterSpec;)V
+    invoke-virtual {v0}, Ljava/security/KeyPairGenerator;->generateKeyPair()Ljava/security/KeyPair;
+    const/4 v6, 0x1
+    return v6
+    :try_gen_end
+    .catch Ljava/lang/Exception; {:try_gen .. :try_gen_end} :gen_failed
+    :gen_failed
+    move-exception v5
+    const/4 v6, 0x0
+    return v6
+.end method
+
+# Round 11 Fase D, tarea 3: the attestation chain for this
+# install as one concatenated DER blob (leaf first, root
+# last — the order the native verifier expects), or null when
+# the key cannot be obtained or the chain cannot be read.
+# An existing key is reused (it was generated under the same
+# challenge: Android ID + package do not change across
+# boots); a missing key is generated StrongBox-first with a
+# TEE fallback. A device with neither StrongBox nor TEE
+# returns null here — the caller logs "unavailable" and the
+# profile's gating decides (Maximum refuses at open time, the
+# other profiles degrade to the round-10 evidence).
+# NOTE (round-trip): `:have_key` is reached only by
+# conditional branches (`if-nez` from the alias check and from
+# the StrongBox success) — never by a `goto`. One label must
+# never be the target of two branch kinds: baksmali emits one
+# label per (offset, branch kind), so a label reached by both
+# a goto and a conditional comes back as two labels and the
+# Smali round-trip check fails (executor_e2e).
+.method private static localAttestationChain(Landroid/content/Context;[B)[B
+    .registers 12
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const/4 v6, 0x0
+    const/4 v7, 0x0
+    const/4 v8, 0x0
+    const/4 v9, 0x0
+    :try_chain
+    const-string v0, "AndroidKeyStore"
+    invoke-static {v0}, Ljava/security/KeyStore;->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;
+    move-result-object v0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1, v1}, Ljava/security/KeyStore;->load(Ljava/io/InputStream;[C)V
+    const-string v1, "nexora-shield-attestation"
+    invoke-virtual {v0, v1}, Ljava/security/KeyStore;->containsAlias(Ljava/lang/String;)Z
+    move-result v2
+    if-nez v2, :have_key
+    const/4 v2, 0x1
+    invoke-static {p0, p1, v2}, Ldev/nexora/shield/PackedDexLoader;->generateAttestationKey(Landroid/content/Context;[BZ)Z
+    move-result v2
+    if-nez v2, :have_key
+    const/4 v2, 0x0
+    invoke-static {p0, p1, v2}, Ldev/nexora/shield/PackedDexLoader;->generateAttestationKey(Landroid/content/Context;[BZ)Z
+    move-result v2
+    if-eqz v2, :chain_failed
+    :have_key
+    invoke-virtual {v0, v1}, Ljava/security/KeyStore;->getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;
+    move-result-object v3
+    if-eqz v3, :chain_failed
+    array-length v4, v3
+    if-lez v4, :chain_failed
+    new-instance v5, Ljava/io/ByteArrayOutputStream;
+    invoke-direct {v5}, Ljava/io/ByteArrayOutputStream;-><init>()V
+    const/4 v6, 0x0
+    :chain_loop
+    if-ge v6, v4, :chain_done
+    aget-object v7, v3, v6
+    invoke-virtual {v7}, Ljava/security/cert/Certificate;->getEncoded()[B
+    move-result-object v8
+    invoke-virtual {v5, v8}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    add-int/lit8 v6, v6, 0x1
+    goto :chain_loop
+    :chain_done
+    invoke-virtual {v5}, Ljava/io/ByteArrayOutputStream;->toByteArray()[B
+    move-result-object v0
+    return-object v0
+    :try_chain_end
+    .catch Ljava/lang/Exception; {:try_chain .. :try_chain_end} :chain_caught
+    :chain_caught
+    move-exception v9
+    :chain_failed
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+# Round 11 Fase D, tarea 3: verify the local key attestation
+# at startup when the resolved profile enables attestation
+# (flag in runtime image slot 4101, same flag as the Play
+# Integrity install). Runs on every boot — the first
+# verification is the first boot, when the key is minted;
+# later boots re-verify the existing chain. The native call
+# registers the leaf binding as D2 gate evidence on success;
+# any failure (no hardware, test root, bad challenge, bad
+# signature) is swallowed here as "local key attestation
+# unavailable" and never breaks the boot — the profile's
+# gating decides later whether that blocks the run.
+# Register discipline (the VerifyError lesson): every local
+# is initialised before the try, and each register holds one
+# type at every merge — the flag and the Log result share the
+# int register, the Boolean and both byte arrays stay objects
+# in their own registers, the tag/message stay objects, the
+# caught exception stays throwable/null.
+.method private static verifyLocalKeyAttestationIfEnabled(Landroid/content/Context;)V
+    .registers 8
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const/4 v6, 0x0
+    :try_verify
+    const v0, 0x1005
+    invoke-static {v0}, Ldev/nexora/shield/NativeShield;->constant(I)Ljava/lang/Object;
+    move-result-object v1
+    check-cast v1, Ljava/lang/Boolean;
+    invoke-virtual {v1}, Ljava/lang/Boolean;->booleanValue()Z
+    move-result v0
+    if-eqz v0, :verify_done
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->localAttestationChallenge(Landroid/content/Context;)[B
+    move-result-object v2
+    if-eqz v2, :verify_done
+    invoke-static {p0, v2}, Ldev/nexora/shield/PackedDexLoader;->localAttestationChain(Landroid/content/Context;[B)[B
+    move-result-object v3
+    if-eqz v3, :verify_done
+    invoke-static {v3, v2}, Ldev/nexora/shield/NativeShield;->verifyLocalKeyAttestation([B[B)I
+    move-result v0
+    const-string v4, "NexoraShield"
+    const-string v5, "local key attestation verified"
+    invoke-static {v4, v5}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v0
+    :verify_done
+    return-void
+    :try_verify_end
+    .catch Ljava/lang/Throwable; {:try_verify .. :try_verify_end} :verify_swallow
+    :verify_swallow
+    move-exception v6
+    const-string v4, "NexoraShield"
+    const-string v5, "local key attestation unavailable"
+    invoke-static {v4, v5}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v0
     return-void
 .end method
 
@@ -4292,6 +4549,110 @@ mod tests {
             );
         }
         assert_generated_smali_registers_fit(&loader, "loader-play-integrity-install");
+    }
+
+    #[test]
+    fn loader_verifies_local_key_attestation_when_enabled() {
+        // Round 11 Fase D, tarea 3 (§6.5 option b, offline): the
+        // stub verifies the local key attestation at startup when
+        // the resolved profile enables attestation (same flag
+        // slot 4101 as the Play Integrity install). Pinned here:
+        // exactly one call site in loadPackedDex, right after the
+        // Play Integrity install and before the rewrap branch; the
+        // orchestrator reads the flag, computes the session
+        // challenge, reads the chain and calls the native
+        // verifier, swallowing every failure so the verification
+        // can never break the boot; the challenge binds the
+        // Android ID + package name + domain label under SHA-256;
+        // the chain helper mints the EC attestation key
+        // StrongBox-first with a TEE fallback and returns the
+        // concatenated DER chain; register fit over the whole
+        // generated loader.
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let integrity_at = load
+            .find("->installPlayIntegrityIfEnabled(Landroid/content/Context;)V")
+            .expect("loadPackedDex must install Play Integrity");
+        let rewrap_at = load
+            .find("tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z")
+            .expect("loadPackedDex must try the rewrapped branch");
+        let calls: Vec<usize> = load
+            .match_indices("->verifyLocalKeyAttestationIfEnabled(Landroid/content/Context;)V")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one local key attestation call site per boot"
+        );
+        assert!(
+            calls[0] > integrity_at && calls[0] < rewrap_at,
+            "the local attestation must run after the Play Integrity install, before the rewrap branch"
+        );
+        let helper = generated_method_body(&loader, "verifyLocalKeyAttestationIfEnabled")
+            .expect("loader must define verifyLocalKeyAttestationIfEnabled");
+        for probe in [
+            "const v0, 0x1005",
+            "Ljava/lang/Boolean;->booleanValue()Z",
+            "localAttestationChallenge(Landroid/content/Context;)[B",
+            "localAttestationChain(Landroid/content/Context;[B)[B",
+            "NativeShield;->verifyLocalKeyAttestation([B[B)I",
+            "local key attestation unavailable",
+            ".catch Ljava/lang/Throwable;",
+        ] {
+            assert!(
+                helper.contains(probe),
+                "the attestation helper must contain {probe}"
+            );
+        }
+        let challenge = generated_method_body(&loader, "localAttestationChallenge")
+            .expect("loader must define localAttestationChallenge");
+        for probe in [
+            "Settings$Secure;->getString",
+            "android_id",
+            "getPackageName()Ljava/lang/String;",
+            "nexora-shield/local-attestation/v1",
+            "MessageDigest;->digest([B)[B",
+            ".catch Ljava/lang/Exception;",
+        ] {
+            assert!(
+                challenge.contains(probe),
+                "the challenge helper must contain {probe}"
+            );
+        }
+        let generate = generated_method_body(&loader, "generateAttestationKey")
+            .expect("loader must define generateAttestationKey");
+        for probe in [
+            "KeyPairGenerator;->getInstance",
+            "KeyGenParameterSpec$Builder",
+            "nexora-shield-attestation",
+            "setAttestationChallenge([B)",
+            "setIsStrongBoxBacked(Z)",
+            "setDigests([Ljava/lang/String;)",
+            ".catch Ljava/lang/Exception;",
+        ] {
+            assert!(
+                generate.contains(probe),
+                "the key generation helper must contain {probe}"
+            );
+        }
+        let chain = generated_method_body(&loader, "localAttestationChain")
+            .expect("loader must define localAttestationChain");
+        for probe in [
+            "AndroidKeyStore",
+            "containsAlias(Ljava/lang/String;)Z",
+            "getCertificateChain(Ljava/lang/String;)[Ljava/security/cert/Certificate;",
+            "ByteArrayOutputStream",
+            "Certificate;->getEncoded()[B",
+            ".catch Ljava/lang/Exception;",
+        ] {
+            assert!(
+                chain.contains(probe),
+                "the chain helper must contain {probe}"
+            );
+        }
+        assert_generated_smali_registers_fit(&loader, "loader-local-key-attestation");
     }
 
     #[test]
