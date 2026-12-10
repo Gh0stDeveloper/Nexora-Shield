@@ -501,6 +501,8 @@ El cliente de producción solo acepta políticas firmadas con una clave pública
 
 La atestación con Play Integrity (fase G, ronda 10) se documenta en `docs/ATTESTATION-PLAY-INTEGRITY.md`: opción de perfil `attestation` (apagada por defecto en todos los perfiles), política de veredicto por defecto, TTL del reto (120 s, máx. 10 min), comportamiento sin red (`Deny` para lo que exige atestación) y rotación de claves de la cuenta de servicio (90 días).
 
+La ronda 11 (fase D) añade la puerta STRONG, la atestación local de clave offline, el veredicto cacheado opt-in y las señales de emulador fusionadas en el RASP; todo se documenta en `docs/ATTESTATION-PLAY-INTEGRITY.md` §8, con las variables de entorno del executor (`NEXORA_SHIELD_CLOUD_PROJECT_NUMBER`, `NEXORA_SHIELD_CACHED_VERDICT*`) y las constantes de imagen 4100–4108. La atestación sigue apagada por defecto en todos los perfiles; el número de proyecto de Cloud sigue pendiente.
+
 Las reglas por feature llegan dentro de la política firmada remota. Cada regla puede definir:
 
 - máximo `RiskLevel` local aceptado;
