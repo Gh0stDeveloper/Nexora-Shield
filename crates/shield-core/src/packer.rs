@@ -1409,9 +1409,30 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 /// NOTE: this is generated source text, not assembled here. The rebuild stage
 /// assembles it with the pinned smali toolchain (`SmaliTools`) and the
 /// round-trip check in `android_runtime` verifies the assembled DEX.
+/// Generate the packed DEX loader Smali for a run whose profile
+/// label is unknown (tests and hand-built packings): the
+/// on-device Keystore diagnostic file records the profile as
+/// `unknown`. Production runs use
+/// [`packed_dex_loader_smali_for_profile`].
 #[must_use]
 #[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
 pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool) -> String {
+    packed_dex_loader_smali_for_profile(dex_count, require_hardware_keystore, "unknown")
+}
+
+/// Generate the packed DEX loader Smali, baking the run profile
+/// label into the generated stub so the on-device Keystore
+/// diagnostic file (round 11 keystore diagnostic) can name the
+/// profile that produced the APK. `profile_label` must be a plain
+/// token (`standard`, `hardened`, `maximum`, `unknown`): it is
+/// interpolated verbatim into a Smali string literal.
+#[must_use]
+#[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
+pub fn packed_dex_loader_smali_for_profile(
+    dex_count: usize,
+    require_hardware_keystore: bool,
+    profile_label: &str,
+) -> String {
     // Canonical asset stem, mirroring `packed_asset_name` +
     // `canonical_dex_name` (`classes.dat`, `classes2.dat`, …); the
     // loader opens it relative to `assets/`, so the `assets/`
@@ -1467,6 +1488,8 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 .super Ljava/lang/Object;
 
 .field private static loader:Ljava/lang/ClassLoader;
+
+.field private static keystoreFailureDetail:Ljava/lang/String;
 
 .method public static loadPackedDex(Landroid/content/Context;)V
     .registers 12
@@ -3033,7 +3056,11 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     return-void
 .end method
 "#);
-    out.push_str(&rewrap_loader_smali(require_hardware_keystore, dex_count));
+    out.push_str(&rewrap_loader_smali(
+        require_hardware_keystore,
+        dex_count,
+        profile_label,
+    ));
     out
 }
 
@@ -3066,7 +3093,11 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 /// `crate::keystore_rewrap`; the reason strings thrown here match
 /// `HARDWARE_REQUIRED_*_REASON` byte for byte.
 #[allow(clippy::too_many_lines)] // one coherent Smali template: the whole rewrap flow
-fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> String {
+fn rewrap_loader_smali(
+    require_hardware_keystore: bool,
+    dex_count: usize,
+    profile_label: &str,
+) -> String {
     let require = if require_hardware_keystore {
         "0x1"
     } else {
@@ -3143,7 +3174,135 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     invoke-static {v0, p0}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     return-void
 .end method
+"#,
+    );
+    // Round 11 keystore diagnostic (Pedro's Redmi 14C, 2026-12-10):
+    // `ensureRewrapKey` used to swallow the Keystore exception and
+    // return null, so a Maximum boot that fail-closed with
+    // "keystore unavailable" carried no clue about which step
+    // threw. `recordKeystoreFailure` keeps the exact failure
+    // ("<stage>: <exception.toString()>") in the static field
+    // (so `rewrapFirstBoot` can append it to the refusal), logs
+    // it, and writes the diagnostic file. Best-effort throughout:
+    // the whole body is one try/catch that swallows everything,
+    // so a diagnostic failure can never break the boot flow.
+    // `writeKeystoreDiagnosticFile` writes the app's external
+    // files dir (`getExternalFilesDir(null)`), which survives
+    // without root and without any storage permission.
+    out.push_str(
+        r#"
+.method private static recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Exception;)V
+    .registers 8
+    :try_record
+    invoke-virtual {p2}, Ljava/lang/Exception;->toString()Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ": "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    sput-object v1, Ldev/nexora/shield/PackedDexLoader;->keystoreFailureDetail:Ljava/lang/String;
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v3, "NEXORA_REWRAP_KEYSTORE_FAILED:"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v2
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->writeKeystoreDiagnosticFile(Landroid/content/Context;Ljava/lang/String;)V
+    return-void
+    :try_record_end
+    .catch Ljava/lang/Exception; {:try_record .. :try_record_end} :record_failed
+    :record_failed
+    return-void
+.end method
 
+.method private static writeKeystoreDiagnosticFile(Landroid/content/Context;Ljava/lang/String;)V
+    .registers 9
+    :try_write
+    const/4 v0, 0x0
+    invoke-virtual {p0, v0}, Landroid/content/Context;->getExternalFilesDir(Ljava/lang/String;)Ljava/io/File;
+    move-result-object v0
+    if-eqz v0, :done
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-keystore-diagnostic.txt"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v0, Ljava/io/FileWriter;
+    invoke-direct {v0, v1}, Ljava/io/FileWriter;-><init>(Ljava/io/File;)V
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "nexora-shield keystore diagnostic\n"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+"#,
+    );
+    // The profile label is baked into the stub at protect time
+    // (see `packed_dex_loader_smali_for_profile`): it is a plain
+    // token (`standard`, `hardened`, `maximum`, `unknown`), so it
+    // is safe to interpolate verbatim into the Smali literal.
+    out.push_str("    const-string v2, \"profile: ");
+    out.push_str(profile_label);
+    out.push_str("\\n\"\n    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v1\n");
+    out.push_str(
+        r#"    const-string v2, "date: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    new-instance v2, Ljava/util/Date;
+    invoke-direct {v2}, Ljava/util/Date;-><init>()V
+    invoke-virtual {v2}, Ljava/util/Date;->toString()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\ndevice: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    sget-object v2, Landroid/os/Build;->MANUFACTURER:Ljava/lang/String;
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, " "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    sget-object v2, Landroid/os/Build;->MODEL:Ljava/lang/String;
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\nandroid_sdk: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    sget v2, Landroid/os/Build$VERSION;->SDK_INT:I
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\nbacking: none\nfailure: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
+    invoke-virtual {v0}, Ljava/io/FileWriter;->close()V
+    :done
+    return-void
+    :try_write_end
+    .catch Ljava/lang/Exception; {:try_write .. :try_write_end} :write_failed
+    :write_failed
+    return-void
+.end method
+"#,
+    );
+    out.push_str(
+        r#"
 .method private static loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
     .registers 4
     const-string v0, "AndroidKeyStore"
@@ -3214,6 +3373,7 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
 
 .method private static ensureRewrapKey(Landroid/content/Context;)Ljava/lang/String;
     .registers 5
+    const-string v3, "load-key"
     :try_ensure
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
     move-result-object v0
@@ -3221,13 +3381,16 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     sget v1, Landroid/os/Build$VERSION;->SDK_INT:I
     const/16 v2, 0x1c
     if-ge v1, v2, :try_strongbox
+    const-string v3, "generate-tee"
     const/4 v1, 0x0
     invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
     goto :key_ready
     :try_strongbox
+    const-string v3, "generate-strongbox"
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->tryGenerateStrongBoxKey(Landroid/content/Context;)Z
     move-result v1
     if-nez v1, :strongbox_ready
+    const-string v3, "generate-tee"
     const/4 v1, 0x0
     invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
     goto :key_ready
@@ -3235,21 +3398,25 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     const-string v0, "strongbox"
     return-object v0
     :key_ready
+    const-string v3, "load-key"
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
     move-result-object v0
     :have_key
+    const-string v3, "backing"
     invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->backingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
     move-result-object v0
     return-object v0
     :try_ensure_end
     .catch Ljava/lang/Exception; {:try_ensure .. :try_ensure_end} :ensure_failed
     :ensure_failed
+    move-exception v0
+    invoke-static {p0, v3, v0}, Ldev/nexora/shield/PackedDexLoader;->recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Exception;)V
     const/4 v0, 0x0
     return-object v0
 .end method
 
 .method private static tryGenerateStrongBoxKey(Landroid/content/Context;)Z
-    .registers 3
+    .registers 4
     :try_sb
     const/4 v0, 0x1
     invoke-static {p0, v0}, Ldev/nexora/shield/PackedDexLoader;->generateRewrapKey(Landroid/content/Context;Z)V
@@ -3258,6 +3425,19 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     :try_sb_end
     .catch Ljava/lang/Exception; {:try_sb .. :try_sb_end} :sb_failed
     :sb_failed
+    move-exception v0
+    invoke-virtual {v0}, Ljava/lang/Exception;->toString()Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "NEXORA_REWRAP_KEYSTORE_STRONGBOX_UNAVAILABLE:"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     const/4 v0, 0x0
     return v0
 .end method
@@ -3668,6 +3848,22 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     if-eqz v6, :degrade_no_keystore
     const-string v3, "NEXORA_REWRAP_HARDWARE_REQUIRED:backing=none"
     invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    sget-object v2, Ldev/nexora/shield/PackedDexLoader;->keystoreFailureDetail:Ljava/lang/String;
+    if-eqz v2, :throw_plain_reason
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v3, "keystore unavailable and profile requires hardware keystore: "
+    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    sget-object v3, Ldev/nexora/shield/PackedDexLoader;->keystoreFailureDetail:Ljava/lang/String;
+    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v3
+    new-instance v2, Ljava/lang/SecurityException;
+    invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v2
+    :throw_plain_reason
     new-instance v2, Ljava/lang/SecurityException;
     const-string v3, "keystore unavailable and profile requires hardware keystore"
     invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
@@ -5724,7 +5920,6 @@ mod tests {
         let loader = packed_dex_loader_smali(2, false);
         for forbidden in [
             "getExternalStorageDirectory",
-            "getExternalFilesDir",
             "getExternalCacheDir",
             "Landroid/os/Environment;",
             "openFileOutput",
@@ -5736,6 +5931,21 @@ mod tests {
                 "{forbidden} must not appear in the loader"
             );
         }
+        // Round 11 keystore diagnostic (Pedro's Redmi 14C,
+        // 2026-12-10): the ONLY external-storage use is the
+        // best-effort diagnostic file written by
+        // `writeKeystoreDiagnosticFile` when the Keystore fails,
+        // so Pedro can read it without root. It must appear
+        // exactly once in the whole loader, and only there.
+        assert_eq!(
+            loader.matches("getExternalFilesDir").count(),
+            1,
+            "getExternalFilesDir must appear only in writeKeystoreDiagnosticFile"
+        );
+        let diagnostic = generated_method_body(&loader, "writeKeystoreDiagnosticFile")
+            .expect("loader must define writeKeystoreDiagnosticFile");
+        assert!(diagnostic.contains("getExternalFilesDir"));
+        assert!(diagnostic.contains("\"nexora-shield-keystore-diagnostic.txt\""));
         // The only directories the loader asks the Context for are
         // the private code cache dir (temporary DEX, phase E) and
         // the private files dir (rewrapped copies, phase B).
@@ -5958,5 +6168,66 @@ mod tests {
         assert!(marker.contains("\";require_hardware=\""));
         assert!(marker.contains("\"rewrap.complete\""));
         assert_generated_smali_registers_fit(&loader, "loader-rewrap-marker");
+    }
+
+    /// Round 11 keystore diagnostic (Pedro's Redmi 14C,
+    /// 2026-12-10): when `ensureRewrapKey` fails, the loader
+    /// records the stage and the exception instead of swallowing
+    /// it, writes it to the external diagnostic file, and the
+    /// fail-closed refusal carries the detail after the original
+    /// reason (which stays byte for byte as its prefix).
+    #[test]
+    fn loader_records_keystore_failure_stage_and_detail() {
+        for profile in ["standard", "hardened", "maximum", "unknown"] {
+            let loader = if profile == "unknown" {
+                packed_dex_loader_smali(1, true)
+            } else {
+                packed_dex_loader_smali_for_profile(1, true, profile)
+            };
+            // The failure detail is a static field on the loader
+            // class, set by the recorder and read by the refusal.
+            assert!(
+                loader.contains(".field private static keystoreFailureDetail:Ljava/lang/String;")
+            );
+            let record = generated_method_body(&loader, "recordKeystoreFailure")
+                .expect("loader must define recordKeystoreFailure");
+            assert!(record.contains("keystoreFailureDetail"));
+            assert!(record.contains("\"NEXORA_REWRAP_KEYSTORE_FAILED:\""));
+            assert!(record.contains("writeKeystoreDiagnosticFile"));
+            let write = generated_method_body(&loader, "writeKeystoreDiagnosticFile")
+                .expect("loader must define writeKeystoreDiagnosticFile");
+            assert!(write.contains("getExternalFilesDir"));
+            assert!(write.contains("\"nexora-shield-keystore-diagnostic.txt\""));
+            assert!(write.contains(&format!("\"profile: {profile}\\n\"")));
+            assert!(write.contains("backing: none\\n"));
+            // The StrongBox probe logs its own miss to logcat
+            // only: a StrongBox miss is an expected fallback, and
+            // the file must only record the fatal failure.
+            let probe = generated_method_body(&loader, "tryGenerateStrongBoxKey")
+                .expect("loader must define tryGenerateStrongBoxKey");
+            assert!(probe.contains("\"NEXORA_REWRAP_KEYSTORE_STRONGBOX_UNAVAILABLE:\""));
+            assert!(!probe.contains("recordKeystoreFailure"));
+            // `ensureRewrapKey` tracks the stage in v3 and
+            // records on every failure path.
+            let ensure = generated_method_body(&loader, "ensureRewrapKey")
+                .expect("loader must define ensureRewrapKey");
+            for stage in ["load-key", "generate-strongbox", "generate-tee", "backing"] {
+                assert!(
+                    ensure.contains(&format!("const-string v3, \"{stage}\"")),
+                    "ensureRewrapKey must mark the {stage} stage"
+                );
+            }
+            assert!(ensure.contains("recordKeystoreFailure"));
+            assert!(ensure.contains("move-exception v0"));
+            // The refusal keeps the original reason as a prefix
+            // and appends the recorded detail after it.
+            let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+                .expect("loader must define rewrapFirstBoot");
+            assert!(first_boot
+                .contains("\"keystore unavailable and profile requires hardware keystore: \""));
+            assert!(first_boot.contains("keystoreFailureDetail"));
+            assert_generated_smali_registers_fit(&loader, "loader-keystore-diagnostic");
+            assert_generated_smali_invoke_arity(&loader, "loader-keystore-diagnostic");
+        }
     }
 }

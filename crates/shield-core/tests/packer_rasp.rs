@@ -175,7 +175,6 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     // rewrap methods, never in the memory/disk install paths.
     for forbidden in [
         "getExternalStorageDirectory",
-        "getExternalFilesDir",
         "getExternalCacheDir",
         "Landroid/os/Environment;",
         "openFileOutput",
@@ -187,6 +186,21 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
             "{forbidden} must not appear in the loader"
         );
     }
+    // Round 11 keystore diagnostic (Pedro's Redmi 14C,
+    // 2026-12-10): the second, deliberate exception is the
+    // best-effort diagnostic file written by
+    // `writeKeystoreDiagnosticFile` when the Keystore fails, so
+    // Pedro can read it without root. It must appear exactly
+    // once in the whole loader, and only there.
+    assert_eq!(
+        loader.matches("getExternalFilesDir").count(),
+        1,
+        "getExternalFilesDir must appear only in writeKeystoreDiagnosticFile"
+    );
+    let diagnostic = method_body(&loader, "writeKeystoreDiagnosticFile")
+        .expect("loader must define writeKeystoreDiagnosticFile");
+    assert!(diagnostic.contains("getExternalFilesDir"));
+    assert!(diagnostic.contains("\"nexora-shield-keystore-diagnostic.txt\""));
     assert!(loader.contains("getFilesDir"));
     for method in ["installDex", "installDexOnDisk", "writeTempDex"] {
         let body =

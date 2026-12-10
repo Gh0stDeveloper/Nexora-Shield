@@ -1,7 +1,7 @@
 use super::AndroidRuntimePlan;
 use crate::{
     packer::{
-        pack_dex, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali,
+        pack_dex, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali_for_profile,
         stub_application_smali, PackedDexAsset, PackedDexDelivery, PackerError, PackingSchedule,
     },
     runtime_smali::refuse,
@@ -140,7 +140,14 @@ impl AndroidRuntimePlan {
         Ok(PackedDexDelivery {
             assets,
             stub_application_smali: stub_application_smali(original_application),
-            loader_smali: packed_dex_loader_smali(units.len(), require_hardware_keystore),
+            // Round 11 keystore diagnostic: bake the run profile
+            // into the loader stub so the on-device diagnostic
+            // file can name the profile that produced the APK.
+            loader_smali: packed_dex_loader_smali_for_profile(
+                units.len(),
+                require_hardware_keystore,
+                packing.map_or("unknown", |schedule| schedule.loader_profile.as_str()),
+            ),
         })
     }
 }
