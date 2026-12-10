@@ -2728,7 +2728,7 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     if-eqz v6, :cached_done
     invoke-static {}, Ljava/lang/System;->currentTimeMillis()J
     move-result-wide v7
-    invoke-static {v3, v4, v5, v6, v7}, Ldev/nexora/shield/NativeShield;->verifyCachedVerdict([B[B[B[BJ)I
+    invoke-static/range {v3 .. v8}, Ldev/nexora/shield/NativeShield;->verifyCachedVerdict([B[B[B[BJ)I
     move-result v0
     const-string v1, "NexoraShield"
     const-string v2, "cached verdict verified"
@@ -3705,7 +3705,9 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
-    use crate::runtime_smali::assert_generated_smali_registers_fit;
+    use crate::runtime_smali::{
+        assert_generated_smali_invoke_arity, assert_generated_smali_registers_fit,
+    };
 
     #[test]
     fn round_trip_small_and_large() {
@@ -4356,6 +4358,12 @@ mod tests {
             "stub-with-delegate",
         );
         assert_generated_smali_registers_fit(&packed_dex_loader_smali(3, false), "loader");
+        assert_generated_smali_invoke_arity(&stub_application_smali(None), "stub");
+        assert_generated_smali_invoke_arity(
+            &stub_application_smali(Some("Lcom/example/App;")),
+            "stub-with-delegate",
+        );
+        assert_generated_smali_invoke_arity(&packed_dex_loader_smali(3, false), "loader");
     }
 
     #[test]
@@ -5038,6 +5046,12 @@ mod tests {
             "readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B",
             "cachedVerdictChallenge(Landroid/content/Context;)[B",
             "NativeShield;->verifyCachedVerdict([B[B[B[BJ)I",
+            // The `long` argument is wide: the invoke must pass
+            // six registers (v7/v8 hold it), and a non-range invoke
+            // only encodes five — Phase O run 48471274023 died on
+            // the 5-register form, and the 6-register list form
+            // fails the smali assembler, so this is `/range`.
+            "invoke-static/range {v3 .. v8}, Ldev/nexora/shield/NativeShield;->verifyCachedVerdict([B[B[B[BJ)I",
             "currentTimeMillis()J",
             "cached verdict unavailable",
             ".catch Ljava/lang/Throwable;",
@@ -5089,6 +5103,7 @@ mod tests {
             "the cached-verdict challenge must not reuse the local attestation domain"
         );
         assert_generated_smali_registers_fit(&loader, "loader-cached-verdict-d4");
+        assert_generated_smali_invoke_arity(&loader, "loader-cached-verdict-d4");
     }
 
     #[test]
@@ -5169,6 +5184,7 @@ mod tests {
             "the first-boot flow must seal and mark under this boot's evidence"
         );
         assert_generated_smali_registers_fit(&loader, "loader-rewrap-evidence-d4");
+        assert_generated_smali_invoke_arity(&loader, "loader-rewrap-evidence-d4");
     }
 
     #[test]

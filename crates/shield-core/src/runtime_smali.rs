@@ -326,7 +326,7 @@ const VERIFY_CACHED_VERDICT_WRAPPER: &str = r#"# Round 11 Fase D, tarea 4: publi
 # is "cached verdict unavailable", never a boot failure.
 .method public static verifyCachedVerdict([B[B[B[BJ)I
     .registers 6
-    invoke-static {p0, p1, p2, p3, p4}, Ldev/nexora/shield/NativeShield;->nVerifyCachedVerdict([B[B[B[BJ)I
+    invoke-static/range {p0 .. p5}, Ldev/nexora/shield/NativeShield;->nVerifyCachedVerdict([B[B[B[BJ)I
     move-result p0
     return p0
 .end method
@@ -964,7 +964,17 @@ fn count_smali_parameters(header: &str) -> usize {
     let Some(end) = header.find(')') else {
         return 0;
     };
-    let signature = &header[start + 1..end];
+    count_descriptor_slots(&header[start + 1..end])
+}
+
+/// Count the parameter registers of a method descriptor's
+/// parameter list: one per parameter type (arrays count once,
+/// `L...;` counts once), except the wide types `J` and `D`,
+/// which occupy two registers each — a `long` parameter is
+/// `pN`/`pN+1`, so a checker that counted it once would refuse
+/// the high half.
+#[cfg(test)]
+fn count_descriptor_slots(signature: &str) -> usize {
     let mut count = 0;
     let mut chars = signature.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -998,6 +1008,77 @@ fn count_smali_parameters(header: &str) -> usize {
         }
     }
     count
+}
+
+/// Check that every `invoke-*` in generated Smali passes
+/// exactly the registers its callee descriptor needs: one slot
+/// per parameter (`J`/`D` count two), plus one for `this` on a
+/// non-static invoke. The register-fit check above cannot see
+/// this: it only bounds declared registers and used `v` indices.
+/// A short invoke list is a boot-time `VerifyError`, not a
+/// host-side failure — Phase O run 48471274023 (Fase D tarea 4)
+/// died on exactly this: `verifyCachedVerdict([B[B[B[BJ)I`
+/// was invoked with 5 registers instead of 6 (the `long`
+/// occupies two), in both the packed loader and the
+/// `NativeShield` wrapper, so every protected APK crashed at
+/// class-load time with "expected 5 arguments, found 6".
+/// The check runs over the whole generated source, so it also
+/// pins every pre-existing invoke.
+#[cfg(test)]
+#[allow(clippy::panic)] // Test-only checker: a malformed invoke is a test failure, by design.
+pub(crate) fn assert_generated_smali_invoke_arity(source: &str, what: &str) {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("invoke-") else {
+            continue;
+        };
+        let (kind, rest) = rest
+            .split_once(|c: char| c.is_whitespace())
+            .unwrap_or((rest, ""));
+        // `static` covers `static/range` too (a range invoke
+        // passes no `this`); every other kind is an instance
+        // invoke and its first register is `this`.
+        let is_static = kind.starts_with("static");
+        let Some(open) = rest.find('{') else {
+            panic!("{what}: invoke without a register list: {trimmed}");
+        };
+        let Some(close) = rest.find('}') else {
+            panic!("{what}: invoke without a closing brace: {trimmed}");
+        };
+        let registers = &rest[open + 1..close];
+        let listed = if let Some((from, to)) = registers.split_once("..") {
+            let parse = |text: &str| -> usize {
+                text.trim()
+                    .trim_start_matches(['v', 'p'])
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{what}: bad range register in {trimmed}"))
+            };
+            let (from, to) = (parse(from), parse(to));
+            assert!(to >= from, "{what}: empty register range in {trimmed}");
+            to - from + 1
+        } else {
+            registers
+                .split(',')
+                .filter(|token| !token.trim().is_empty())
+                .count()
+        };
+        let Some(arrow) = rest.find("->") else {
+            panic!("{what}: invoke without a method reference: {trimmed}");
+        };
+        let after_arrow = &rest[arrow + 2..];
+        let Some(open_paren) = after_arrow.find('(') else {
+            panic!("{what}: invoke without a descriptor: {trimmed}");
+        };
+        let Some(close_paren) = after_arrow.find(')') else {
+            panic!("{what}: invoke without a closing paren: {trimmed}");
+        };
+        let params = &after_arrow[open_paren + 1..close_paren];
+        let expected = count_descriptor_slots(params) + usize::from(!is_static);
+        assert_eq!(
+            listed, expected,
+            "{what}: {trimmed} passes {listed} registers but the callee needs {expected}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1229,6 +1310,7 @@ mod tests {
         // before the packed loader exists).
         let source = component_factory();
         assert_generated_smali_registers_fit(&source, "component factory");
+        assert_generated_smali_invoke_arity(&source, "component factory");
         assert!(
             source.contains(
                 "Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;"
@@ -1389,7 +1471,12 @@ mod tests {
         // out of range, and no host-side test caught it. The
         // register-fit check (which validates `pN` too) must run
         // over the generated helper, not just the stub/loader.
+        // Round 11 Fase D, tarea 4: the same holds for invoke
+        // arity — the cached-verdict wrapper passed 5 registers
+        // for a 6-slot `([B[B[B[BJ)I` call (the `long` is wide)
+        // and Phase O run 48471274023 died on the VerifyError.
         assert_generated_smali_registers_fit(&helper("deadbeef"), "helper");
+        assert_generated_smali_invoke_arity(&helper("deadbeef"), "helper");
     }
 
     #[test]
