@@ -15,8 +15,12 @@
 )]
 
 mod abi;
+#[cfg(feature = "android-runtime")]
+mod cached_verdict_jni;
 mod content_decrypt;
 mod error;
+#[cfg(feature = "android-runtime")]
+mod evidence_jni;
 mod generated;
 mod hardening;
 mod integrity;
@@ -48,11 +52,12 @@ pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
 pub use content_decrypt::{
     build_constants, clear_strong_gate_evidence, content_derivation_poisoned, corrupt_key_material,
     open_packed_dex_v2, poison_content_derivation, reveal_runtime_image, set_strong_gate_evidence,
-    strong_gate_evidence_registered, strong_gate_required, ATTESTATION_CLOUD_PROJECT_SLOT,
-    ATTESTATION_ENABLED_SLOT, ATTESTATION_STRONG_GATE_SLOT, MAX_LINEAGE_CERTIFICATES,
-    MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS, PACKED_DEX_V2_HEADER_LEN,
-    PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_NONCE_LEN,
-    PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    strong_gate_evidence, strong_gate_evidence_registered, strong_gate_required,
+    ATTESTATION_CLOUD_PROJECT_SLOT, ATTESTATION_ENABLED_SLOT, ATTESTATION_STRONG_GATE_SLOT,
+    CACHED_VERDICT_ENABLED_SLOT, CACHED_VERDICT_KEY_PIN_SLOTS, CACHED_VERDICT_MAX_TTL_SLOT,
+    MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, NATIVE_CONSTANT_SLOTS,
+    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC,
+    PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
     PACKED_DEX_V2_WRAPPED_KEY_LEN,
 };
 pub use error::{NativeError, Result};

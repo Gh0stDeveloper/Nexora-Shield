@@ -173,6 +173,39 @@ pub const ATTESTATION_ENABLED_SLOT: u32 = 4101;
 /// the executor's binding
 /// (`shield-core::runtime_diversity::ATTESTATION_STRONG_GATE_SLOT`).
 pub const ATTESTATION_STRONG_GATE_SLOT: u32 = 4102;
+/// Reserved image slot for the cached verdict (round 11 Fase D,
+/// tarea 4, PLAN-ROUND-11.md §6.6): whether this build accepts a
+/// cached signed server verdict as STRONG evidence, as a `Bool`
+/// `Constant` entry. The feature is opt-in — the plan default is
+/// never by default — and the executor binds it only when the
+/// protector user enables it; a missing slot reads as disabled.
+/// The stub checks it before attempting the cached-verdict path,
+/// and the native verifier never runs without it. Must match the
+/// executor's binding
+/// (`shield-core::runtime_diversity::CACHED_VERDICT_ENABLED_SLOT`).
+pub const CACHED_VERDICT_ENABLED_SLOT: u32 = 4103;
+/// Reserved image slots for the cached verdict (round 11 Fase D,
+/// tarea 4): the SHA-256 pin of the server public key's SPKI DER,
+/// as four `I64` `Constant` entries holding the pin's little-endian
+/// `u64` words, in order. The native cached-verdict verifier reads
+/// them from the sealed image and accepts a SPKI only when its
+/// SHA-256 equals the pinned value — the key the server sends at
+/// verdict-fetch time cannot be swapped without a new protected
+/// build (same rule as the D3 pinned Google roots). A missing pin
+/// (an image built before this wiring, or a build with the feature
+/// off) fails the cached-verdict path closed, never open. Must
+/// match the executor's binding
+/// (`shield-core::runtime_diversity::CACHED_VERDICT_KEY_PIN_SLOTS`).
+pub const CACHED_VERDICT_KEY_PIN_SLOTS: [u32; 4] = [4104, 4105, 4106, 4107];
+/// Reserved image slot for the cached verdict (round 11 Fase D,
+/// tarea 4): the maximum lifetime of a cached verdict, in seconds,
+/// as an `I64` `Constant` entry. A verdict whose
+/// `expires_at - issued_at` exceeds this cap is rejected even when
+/// its window is otherwise valid. `0` (or a missing slot) means
+/// the 24 h default (`CACHED_VERDICT_DEFAULT_TTL_SECONDS`). Must
+/// match the executor's binding
+/// (`shield-core::runtime_diversity::CACHED_VERDICT_MAX_TTL_SLOT`).
+pub const CACHED_VERDICT_MAX_TTL_SLOT: u32 = 4108;
 /// Maximum certificates in a v3 signing lineage the open will try.
 /// A lineage longer than this fails closed rather than looping
 /// unboundedly over stub-supplied input.
@@ -269,6 +302,24 @@ pub fn set_strong_gate_evidence(hash: [u8; 32]) {
 #[must_use]
 pub fn strong_gate_evidence_registered() -> bool {
     STRONG_GATE_EVIDENCE.lock().is_ok_and(|slot| slot.is_some())
+}
+
+/// A copy of the registered evidence binding (round 11 Fase D,
+/// tarea 4): the SHA-256 the verifier registered — the leaf binding
+/// of the local key attestation (D3) or the canonical-verdict hash
+/// of a verified cached verdict (D4). The stub reads it back to
+/// bind the first-boot re-seal to the evidence value (the rewrap
+/// AAD): re-sealed copies open only under the same evidence, so a
+/// rotated attestation key (or a fresh verdict) fails the seal and
+/// the §4.4 recovery re-seals from the boot copies. Returns `None`
+/// when no evidence is registered — the caller seals unbound (32
+/// zero bytes in the AAD recipe). The value is a hash, not a
+/// secret: the leaf certificate (or the verdict) is visible to the
+/// app itself, and the binding only proves which evidence minted
+/// the seal.
+#[must_use]
+pub fn strong_gate_evidence() -> Option<[u8; 32]> {
+    STRONG_GATE_EVIDENCE.lock().ok().and_then(|slot| *slot)
 }
 
 /// Clear the registered evidence. The runtime never calls this
@@ -664,6 +715,9 @@ mod tests {
         assert_eq!(ATTESTATION_CLOUD_PROJECT_SLOT, 4100);
         assert_eq!(ATTESTATION_ENABLED_SLOT, 4101);
         assert_eq!(ATTESTATION_STRONG_GATE_SLOT, 4102);
+        assert_eq!(CACHED_VERDICT_ENABLED_SLOT, 4103);
+        assert_eq!(CACHED_VERDICT_KEY_PIN_SLOTS, [4104, 4105, 4106, 4107]);
+        assert_eq!(CACHED_VERDICT_MAX_TTL_SLOT, 4108);
         assert_ne!(
             ATTESTATION_CLOUD_PROJECT_SLOT, ATTESTATION_ENABLED_SLOT,
             "the two wiring slots must differ"

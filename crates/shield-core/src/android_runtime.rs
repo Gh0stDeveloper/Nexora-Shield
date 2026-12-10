@@ -231,6 +231,35 @@ pub struct AndroidRuntimePlan {
     /// it (both slots are always written, even when attestation
     /// is off).
     attestation_wiring: Option<AttestationWiring>,
+    /// Cached-verdict wiring (round 11 Fase D, tarea 4): the
+    /// opt-in flag, the server public key pin and the TTL cap
+    /// bound as `Constant` entries in the image (see
+    /// `with_cached_verdict_for_executor`). `None` until the
+    /// executor attaches it — every integrated-lane run attaches
+    /// it (all six slots are always written, even when the
+    /// feature is off, so the stub logic is uniform).
+    cached_verdict_wiring: Option<CachedVerdictWiring>,
+}
+
+/// Cached-verdict wiring attached to a runtime plan (round 11
+/// Fase D, tarea 4): what the stub and the native verifier read
+/// from the image to decide whether a cached signed server
+/// verdict counts as STRONG evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedVerdictWiring {
+    /// Whether the protector user enabled the cached verdict
+    /// (opt-in — off by default, never on unless chosen).
+    pub enabled: bool,
+    /// SHA-256 pin of the server public key's SPKI DER. All
+    /// zeros when the feature is off (or when no key was
+    /// supplied — enabling the feature without a pin fails the
+    /// run closed in the executor, so a bound image never
+    /// carries an enabled flag with a zero pin).
+    pub server_key_pin: [u8; 32],
+    /// Maximum verdict lifetime in seconds (`0` = the 24 h
+    /// default). The native verifier rejects any verdict whose
+    /// `expires_at - issued_at` exceeds this cap.
+    pub max_ttl_seconds: i64,
 }
 
 /// Play Integrity install wiring attached to a runtime plan
@@ -587,6 +616,7 @@ impl ProductionBuildContext {
             packing: None,
             native_encryption: None,
             attestation_wiring: None,
+            cached_verdict_wiring: None,
         })
     }
 }
@@ -978,6 +1008,87 @@ impl AndroidRuntimePlan {
     #[must_use]
     pub fn attestation_wiring(&self) -> Option<&AttestationWiring> {
         self.attestation_wiring.as_ref()
+    }
+
+    /// Bind the cached-verdict wiring into the runtime image
+    /// (round 11 Fase D, tarea 4, PLAN-ROUND-11.md §6.6): the
+    /// opt-in flag, the server public key pin (four `I64`
+    /// entries holding the pin's little-endian `u64` words) and
+    /// the TTL cap, as `Constant` entries at the reserved slots
+    /// (`runtime_diversity::CACHED_VERDICT_*`). The stub reads
+    /// the flag with `NativeShield.constant(4103)` and only
+    /// attempts the cached verdict when it reads `true`; the
+    /// native verifier reads the pin and the cap from the sealed
+    /// image and accepts a SPKI only when its SHA-256 equals the
+    /// pinned value. The binding is unconditional (all six slots
+    /// are always written, even when the feature is off), so the
+    /// stub logic is uniform and an image built before this
+    /// wiring reads as disabled instead of crashing. The pin is
+    /// a public-key hash, not a secret, and is the protector
+    /// user's server key — never invented, never stored in the
+    /// repo; enabling the feature without a pin fails the run
+    /// closed in the executor before this method runs.
+    ///
+    /// # Errors
+    /// Rejects attaching after the guard is bound, attaching
+    /// twice, and a duplicate slot (the image already carries
+    /// an entry at a reserved slot).
+    pub fn with_cached_verdict_for_executor(
+        mut self,
+        enabled: bool,
+        server_key_pin: [u8; 32],
+        max_ttl_seconds: i64,
+    ) -> Result<Self> {
+        if self.guard.is_some() {
+            return Err(refuse(
+                "cached verdict wiring must attach before the integrity guard is bound",
+            ));
+        }
+        if self.cached_verdict_wiring.is_some() {
+            return Err(refuse("cached verdict wiring is already attached"));
+        }
+        self.image
+            .protect_constant(
+                diversity::RuntimeDiversity::CACHED_VERDICT_ENABLED_SLOT,
+                &nexora_shield_crypto::ConstantValue::Bool(enabled),
+            )
+            .map_err(|_| refuse("cached verdict enabled binding failed"))?;
+        for (index, slot) in diversity::RuntimeDiversity::CACHED_VERDICT_KEY_PIN_SLOTS
+            .iter()
+            .enumerate()
+        {
+            let word = u64::from_le_bytes(
+                server_key_pin[index * 8..(index + 1) * 8]
+                    .try_into()
+                    .map_err(|_| refuse("cached verdict pin binding failed"))?,
+            );
+            self.image
+                .protect_constant(
+                    *slot,
+                    &nexora_shield_crypto::ConstantValue::I64(i64::from_le_bytes(
+                        word.to_le_bytes(),
+                    )),
+                )
+                .map_err(|_| refuse("cached verdict key pin binding failed"))?;
+        }
+        self.image
+            .protect_constant(
+                diversity::RuntimeDiversity::CACHED_VERDICT_MAX_TTL_SLOT,
+                &nexora_shield_crypto::ConstantValue::I64(max_ttl_seconds),
+            )
+            .map_err(|_| refuse("cached verdict TTL binding failed"))?;
+        self.cached_verdict_wiring = Some(CachedVerdictWiring {
+            enabled,
+            server_key_pin,
+            max_ttl_seconds,
+        });
+        Ok(self)
+    }
+
+    /// The attached cached-verdict wiring, when present.
+    #[must_use]
+    pub fn cached_verdict_wiring(&self) -> Option<&CachedVerdictWiring> {
+        self.cached_verdict_wiring.as_ref()
     }
 
     /// Per-build derivation constants for `derive_content_root`

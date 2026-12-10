@@ -274,6 +274,18 @@ impl RuntimeDiversity {
     /// (`Bool`). Same reserved range; must match the runtime side
     /// (`shield-native::content_decrypt::ATTESTATION_STRONG_GATE_SLOT`).
     pub(super) const ATTESTATION_STRONG_GATE_SLOT: u32 = 4102;
+    /// Reserved image slots for the cached verdict (round 11 Fase
+    /// D, tarea 4): whether this build accepts a cached signed
+    /// server verdict as STRONG evidence (`Bool`, opt-in — off
+    /// unless the protector user enables it), the SHA-256 pin of
+    /// the server public key (four `I64` entries holding the
+    /// pin's little-endian `u64` words, in order), and the
+    /// maximum verdict lifetime in seconds (`I64`, `0` = the 24 h
+    /// default). Same reserved range; must match the runtime side
+    /// (`shield-native::content_decrypt::CACHED_VERDICT_*`).
+    pub(super) const CACHED_VERDICT_ENABLED_SLOT: u32 = 4103;
+    pub(super) const CACHED_VERDICT_KEY_PIN_SLOTS: [u32; 4] = [4104, 4105, 4106, 4107];
+    pub(super) const CACHED_VERDICT_MAX_TTL_SLOT: u32 = 4108;
 
     /// Bind the per-build diversified native constants into the image.
     ///

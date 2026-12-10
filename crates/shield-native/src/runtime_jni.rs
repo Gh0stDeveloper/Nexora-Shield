@@ -99,6 +99,16 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             signature: "([B[B)I",
             func: crate::local_key_jni::nx_verify_local_key_attestation as *mut c_void,
         },
+        Registration {
+            name: "nGetStrongGateEvidence",
+            signature: "()[B",
+            func: crate::evidence_jni::nx_get_strong_gate_evidence as *mut c_void,
+        },
+        Registration {
+            name: "nVerifyCachedVerdict",
+            signature: "([B[B[B[BJ)I",
+            func: crate::cached_verdict_jni::nx_verify_cached_verdict as *mut c_void,
+        },
     ]
 }
 
@@ -137,6 +147,44 @@ fn image() -> Result<&'static RuntimeImage, RuntimeError> {
         return Ok(revealed);
     }
     base_image()
+}
+
+/// The cached-verdict trust configuration from the image
+/// (round 11 Fase D, tarea 4): the SHA-256 pin of the server
+/// public key (slots 4104–4107, four little-endian `u64` words)
+/// and the TTL cap in seconds (slot 4108; 0 means the 24 h
+/// default). Constants are readable from the sealed image, so
+/// this works before the reveal — the cached-verdict check runs
+/// in the loader before `nOpenPackedDex` reveals. Returns `None`
+/// when the feature is off (slot 4103, the opt-in flag the
+/// executor binds from the policy) or when any pin slot is
+/// missing: an image built before this wiring, or a build with
+/// the feature off, fails the cached-verdict path closed, never
+/// open. The pin is a public-key hash, not a secret, so reading
+/// it out of the image leaks nothing.
+pub(crate) fn cached_verdict_config() -> Option<([u8; 32], i64)> {
+    let image = image().ok()?;
+    if image
+        .constant_bits(content_decrypt::CACHED_VERDICT_ENABLED_SLOT)
+        .ok()
+        .unwrap_or(0)
+        == 0
+    {
+        return None;
+    }
+    let mut pin = [0_u8; 32];
+    for (index, slot) in content_decrypt::CACHED_VERDICT_KEY_PIN_SLOTS
+        .iter()
+        .enumerate()
+    {
+        let word = image.constant_bits(*slot).ok()?;
+        pin[index * 8..(index + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let max_ttl = image
+        .constant_bits(content_decrypt::CACHED_VERDICT_MAX_TTL_SLOT)
+        .ok()
+        .map_or(0, |word| word as i64);
+    Some((pin, max_ttl))
 }
 
 /// Reveal the sealed entries of the embedded image under the

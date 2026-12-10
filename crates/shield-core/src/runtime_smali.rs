@@ -231,7 +231,7 @@ pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
 
 /// Round 11 Fase D, §6.5: public wrapper over the private
 /// `nInstallPlayIntegrity` native (registered via
-/// `RegisterNatives`, 14 entries). The packed loader calls
+/// `RegisterNatives`, 16 entries). The packed loader calls
 /// this — it cannot call the private native directly from
 /// another class. Returns 0 when the provider is installed
 /// (or was already installed); -1 with a pending
@@ -241,7 +241,7 @@ pub(crate) fn int_stub(slot: u32, arguments: usize) -> String {
 /// function stays under the clippy line limit.
 const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public wrapper over the private
 # `nInstallPlayIntegrity` native (registered via
-# `RegisterNatives`, 14 entries). The packed loader calls
+# `RegisterNatives`, 16 entries). The packed loader calls
 # this — it cannot call the private native directly from
 # another class. Returns 0 when the provider is installed
 # (or was already installed); -1 with a pending
@@ -259,7 +259,7 @@ const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public
 
 /// Round 11 Fase D, tarea 3: public wrapper over the private
 /// `nVerifyLocalKeyAttestation` native (registered via
-/// `RegisterNatives`, 14 entries). The packed loader calls this
+/// `RegisterNatives`, 16 entries). The packed loader calls this
 /// — it cannot call the private native directly from another
 /// class. Returns 0 when the chain verifies and the evidence is
 /// registered; -1 with a pending `SecurityException` on failure,
@@ -267,7 +267,7 @@ const INSTALL_PLAY_INTEGRITY_WRAPPER: &str = r#"# Round 11 Fase D, §6.5: public
 /// attestation unavailable", never a boot failure.
 const VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER: &str = r#"# Round 11 Fase D, tarea 3: public wrapper over the private
 # `nVerifyLocalKeyAttestation` native (registered via
-# `RegisterNatives`, 14 entries). The packed loader calls this
+# `RegisterNatives`, 16 entries). The packed loader calls this
 # — it cannot call the private native directly from another
 # class. Returns 0 when the chain verifies and the evidence is
 # registered; -1 with a pending `SecurityException` on failure,
@@ -276,6 +276,57 @@ const VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER: &str = r#"# Round 11 Fase D, tarea 3
 .method public static verifyLocalKeyAttestation([B[B)I
     .registers 3
     invoke-static {p0, p1}, Ldev/nexora/shield/NativeShield;->nVerifyLocalKeyAttestation([B[B)I
+    move-result p0
+    return p0
+.end method
+
+"#;
+
+/// Round 11 Fase D, tarea 4: public wrapper over the private
+/// `nGetStrongGateEvidence` native (registered via
+/// `RegisterNatives`, 16 entries). The packed loader calls this
+/// — it cannot call the private native directly from another
+/// class. Returns the 32-byte registered evidence binding, or
+/// null when no evidence is registered. The value is a hash,
+/// not a secret, so returning it to the stub is safe; the stub
+/// uses it as the rewrap AAD (and to tell whether a cached
+/// verdict is still needed as a fallback).
+const GET_STRONG_GATE_EVIDENCE_WRAPPER: &str = r"# Round 11 Fase D, tarea 4: public wrapper over the private
+# `nGetStrongGateEvidence` native (registered via
+# `RegisterNatives`, 16 entries). The packed loader calls this
+# — it cannot call the private native directly from another
+# class. Returns the 32-byte registered evidence binding, or
+# null when no evidence is registered.
+.method public static getStrongGateEvidence()[B
+    .registers 1
+    invoke-static {}, Ldev/nexora/shield/NativeShield;->nGetStrongGateEvidence()[B
+    move-result-object v0
+    return-object v0
+.end method
+
+";
+
+/// Round 11 Fase D, tarea 4: public wrapper over the private
+/// `nVerifyCachedVerdict` native (registered via
+/// `RegisterNatives`, 16 entries). The packed loader calls this
+/// — it cannot call the private native directly from another
+/// class. Returns 0 when the cached verdict verifies (signature
+/// against the pinned server key, device/app binding, in its
+/// validity window and within the configured TTL cap) and the
+/// evidence is registered; -1 with a pending `SecurityException`
+/// on failure, which the caller must catch: verification failure
+/// is "cached verdict unavailable", never a boot failure.
+const VERIFY_CACHED_VERDICT_WRAPPER: &str = r#"# Round 11 Fase D, tarea 4: public wrapper over the private
+# `nVerifyCachedVerdict` native (registered via
+# `RegisterNatives`, 16 entries). The packed loader calls this
+# — it cannot call the private native directly from another
+# class. Returns 0 when the cached verdict verifies and the
+# evidence is registered; -1 with a pending `SecurityException`
+# on failure, which the caller must catch: verification failure
+# is "cached verdict unavailable", never a boot failure.
+.method public static verifyCachedVerdict([B[B[B[BJ)I
+    .registers 6
+    invoke-static {p0, p1, p2, p3, p4}, Ldev/nexora/shield/NativeShield;->nVerifyCachedVerdict([B[B[B[BJ)I
     move-result p0
     return p0
 .end method
@@ -353,6 +404,12 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nVerifyLocalKeyAttestation([B[B)I
 .end method
 
+.method private static native nGetStrongGateEvidence()[B
+.end method
+
+.method private static native nVerifyCachedVerdict([B[B[B[BJ)I
+.end method
+
 .method public static native nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
 .end method
 
@@ -378,6 +435,8 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 
 {INSTALL_PLAY_INTEGRITY_WRAPPER}
 {VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER}
+{GET_STRONG_GATE_EVIDENCE_WRAPPER}
+{VERIFY_CACHED_VERDICT_WRAPPER}
 .method public static install(Landroid/content/Context;)V
     .registers 3
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
@@ -1093,7 +1152,7 @@ mod tests {
         );
         // Every other native entry the `.so` exports stays declared.
         // Round 11 Fase C tarea 2: `JNI_OnLoad` registers all
-        // fourteen natives with `RegisterNatives`, and registration
+        // sixteen natives with `RegisterNatives`, and registration
         // fails the whole call if any table entry has no matching
         // declaration — so the three entries that were never
         // declared (`nativeRuntimeApiVersion`, `nativeAbiCode`,
@@ -1112,6 +1171,8 @@ mod tests {
             ".method private static native nativeAbiCode()I",
             ".method private static native nInstallPlayIntegrity(Landroid/content/Context;J)I",
             ".method private static native nVerifyLocalKeyAttestation([B[B)I",
+            ".method private static native nGetStrongGateEvidence()[B",
+            ".method private static native nVerifyCachedVerdict([B[B[B[BJ)I",
         ] {
             assert!(
                 source.contains(declaration),
@@ -1138,6 +1199,19 @@ mod tests {
                     "Ldev/nexora/shield/NativeShield;->nVerifyLocalKeyAttestation([B[B)I"
                 ),
             "NativeShield must expose the verifyLocalKeyAttestation wrapper over the native"
+        );
+        // Round 11 Fase D, tarea 4: same shape for the evidence
+        // getter and the cached-verdict verifier.
+        assert!(
+            source.contains(".method public static getStrongGateEvidence()[B")
+                && source.contains("Ldev/nexora/shield/NativeShield;->nGetStrongGateEvidence()[B"),
+            "NativeShield must expose the getStrongGateEvidence wrapper over the native"
+        );
+        assert!(
+            source.contains(".method public static verifyCachedVerdict([B[B[B[BJ)I")
+                && source
+                    .contains("Ldev/nexora/shield/NativeShield;->nVerifyCachedVerdict([B[B[B[BJ)I"),
+            "NativeShield must expose the verifyCachedVerdict wrapper over the native"
         );
     }
 

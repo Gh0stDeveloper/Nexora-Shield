@@ -212,6 +212,91 @@ fn attestation_wiring_binds_all_three_slots_and_refuses_second_attach() {
 }
 
 #[test]
+fn cached_verdict_wiring_binds_flag_pin_words_and_ttl() {
+    // Round 11 Fase D, tarea 4: the cached-verdict wiring binds
+    // the opt-in flag (4103), the server key pin as four
+    // little-endian u64 words (4104–4107) and the TTL cap (4108)
+    // into the image, so the stub and the native verifier read
+    // the same values the executor bound. The disabled defaults
+    // bind the same shape: flag 0, zero pin, TTL 0.
+    let directory = test_directory("cached-verdict-wiring");
+    let input = directory.join("input.apk");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/executor_fixture/executor_fixture.apk");
+    fs::copy(&source, &input).expect("copy executor fixture");
+    let request = ProtectionRequest {
+        input: input.clone(),
+        output: directory.join("planned.apk"),
+        profile: ProtectionProfile::Standard,
+        align: false,
+        allow_unsigned: true,
+        overwrite: false,
+        signing: None,
+        signing_cert: None,
+        zipalign: None,
+        apksigner: None,
+        public_report: None,
+        private_report: None,
+        native_library_selection: None,
+    };
+    let context = ProductionBuildContext::prepare_with_selection(
+        &request,
+        &ProductionOverrides::default(),
+        &fixture_selectors(),
+    )
+    .unwrap();
+    let pin = [0xabu8; 32];
+    let plan = context
+        .prepare_android_runtime(
+            BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build").unwrap(),
+        )
+        .unwrap();
+    assert!(plan.cached_verdict_wiring().is_none());
+    let plan = plan
+        .with_cached_verdict_for_executor(true, pin, 3_600)
+        .unwrap();
+    let wiring = plan
+        .cached_verdict_wiring()
+        .expect("wiring must be attached");
+    assert!(wiring.enabled);
+    assert_eq!(wiring.server_key_pin, pin);
+    assert_eq!(wiring.max_ttl_seconds, 3_600);
+    assert_eq!(plan.image().constant_bits(4103).unwrap(), 1);
+    let pin_word = u64::from_le_bytes([0xab; 8]);
+    for slot in [4104, 4105, 4106, 4107] {
+        assert_eq!(plan.image().constant_bits(slot).unwrap(), pin_word);
+    }
+    assert_eq!(plan.image().constant_bits(4108).unwrap(), 3_600);
+    let error = plan
+        .with_cached_verdict_for_executor(false, [0; 32], 0)
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("cached verdict wiring is already attached"));
+    // The disabled defaults bind the same shape: flag 0, zero
+    // pin, TTL 0.
+    let plan = context
+        .prepare_android_runtime(
+            BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build").unwrap(),
+        )
+        .unwrap()
+        .with_cached_verdict_for_executor(false, [0; 32], 0)
+        .unwrap();
+    let wiring = plan
+        .cached_verdict_wiring()
+        .expect("wiring must be attached");
+    assert!(!wiring.enabled);
+    assert_eq!(wiring.server_key_pin, [0_u8; 32]);
+    assert_eq!(wiring.max_ttl_seconds, 0);
+    assert_eq!(plan.image().constant_bits(4103).unwrap(), 0);
+    for slot in [4104, 4105, 4106, 4107] {
+        assert_eq!(plan.image().constant_bits(slot).unwrap(), 0);
+    }
+    assert_eq!(plan.image().constant_bits(4108).unwrap(), 0);
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn arbitrary_method_is_refused_with_owner_and_signature() {
     let directory = test_directory("arbitrary-method-refused");
     let (context, _) = fixture_context(&directory);

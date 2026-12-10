@@ -42,6 +42,25 @@
 //! the re-sealed copies only when the marker exists, and the stub
 //! writes it last, after every copy.
 //!
+//! # Evidence binding (round 11 Fase D, tarea 4)
+//!
+//! When attestation evidence is registered this boot (the D3 leaf
+//! hash or the D4 cached-verdict binding, read back from the
+//! native slot with `getStrongGateEvidence()`), the seal AAD
+//! carries it (`alias || 0x00 || unit || label || evidence`);
+//! without evidence the AAD carries 32 zero bytes. A set sealed
+//! under one evidence opens only under the same one: a rotated
+//! attestation key, a fresh verdict, or attestation newly enabled
+//! or disabled makes the marker evidence differ from this boot's
+//! evidence, and the loader goes straight to the §4.4 recovery
+//! instead of opening — the recovery re-seals from the boot
+//! copies, whose reveal is gated by the current evidence (D2).
+//! The marker records `evidence_bound` and the hash, so a later
+//! boot can tell before spending an AEAD open. Copies sealed
+//! before D4 use the old AAD (no label, no hash) and fail to open
+//! once on the first boot after a D4 build; the same recovery
+//! re-seals them under the new recipe.
+//!
 //! # What this module is (and is not)
 //!
 //! This module is the **host-side model** of that flow, over a
@@ -55,7 +74,7 @@
 //! (see the `packer` tests) and the CI emulator boot.
 
 use crate::ProtectionProfile;
-use nexora_shield_crypto::{open_aead, seal_aead, sha256};
+use nexora_shield_crypto::{hex_lower, open_aead, seal_aead, sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use zeroize::Zeroizing;
@@ -79,6 +98,72 @@ pub const REWRAP_FILE_SUFFIX: &str = ".rw";
 /// Length of the AES/GCM IV the stub prepends to every re-sealed
 /// copy (12 bytes, `Cipher.getIV()`).
 pub const REWRAP_GCM_IV_LEN: usize = 12;
+/// Label separating the evidence hash from the unit name in the
+/// rewrap AEAD associated data (round 11 Fase D, tarea 4). The
+/// AAD recipe is `alias || 0x00 || unit || label || evidence`,
+/// where the evidence is the 32-byte evidence binding (the D3
+/// leaf hash or the D4 cached-verdict binding) — or 32 zero bytes
+/// when no evidence is registered. The binding is a value, not a
+/// check: a copy sealed under one evidence does not open under
+/// another, so a rotated attestation key (or a fresh verdict)
+/// fails the seal and the §4.4 recovery re-seals from the boot
+/// copies. On the device the same recipe is the GCM `updateAAD`:
+/// the Keystore key is system-generated and takes no derivation
+/// input, so the AAD is the binding the platform offers — and the
+/// property is the same as §6.2 point 1's ("the evidence feeds
+/// the derivation"): without the right evidence value the AEAD
+/// open fails, and there is no check to patch.
+pub const REWRAP_EVIDENCE_LABEL: &[u8] = b"nexora-shield/rewrap-evidence/v1";
+
+/// The AEAD associated data for a re-sealed copy: the pre-D4
+/// recipe (`alias || 0x00 || unit`) extended with the evidence
+/// label and the 32-byte evidence binding (or 32 zero bytes when
+/// no evidence is registered). The recipe change itself is a
+/// one-time migration: copies sealed before D4 use the old AAD
+/// and fail to open once on the first boot after a D4 build —
+/// the §4.4 recovery re-seals them under the new recipe from the
+/// boot copies.
+#[must_use]
+pub fn rewrap_aad(unit: &str, evidence: Option<&[u8; 32]>) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        REWRAP_KEY_ALIAS.len() + 1 + unit.len() + REWRAP_EVIDENCE_LABEL.len() + 32,
+    );
+    aad.extend_from_slice(REWRAP_KEY_ALIAS.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(unit.as_bytes());
+    aad.extend_from_slice(REWRAP_EVIDENCE_LABEL);
+    match evidence {
+        Some(hash) => aad.extend_from_slice(hash),
+        None => aad.extend_from_slice(&[0_u8; 32]),
+    }
+    aad
+}
+
+/// Decode a 64-hex-character string into 32 bytes. `None` on any
+/// malformed input — a corrupt marker field is treated as "no
+/// trustworthy copies", never as a value to believe.
+#[must_use]
+pub fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for index in 0..32 {
+        let high = nibble(bytes[index * 2])?;
+        let low = nibble(bytes[index * 2 + 1])?;
+        out[index] = (high << 4) | low;
+    }
+    Some(out)
+}
 
 /// Exact reason the stub throws (and the evidence records) when
 /// the profile requires hardware Keystore and the device only
@@ -160,10 +245,11 @@ pub fn rewrapped_file_name(unit_stem: &str) -> Option<String> {
 
 /// First-boot evidence: the backing obtained, the alias and
 /// version, how many units were re-sealed, whether this boot
-/// recovered from unopenable copies, and whether the profile
-/// required hardware. Recorded in the marker file on the device
-/// and reflected in the build evidence ("hardware requested
-/// frente a aplicado", plan §4.2).
+/// recovered from unopenable copies, whether the profile required
+/// hardware, and whether the copies are bound to attestation
+/// evidence (round 11 Fase D, tarea 4). Recorded in the marker
+/// file on the device and reflected in the build evidence
+/// ("hardware requested frente a aplicado", plan §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewrapEvidence {
     /// The backing the first boot obtained.
@@ -180,6 +266,18 @@ pub struct RewrapEvidence {
     pub recovered: bool,
     /// Whether the profile required hardware Keystore.
     pub require_hardware: bool,
+    /// `true` when the re-sealed copies are bound to attestation
+    /// evidence (the seal AAD carries the evidence hash instead
+    /// of 32 zero bytes). A bound set opens only under the same
+    /// evidence; a rotated attestation key (or a fresh verdict)
+    /// fails the seal and the §4.4 recovery re-seals from the
+    /// boot copies.
+    pub evidence_bound: bool,
+    /// The evidence hash the copies are bound to, when bound.
+    /// Recorded in the marker so a later boot can tell — before
+    /// spending an AEAD open — that the set was minted under
+    /// different evidence and go straight to recovery.
+    pub evidence_sha256: Option<[u8; 32]>,
 }
 
 impl RewrapEvidence {
@@ -187,15 +285,21 @@ impl RewrapEvidence {
     /// style as `PackingSchedule::evidence_line`).
     #[must_use]
     pub fn evidence_line(self) -> String {
-        format!(
-            "rewrap alias={} version={} backing={} units={} recovered={} require_hardware_keystore={}",
+        let mut line = format!(
+            "rewrap alias={} version={} backing={} units={} recovered={} require_hardware_keystore={} evidence_bound={}",
             self.alias,
             self.version,
             self.backing.as_str(),
             self.units,
             self.recovered,
-            self.require_hardware
-        )
+            self.require_hardware,
+            self.evidence_bound
+        );
+        if let Some(hash) = self.evidence_sha256 {
+            line.push_str(" evidence_sha256=");
+            line.push_str(&hex_lower(&hash));
+        }
+        line
     }
 
     /// Marker-file content (the `NEXORA_REWRAP:` log line the
@@ -204,14 +308,46 @@ impl RewrapEvidence {
     /// apart in meaning.
     #[must_use]
     pub fn marker_content(self) -> String {
-        format!(
-            "NEXORA_REWRAP:backing={};alias={};version={};units={};require_hardware={}",
+        let mut marker = format!(
+            "NEXORA_REWRAP:backing={};alias={};version={};units={};require_hardware={};evidence_bound={}",
             self.backing.as_str(),
             self.alias,
             self.version,
             self.units,
-            self.require_hardware
-        )
+            self.require_hardware,
+            self.evidence_bound
+        );
+        if let Some(hash) = self.evidence_sha256 {
+            marker.push_str(";evidence_sha256=");
+            marker.push_str(&hex_lower(&hash));
+        }
+        marker
+    }
+
+    /// Read the evidence hash back out of marker content.
+    /// Returns `None` when the marker carries no evidence hash
+    /// (an unbound set, or a marker written before D4).
+    ///
+    /// # Errors
+    /// Returns [`MarkerEvidenceError::NotARewrapMarker`] when the
+    /// text is not a `NEXORA_REWRAP:` marker at all, and
+    /// [`MarkerEvidenceError::MalformedEvidenceHash`] when the
+    /// `evidence_sha256=` field is present but is not 64 hex
+    /// characters — the caller treats the marker as corrupt.
+    pub fn evidence_sha256_from_marker(
+        marker: &str,
+    ) -> Result<Option<[u8; 32]>, MarkerEvidenceError> {
+        let after = marker
+            .strip_prefix("NEXORA_REWRAP:")
+            .ok_or(MarkerEvidenceError::NotARewrapMarker)?;
+        for field in after.split(';') {
+            if let Some(value) = field.strip_prefix("evidence_sha256=") {
+                return hex_decode_32(value)
+                    .map(Some)
+                    .ok_or(MarkerEvidenceError::MalformedEvidenceHash);
+            }
+        }
+        Ok(None)
     }
 
     /// Read the backing back out of marker content. Returns
@@ -282,6 +418,33 @@ impl fmt::Display for RewrapError {
 
 impl std::error::Error for RewrapError {}
 
+/// Why a marker's evidence hash could not be read (round 11
+/// Fase D, tarea 4): a marker that is not a rewrap marker at
+/// all, or one whose `evidence_sha256=` field is present but
+/// malformed. Either way the caller treats the marker as
+/// corrupt and goes to the §4.4 recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerEvidenceError {
+    /// The text is not a `NEXORA_REWRAP:` marker at all.
+    NotARewrapMarker,
+    /// The `evidence_sha256=` field is present but is not 64
+    /// hex characters.
+    MalformedEvidenceHash,
+}
+
+impl fmt::Display for MarkerEvidenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotARewrapMarker => formatter.write_str("marker is not a NEXORA_REWRAP marker"),
+            Self::MalformedEvidenceHash => {
+                formatter.write_str("marker evidence_sha256 field is not 64 hex characters")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MarkerEvidenceError {}
+
 /// A fake Keystore for the host-side model: one key per alias,
 /// a fixed backing, and an invalidation flag standing in for
 /// `KeyPermanentlyInvalidatedException` / wiped data. The seal
@@ -337,13 +500,15 @@ impl FakeKeystore {
         self.key.as_ref().ok_or(RewrapError::KeyUnavailable)
     }
 
-    fn seal(&self, unit: &str, plaintext: &[u8]) -> Result<Vec<u8>, RewrapError> {
+    fn seal(
+        &self,
+        unit: &str,
+        plaintext: &[u8],
+        evidence: Option<&[u8; 32]>,
+    ) -> Result<Vec<u8>, RewrapError> {
         let key = self.key()?;
         let nonce = rewrap_nonce(unit, plaintext);
-        let mut aad = Vec::with_capacity(REWRAP_KEY_ALIAS.len() + 1 + unit.len());
-        aad.extend_from_slice(REWRAP_KEY_ALIAS.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(unit.as_bytes());
+        let aad = rewrap_aad(unit, evidence);
         let body =
             seal_aead(key, &nonce, &aad, plaintext).map_err(|_| RewrapError::KeyUnavailable)?;
         let mut out = Vec::with_capacity(nonce.len() + body.len());
@@ -352,7 +517,12 @@ impl FakeKeystore {
         Ok(out)
     }
 
-    fn open(&self, unit: &str, sealed: &[u8]) -> Result<Vec<u8>, RewrapError> {
+    fn open(
+        &self,
+        unit: &str,
+        sealed: &[u8],
+        evidence: Option<&[u8; 32]>,
+    ) -> Result<Vec<u8>, RewrapError> {
         let key = self.key()?;
         if sealed.len() < 24 {
             return Err(RewrapError::CopyUnopenable {
@@ -364,10 +534,7 @@ impl FakeKeystore {
             .map_err(|_| RewrapError::CopyUnopenable {
                 unit: unit.to_owned(),
             })?;
-        let mut aad = Vec::with_capacity(REWRAP_KEY_ALIAS.len() + 1 + unit.len());
-        aad.extend_from_slice(REWRAP_KEY_ALIAS.as_bytes());
-        aad.push(0);
-        aad.extend_from_slice(unit.as_bytes());
+        let aad = rewrap_aad(unit, evidence);
         open_aead(key, &nonce, &aad, &sealed[24..]).map_err(|_| RewrapError::CopyUnopenable {
             unit: unit.to_owned(),
         })
@@ -418,6 +585,16 @@ pub struct RewrapStore {
     /// The revealed runtime image bytes (what the `.so` exports
     /// after the native reveal on first boot).
     boot_image: Vec<u8>,
+    /// The attestation evidence this boot holds (round 11 Fase D,
+    /// tarea 4): the 32-byte binding the stub read back from the
+    /// native slot with `getStrongGateEvidence()` after the
+    /// attestation ran — the D3 leaf hash or the D4 cached-verdict
+    /// binding — or `None` when no evidence is registered. The
+    /// seal and the open both use it as the AAD ingredient, so a
+    /// set sealed under one evidence opens only under the same
+    /// one; a mismatch is a `CopyUnopenable` and the §4.4
+    /// recovery re-seals from the boot copies.
+    evidence: Option<[u8; 32]>,
 }
 
 impl RewrapStore {
@@ -434,7 +611,18 @@ impl RewrapStore {
             files: BTreeMap::new(),
             boot,
             boot_image,
+            evidence: None,
         }
+    }
+
+    /// Set the attestation evidence this boot holds (round 11
+    /// Fase D, tarea 4). The stub calls this after the attestation
+    /// ran — with the bytes `getStrongGateEvidence()` returned —
+    /// and before any seal or open, so the AAD ingredient is the
+    /// current evidence, never a stale one. `None` seals and opens
+    /// unbound (32 zero bytes in the AAD).
+    pub fn set_evidence(&mut self, evidence: Option<[u8; 32]>) {
+        self.evidence = evidence;
     }
 
     /// The load the stub performs on every boot after the first:
@@ -498,6 +686,8 @@ impl RewrapStore {
                     units: self.boot.len(),
                     recovered,
                     require_hardware,
+                    evidence_bound: false,
+                    evidence_sha256: None,
                 },
             });
         }
@@ -520,12 +710,17 @@ impl RewrapStore {
         for (stem, bytes) in &self.boot {
             let name = rewrapped_file_name(stem)
                 .ok_or_else(|| RewrapError::BootCopiesMissing { unit: stem.clone() })?;
-            staged.insert(name, self.keystore.seal(stem, bytes)?);
+            staged.insert(
+                name,
+                self.keystore.seal(stem, bytes, self.evidence.as_ref())?,
+            );
             dex.insert(stem.clone(), bytes.clone());
         }
-        let sealed_image = self
-            .keystore
-            .seal(REWRAP_IMAGE_FILE, &self.boot_image.clone())?;
+        let sealed_image = self.keystore.seal(
+            REWRAP_IMAGE_FILE,
+            &self.boot_image.clone(),
+            self.evidence.as_ref(),
+        )?;
         let evidence = RewrapEvidence {
             backing,
             alias: REWRAP_KEY_ALIAS,
@@ -533,6 +728,8 @@ impl RewrapStore {
             units: self.boot.len(),
             recovered,
             require_hardware,
+            evidence_bound: self.evidence.is_some(),
+            evidence_sha256: self.evidence,
         };
         // The marker goes last: only a complete set is trusted.
         staged.insert(REWRAP_IMAGE_FILE.to_owned(), sealed_image);
@@ -567,6 +764,25 @@ impl RewrapStore {
         let expected_units = marker_units(&marker).ok_or_else(|| RewrapError::CopyUnopenable {
             unit: REWRAP_MARKER_FILE.to_owned(),
         })?;
+        // Round 11 Fase D, tarea 4: the marker records the
+        // evidence the set was sealed under. When it differs from
+        // the evidence this boot holds — a rotated attestation key,
+        // a fresh verdict, or attestation newly enabled or
+        // disabled — the set does not open under this boot's AAD,
+        // so go straight to the §4.4 recovery instead of spending
+        // an AEAD open per copy to learn the same thing. A
+        // malformed evidence field is a corrupt marker.
+        let marker_evidence =
+            RewrapEvidence::evidence_sha256_from_marker(&marker).map_err(|_| {
+                RewrapError::CopyUnopenable {
+                    unit: REWRAP_MARKER_FILE.to_owned(),
+                }
+            })?;
+        if marker_evidence != self.evidence {
+            return Err(RewrapError::CopyUnopenable {
+                unit: REWRAP_MARKER_FILE.to_owned(),
+            });
+        }
         let _ = self.keystore.ensure_key();
         // The unit list comes from the stored copies, not from the
         // boot assets: after the first boot the installed copy must
@@ -587,7 +803,9 @@ impl RewrapStore {
                 .files
                 .get(&name)
                 .ok_or_else(|| RewrapError::CopyUnopenable { unit: name.clone() })?;
-            let plain = self.keystore.open(&boot_stem, sealed)?;
+            let plain = self
+                .keystore
+                .open(&boot_stem, sealed, self.evidence.as_ref())?;
             dex.insert(boot_stem, plain);
         }
         if dex.len() != expected_units {
@@ -601,7 +819,9 @@ impl RewrapStore {
                 .ok_or_else(|| RewrapError::CopyUnopenable {
                     unit: REWRAP_IMAGE_FILE.to_owned(),
                 })?;
-        let image = self.keystore.open(REWRAP_IMAGE_FILE, sealed_image)?;
+        let image = self
+            .keystore
+            .open(REWRAP_IMAGE_FILE, sealed_image, self.evidence.as_ref())?;
         Ok(RewrapLoad {
             dex,
             image,
@@ -612,6 +832,8 @@ impl RewrapStore {
                 units: self.boot.len(),
                 recovered: false,
                 require_hardware,
+                evidence_bound: self.evidence.is_some(),
+                evidence_sha256: self.evidence,
             },
         })
     }
@@ -883,11 +1105,134 @@ mod tests {
             units: 2,
             recovered: false,
             require_hardware: false,
+            evidence_bound: true,
+            evidence_sha256: Some([0xab; 32]),
         };
         let line = evidence.evidence_line();
         assert!(line.contains("backing=software"));
         assert!(line.contains("units=2"));
         assert!(line.contains("recovered=false"));
         assert!(line.contains("require_hardware_keystore=false"));
+        assert!(line.contains("evidence_bound=true"));
+        assert!(line.contains(&format!("evidence_sha256={}", "ab".repeat(32))));
+        let marker = evidence.marker_content();
+        assert!(marker.contains("evidence_bound=true"));
+        assert_eq!(
+            RewrapEvidence::evidence_sha256_from_marker(&marker).unwrap(),
+            Some([0xab; 32])
+        );
+    }
+
+    #[test]
+    fn evidence_bound_set_opens_only_under_the_same_evidence() {
+        let mut store = store(RewrapBacking::Tee);
+        store.set_evidence(Some([0x11; 32]));
+        let first = store.load(false).expect("bound first boot");
+        assert!(first.evidence.evidence_bound);
+        assert_eq!(first.evidence.evidence_sha256, Some([0x11; 32]));
+        // Same evidence: the second boot loads the bound set.
+        let second = store.load(false).expect("same evidence loads");
+        assert!(!second.evidence.recovered);
+        assert_eq!(second.dex, boot_units());
+        // Rotated evidence: the marker differs, so the loader
+        // recovers from the boot copies and re-seals bound under
+        // the new evidence.
+        store.set_evidence(Some([0x22; 32]));
+        let recovered = store.load(false).expect("rotated evidence recovers");
+        assert!(recovered.evidence.recovered);
+        assert!(recovered.evidence.evidence_bound);
+        assert_eq!(recovered.evidence.evidence_sha256, Some([0x22; 32]));
+        assert_eq!(recovered.dex, boot_units());
+        // The re-sealed set now opens under the new evidence...
+        let again = store.load(false).expect("new evidence loads");
+        assert!(!again.evidence.recovered);
+        // ...but not under the old one.
+        store.set_evidence(Some([0x11; 32]));
+        let re_recovered = store.load(false).expect("old evidence recovers again");
+        assert!(re_recovered.evidence.recovered);
+        assert_eq!(re_recovered.evidence.evidence_sha256, Some([0x11; 32]));
+    }
+
+    #[test]
+    fn evidence_loss_recovers_and_reseals_unbound() {
+        let mut store = store(RewrapBacking::Tee);
+        store.set_evidence(Some([0x11; 32]));
+        store.load(false).expect("bound first boot");
+        // Attestation no longer available this boot: the bound set
+        // does not open, recovery re-seals unbound.
+        store.set_evidence(None);
+        let recovered = store.load(false).expect("lost evidence recovers");
+        assert!(recovered.evidence.recovered);
+        assert!(!recovered.evidence.evidence_bound);
+        assert_eq!(recovered.evidence.evidence_sha256, None);
+        let again = store
+            .load(false)
+            .expect("unbound set loads without evidence");
+        assert!(!again.evidence.recovered);
+    }
+
+    #[test]
+    fn enabling_attestation_upgrades_an_unbound_set() {
+        let mut store = store(RewrapBacking::Tee);
+        store.load(false).expect("unbound first boot");
+        // Attestation enabled later: the unbound set is discarded
+        // and re-sealed bound under the new evidence.
+        store.set_evidence(Some([0x33; 32]));
+        let recovered = store.load(false).expect("enabling attestation recovers");
+        assert!(recovered.evidence.recovered);
+        assert!(recovered.evidence.evidence_bound);
+        assert_eq!(recovered.evidence.evidence_sha256, Some([0x33; 32]));
+    }
+
+    #[test]
+    fn pre_d4_copies_fail_once_and_recover_under_the_new_recipe() {
+        // A copy sealed with the pre-D4 AAD (alias || 0x00 ||
+        // unit, no label, no hash) plus a pre-D4 marker: the first
+        // boot after a D4 build must fail it and re-seal under the
+        // new recipe, not brick.
+        let mut store = store(RewrapBacking::Tee);
+        store
+            .load(false)
+            .expect("first boot seals under the new recipe");
+        // Re-seal one copy with the old recipe by hand (the model
+        // exposes the fake keystore only through the store, so
+        // rebuild the seal here with the same deterministic nonce
+        // and the old AAD).
+        let old_aad = {
+            let mut aad = Vec::new();
+            aad.extend_from_slice(REWRAP_KEY_ALIAS.as_bytes());
+            aad.push(0);
+            aad.extend_from_slice(b"classes.dat");
+            aad
+        };
+        let key = store.keystore.key().expect("key exists").clone();
+        let nonce = rewrap_nonce("classes.dat", b"dex\n035\0first unit");
+        let body = seal_aead(&key, &nonce, &old_aad, b"dex\n035\0first unit").unwrap();
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(&body);
+        store.files.insert("classes.rw".to_owned(), sealed);
+        // And a pre-D4 marker (no evidence fields at all).
+        let marker = "NEXORA_REWRAP:backing=tee;alias=nexora-shield-rewrap-v1;version=1;units=2;require_hardware=false";
+        store
+            .files
+            .insert(REWRAP_MARKER_FILE.to_owned(), marker.as_bytes().to_vec());
+        let recovered = store.load(false).expect("old copy recovers");
+        assert!(recovered.evidence.recovered);
+        assert_eq!(recovered.dex, boot_units());
+        // The re-sealed set now loads under the new recipe.
+        let again = store.load(false).expect("re-sealed set loads");
+        assert!(!again.evidence.recovered);
+    }
+
+    #[test]
+    fn malformed_marker_evidence_is_treated_as_corrupt() {
+        let mut store = store(RewrapBacking::Tee);
+        store.load(false).expect("first boot");
+        let marker = "NEXORA_REWRAP:backing=tee;alias=nexora-shield-rewrap-v1;version=1;units=2;require_hardware=false;evidence_bound=true;evidence_sha256=zz";
+        store
+            .files
+            .insert(REWRAP_MARKER_FILE.to_owned(), marker.as_bytes().to_vec());
+        let recovered = store.load(false).expect("malformed evidence recovers");
+        assert!(recovered.evidence.recovered);
     }
 }

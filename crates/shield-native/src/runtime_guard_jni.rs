@@ -188,12 +188,27 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
     let guard = RuntimeApkGuard::verify(Path::new(&path), image()?, certificate, package)?;
     let fingerprint = build_field(env, "FINGERPRINT")?.to_ascii_lowercase();
     let model = build_field(env, "MODEL")?.to_ascii_lowercase();
+    let hardware = build_field(env, "HARDWARE")?.to_ascii_lowercase();
+    // Round 11 Fase D, tarea 4: all six emulator fields are
+    // collected now — before D4 only the first two were, and the
+    // other four stayed at their defaults, so the fusion never
+    // saw them. The QEMU transport and the hypervisor hardware
+    // string are the strong signals; the sensor count and the
+    // telephony type are Weak by design and read leniently (a
+    // failed read is "no signal", never a boot failure).
     let emulator = EmulatorObservation {
         generic_build_profile: fingerprint.contains("generic"),
         emulator_device_profile: ["sdk_", "gphone", "emulator"]
             .iter()
             .any(|value| model.contains(value) || fingerprint.contains(value)),
-        ..EmulatorObservation::default()
+        qemu_transport_present: Path::new("/dev/qemu_pipe").exists()
+            || Path::new("/dev/socket/qemud").exists(),
+        hypervisor_artifact_present: ["ranchu", "goldfish", "qemu"]
+            .iter()
+            .any(|value| hardware.contains(value)),
+        sparse_sensor_profile: sensor_count(env, context)
+            .map_or(false, |count| count < SPARSE_SENSOR_THRESHOLD),
+        missing_telephony_profile: phone_type_none(env, context).unwrap_or(false),
     };
     Ok(ActiveGuard {
         guard,
@@ -313,6 +328,81 @@ fn build_field(env: &mut JNIEnv<'_>, field: &str) -> Result<String> {
     let text = JString::from(value);
     let value = env.get_string(&text).map_err(|_| failed())?;
     value.to_str().map(str::to_owned).map_err(|_| failed())
+}
+
+/// Fewer sensors than this counts as an "unusually sparse"
+/// sensor profile (round 11 Fase D, tarea 4). The threshold is
+/// deliberately conservative: a real phone carries ten or more
+/// sensors, and the stock emulator image exposes a rich set too,
+/// so this Weak/Low signal fires only for a sensor-stripped
+/// image — it can never decide on its own, only add to the
+/// fusion.
+const SPARSE_SENSOR_THRESHOLD: usize = 3;
+
+/// How many sensors the device exposes, via
+/// `SensorManager.getSensorList(TYPE_ALL)`. `None` when the
+/// service or the list cannot be read — the caller treats that
+/// as "no signal", not as a boot failure: a failed sensor read
+/// on a real device must never break the boot over a Weak
+/// signal.
+fn sensor_count(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Option<usize> {
+    let service = env.new_string("sensor").ok()?;
+    let manager = env
+        .call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&JObject::from(service))],
+        )
+        .and_then(jni::objects::JValueOwned::l)
+        .ok()?;
+    if manager.is_null() {
+        return Some(0);
+    }
+    let list = env
+        .call_method(
+            &manager,
+            "getSensorList",
+            "(I)Ljava/util/List;",
+            &[JValue::Int(-1)],
+        )
+        .and_then(jni::objects::JValueOwned::l)
+        .ok()?;
+    if list.is_null() {
+        return Some(0);
+    }
+    let size = env
+        .call_method(&list, "size", "()I", &[])
+        .and_then(jni::objects::JValueOwned::i)
+        .ok()?;
+    usize::try_from(size).ok()
+}
+
+/// Whether the device reports no telephony (`PHONE_TYPE_NONE`),
+/// via `TelephonyManager.getPhoneType()`. A missing
+/// `TelephonyManager` service counts as missing telephony.
+/// `None` when the service cannot be read — the caller treats
+/// that as "no signal", not as a boot failure (same leniency
+/// as `sensor_count`: a Weak signal never breaks the boot).
+fn phone_type_none(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Option<bool> {
+    let service = env.new_string("phone").ok()?;
+    let manager = env
+        .call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&JObject::from(service))],
+        )
+        .and_then(jni::objects::JValueOwned::l)
+        .ok()?;
+    if manager.is_null() {
+        return Some(true);
+    }
+    let phone_type = env
+        .call_method(&manager, "getPhoneType", "()I", &[])
+        .and_then(jni::objects::JValueOwned::i)
+        .ok()?;
+    Some(phone_type == 0)
 }
 
 fn observe_signer(

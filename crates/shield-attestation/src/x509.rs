@@ -183,7 +183,7 @@ fn algorithm_oid(algorithm: Tlv<'_>) -> Result<Vec<u32>, X509Error> {
     Ok(oid_arcs(*oid)?)
 }
 
-fn parse_spki(value: Tlv<'_>) -> Result<SpkiAlgorithm, X509Error> {
+pub(crate) fn parse_spki(value: Tlv<'_>) -> Result<SpkiAlgorithm, X509Error> {
     expect_tag(value, 0x30)?;
     let fields = children(value)?;
     if fields.len() != 2 {

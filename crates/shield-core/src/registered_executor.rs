@@ -156,6 +156,28 @@ pub struct OrdinaryExecutorMaterial {
     /// is the protector user's Google Cloud project; it is never
     /// invented and never stored in the repo.
     pub cloud_project_number: Option<u64>,
+    /// Whether the cached signed server verdict counts as STRONG
+    /// evidence (round 11 Fase D, tarea 4, opt-in): `None` →
+    /// `NEXORA_SHIELD_CACHED_VERDICT` from the environment
+    /// (`1`/`true` → on), absent → off. The plan default is off,
+    /// never on unless the protector user chooses it.
+    pub cached_verdict: Option<bool>,
+    /// SHA-256 pin of the server public key's SPKI DER for the
+    /// cached verdict (round 11 Fase D, tarea 4). `None` →
+    /// `NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN` from the
+    /// environment (64 lower- or upper-case hex characters),
+    /// absent → all zeros (no key pinned). Enabling the cached
+    /// verdict without a pin fails the run closed. The pin is a
+    /// public-key hash, not a secret, and is the protector
+    /// user's server key — never invented, never stored in the
+    /// repo.
+    pub cached_verdict_server_key_pin: Option<[u8; 32]>,
+    /// Maximum lifetime of a cached verdict, in seconds (round
+    /// 11 Fase D, tarea 4). `None` →
+    /// `NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS` from the
+    /// environment, absent → `0` (the 24 h default). A negative
+    /// value fails the run closed.
+    pub cached_verdict_max_ttl_seconds: Option<i64>,
 }
 
 impl OrdinaryExecutorMaterial {
@@ -178,6 +200,9 @@ impl OrdinaryExecutorMaterial {
             apksigner: request.apksigner.clone(),
             native_library_selection: request.native_library_selection.clone(),
             cloud_project_number: None,
+            cached_verdict: None,
+            cached_verdict_server_key_pin: None,
+            cached_verdict_max_ttl_seconds: None,
         }
     }
 
@@ -205,6 +230,103 @@ impl OrdinaryExecutorMaterial {
                     "NEXORA_SHIELD_CLOUD_PROJECT_NUMBER is not a valid project number".to_owned(),
                 )
             }),
+        }
+    }
+
+    /// Resolve whether the cached signed server verdict counts
+    /// as STRONG evidence (round 11 Fase D, tarea 4): the
+    /// explicit material override wins; otherwise
+    /// `NEXORA_SHIELD_CACHED_VERDICT` from the environment
+    /// (`1`/`true` → on, `0`/`false` → off, case-insensitive);
+    /// absent → off. A present but unparsable value fails closed
+    /// — a mistyped value must never silently become "off" (or
+    /// "on").
+    ///
+    /// # Errors
+    /// Rejects a present-but-unparsable environment value.
+    fn cached_verdict_enabled(&self) -> Result<bool> {
+        if let Some(enabled) = self.cached_verdict {
+            return Ok(enabled);
+        }
+        match std::env::var("NEXORA_SHIELD_CACHED_VERDICT") {
+            Err(std::env::VarError::NotPresent) => Ok(false),
+            Err(error) => Err(CoreError::InvalidRequest(format!(
+                "NEXORA_SHIELD_CACHED_VERDICT unreadable: {error}"
+            ))),
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" => Ok(true),
+                "0" | "false" => Ok(false),
+                _ => Err(CoreError::InvalidRequest(
+                    "NEXORA_SHIELD_CACHED_VERDICT must be 1/true or 0/false".to_owned(),
+                )),
+            },
+        }
+    }
+
+    /// Resolve the SHA-256 pin of the server public key for the
+    /// cached verdict (round 11 Fase D, tarea 4): the explicit
+    /// material override wins; otherwise
+    /// `NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN` from the
+    /// environment (64 hex characters); absent → all zeros (no
+    /// key pinned). A present but malformed value fails closed.
+    ///
+    /// # Errors
+    /// Rejects a present-but-malformed environment value.
+    fn cached_verdict_server_key_pin(&self) -> Result<[u8; 32]> {
+        if let Some(pin) = self.cached_verdict_server_key_pin {
+            return Ok(pin);
+        }
+        match std::env::var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN") {
+            Err(std::env::VarError::NotPresent) => Ok([0_u8; 32]),
+            Err(error) => Err(CoreError::InvalidRequest(format!(
+                "NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN unreadable: {error}"
+            ))),
+            Ok(value) => crate::keystore_rewrap::hex_decode_32(value.trim()).ok_or_else(|| {
+                CoreError::InvalidRequest(
+                    "NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN must be 64 hex characters".to_owned(),
+                )
+            }),
+        }
+    }
+
+    /// Resolve the maximum lifetime of a cached verdict, in
+    /// seconds (round 11 Fase D, tarea 4): the explicit material
+    /// override wins; otherwise
+    /// `NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS` from the
+    /// environment; absent → `0` (the 24 h default). A present
+    /// but unparsable or negative value fails closed.
+    ///
+    /// # Errors
+    /// Rejects a present-but-unparsable or negative environment value.
+    fn cached_verdict_max_ttl_seconds(&self) -> Result<i64> {
+        if let Some(ttl) = self.cached_verdict_max_ttl_seconds {
+            if ttl < 0 {
+                return Err(CoreError::InvalidRequest(
+                    "cached verdict TTL must not be negative".to_owned(),
+                ));
+            }
+            return Ok(ttl);
+        }
+        match std::env::var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS") {
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(CoreError::InvalidRequest(format!(
+                "NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS unreadable: {error}"
+            ))),
+            Ok(value) => {
+                let ttl = value.trim().parse::<i64>().map_err(|_| {
+                    CoreError::InvalidRequest(
+                        "NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS is not a valid number of seconds"
+                            .to_owned(),
+                    )
+                })?;
+                if ttl < 0 {
+                    return Err(CoreError::InvalidRequest(
+                        "NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS must not be negative"
+                            .to_owned(),
+                    ));
+                }
+                Ok(ttl)
+            }
         }
     }
 }
@@ -964,6 +1086,29 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             cloud_project_number,
             context.policy().requires_strong_attestation(),
         )?;
+        // Round 11 Fase D, tarea 4: bind the cached-verdict
+        // wiring into the image — the opt-in flag, the server
+        // public key pin and the TTL cap — so the stub and the
+        // native verifier can use a cached signed verdict as
+        // STRONG evidence. All six slots are always written
+        // (flag `false` + zero pin + TTL `0` when the feature is
+        // off). Enabling the feature without a pin fails the run
+        // closed here: a bound image must never carry an enabled
+        // flag with a zero pin, which no server key could ever
+        // match and would silently disable the feature.
+        let cached_verdict_enabled = self.material.cached_verdict_enabled()?;
+        let cached_verdict_pin = self.material.cached_verdict_server_key_pin()?;
+        let cached_verdict_ttl = self.material.cached_verdict_max_ttl_seconds()?;
+        if cached_verdict_enabled && cached_verdict_pin == [0_u8; 32] {
+            return Err(crate::runtime_smali::refuse(
+                "cached verdict enabled but no server key pin supplied (set NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN)",
+            ));
+        }
+        plan = plan.with_cached_verdict_for_executor(
+            cached_verdict_enabled,
+            cached_verdict_pin,
+            cached_verdict_ttl,
+        )?;
         if context.policy().enabled(ProductionControl::DataProtection) {
             // Data-protection with encryption (round 10 phase A):
             // resolve the certificate binding and the per-unit content
@@ -1490,6 +1635,107 @@ mod tests {
         match previous {
             Some(value) => std::env::set_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER", value),
             None => std::env::remove_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_verdict_resolves_override_env_and_fail_closed() -> Result<()> {
+        // Round 11 Fase D, tarea 4: the cached verdict is opt-in
+        // and its key pin is never invented — the explicit
+        // override wins, otherwise the environment, otherwise
+        // off / zero pin / 0 TTL; a present-but-malformed value
+        // fails closed instead of silently becoming "off" or an
+        // unpinned key. The environment values are restored
+        // afterwards.
+        let mut executor = attestation_executor();
+        executor.material.cached_verdict = Some(true);
+        assert!(executor.material.cached_verdict_enabled()?);
+        executor.material.cached_verdict = Some(false);
+        assert!(!executor.material.cached_verdict_enabled()?);
+        executor.material.cached_verdict = None;
+        let previous_enabled = std::env::var("NEXORA_SHIELD_CACHED_VERDICT").ok();
+        std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT");
+        assert!(!executor.material.cached_verdict_enabled()?);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT", "1");
+        assert!(executor.material.cached_verdict_enabled()?);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT", "TRUE");
+        assert!(executor.material.cached_verdict_enabled()?);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT", "0");
+        assert!(!executor.material.cached_verdict_enabled()?);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT", "maybe");
+        let error = executor
+            .material
+            .cached_verdict_enabled()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("NEXORA_SHIELD_CACHED_VERDICT must be 1/true or 0/false"),
+            "unexpected error: {error}"
+        );
+        match previous_enabled {
+            Some(value) => std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT", value),
+            None => std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT"),
+        }
+
+        let pin_hex = "ab".repeat(32);
+        executor.material.cached_verdict_server_key_pin = Some([0xab; 32]);
+        assert_eq!(
+            executor.material.cached_verdict_server_key_pin()?,
+            [0xab; 32]
+        );
+        executor.material.cached_verdict_server_key_pin = None;
+        let previous_pin = std::env::var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN").ok();
+        std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN");
+        assert_eq!(
+            executor.material.cached_verdict_server_key_pin()?,
+            [0_u8; 32]
+        );
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN", &pin_hex);
+        assert_eq!(
+            executor.material.cached_verdict_server_key_pin()?,
+            [0xab; 32]
+        );
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN", "zz");
+        let error = executor
+            .material
+            .cached_verdict_server_key_pin()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN must be 64 hex characters"),
+            "unexpected error: {error}"
+        );
+        match previous_pin {
+            Some(value) => std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN", value),
+            None => std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT_KEY_PIN"),
+        }
+
+        executor.material.cached_verdict_max_ttl_seconds = Some(3_600);
+        assert_eq!(executor.material.cached_verdict_max_ttl_seconds()?, 3_600);
+        executor.material.cached_verdict_max_ttl_seconds = Some(-1);
+        assert!(
+            executor.material.cached_verdict_max_ttl_seconds().is_err(),
+            "a negative TTL override must fail closed"
+        );
+        executor.material.cached_verdict_max_ttl_seconds = None;
+        let previous_ttl = std::env::var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS").ok();
+        std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS");
+        assert_eq!(executor.material.cached_verdict_max_ttl_seconds()?, 0);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS", "86400");
+        assert_eq!(executor.material.cached_verdict_max_ttl_seconds()?, 86_400);
+        std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS", "-5");
+        assert!(
+            executor.material.cached_verdict_max_ttl_seconds().is_err(),
+            "a negative TTL must fail closed"
+        );
+        match previous_ttl {
+            Some(value) => {
+                std::env::set_var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS", value);
+            }
+            None => std::env::remove_var("NEXORA_SHIELD_CACHED_VERDICT_MAX_TTL_SECONDS"),
         }
         Ok(())
     }

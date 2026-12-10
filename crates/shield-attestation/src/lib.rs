@@ -17,6 +17,7 @@
 )]
 
 mod attestation;
+mod cached_verdict;
 mod der;
 mod ec;
 mod error;
@@ -32,6 +33,10 @@ mod x509;
 pub use attestation::{
     AttestationEvidence, AttestationEvidenceVerifier, AttestationProvider, AttestationVerdict,
     AttestationVerification, EvidenceAvailability, NoAttestationProvider,
+};
+pub use cached_verdict::{
+    build_canonical_verdict, parse_cached_verdict, CachedVerdict, CachedVerdictVerifier,
+    CACHED_VERDICT_DEFAULT_TTL_SECONDS, CACHED_VERDICT_DOMAIN, CACHED_VERDICT_LEN,
 };
 pub use error::{AttestationError, Result};
 pub use local_key::{

@@ -1513,6 +1513,17 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     # unavailable" and never breaks the boot — the profile's
     # gating decides later whether that blocks the run.
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->verifyLocalKeyAttestationIfEnabled(Landroid/content/Context;)V
+    # Round 11 Fase D, tarea 4 (§6.3 option c, opt-in): when the
+    # cached verdict is enabled (flag 4103) and no evidence is
+    # registered yet, verify the cached signed server verdict
+    # (signature against the pinned server key, device/app
+    # binding, validity window, TTL cap) and register its
+    # binding as D2 gate evidence. The local attestation above
+    # runs first, so the cached verdict is the fallback, never
+    # a replacement — and a missing, expired or forged verdict
+    # is swallowed inside as "cached verdict unavailable" and
+    # never breaks the boot.
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->verifyCachedVerdictIfEnabled(Landroid/content/Context;)V
     # Round 11 Fase B2 fourth wall (Phase O run 48301555895):
     # sample the placeholder dir from Java right after the
     # preload, before any install — see diagnosePlaceholderLibs.
@@ -2660,6 +2671,161 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
     return-void
 .end method
 
+# Round 11 Fase D, tarea 4 (§6.3 option c, opt-in): verify the
+# cached signed server verdict when the feature is enabled
+# (image constant 4103) and no evidence is registered yet. The
+# three files live in the app's files dir under
+# `nexora-shield-cached-verdict/` (written there at
+# verdict-fetch time by the server flow, never by the
+# protector): `spki.der` (the server public key, pinned by
+# SHA-256 in constants 4104–4107), `verdict.bin` (the 54
+# canonical verdict bytes), `signature.bin` (the raw 64-byte
+# ECDSA `r || s`). The native verifier checks the pin, the
+# P-256 key, the device/app binding (the challenge below),
+# the validity window and the TTL cap (constant 4108), and
+# registers the verdict's binding as D2 gate evidence. Any
+# failure — feature off, evidence already present, a file
+# missing, a bad challenge, a failed verification — is
+# swallowed as "cached verdict unavailable" and never breaks
+# the boot: the loader falls back to local key attestation
+# (already attempted above) or denies.
+.method private static verifyCachedVerdictIfEnabled(Landroid/content/Context;)V
+    .registers 11
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    const/4 v6, 0x0
+    const-wide/16 v7, 0x0
+    const/4 v9, 0x0
+    :try_cached
+    const v0, 0x1007
+    invoke-static {v0}, Ldev/nexora/shield/NativeShield;->constant(I)Ljava/lang/Object;
+    move-result-object v1
+    check-cast v1, Ljava/lang/Boolean;
+    invoke-virtual {v1}, Ljava/lang/Boolean;->booleanValue()Z
+    move-result v0
+    if-eqz v0, :cached_done
+    invoke-static {}, Ldev/nexora/shield/NativeShield;->getStrongGateEvidence()[B
+    move-result-object v2
+    if-nez v2, :cached_done
+    const-string v3, "spki.der"
+    invoke-static {p0, v3}, Ldev/nexora/shield/PackedDexLoader;->readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B
+    move-result-object v3
+    if-eqz v3, :cached_done
+    const-string v4, "verdict.bin"
+    invoke-static {p0, v4}, Ldev/nexora/shield/PackedDexLoader;->readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B
+    move-result-object v4
+    if-eqz v4, :cached_done
+    const-string v5, "signature.bin"
+    invoke-static {p0, v5}, Ldev/nexora/shield/PackedDexLoader;->readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B
+    move-result-object v5
+    if-eqz v5, :cached_done
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->cachedVerdictChallenge(Landroid/content/Context;)[B
+    move-result-object v6
+    if-eqz v6, :cached_done
+    invoke-static {}, Ljava/lang/System;->currentTimeMillis()J
+    move-result-wide v7
+    invoke-static {v3, v4, v5, v6, v7}, Ldev/nexora/shield/NativeShield;->verifyCachedVerdict([B[B[B[BJ)I
+    move-result v0
+    const-string v1, "NexoraShield"
+    const-string v2, "cached verdict verified"
+    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v0
+    :cached_done
+    return-void
+    :try_cached_end
+    .catch Ljava/lang/Throwable; {:try_cached .. :try_cached_end} :cached_swallow
+    :cached_swallow
+    move-exception v9
+    const-string v1, "NexoraShield"
+    const-string v2, "cached verdict unavailable"
+    invoke-static {v1, v2}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    move-result v0
+    return-void
+.end method
+
+# Round 11 Fase D, tarea 4: the expected challenge for the
+# cached verdict — SHA-256 of ANDROID_ID || packageName ||
+# "nexora-shield/cached-verdict/v1", the same recipe as the
+# local attestation challenge (tarea 3) with a different
+# domain, so a verdict minted for another device or app — or
+# for the local attestation flow — cannot open this one.
+# Null on any failure: the caller treats that as "no cached
+# verdict".
+.method private static cachedVerdictChallenge(Landroid/content/Context;)[B
+    .registers 7
+    const/4 v0, 0x0
+    const/4 v1, 0x0
+    const/4 v2, 0x0
+    const/4 v3, 0x0
+    const/4 v4, 0x0
+    const/4 v5, 0x0
+    :try_cv_challenge
+    invoke-virtual {p0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+    move-result-object v0
+    const-string v1, "android_id"
+    invoke-static {v0, v1}, Landroid/provider/Settings$Secure;->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {p0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, "nexora-shield/cached-verdict/v1"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v2
+    const-string v3, "UTF-8"
+    invoke-virtual {v2, v3}, Ljava/lang/String;->getBytes(Ljava/lang/String;)[B
+    move-result-object v2
+    const-string v3, "SHA-256"
+    invoke-static {v3}, Ljava/security/MessageDigest;->getInstance(Ljava/lang/String;)Ljava/security/MessageDigest;
+    move-result-object v3
+    invoke-virtual {v3, v2}, Ljava/security/MessageDigest;->digest([B)[B
+    move-result-object v0
+    return-object v0
+    :try_cv_challenge_end
+    .catch Ljava/lang/Exception; {:try_cv_challenge .. :try_cv_challenge_end} :cv_challenge_failed
+    :cv_challenge_failed
+    move-exception v5
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+# Round 11 Fase D, tarea 4: read one cached-verdict file
+# (`spki.der`, `verdict.bin`, `signature.bin`) from the app's
+# files dir under `nexora-shield-cached-verdict/`. Null when
+# the file is missing or unreadable — the caller treats that
+# as "no cached verdict", never as a boot failure.
+.method private static readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B
+    .registers 5
+    :try_read_cv
+    invoke-virtual {p0}, Landroid/content/Context;->getFilesDir()Ljava/io/File;
+    move-result-object v0
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-cached-verdict"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v0, Ljava/io/File;
+    invoke-direct {v0, v1, p1}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v1, Ljava/io/FileInputStream;
+    invoke-direct {v1, v0}, Ljava/io/FileInputStream;-><init>(Ljava/io/File;)V
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B
+    move-result-object v0
+    return-object v0
+    :try_read_cv_end
+    .catch Ljava/lang/Exception; {:try_read_cv .. :try_read_cv_end} :read_cv_failed
+    :read_cv_failed
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
 # Round 11 Fase B2 fourth wall (Phase O run 48301555895):
 # Java-side diagnostics for the memfd placeholder dir,
 # sampled right after the native preload and again right
@@ -2925,8 +3091,21 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     invoke-virtual {v2}, Ljava/io/File;->exists()Z
     move-result v0
     if-eqz v0, :no_rewrapped
+    # Round 11 Fase D, tarea 4: the set opens only under the
+    # evidence it was sealed under. Read this boot's evidence
+    # (null when none is registered) and compare it with the
+    # hash the marker records: a mismatch — a rotated
+    # attestation key, a fresh verdict, attestation newly
+    # enabled or disabled — recovers from the boot copies
+    # (§4.4) instead of opening. The evidence itself is the
+    # AAD ingredient of every open below.
+    invoke-static {}, Ldev/nexora/shield/NativeShield;->getStrongGateEvidence()[B
+    move-result-object v3
+    invoke-static {p0, v3}, Ldev/nexora/shield/PackedDexLoader;->markerEvidenceMatches(Landroid/content/Context;[B)Z
+    move-result v4
+    if-eqz v4, :evidence_mismatch
     const-string v1, "runtime-image.rw"
-    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B
+    invoke-static {p0, v1, v3}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B
     move-result-object v1
     invoke-static {v1}, Ldev/nexora/shield/NativeShield;->importRevealedImage([B)V
 "#,
@@ -2939,12 +3118,12 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
         };
         let _ = write!(
             &mut out,
-            "    const-string v1, \"{name}\"\n    invoke-static {{p0, v1}}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B\n    move-result-object v1\n    invoke-static {{v1, p1, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object p1\n"
+            "    const-string v1, \"{name}\"\n    invoke-static {{p0, v1, v3}}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B\n    move-result-object v1\n    invoke-static {{v1, p1, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object p1\n"
         );
     }
     let _ = write!(
         &mut out,
-        "    const-string v0, \"NexoraShield\"\n    const-string v1, \"NEXORA_REWRAP_LOADED:units={dex_count}\"\n    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I\n    const/4 v0, 0x1\n    return v0\n    :try_rewrapped_end\n    .catch Ljava/lang/Exception; {{:try_rewrapped .. :try_rewrapped_end}} :rewrapped_failed\n    :no_rewrapped\n    const/4 v0, 0x0\n    return v0\n    :rewrapped_failed\n    move-exception v0\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n.end method\n",
+        "    const-string v0, \"NexoraShield\"\n    const-string v1, \"NEXORA_REWRAP_LOADED:units={dex_count}\"\n    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I\n    const/4 v0, 0x1\n    return v0\n    :try_rewrapped_end\n    .catch Ljava/lang/Exception; {{:try_rewrapped .. :try_rewrapped_end}} :rewrapped_failed\n    :no_rewrapped\n    const/4 v0, 0x0\n    return v0\n    :evidence_mismatch\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:evidence-rotated\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n    :rewrapped_failed\n    move-exception v0\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n.end method\n",
     );
     out.push_str(
         r#"
@@ -3124,8 +3303,135 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     return-void
 .end method
 
-.method private static writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V
+# Round 11 Fase D, tarea 4: the AEAD associated data for a
+# re-sealed copy — alias || 0x00 || unit || label || evidence,
+# where the label is "nexora-shield/rewrap-evidence/v1" and the
+# evidence is the 32-byte binding (the D3 leaf hash or the D4
+# cached-verdict binding) — or 32 zero bytes when null (no
+# evidence registered). The recipe matches
+# `crate::keystore_rewrap::rewrap_aad` byte for byte: a copy
+# sealed under one evidence does not open under another. The
+# label separates the evidence from the unit name so the two
+# can never collide.
+.method private static rewrapAad(Ljava/lang/String;[B)[B
+    .registers 5
+    new-instance v0, Ljava/io/ByteArrayOutputStream;
+    invoke-direct {v0}, Ljava/io/ByteArrayOutputStream;-><init>()V
+    const-string v1, "nexora-shield-rewrap-v1"
+    invoke-virtual {v1}, Ljava/lang/String;->getBytes()[B
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Ljava/io/ByteArrayOutputStream;->write(I)V
+    invoke-virtual {p0}, Ljava/lang/String;->getBytes()[B
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    const-string v1, "nexora-shield/rewrap-evidence/v1"
+    invoke-virtual {v1}, Ljava/lang/String;->getBytes()[B
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    if-eqz p1, :aad_no_evidence
+    invoke-virtual {v0, p1}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    goto :aad_done
+    :aad_no_evidence
+    const/16 v1, 0x20
+    new-array v1, v1, [B
+    invoke-virtual {v0, v1}, Ljava/io/ByteArrayOutputStream;->write([B)V
+    :aad_done
+    invoke-virtual {v0}, Ljava/io/ByteArrayOutputStream;->toByteArray()[B
+    move-result-object v0
+    return-object v0
+.end method
+
+# Round 11 Fase D, tarea 4: lower-case hex of a byte array, for
+# the marker's `evidence_sha256` field (and for comparing it with
+# this boot's evidence). Same alphabet as
+# `nexora_shield_crypto::hex_lower`.
+.method private static bytesToHex([B)Ljava/lang/String;
+    .registers 6
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const/4 v1, 0x0
+    :hex_loop
+    array-length v2, p0
+    if-ge v1, v2, :hex_done
+    aget-byte v2, p0, v1
+    shr-int/lit8 v3, v2, 0x4
+    and-int/lit8 v3, v3, 0xf
+    const-string v4, "0123456789abcdef"
+    invoke-virtual {v4, v3}, Ljava/lang/String;->charAt(I)C
+    move-result v3
+    invoke-virtual {v0, v3}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
+    move-result-object v0
+    and-int/lit8 v2, v2, 0xf
+    invoke-virtual {v4, v2}, Ljava/lang/String;->charAt(I)C
+    move-result v2
+    invoke-virtual {v0, v2}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
+    move-result-object v0
+    add-int/lit8 v1, v1, 0x1
+    goto :hex_loop
+    :hex_done
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+
+# Round 11 Fase D, tarea 4: whether the evidence hash the marker
+# records matches this boot's evidence. No `evidence_sha256`
+# field (an unbound set, or a marker written before D4) matches
+# only when this boot holds no evidence; a bound marker matches
+# only when the hex of this boot's evidence equals the recorded
+# hash. Any failure to read or parse the marker is a mismatch:
+# the caller recovers from the boot copies (§4.4), never opens
+# a set it cannot attribute.
+.method private static markerEvidenceMatches(Landroid/content/Context;[B)Z
     .registers 9
+    :try_marker_ev
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    const-string v1, "rewrap.complete"
+    new-instance v2, Ljava/io/File;
+    invoke-direct {v2, v0, v1}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v3, Ljava/io/FileInputStream;
+    invoke-direct {v3, v2}, Ljava/io/FileInputStream;-><init>(Ljava/io/File;)V
+    invoke-static {v3}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B
+    move-result-object v3
+    new-instance v4, Ljava/lang/String;
+    invoke-direct {v4, v3}, Ljava/lang/String;-><init>([B)V
+    const-string v5, "evidence_sha256="
+    invoke-virtual {v4, v5}, Ljava/lang/String;->indexOf(Ljava/lang/String;)I
+    move-result v5
+    const/4 v6, -0x1
+    if-eq v5, v6, :marker_has_field
+    if-eqz p1, :marker_match
+    const/4 v0, 0x0
+    return v0
+    :marker_has_field
+    add-int/lit8 v5, v5, 0x10
+    add-int/lit8 v6, v5, 0x40
+    invoke-virtual {v4, v5, v6}, Ljava/lang/String;->substring(II)Ljava/lang/String;
+    move-result-object v4
+    if-eqz p1, :marker_mismatch
+    invoke-static {p1}, Ldev/nexora/shield/PackedDexLoader;->bytesToHex([B)Ljava/lang/String;
+    move-result-object v5
+    invoke-virtual {v5, v4}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v0
+    return v0
+    :marker_mismatch
+    const/4 v0, 0x0
+    return v0
+    :marker_match
+    const/4 v0, 0x1
+    return v0
+    :try_marker_ev_end
+    .catch Ljava/lang/Exception; {:try_marker_ev .. :try_marker_ev_end} :marker_ev_failed
+    :marker_ev_failed
+    const/4 v0, 0x0
+    return v0
+.end method
+
+.method private static writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V
+    .registers 10
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
     move-result-object v0
     if-eqz v0, :no_key
@@ -3134,6 +3440,13 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     move-result-object v1
     const/4 v2, 0x1
     invoke-virtual {v1, v2, v0}, Ljavax/crypto/Cipher;->init(ILjava/security/Key;)V
+    # Round 11 Fase D, tarea 4: bind the seal to the attestation
+    # evidence (the AAD) — alias || 0x00 || unit || label ||
+    # evidence. Without the right evidence value the open fails;
+    # there is no check to patch.
+    invoke-static {p2, p3}, Ldev/nexora/shield/PackedDexLoader;->rewrapAad(Ljava/lang/String;[B)[B
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljavax/crypto/Cipher;->updateAAD([B)V
     invoke-virtual {v1}, Ljavax/crypto/Cipher;->getIV()[B
     move-result-object v2
     invoke-virtual {v1, p1}, Ljavax/crypto/Cipher;->doFinal([B)[B
@@ -3161,7 +3474,7 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     # throws the boolean result instead (ART: "thrown value of
     # non-reference type Boolean", round 11 Paso 0 attempt 2).
     # v3 held the ciphertext (dead in the handler) and the result
-    # is discarded; the method declares 9 registers with 3
+    # is discarded; the method declares 10 registers with 4
     # parameters, so only v0-v5 are locals.
     move-result v3
     throw v4
@@ -3172,8 +3485,8 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     throw v0
 .end method
 
-.method private static openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;)[B
-    .registers 12
+.method private static openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B
+    .registers 13
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->rewrapDir(Landroid/content/Context;)Ljava/io/File;
     move-result-object v0
     new-instance v1, Ljava/io/File;
@@ -3203,6 +3516,13 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     new-instance v7, Ljavax/crypto/spec/GCMParameterSpec;
     invoke-direct {v7, v6, v2}, Ljavax/crypto/spec/GCMParameterSpec;-><init>(I[B)V
     invoke-virtual {v4, v5, v0, v7}, Ljavax/crypto/Cipher;->init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V
+    # Round 11 Fase D, tarea 4: the same AAD as the seal — alias
+    # || 0x00 || unit || label || evidence. A copy sealed under
+    # different evidence fails the tag check here, and the caller
+    # (§4.4) discards the set and re-seals from the boot copies.
+    invoke-static {p1, p2}, Ldev/nexora/shield/PackedDexLoader;->rewrapAad(Ljava/lang/String;[B)[B
+    move-result-object v5
+    invoke-virtual {v4, v5}, Ljavax/crypto/Cipher;->updateAAD([B)V
     invoke-virtual {v4, v3}, Ljavax/crypto/Cipher;->doFinal([B)[B
     move-result-object v0
     return-object v0
@@ -3245,8 +3565,8 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     return-void
 .end method
 
-.method private static writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ)V
-    .registers 8
+.method private static writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V
+    .registers 9
     new-instance v0, Ljava/lang/StringBuilder;
     invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
     const-string v1, "NEXORA_REWRAP:backing="
@@ -3264,6 +3584,25 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     move-result-object v0
     invoke-virtual {v0, p3}, Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;
     move-result-object v0
+    # Round 11 Fase D, tarea 4: record the evidence the set is
+    # bound to, so a later boot can tell — before spending an
+    # AEAD open — that the set was minted under different
+    # evidence. Null evidence writes `evidence_bound=false`
+    # and no hash (the unbound form).
+    if-eqz p4, :marker_unbound
+    const-string v1, ";evidence_bound=true;evidence_sha256="
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {p4}, Ldev/nexora/shield/PackedDexLoader;->bytesToHex([B)Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    goto :marker_written
+    :marker_unbound
+    const-string v1, ";evidence_bound=false"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    :marker_written
     invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
     move-result-object v0
     invoke-virtual {v0}, Ljava/lang/String;->getBytes()[B
@@ -3304,6 +3643,12 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     return-void
     :have_image
+    # Round 11 Fase D, tarea 4: read the evidence this boot holds
+    # (null when no evidence is registered) and bind the re-seal
+    # to it — the AAD ingredient of every copy and the marker.
+    # The native getter never throws; a missing slot reads null.
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->getStrongGateEvidence()[B
+    move-result-object v7
     invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->ensureRewrapKey(Landroid/content/Context;)Ljava/lang/String;
     move-result-object v1
     const/4 v6, {require}
@@ -3334,7 +3679,7 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
     :have_key
     :try_rewrap
     const-string v2, "runtime-image.rw"
-    invoke-static {{p0, v0, v2}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V
+    invoke-static {{p0, v0, v2, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V
 "#,
     );
     for index in 1..=dex_count {
@@ -3346,12 +3691,12 @@ fn rewrap_loader_smali(require_hardware_keystore: bool, dex_count: usize) -> Str
         let position = index - 1;
         let _ = write!(
             &mut out,
-            "    const v3, 0x{position:x}\n    aget-object v4, p1, v3\n    const-string v5, \"{stem}.rw\"\n    invoke-static {{p0, v4, v5}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;)V\n"
+            "    const v3, 0x{position:x}\n    aget-object v4, p1, v3\n    const-string v5, \"{stem}.rw\"\n    invoke-static {{p0, v4, v5, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V\n"
         );
     }
     let _ = write!(
         &mut out,
-        "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Exception; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
+        "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Exception; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
     );
     out
 }
@@ -4653,6 +4998,177 @@ mod tests {
             );
         }
         assert_generated_smali_registers_fit(&loader, "loader-local-key-attestation");
+    }
+
+    #[test]
+    fn loader_verifies_cached_verdict_when_enabled() {
+        // Round 11 Fase D, tarea 4: the cached verdict is the
+        // fallback after the local attestation, before the rewrap
+        // branch — exactly one call site per boot — and it is
+        // skipped when the local attestation already registered
+        // evidence.
+        let loader = packed_dex_loader_smali(2, false);
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let local_at = load
+            .find("->verifyLocalKeyAttestationIfEnabled(Landroid/content/Context;)V")
+            .expect("loadPackedDex must verify the local attestation");
+        let rewrap_at = load
+            .find("tryLoadRewrapped(Landroid/content/Context;Ljava/lang/ClassLoader;)Z")
+            .expect("loadPackedDex must try the rewrapped branch");
+        let calls: Vec<usize> = load
+            .match_indices("->verifyCachedVerdictIfEnabled(Landroid/content/Context;)V")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "exactly one cached-verdict call site per boot"
+        );
+        assert!(
+            calls[0] > local_at && calls[0] < rewrap_at,
+            "the cached verdict must run after the local attestation, before the rewrap branch"
+        );
+        let helper = generated_method_body(&loader, "verifyCachedVerdictIfEnabled")
+            .expect("loader must define verifyCachedVerdictIfEnabled");
+        for probe in [
+            "const v0, 0x1007",
+            "Ljava/lang/Boolean;->booleanValue()Z",
+            "NativeShield;->getStrongGateEvidence()[B",
+            "readCachedVerdictFile(Landroid/content/Context;Ljava/lang/String;)[B",
+            "cachedVerdictChallenge(Landroid/content/Context;)[B",
+            "NativeShield;->verifyCachedVerdict([B[B[B[BJ)I",
+            "currentTimeMillis()J",
+            "cached verdict unavailable",
+            ".catch Ljava/lang/Throwable;",
+        ] {
+            assert!(
+                helper.contains(probe),
+                "the cached-verdict helper must contain {probe}"
+            );
+        }
+        // The three files, in order: the SPKI first (the pin
+        // check needs it), then the verdict, then the signature.
+        let spki_at = helper
+            .find("\"spki.der\"")
+            .expect("helper must read spki.der");
+        let verdict_at = helper
+            .find("\"verdict.bin\"")
+            .expect("helper must read verdict.bin");
+        let signature_at = helper
+            .find("\"signature.bin\"")
+            .expect("helper must read signature.bin");
+        assert!(
+            spki_at < verdict_at && verdict_at < signature_at,
+            "the cached-verdict files must be read spki, verdict, signature"
+        );
+        // The evidence is only used as a fallback: when the local
+        // attestation already registered evidence, the helper
+        // returns without touching the files.
+        assert!(
+            helper.contains("if-nez v2, :cached_done"),
+            "an already-registered evidence must skip the cached verdict"
+        );
+        let challenge = generated_method_body(&loader, "cachedVerdictChallenge")
+            .expect("loader must define cachedVerdictChallenge");
+        for probe in [
+            "Settings$Secure;->getString",
+            "android_id",
+            "getPackageName()Ljava/lang/String;",
+            "nexora-shield/cached-verdict/v1",
+            "MessageDigest;->digest([B)[B",
+            ".catch Ljava/lang/Exception;",
+        ] {
+            assert!(
+                challenge.contains(probe),
+                "the cached-verdict challenge helper must contain {probe}"
+            );
+        }
+        assert!(
+            !challenge.contains("nexora-shield/local-attestation/v1"),
+            "the cached-verdict challenge must not reuse the local attestation domain"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-cached-verdict-d4");
+    }
+
+    #[test]
+    fn loader_binds_the_rewrap_to_the_registered_evidence() {
+        // Round 11 Fase D, tarea 4: the re-seal binds every copy
+        // to the evidence this boot holds (the AAD), with the
+        // marker recording the hash so a later boot can tell a
+        // rotation from a valid set.
+        let loader = packed_dex_loader_smali(2, false);
+        // The rewrap AAD: the seal and the open both feed the
+        // evidence through `rewrapAad`, and the signatures carry
+        // it as an extra byte[] parameter.
+        let write = generated_method_body(&loader, "writeRewrappedBytes")
+            .expect("loader must define writeRewrappedBytes");
+        assert!(
+            write.contains("writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V"),
+            "writeRewrappedBytes must take the evidence"
+        );
+        assert!(
+            write.contains("rewrapAad(Ljava/lang/String;[B)[B")
+                && write.contains("Cipher;->updateAAD([B)V"),
+            "the seal must bind the evidence as the GCM AAD"
+        );
+        let open = generated_method_body(&loader, "openRewrappedBytes")
+            .expect("loader must define openRewrappedBytes");
+        assert!(
+            open.contains("openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B"),
+            "openRewrappedBytes must take the evidence"
+        );
+        assert!(
+            open.contains("rewrapAad(Ljava/lang/String;[B)[B")
+                && open.contains("Cipher;->updateAAD([B)V"),
+            "the open must use the same AAD as the seal"
+        );
+        let aad =
+            generated_method_body(&loader, "rewrapAad").expect("loader must define rewrapAad");
+        for probe in [
+            "nexora-shield-rewrap-v1",
+            "nexora-shield/rewrap-evidence/v1",
+            "ByteArrayOutputStream",
+        ] {
+            assert!(aad.contains(probe), "rewrapAad must contain {probe}");
+        }
+        // The marker records the binding; the loader compares it
+        // with this boot's evidence before opening.
+        let marker = generated_method_body(&loader, "writeMarkerFile")
+            .expect("loader must define writeMarkerFile");
+        assert!(
+            marker.contains("writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V"),
+            "writeMarkerFile must take the evidence"
+        );
+        for probe in [
+            ";evidence_bound=true;evidence_sha256=",
+            ";evidence_bound=false",
+        ] {
+            assert!(marker.contains(probe), "the marker must record {probe}");
+        }
+        let rewrapped = generated_method_body(&loader, "tryLoadRewrapped")
+            .expect("loader must define tryLoadRewrapped");
+        assert!(
+            rewrapped.contains("markerEvidenceMatches(Landroid/content/Context;[B)Z")
+                && rewrapped.contains("NEXORA_REWRAP_RECOVERED:evidence-rotated"),
+            "the rewrapped load must check the marker evidence and recover on rotation"
+        );
+        assert!(
+            rewrapped.contains("NativeShield;->getStrongGateEvidence()[B"),
+            "the rewrapped load must read this boot's evidence"
+        );
+        let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+            .expect("loader must define rewrapFirstBoot");
+        assert!(
+            first_boot.contains("NativeShield;->getStrongGateEvidence()[B")
+                && first_boot.contains(
+                    "writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V"
+                )
+                && first_boot
+                    .contains("writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V"),
+            "the first-boot flow must seal and mark under this boot's evidence"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-rewrap-evidence-d4");
     }
 
     #[test]
