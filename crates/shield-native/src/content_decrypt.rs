@@ -102,10 +102,11 @@ use crate::obfuscated_messages::{
 };
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
-    deobfuscate, derive_content_root, open_aead, sha256, unwrap_wrapped_content_key, BuildIdentity,
-    KeyDomain, KeySchedule,
+    deobfuscate, derive_content_root_gated, open_aead, sha256, unwrap_wrapped_content_key,
+    BuildIdentity, ContentKeyGate, KeyDomain, KeySchedule,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 /// Magic at the start of every v2 packed `.dat` asset. Must match
@@ -159,6 +160,19 @@ pub const ATTESTATION_CLOUD_PROJECT_SLOT: u32 = 4100;
 /// Must match the executor's binding
 /// (`shield-core::runtime_diversity::ATTESTATION_ENABLED_SLOT`).
 pub const ATTESTATION_ENABLED_SLOT: u32 = 4101;
+/// Reserved image slot for the STRONG gate (round 11 Fase D,
+/// tarea 2, PLAN-ROUND-11.md §6.6): whether this build requires
+/// verified `MEETS_STRONG_INTEGRITY` evidence before the
+/// decryptor opens sealed content, as a `Bool` `Constant` entry.
+/// The native decryptor reads it with `constant_bits` (a missing
+/// slot reads as no gate — images built before this wiring never
+/// arm it). The executor binds it from the resolved policy
+/// (`requires_strong_attestation`); the runtime derives gated
+/// only when it holds verified STRONG evidence (D3 supplies it),
+/// and refuses to open gate-sealed content otherwise. Must match
+/// the executor's binding
+/// (`shield-core::runtime_diversity::ATTESTATION_STRONG_GATE_SLOT`).
+pub const ATTESTATION_STRONG_GATE_SLOT: u32 = 4102;
 /// Maximum certificates in a v3 signing lineage the open will try.
 /// A lineage longer than this fails closed rather than looping
 /// unboundedly over stub-supplied input.
@@ -228,6 +242,66 @@ pub fn corrupt_key_material(buffer: &mut [u8]) {
 #[must_use]
 pub fn content_derivation_poisoned() -> bool {
     CONTENT_POISONED.load(Ordering::SeqCst)
+}
+
+/// Round 11 Fase D, tarea 2 — verified STRONG evidence, registered
+/// for the life of the process. The value is the binding (SHA-256)
+/// of the attestation evidence the runtime holds; D3 registers it
+/// after verifying the local key attestation (or the Play Integrity
+/// verdict) at first boot, and the JNI binding for that call is D3
+/// work — until then only tests register it. The value itself never
+/// enters the derivation: a build-time seal cannot know a fresh
+/// runtime value, so the *presence* of registered evidence selects
+/// the gated derivation and its absence refuses the open. See the
+/// Fase D notes §5 for the honest limit (domain separation +
+/// fail-closed, not anti-patch by value).
+static STRONG_GATE_EVIDENCE: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+
+/// Register verified STRONG evidence for this process. A later
+/// re-verification replaces the binding.
+pub fn set_strong_gate_evidence(hash: [u8; 32]) {
+    if let Ok(mut slot) = STRONG_GATE_EVIDENCE.lock() {
+        *slot = Some(hash);
+    }
+}
+
+/// Whether verified STRONG evidence is registered for this process.
+#[must_use]
+pub fn strong_gate_evidence_registered() -> bool {
+    STRONG_GATE_EVIDENCE.lock().is_ok_and(|slot| slot.is_some())
+}
+
+/// Clear the registered evidence. The runtime never calls this
+/// within a boot once evidence is registered; it exists so tests
+/// can reset the process-global slot between cases.
+pub fn clear_strong_gate_evidence() {
+    if let Ok(mut slot) = STRONG_GATE_EVIDENCE.lock() {
+        *slot = None;
+    }
+}
+
+/// Whether this runtime image requires verified STRONG evidence
+/// before sealed content opens (round 11 Fase D, tarea 2): the
+/// Constant slot 4102 bound by the executor. A missing slot reads
+/// as no gate — images built before this wiring never arm it.
+#[must_use]
+pub fn strong_gate_required(image: &RuntimeImage) -> bool {
+    image
+        .constant_bits(ATTESTATION_STRONG_GATE_SLOT)
+        .is_ok_and(|bits| bits != 0)
+}
+
+/// The content-key gate for one open of `image`: `StrongGate`
+/// exactly when the image requires the gate AND verified evidence
+/// is registered; `Ungated` when the image carries no gate.
+/// Returns `None` when the image requires the gate and no evidence
+/// is registered — the caller refuses the open with its own
+/// generic error before any derivation is attempted.
+pub(crate) fn gate_for_open(image: &RuntimeImage) -> Option<ContentKeyGate> {
+    if !strong_gate_required(image) {
+        return Some(ContentKeyGate::Ungated);
+    }
+    strong_gate_evidence_registered().then_some(ContentKeyGate::StrongGate)
 }
 
 fn generic() -> RuntimeError {
@@ -348,9 +422,10 @@ fn v2_aad(
 /// the direct derivation, and the unwrapped key is zeroed
 /// immediately after the AEAD open — before the checksum and nonce
 /// checks — so no unwrapped key survives the call either way.
-/// Every failure — poisoned derivation, bad lineage, corrupt header,
-/// salt mismatch, AEAD failure, checksum or nonce mismatch — reports
-/// the one generic error.
+/// Every failure — poisoned derivation, a gate-sealed image
+/// opened without registered STRONG evidence, bad lineage, corrupt
+/// header, salt mismatch, AEAD failure, checksum or nonce mismatch
+/// — reports the one generic error.
 /// # Errors
 /// Fails closed (generic error) on any mismatch; a failure never
 /// yields plaintext.
@@ -376,13 +451,23 @@ pub fn open_packed_dex_v2(
     if packed[8] != PACKED_DEX_V2_VERSION {
         return Err(generic());
     }
+    // Round 11 Fase D, tarea 2: a gate-sealed image refuses before
+    // any derivation when no verified STRONG evidence is registered
+    // for this process. The gate is read from the image itself
+    // (slot 4102), so an ungated image opens exactly as before.
+    let gate = gate_for_open(image).ok_or_else(generic)?;
     let constants = build_constants(image)?;
     let identity =
         BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| generic())?;
     for certificate_sha256 in certificate_sha256s {
-        if let Ok(plain) =
-            try_open_once(&constants, &identity, certificate_sha256, packed, unit_name)
-        {
+        if let Ok(plain) = try_open_once(
+            &constants,
+            &identity,
+            certificate_sha256,
+            packed,
+            unit_name,
+            gate,
+        ) {
             return Ok(plain);
         }
     }
@@ -409,9 +494,10 @@ fn try_open_once(
     certificate_sha256: &[u8; 32],
     packed: &[u8],
     unit_name: &str,
+    gate: ContentKeyGate,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let root =
-        derive_content_root(certificate_sha256, constants, identity).map_err(|_| generic())?;
+    let root = derive_content_root_gated(certificate_sha256, constants, identity, gate)
+        .map_err(|_| generic())?;
     let schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
     let salt: [u8; PACKED_DEX_V2_SALT_LEN] = packed[9..25].try_into().map_err(|_| generic())?;
     let nonce: [u8; PACKED_DEX_V2_NONCE_LEN] = packed[25..49].try_into().map_err(|_| generic())?;
@@ -515,13 +601,18 @@ pub fn reveal_runtime_image(
             MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
         ));
     }
+    // Round 11 Fase D, tarea 2: same gate as the DEX open — a
+    // gate-sealed image refuses before any derivation when no
+    // verified STRONG evidence is registered for this process.
+    let gate = gate_for_open(image)
+        .ok_or_else(|| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let constants = build_constants(image)
         .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let identity = BuildIdentity::new(&image.application_id, &image.build_id)
         .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let mut last_error = RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN);
     for certificate_sha256 in certificate_sha256s {
-        match try_reveal_once(&constants, &identity, certificate_sha256, image) {
+        match try_reveal_once(&constants, &identity, certificate_sha256, image, gate) {
             Ok(revealed) => return Ok(revealed),
             Err(error) => last_error = error,
         }
@@ -539,8 +630,9 @@ fn try_reveal_once(
     identity: &BuildIdentity,
     certificate_sha256: &[u8; 32],
     image: &RuntimeImage,
+    gate: ContentKeyGate,
 ) -> Result<RuntimeImage, RuntimeError> {
-    let root = derive_content_root(certificate_sha256, constants, identity)
+    let root = derive_content_root_gated(certificate_sha256, constants, identity, gate)
         .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
     let schedule = KeySchedule::new(root.as_ref(), identity.clone())
         .map_err(|_| RuntimeError::obfuscated(MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN))?;
@@ -571,13 +663,19 @@ mod tests {
         // and the stub reads them with `NativeShield.constant`.
         assert_eq!(ATTESTATION_CLOUD_PROJECT_SLOT, 4100);
         assert_eq!(ATTESTATION_ENABLED_SLOT, 4101);
+        assert_eq!(ATTESTATION_STRONG_GATE_SLOT, 4102);
         assert_ne!(
             ATTESTATION_CLOUD_PROJECT_SLOT, ATTESTATION_ENABLED_SLOT,
             "the two wiring slots must differ"
         );
+        assert_ne!(
+            ATTESTATION_ENABLED_SLOT, ATTESTATION_STRONG_GATE_SLOT,
+            "the gate slot must differ from the wiring slots"
+        );
         for slot in NATIVE_CONSTANT_SLOTS {
             assert_ne!(slot, ATTESTATION_CLOUD_PROJECT_SLOT);
             assert_ne!(slot, ATTESTATION_ENABLED_SLOT);
+            assert_ne!(slot, ATTESTATION_STRONG_GATE_SLOT);
         }
     }
 

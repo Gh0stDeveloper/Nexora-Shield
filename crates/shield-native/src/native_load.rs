@@ -195,15 +195,15 @@
 //! API 24 temp path) is B3, a later task: nothing here claims a boot.
 
 use crate::content_decrypt::{
-    build_constants, content_derivation_poisoned, fnv1a32, MAX_LINEAGE_CERTIFICATES,
+    build_constants, content_derivation_poisoned, fnv1a32, gate_for_open, MAX_LINEAGE_CERTIFICATES,
     PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC,
     PACKED_DEX_V2_NONCE_LEN, PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 use crate::obfuscated_messages::MSG_NATIVE_LIBRARY_PRELOAD_FAILED;
 use crate::runtime_image::{RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
-    derive_content_root, open_aead, sha256, unwrap_wrapped_content_key, BuildIdentity, KeyDomain,
-    KeySchedule, WhiteBoxTables,
+    derive_content_root_gated, open_aead, sha256, unwrap_wrapped_content_key, BuildIdentity,
+    ContentKeyGate, KeyDomain, KeySchedule, WhiteBoxTables,
 };
 use zeroize::Zeroizing;
 
@@ -597,6 +597,10 @@ pub fn open_native_container_for_preload(
     if certificate_sha256s.is_empty() || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES {
         return Err(generic());
     }
+    // Round 11 Fase D, tarea 2: same gate as the DEX open — a
+    // gate-sealed container refuses before any derivation when no
+    // verified STRONG evidence is registered for this process.
+    let gate = gate_for_open(image).ok_or_else(generic)?;
     let constants = build_constants(image)?;
     let identity =
         BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| generic())?;
@@ -607,6 +611,7 @@ pub fn open_native_container_for_preload(
             certificate_sha256,
             container,
             expected_abi,
+            gate,
         ) {
             return Ok(verified);
         }
@@ -620,9 +625,10 @@ fn try_open_once_for_preload(
     certificate_sha256: &[u8; 32],
     container: &[u8],
     expected_abi: &str,
+    gate: ContentKeyGate,
 ) -> Result<Vec<VerifiedNativeLibrary>, RuntimeError> {
-    let root =
-        derive_content_root(certificate_sha256, constants, identity).map_err(|_| generic())?;
+    let root = derive_content_root_gated(certificate_sha256, constants, identity, gate)
+        .map_err(|_| generic())?;
     let schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
     // Tables are rebuilt per attempt (never cached), exactly as
     // the DEX open does for a wrapped unit; a legacy-layout
@@ -1295,7 +1301,13 @@ mod tests {
 
     fn test_schedule() -> KeySchedule {
         let identity = BuildIdentity::new("com.example.app", "build-1").expect("identity");
-        let root = derive_content_root(&[0x42_u8; 32], &[7_u8; 32], &identity).expect("root");
+        let root = derive_content_root_gated(
+            &[0x42_u8; 32],
+            &[7_u8; 32],
+            &identity,
+            ContentKeyGate::Ungated,
+        )
+        .expect("root");
         KeySchedule::new(root.as_ref(), identity).expect("schedule")
     }
 

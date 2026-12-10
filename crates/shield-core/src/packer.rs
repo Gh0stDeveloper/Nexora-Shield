@@ -850,6 +850,13 @@ pub struct PackingSchedule {
     /// Keystore. Baked into the generated stub as a constant, so
     /// the profile decision travels with the artifact.
     pub require_hardware_keystore: bool,
+    /// Round 11 Fase D, tarea 2: whether this schedule's content
+    /// root derived with the STRONG-gate domain ingredient
+    /// (`derive_content_root_gated`, `ContentKeyGate::StrongGate`).
+    /// Recorded for the evidence; the runtime image carries the
+    /// same bit as Constant slot 4102, and the runtime derives
+    /// gated only when it holds verified STRONG evidence.
+    pub strong_gate: bool,
 }
 
 impl PartialEq for PackingSchedule {
@@ -863,6 +870,7 @@ impl PartialEq for PackingSchedule {
             && self.loader_min_sdk == other.loader_min_sdk
             && self.loader_profile == other.loader_profile
             && self.require_hardware_keystore == other.require_hardware_keystore
+            && self.strong_gate == other.strong_gate
             // Tables are compared by presence only: the tables are a
             // deterministic function of the binding above (same root,
             // identity and constants reproduce identical tables), so
@@ -925,7 +933,7 @@ impl PackingSchedule {
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} rewrap_alias={} rewrap_version={} whitebox={}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} strong_gate={} rewrap_alias={} rewrap_version={} whitebox={}",
             self.format,
             self.constants_source,
             self.sealed_image_entries,
@@ -934,6 +942,7 @@ impl PackingSchedule {
             self.loader_min_sdk,
             self.loader_profile.as_str(),
             self.require_hardware_keystore,
+            self.strong_gate,
             crate::keystore_rewrap::REWRAP_KEY_ALIAS,
             crate::keystore_rewrap::REWRAP_KEY_VERSION,
             if self.white_box_wrapped() {
@@ -3516,6 +3525,7 @@ mod tests {
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
+            strong_gate: false,
         };
         assert!(with_tables.white_box_wrapped());
         assert!(
@@ -3552,6 +3562,7 @@ mod tests {
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
+            strong_gate: false,
         };
         assert!(!without_tables.white_box_wrapped());
         assert!(
@@ -4509,6 +4520,7 @@ mod tests {
             loader_min_sdk: 24,
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
+            strong_gate: false,
         };
         let line = on_disk.evidence_line();
         assert!(
@@ -4534,6 +4546,7 @@ mod tests {
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Hardened,
             require_hardware_keystore: true,
+            strong_gate: false,
         };
         let line = in_memory.evidence_line();
         assert!(

@@ -173,6 +173,21 @@ impl EffectiveProductionPolicy {
         self.enabled_mask & control.mask() != 0
     }
 
+    /// Round 11 Fase D, tarea 2: whether the attestation stage must
+    /// promote only on `MEETS_STRONG_INTEGRITY` (the STRONG gate).
+    /// The gate is on exactly when attestation is enabled and the
+    /// profile is not Standard: Maximum requires STRONG whenever
+    /// attestation runs (it is part of Maximum's definition, plan
+    /// §6.2.4/§7.1), Hardened requires it when the user activates
+    /// attestation, and Standard keeps the phase-G bar
+    /// (`MEETS_DEVICE_INTEGRITY` + `PLAY_RECOGNIZED`, no STRONG).
+    /// With attestation off the gate is off in every profile and
+    /// the stage does not block.
+    #[must_use]
+    pub fn requires_strong_attestation(self) -> bool {
+        self.enabled(ProductionControl::Attestation) && self.profile != ProtectionProfile::Standard
+    }
+
     /// Round 10 phase B: whether the first boot must refuse
     /// fail-closed when the device cannot provide hardware
     /// Keystore (TEE or `StrongBox`).
@@ -256,6 +271,41 @@ mod tests {
         assert!(overrides.set(C::Diversity, true).is_ok());
         assert!(overrides.set(C::Diversity, false).is_err());
         assert!("native-shields".parse::<C>().is_err());
+    }
+
+    /// Round 11 Fase D, tarea 2: the STRONG gate is on exactly when
+    /// attestation is enabled and the profile is not Standard —
+    /// Maximum and Hardened with attestation on require STRONG,
+    /// Standard with attestation on keeps the phase-G bar, and
+    /// attestation off means no gate in any profile.
+    #[test]
+    fn strong_gate_requires_attestation_on_and_a_non_standard_profile() {
+        let off = O::default();
+        for profile in [
+            ProtectionProfile::Standard,
+            ProtectionProfile::Hardened,
+            ProtectionProfile::Maximum,
+        ] {
+            let resolved = P::resolve(profile, &off).unwrap_or_else(|_| unreachable!());
+            assert!(
+                !resolved.requires_strong_attestation(),
+                "attestation off must never arm the gate ({profile:?})"
+            );
+        }
+        let mut on = O::default();
+        assert!(on.set(C::Attestation, true).is_ok());
+        let standard =
+            P::resolve(ProtectionProfile::Standard, &on).unwrap_or_else(|_| unreachable!());
+        assert!(
+            !standard.requires_strong_attestation(),
+            "Standard keeps the phase-G bar even with attestation on"
+        );
+        let hardened =
+            P::resolve(ProtectionProfile::Hardened, &on).unwrap_or_else(|_| unreachable!());
+        assert!(hardened.requires_strong_attestation());
+        let maximum =
+            P::resolve(ProtectionProfile::Maximum, &on).unwrap_or_else(|_| unreachable!());
+        assert!(maximum.requires_strong_attestation());
     }
 
     /// Round 10 phase B: the hardware-Keystore requirement

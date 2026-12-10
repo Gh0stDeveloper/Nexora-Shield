@@ -12,12 +12,14 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use nexora_shield_crypto::{
-    derive_content_root, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain, KeySchedule,
+    derive_content_root, derive_content_root_gated, seal_aead, sha256, BuildIdentity,
+    ConstantValue, ContentKeyGate, KeyDomain, KeySchedule,
 };
 use nexora_shield_native::{
-    build_constants, open_packed_dex_v2, RuntimeImage, NATIVE_CONSTANT_SLOTS,
-    PACKED_DEX_V2_HEADER_LEN, PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC,
-    PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
+    build_constants, clear_strong_gate_evidence, open_packed_dex_v2, set_strong_gate_evidence,
+    strong_gate_evidence_registered, strong_gate_required, RuntimeImage,
+    ATTESTATION_STRONG_GATE_SLOT, NATIVE_CONSTANT_SLOTS, PACKED_DEX_V2_HEADER_LEN,
+    PACKED_DEX_V2_HEADER_LEN_WB, PACKED_DEX_V2_MAGIC, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
 };
 
 const CERT_A: [u8; 32] = [0x42; 32];
@@ -60,6 +62,29 @@ fn schedule_for(image: &RuntimeImage, cert: &[u8; 32]) -> KeySchedule {
     let identity = BuildIdentity::new(&image.application_id, &image.build_id).expect("identity");
     let root = derive_content_root(cert, &constants, &identity).expect("root");
     KeySchedule::new(root.as_ref(), identity).expect("schedule")
+}
+
+/// Round 11 Fase D, tarea 2: the schedule for a gate-sealed unit
+/// — the content root derives with the STRONG-gate domain label,
+/// so it differs from the ungated root for the same certificate
+/// and constants.
+fn schedule_for_gated(image: &RuntimeImage, cert: &[u8; 32]) -> KeySchedule {
+    let constants = build_constants(image).expect("build constants");
+    let identity = BuildIdentity::new(&image.application_id, &image.build_id).expect("identity");
+    let root = derive_content_root_gated(cert, &constants, &identity, ContentKeyGate::StrongGate)
+        .expect("gated root");
+    KeySchedule::new(root.as_ref(), identity).expect("schedule")
+}
+
+/// A bound-constants image with the STRONG gate armed (slot 4102
+/// bound to true) — the image the executor emits for a
+/// Hardened/Maximum build with attestation on.
+fn test_image_with_gate() -> RuntimeImage {
+    let mut image = test_image(true);
+    image
+        .protect_constant(ATTESTATION_STRONG_GATE_SLOT, &ConstantValue::Bool(true))
+        .expect("bind the strong-gate slot");
+    image
 }
 
 fn fnv1a32(bytes: &[u8]) -> u32 {
@@ -487,4 +512,74 @@ fn open_v2_round_trip_real_nexora_player_dex() {
     assert_eq!(opened, dex, "Player DEX must round-trip byte for byte");
     // A different certificate does not open the real seal either.
     assert!(open_packed_dex_v2(&image, &[CERT_B], &sealed, "classes.dat").is_err());
+}
+
+/// Round 11 Fase D, tarea 2: the native STRONG gate end to end.
+///
+/// One test holds every phase that touches the process-global
+/// evidence slot, in sequence — the tests in this binary run in
+/// parallel, so two tests registering/clearing evidence would
+/// race each other. Phases: (1) a gate-sealed unit refuses with
+/// the generic error while no evidence is registered; (2) with
+/// evidence registered it opens; (3) a seal under the *ungated*
+/// root does not open on a gate-on image even with evidence
+/// registered (domain separation — the gated derivation is a
+/// different root); (4) the gate composes with the lineage (the
+/// rotated certificate opens through it); (5) clearing the
+/// evidence refuses the gated seal again. An ungated image is
+/// unaffected throughout (covered by the round-trip tests above,
+/// which run with no evidence registered).
+#[test]
+fn open_v2_strong_gate_requires_registered_evidence() {
+    let image = test_image_with_gate();
+    assert!(strong_gate_required(&image));
+    assert!(!strong_gate_required(&test_image(true)));
+    let plain = b"dex\n035\0gate-sealed unit bytes";
+    let gated_schedule = schedule_for_gated(&image, &CERT_A);
+    let sealed = seal_v2(plain, "classes.dat", &gated_schedule);
+
+    // (1) No evidence registered: generic refusal, never plaintext.
+    clear_strong_gate_evidence();
+    assert!(!strong_gate_evidence_registered());
+    let error = open_packed_dex_v2(&image, &[CERT_A], &sealed, "classes.dat")
+        .expect_err("a gate-sealed unit must refuse without evidence");
+    assert_eq!(error.to_string(), "packed DEX failed to open");
+    assert!(!error.to_string().contains("STRONG"));
+    assert!(!error.to_string().contains("evidence"));
+
+    // (2) Evidence registered: opens.
+    set_strong_gate_evidence([0xAB; 32]);
+    assert!(strong_gate_evidence_registered());
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_A], &sealed, "classes.dat")
+            .expect("gate-sealed unit opens with evidence"),
+        plain
+    );
+
+    // (3) Domain separation: a seal under the ungated root does
+    // not open on a gate-on image, even with evidence registered.
+    let ungated_schedule = schedule_for(&image, &CERT_A);
+    let ungated_sealed = seal_v2(plain, "classes.dat", &ungated_schedule);
+    assert!(
+        open_packed_dex_v2(&image, &[CERT_A], &ungated_sealed, "classes.dat").is_err(),
+        "an ungated seal must not open through the gated derivation"
+    );
+
+    // (4) The gate composes with the lineage: a gated seal under
+    // the rotated certificate opens through [A, B] with evidence.
+    let gated_schedule_b = schedule_for_gated(&image, &CERT_B);
+    let sealed_b = seal_v2(plain, "classes.dat", &gated_schedule_b);
+    assert_eq!(
+        open_packed_dex_v2(&image, &[CERT_A, CERT_B], &sealed_b, "classes.dat")
+            .expect("rotated certificate opens through the gate"),
+        plain
+    );
+
+    // (5) Evidence cleared: the gated seal refuses again.
+    clear_strong_gate_evidence();
+    assert!(!strong_gate_evidence_registered());
+    assert!(
+        open_packed_dex_v2(&image, &[CERT_A], &sealed, "classes.dat").is_err(),
+        "clearing the evidence must re-arm the gate"
+    );
 }

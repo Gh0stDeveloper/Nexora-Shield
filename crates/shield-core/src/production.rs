@@ -923,7 +923,7 @@ mod tests {
             requirement: "required".to_owned(),
             integration: "production-integrated".to_owned(),
             artifact_sha256: Some("bb".to_owned()),
-            detail: "provider=sample-hmac server=https://attestation.example.invalid/v1/verify verdict=verified reason_code=sample_token_verified verified_at_unix_ms=1700000000000 application_id=com.test.app build_id=test-build output_sha256=bb"
+            detail: "provider=sample-hmac server=https://attestation.example.invalid/v1/verify verdict=verified reason_code=sample_token_verified strong_integrity=false verified_at_unix_ms=1700000000000 application_id=com.test.app build_id=test-build output_sha256=bb"
                 .to_owned(),
         };
         assert!(selected

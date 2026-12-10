@@ -158,6 +158,7 @@ impl AttestationVerifier for StubVerifier {
             server: self.server().to_owned(),
             verdict: self.verdict,
             reason_code: "sample_token_verified".to_owned(),
+            strong_integrity: false,
             verified_at_unix_ms: 1_700_000_000_000,
         })
     }

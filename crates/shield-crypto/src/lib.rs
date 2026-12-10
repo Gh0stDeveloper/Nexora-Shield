@@ -47,8 +47,9 @@ pub use container::{
 pub use entry_obfuscation::{obscure_entry_bytes, reveal_entry_bytes};
 pub use error::{DataProtectionError, Result};
 pub use key::{
-    derive_content_root, hex_lower, sha256, unwrap_wrapped_content_key, BuildIdentity, KeyDomain,
-    KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN, NONCE_LEN, ROOT_SECRET_LEN,
+    derive_content_root, derive_content_root_gated, hex_lower, sha256, unwrap_wrapped_content_key,
+    BuildIdentity, ContentKeyGate, KeyDomain, KeySchedule, CONTENT_KEY_LEN, ITEM_ID_LEN, NONCE_LEN,
+    ROOT_SECRET_LEN, STRONG_GATE_LABEL,
 };
 pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,

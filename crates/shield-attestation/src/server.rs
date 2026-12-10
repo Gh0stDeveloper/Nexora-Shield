@@ -235,6 +235,11 @@ impl AttestationEvidenceVerifier for SampleHmacEvidenceAuthenticator {
             provider: self.provider.clone(),
             verdict: AttestationVerdict::Verified,
             reason_code: "sample_token_verified".into(),
+            // The sample double has no device level to report: it
+            // verifies the token MAC, not a device. It must never
+            // claim STRONG — the graph's STRONG gate refuses a
+            // `false` here when the gate requires it.
+            strong_integrity: false,
             checks: vec![
                 "challenge_validity".to_owned(),
                 "evidence_binding".to_owned(),

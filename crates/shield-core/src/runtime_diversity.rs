@@ -268,6 +268,12 @@ impl RuntimeDiversity {
     /// / `ATTESTATION_ENABLED_SLOT`).
     pub(super) const ATTESTATION_CLOUD_PROJECT_SLOT: u32 = 4100;
     pub(super) const ATTESTATION_ENABLED_SLOT: u32 = 4101;
+    /// Reserved image slot for the STRONG gate (round 11 Fase D,
+    /// tarea 2): whether this build requires verified STRONG
+    /// evidence before the decryptor opens sealed content
+    /// (`Bool`). Same reserved range; must match the runtime side
+    /// (`shield-native::content_decrypt::ATTESTATION_STRONG_GATE_SLOT`).
+    pub(super) const ATTESTATION_STRONG_GATE_SLOT: u32 = 4102;
 
     /// Bind the per-build diversified native constants into the image.
     ///

@@ -244,6 +244,12 @@ pub struct AttestationWiring {
     /// Google Cloud project number (`0` = none: a
     /// Play-distributed app needs no number).
     pub cloud_project_number: u64,
+    /// Whether this build requires verified `MEETS_STRONG_INTEGRITY`
+    /// evidence before the decryptor opens sealed content (round 11
+    /// Fase D, tarea 2): the STRONG gate. Resolved from the profile
+    /// (`requires_strong_attestation`); the runtime image carries
+    /// it as Constant slot 4102.
+    pub strong_gate: bool,
 }
 impl fmt::Debug for AndroidRuntimePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -926,6 +932,7 @@ impl AndroidRuntimePlan {
         mut self,
         enabled: bool,
         cloud_project_number: u64,
+        strong_gate: bool,
     ) -> Result<Self> {
         if self.guard.is_some() {
             return Err(refuse(
@@ -949,9 +956,20 @@ impl AndroidRuntimePlan {
                 )),
             )
             .map_err(|_| refuse("attestation cloud project binding failed"))?;
+        // Round 11 Fase D, tarea 2: the STRONG gate bit travels in
+        // the image alongside the wiring, so the native decryptor
+        // can read it with `constant_bits` — a missing slot (an
+        // image built before this wiring) reads as no gate.
+        self.image
+            .protect_constant(
+                diversity::RuntimeDiversity::ATTESTATION_STRONG_GATE_SLOT,
+                &nexora_shield_crypto::ConstantValue::Bool(strong_gate),
+            )
+            .map_err(|_| refuse("attestation strong gate binding failed"))?;
         self.attestation_wiring = Some(AttestationWiring {
             enabled,
             cloud_project_number,
+            strong_gate,
         });
         Ok(self)
     }

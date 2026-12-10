@@ -49,8 +49,8 @@ pub use android_runtime::{
     RuntimeStageEvidence, SmaliTools,
 };
 pub use attestation_executor::{
-    verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
-    AttestationCheckVerdict, AttestationVerifier, NO_ATTESTATION_PROVIDER,
+    verify_attestation_outcome, verify_strong_gate_outcome, AttestationCheckOutcome,
+    AttestationCheckRequest, AttestationCheckVerdict, AttestationVerifier, NO_ATTESTATION_PROVIDER,
 };
 pub use attestation_flow::{
     system_attestation_clock, AttestationClock, AttestationFlowVerifier, BUILD_ATTESTATION_FEATURE,

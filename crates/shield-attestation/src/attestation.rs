@@ -82,6 +82,15 @@ pub struct AttestationVerification {
     pub provider: String,
     pub verdict: AttestationVerdict,
     pub reason_code: String,
+    /// Whether the verified verdict included `MEETS_STRONG_INTEGRITY`
+    /// (round 11 Fase D, tarea 2): what the device achieved, reported
+    /// independently of whether the policy required it. The graph's
+    /// STRONG gate reads this field — a verifier that cannot know the
+    /// device level (the sample HMAC double) reports `false`, never
+    /// a guessed `true`. A `Rejected` verdict never reaches a caller
+    /// as a verification, so this field is only meaningful alongside
+    /// `verdict == Verified`.
+    pub strong_integrity: bool,
     /// The checks this verifier actually ran, in order, for this verdict.
     ///
     /// The sample HMAC verifier reports

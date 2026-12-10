@@ -396,6 +396,15 @@ impl PlayIntegrityVerdictPolicy {
             provider: PLAY_INTEGRITY_PROVIDER.to_owned(),
             verdict: AttestationVerdict::Verified,
             reason_code: "play_integrity_verified".to_owned(),
+            // What the device achieved, reported independently of
+            // whether this policy required it: the graph's STRONG
+            // gate reads this field. A verdict with only
+            // MEETS_DEVICE_INTEGRITY reports `false` here and still
+            // verifies under the default policy.
+            strong_integrity: verdict
+                .device_recognition_verdicts
+                .iter()
+                .any(|verdict| verdict == "MEETS_STRONG_INTEGRITY"),
             checks: Self::CHECKS.iter().map(ToString::to_string).collect(),
             verified_at_unix_ms: now_unix_ms,
         })
@@ -580,10 +589,86 @@ mod tests {
         let challenge = challenge();
         let json = verdict_json(&play_integrity_nonce(&challenge), 1_700_000_050_000);
         let verdict = PlayIntegrityVerdict::from_decoded_json(json.as_bytes())?;
-        assert!(PlayIntegrityVerdictPolicy::default()
-            .evaluate(&verdict, &challenge, 1_700_000_060_000)
-            .is_ok());
+        let verification = PlayIntegrityVerdictPolicy::default().evaluate(
+            &verdict,
+            &challenge,
+            1_700_000_060_000,
+        )?;
+        assert_eq!(verification.verdict, AttestationVerdict::Verified);
+        assert!(
+            !verification.strong_integrity,
+            "a DEVICE-only verdict reports no STRONG level"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn strong_verdict_reports_strong_integrity_under_both_policies() -> Result<()> {
+        let challenge = challenge();
+        let json = verdict_json(&play_integrity_nonce(&challenge), 1_700_000_050_000).replace(
+            r#""MEETS_BASIC_INTEGRITY","MEETS_DEVICE_INTEGRITY""#,
+            r#""MEETS_BASIC_INTEGRITY","MEETS_DEVICE_INTEGRITY","MEETS_STRONG_INTEGRITY""#,
+        );
+        let verdict = PlayIntegrityVerdict::from_decoded_json(json.as_bytes())?;
+        for policy in [
+            PlayIntegrityVerdictPolicy::default(),
+            PlayIntegrityVerdictPolicy {
+                require_strong_integrity: true,
+                ..PlayIntegrityVerdictPolicy::default()
+            },
+        ] {
+            let verification = policy.evaluate(&verdict, &challenge, 1_700_000_060_000)?;
+            assert_eq!(verification.verdict, AttestationVerdict::Verified);
+            assert!(
+                verification.strong_integrity,
+                "a STRONG verdict must report strong_integrity=true"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_only_verdict_is_rejected_by_both_policies() {
+        let challenge = challenge();
+        let json = verdict_json(&play_integrity_nonce(&challenge), 1_700_000_050_000).replace(
+            r#""MEETS_BASIC_INTEGRITY","MEETS_DEVICE_INTEGRITY""#,
+            r#""MEETS_VIRTUAL_INTEGRITY""#,
+        );
+        let verdict = PlayIntegrityVerdict::from_decoded_json(json.as_bytes()).unwrap();
+        for policy in [
+            PlayIntegrityVerdictPolicy::default(),
+            PlayIntegrityVerdictPolicy {
+                require_strong_integrity: true,
+                ..PlayIntegrityVerdictPolicy::default()
+            },
+        ] {
+            let result = policy.evaluate(&verdict, &challenge, 1_700_000_060_000);
+            assert!(result.is_err(), "an emulator verdict must never verify");
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("MEETS_DEVICE_INTEGRITY"));
+        }
+    }
+
+    #[test]
+    fn device_only_verdict_is_rejected_when_strong_is_required() {
+        let challenge = challenge();
+        let json = verdict_json(&play_integrity_nonce(&challenge), 1_700_000_050_000);
+        let verdict = PlayIntegrityVerdict::from_decoded_json(json.as_bytes()).unwrap();
+        let strict = PlayIntegrityVerdictPolicy {
+            require_strong_integrity: true,
+            ..PlayIntegrityVerdictPolicy::default()
+        };
+        let result = strict.evaluate(&verdict, &challenge, 1_700_000_060_000);
+        assert!(
+            result.is_err(),
+            "DEVICE without STRONG must fail a STRONG policy"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("MEETS_STRONG_INTEGRITY"));
     }
 
     #[test]

@@ -104,6 +104,13 @@ pub struct AttestationCheckOutcome {
     pub verdict: AttestationCheckVerdict,
     /// Provider reason code, e.g. `"sample_token_verified"`.
     pub reason_code: String,
+    /// Whether the verified verdict included `MEETS_STRONG_INTEGRITY`
+    /// (round 11 Fase D, tarea 2): what the device achieved, as the
+    /// verifier reported it. The graph's STRONG gate reads this
+    /// field — a verifier that cannot know the device level (the
+    /// sample HMAC double) reports `false`, never a guessed `true`.
+    /// Only meaningful alongside `verdict == Verified`.
+    pub strong_integrity: bool,
     /// Unix time (ms) the provider verified at.
     pub verified_at_unix_ms: u64,
 }
@@ -114,11 +121,12 @@ impl AttestationCheckOutcome {
     #[must_use]
     pub fn detail(&self, request: &AttestationCheckRequest) -> String {
         format!(
-            "provider={} server={} verdict={} reason_code={} verified_at_unix_ms={} application_id={} build_id={} output_sha256={}",
+            "provider={} server={} verdict={} reason_code={} strong_integrity={} verified_at_unix_ms={} application_id={} build_id={} output_sha256={}",
             self.provider,
             self.server,
             self.verdict.as_str(),
             self.reason_code,
+            self.strong_integrity,
             self.verified_at_unix_ms,
             request.application_id,
             request.build_id,
@@ -197,6 +205,38 @@ pub fn verify_attestation_outcome(
     Ok(outcome.detail(request))
 }
 
+/// Verify an attestation outcome against the STRONG gate (round 11
+/// Fase D, tarea 2): the phase-G check first, then — only when
+/// `require_strong` is true — the level the device achieved.
+///
+/// The gate is the profile rule, not the verifier's: the verifier
+/// reports what the device achieved (`strong_integrity`), and this
+/// function refuses a `Verified` outcome that did not achieve
+/// STRONG when the profile requires it. With `require_strong`
+/// false it behaves exactly like [`verify_attestation_outcome`]
+/// (the phase-G regression: attestation on in Standard keeps the
+/// DEVICE + `PLAY_RECOGNIZED` bar, no STRONG requirement).
+///
+/// # Errors
+///
+/// Returns the exact rejection reason when the verdict is not
+/// `Verified`, when the outcome names nothing, or — with the gate
+/// on — when the device did not achieve `MEETS_STRONG_INTEGRITY`.
+pub fn verify_strong_gate_outcome(
+    request: &AttestationCheckRequest,
+    outcome: &AttestationCheckOutcome,
+    require_strong: bool,
+) -> Result<String> {
+    let detail = verify_attestation_outcome(request, outcome)?;
+    if require_strong && !outcome.strong_integrity {
+        return Err(CoreError::InvalidRequest(format!(
+            "attestation verification did not achieve MEETS_STRONG_INTEGRITY: provider '{}' server '{}' reason '{}' output_sha256={} — the profile requires STRONG hardware attestation for the decryptor gate; no APK created",
+            outcome.provider, outcome.server, outcome.reason_code, request.output_sha256,
+        )));
+    }
+    Ok(detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +265,7 @@ mod tests {
                 server: self.server().to_owned(),
                 verdict: self.verdict,
                 reason_code: "sample_token_verified".to_owned(),
+                strong_integrity: false,
                 verified_at_unix_ms: 1_700_000_000_000,
             })
         }
@@ -316,6 +357,7 @@ mod tests {
             server: "https://attestation.example.invalid/v1/verify".to_owned(),
             verdict: AttestationCheckVerdict::Verified,
             reason_code: "sample_token_verified".to_owned(),
+            strong_integrity: false,
             verified_at_unix_ms: 1_700_000_000_000,
         };
         let result = verify_attestation_outcome(&request, &outcome);
@@ -326,5 +368,67 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    fn outcome_with_level(
+        verdict: AttestationCheckVerdict,
+        strong_integrity: bool,
+    ) -> AttestationCheckOutcome {
+        AttestationCheckOutcome {
+            provider: "play-integrity".to_owned(),
+            server: "https://attestation.example.invalid/v1/verify".to_owned(),
+            verdict,
+            reason_code: "play_integrity_verified".to_owned(),
+            strong_integrity,
+            verified_at_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn strong_gate_promotes_a_strong_verified_outcome() -> Result<()> {
+        let request = request();
+        let outcome = outcome_with_level(AttestationCheckVerdict::Verified, true);
+        let detail = verify_strong_gate_outcome(&request, &outcome, true)?;
+        assert!(detail.contains("strong_integrity=true"), "{detail}");
+        assert!(detail.contains("verdict=verified"), "{detail}");
+        Ok(())
+    }
+
+    #[test]
+    fn strong_gate_refuses_a_verified_outcome_without_strong() {
+        let request = request();
+        let outcome = outcome_with_level(AttestationCheckVerdict::Verified, false);
+        let result = verify_strong_gate_outcome(&request, &outcome, true);
+        assert!(
+            result.is_err(),
+            "DEVICE without STRONG must fail the STRONG gate"
+        );
+        let message = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            message.contains("MEETS_STRONG_INTEGRITY"),
+            "unexpected error: {message}"
+        );
+        assert!(message.contains("no APK created"), "{message}");
+    }
+
+    #[test]
+    fn strong_gate_off_keeps_the_phase_g_bar() -> Result<()> {
+        let request = request();
+        let outcome = outcome_with_level(AttestationCheckVerdict::Verified, false);
+        let detail = verify_strong_gate_outcome(&request, &outcome, false)?;
+        assert!(detail.contains("strong_integrity=false"), "{detail}");
+        Ok(())
+    }
+
+    #[test]
+    fn strong_gate_still_refuses_a_rejected_verdict() {
+        let request = request();
+        let outcome = outcome_with_level(AttestationCheckVerdict::Rejected, true);
+        assert!(verify_strong_gate_outcome(&request, &outcome, true).is_err());
+        assert!(verify_strong_gate_outcome(&request, &outcome, false).is_err());
     }
 }

@@ -291,6 +291,11 @@ where
             server: self.server_label.clone(),
             verdict,
             reason_code: verification.reason_code,
+            // The level the device achieved, as the server verifier
+            // reported it (round 11 Fase D, tarea 2): the graph's
+            // STRONG gate reads this field. The sample double
+            // reports `false` — it has no device level.
+            strong_integrity: verification.strong_integrity,
             verified_at_unix_ms: verification.verified_at_unix_ms,
         })
     }
@@ -352,9 +357,77 @@ mod tests {
         assert_eq!(outcome.server, SERVER_LABEL);
         assert_eq!(outcome.reason_code, "sample_token_verified");
         assert_eq!(outcome.verified_at_unix_ms, NOW);
+        assert!(
+            !outcome.strong_integrity,
+            "the sample double has no device level to report"
+        );
         let detail = crate::verify_attestation_outcome(&request(), &outcome)?;
         assert!(detail.contains("verdict=verified"), "{detail}");
         assert!(detail.contains("provider=sample-hmac"), "{detail}");
+        Ok(())
+    }
+
+    /// Test double for a STRONG device (round 11 Fase D, tarea 2):
+    /// verifies the sample token exactly like the sample server,
+    /// but reports that the device achieved STRONG. The flow must
+    /// pass the level through to the outcome, and the graph's gate
+    /// must promote on it.
+    #[derive(Debug)]
+    struct StrongTestVerifier;
+
+    impl AttestationEvidenceVerifier for StrongTestVerifier {
+        fn verify(
+            &self,
+            challenge: &AttestationChallenge,
+            evidence: &nexora_shield_attestation::AttestationEvidence,
+            now_unix_ms: u64,
+        ) -> std::result::Result<AttestationVerification, AttestationError> {
+            let mut verification = SampleHmacEvidenceAuthenticator::new("sample-hmac", KEY)
+                .unwrap()
+                .verify(challenge, evidence, now_unix_ms)?;
+            verification.strong_integrity = true;
+            Ok(verification)
+        }
+    }
+
+    #[test]
+    fn flow_passes_a_strong_level_through_to_the_outcome() -> Result<()> {
+        let flow = AttestationFlowVerifier::with_default_ttl(
+            SampleHmacEvidenceAuthenticator::new("sample-hmac", KEY)
+                .map_err(|error| CoreError::InvalidRequest(error.to_string()))?,
+            StrongTestVerifier,
+            SERVER_LABEL,
+            KEY,
+            INSTANCE,
+        )
+        .map(|flow| {
+            flow.with_clock(fixed_clock)
+                .with_provider_name("sample-hmac")
+        })?;
+        let outcome = flow.verify_build(&request())?;
+        assert_eq!(outcome.verdict, AttestationCheckVerdict::Verified);
+        assert!(
+            outcome.strong_integrity,
+            "a STRONG verification must reach the outcome"
+        );
+        let detail = crate::verify_strong_gate_outcome(&request(), &outcome, true)?;
+        assert!(detail.contains("strong_integrity=true"), "{detail}");
+        Ok(())
+    }
+
+    #[test]
+    fn flow_with_a_strong_gate_refuses_the_sample_double() -> Result<()> {
+        let flow = sample_flow()?;
+        let outcome = flow.verify_build(&request())?;
+        let result = crate::verify_strong_gate_outcome(&request(), &outcome, true);
+        assert!(
+            result.is_err(),
+            "the sample double never achieves STRONG, so the gate must refuse it"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("MEETS_STRONG_INTEGRITY"));
         Ok(())
     }
 
@@ -468,6 +541,7 @@ mod tests {
                 provider: "sample-hmac".to_owned(),
                 verdict: AttestationVerdict::Rejected,
                 reason_code: "device_integrity_failed".to_owned(),
+                strong_integrity: false,
                 checks: vec!["challenge_validity".to_owned()],
                 verified_at_unix_ms: now_unix_ms,
             })

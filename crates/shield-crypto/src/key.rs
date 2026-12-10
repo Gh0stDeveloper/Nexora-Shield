@@ -29,6 +29,31 @@ const CONTENT_ROOT_LABEL_OBFUSCATED: &[u8] = &[
     0x35, 0x34, 0x2e, 0x3f, 0x34, 0x2e, 0x77, 0x28, 0x35, 0x35, 0x2e, 0x60, 0x2c, 0x6b,
 ];
 
+/// The domain label mixed into the content-root HKDF `info` when the
+/// STRONG gate is on (round 11 Fase D, tarea 2). A fixed label, not
+/// a fresh verdict value: the build-time verification is about the
+/// *build*, so no fresh value of it could be reproduced by the
+/// runtime — the gate binds the *requirement*, and the runtime
+/// derives gated only when it holds verified STRONG evidence (D3
+/// supplies it). A gate-on build seals under a different root than
+/// a gate-off build with the same certificate, constants and
+/// identity. Plain (not obfuscated): the label names the gate, and
+/// hiding it would add nothing — the root is what must stay secret,
+/// and it never leaves a `Zeroizing` buffer.
+pub const STRONG_GATE_LABEL: &[u8] = b"nexora-shield/strong-gate/v1";
+
+/// Whether the content-root derivation carries the STRONG-gate
+/// domain ingredient (round 11 Fase D, tarea 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKeyGate {
+    /// Plain derivation, as in round 10: no gate ingredient.
+    Ungated,
+    /// The STRONG gate is on for this build: the gate label enters
+    /// the HKDF `info`, so the root differs from the ungated root
+    /// for the same certificate, constants and identity.
+    StrongGate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildIdentity {
     pub application_id: String,
@@ -330,6 +355,13 @@ impl KeySchedule {
 ///    bound both as the HKDF salt (via its context hash) and in the
 ///    `info`, so a root for one build never opens another build.
 ///
+/// This is the ungated derivation: it is exactly
+/// [`derive_content_root_gated`] with [`ContentKeyGate::Ungated`],
+/// byte-identical to round 10. A build whose STRONG gate is on
+/// derives with [`ContentKeyGate::StrongGate`] instead, which mixes
+/// [`STRONG_GATE_LABEL`] into the `info` — same three ingredients,
+/// a different root.
+///
 /// This is a pure function: it takes no stored secret and keeps no
 /// state. The caller feeds the returned root into
 /// [`KeySchedule::new`] and then derives per-unit keys with
@@ -344,6 +376,40 @@ pub fn derive_content_root(
     certificate_sha256: &[u8; 32],
     build_constants: &[u8],
     identity: &BuildIdentity,
+) -> Result<Zeroizing<[u8; ROOT_SECRET_LEN]>> {
+    derive_content_root_gated(
+        certificate_sha256,
+        build_constants,
+        identity,
+        ContentKeyGate::Ungated,
+    )
+}
+
+/// Derive the runtime content root with an explicit gate ingredient
+/// (round 11 Fase D, tarea 2): the same three ingredients as
+/// [`derive_content_root`], plus — when `gate` is
+/// [`ContentKeyGate::StrongGate`] — the fixed
+/// [`STRONG_GATE_LABEL`] as an extra length-prefixed component of
+/// the HKDF `info`. `Ungated` appends nothing, so it derives
+/// byte-identically to [`derive_content_root`].
+///
+/// The gate is a *requirement*, not a fresh verdict value: the
+/// build-time verification attests the build, and the runtime
+/// could never reproduce a fresh build-time value. The runtime
+/// derives gated only when it holds verified STRONG evidence
+/// (D3 supplies it); without it, it derives ungated — or refuses
+/// outright — and the AEAD tags of gate-sealed content do not
+/// verify. See `PLAN-ROUND-11.md` §6.2 and the Fase D notes §5
+/// for the honest limit: a patched "evidence present" flag would
+/// still derive the gated root in D2; the value-bound mitigation
+/// is the first-boot rewrap (D3/D4), not this label.
+/// # Errors
+/// Rejects empty build constants, as [`derive_content_root`].
+pub fn derive_content_root_gated(
+    certificate_sha256: &[u8; 32],
+    build_constants: &[u8],
+    identity: &BuildIdentity,
+    gate: ContentKeyGate,
 ) -> Result<Zeroizing<[u8; ROOT_SECRET_LEN]>> {
     if build_constants.is_empty() {
         return Err(DataProtectionError::KeyDerivation(
@@ -360,11 +426,19 @@ pub fn derive_content_root(
         CONTENT_ROOT_LABEL_OBFUSCATED.len()
             + identity.application_id.len()
             + identity.build_id.len()
-            + 24,
+            + 24
+            + if gate == ContentKeyGate::StrongGate {
+                STRONG_GATE_LABEL.len() + 8
+            } else {
+                0
+            },
     );
     append_component(&mut info, &deobfuscate(CONTENT_ROOT_LABEL_OBFUSCATED));
     append_component(&mut info, identity.application_id.as_bytes());
     append_component(&mut info, identity.build_id.as_bytes());
+    if gate == ContentKeyGate::StrongGate {
+        append_component(&mut info, STRONG_GATE_LABEL);
+    }
 
     let mut root = [0_u8; ROOT_SECRET_LEN];
     hkdf.expand(&info, &mut root).map_err(|_| {
@@ -540,6 +614,42 @@ mod tests {
         let identity = test_identity();
         let cert = [0x11_u8; 32];
         assert!(derive_content_root(&cert, b"", &identity).is_err());
+    }
+
+    #[test]
+    fn strong_gate_derives_a_different_deterministic_root_and_ungated_is_legacy() {
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        let constants = b"per-build constants, build 1";
+        let legacy = derive_content_root(&cert, constants, &identity).expect("root");
+        let ungated =
+            derive_content_root_gated(&cert, constants, &identity, ContentKeyGate::Ungated)
+                .expect("ungated root");
+        assert_eq!(
+            legacy.as_ref(),
+            ungated.as_ref(),
+            "Ungated must derive byte-identically to the legacy function"
+        );
+        let gated =
+            derive_content_root_gated(&cert, constants, &identity, ContentKeyGate::StrongGate)
+                .expect("gated root");
+        assert_ne!(
+            legacy.as_ref(),
+            gated.as_ref(),
+            "a gate-on build must seal under a different root than the same gate-off build"
+        );
+        let gated_again =
+            derive_content_root_gated(&cert, constants, &identity, ContentKeyGate::StrongGate)
+                .expect("gated root again");
+        assert_eq!(
+            gated.as_ref(),
+            gated_again.as_ref(),
+            "gated derivation is deterministic"
+        );
+        assert!(
+            derive_content_root_gated(&cert, b"", &identity, ContentKeyGate::StrongGate).is_err(),
+            "the gate does not rescue empty build constants"
+        );
     }
 
     #[test]

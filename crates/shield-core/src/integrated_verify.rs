@@ -1069,6 +1069,7 @@ mod packed_tests {
             loader_min_sdk: 26,
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
+            strong_gate: false,
         }
     }
 

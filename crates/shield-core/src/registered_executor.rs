@@ -90,7 +90,7 @@ use crate::{
     ProductionControl, ProductionExecutor, ProductionStage, ProtectionRequest, RebuildOutcome,
     Result, SmaliTools, StageRequirement, TransformedDex,
 };
-use nexora_shield_crypto::{derive_content_root, BuildIdentity, KeySchedule};
+use nexora_shield_crypto::{derive_content_root_gated, BuildIdentity, KeySchedule};
 use nexora_shield_dex::{
     canonical_dex_index, DexInput, FlowLayerConfig, MultiDexRewriteConfig, MultiDexSet,
     RenameConfig,
@@ -558,10 +558,27 @@ impl OrdinaryProductionExecutor {
         let mut constants = Zeroizing::new(plan.derivation_build_constants()?);
         let identity = BuildIdentity::new(&plan.image().application_id, &plan.image().build_id)
             .map_err(|_| crate::runtime_smali::refuse("invalid runtime build identity"))?;
-        let root = derive_content_root(&binding.certificate_sha256, &constants, &identity)
-            .map_err(|error| {
-                CoreError::InvalidRequest(format!("content root derivation failed: {error}"))
-            })?;
+        // Round 11 Fase D, tarea 2: when the resolved profile
+        // requires the STRONG gate, the content root derives with
+        // the gate domain ingredient — a gate-on build seals under
+        // a different root than the same gate-off build, and the
+        // runtime derives gated only when it holds verified STRONG
+        // evidence (D3 supplies it). The gate bit rides in the
+        // runtime image (slot 4102) via the attestation wiring
+        // bound above; a plan without wiring derives ungated.
+        let strong_gate = plan
+            .attestation_wiring()
+            .is_some_and(|wiring| wiring.strong_gate);
+        let gate = if strong_gate {
+            nexora_shield_crypto::ContentKeyGate::StrongGate
+        } else {
+            nexora_shield_crypto::ContentKeyGate::Ungated
+        };
+        let root =
+            derive_content_root_gated(&binding.certificate_sha256, &constants, &identity, gate)
+                .map_err(|error| {
+                    CoreError::InvalidRequest(format!("content root derivation failed: {error}"))
+                })?;
         let schedule = KeySchedule::new(root.as_ref(), identity).map_err(|error| {
             CoreError::InvalidRequest(format!("content schedule failed: {error}"))
         })?;
@@ -588,6 +605,7 @@ impl OrdinaryProductionExecutor {
             loader_min_sdk: min_sdk,
             loader_profile: context.policy().profile,
             require_hardware_keystore: context.policy().require_hardware_keystore(),
+            strong_gate,
         })
     }
 
@@ -944,6 +962,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         plan = plan.with_attestation_for_executor(
             context.policy().enabled(ProductionControl::Attestation),
             cloud_project_number,
+            context.policy().requires_strong_attestation(),
         )?;
         if context.policy().enabled(ProductionControl::DataProtection) {
             // Data-protection with encryption (round 10 phase A):
@@ -1372,6 +1391,7 @@ mod tests {
                 server: self.server().to_owned(),
                 verdict: self.verdict,
                 reason_code: "sample_token_verified".to_owned(),
+                strong_integrity: false,
                 verified_at_unix_ms: 1_700_000_000_000,
             })
         }

@@ -70,7 +70,7 @@ use crate::{
     android_binary_xml::{runtime_manifest_application, runtime_manifest_contract},
     android_runtime::AndroidAbi,
     attestation_executor::{
-        verify_attestation_outcome, AttestationCheckOutcome, AttestationCheckRequest,
+        verify_strong_gate_outcome, AttestationCheckOutcome, AttestationCheckRequest,
         NO_ATTESTATION_PROVIDER,
     },
     integrated::{private_write, publish, Workspace},
@@ -1247,8 +1247,13 @@ pub fn execute_production_apk(
     // that ships. The outcome's detail is the evidence (provider,
     // server, verdict, reason, time, APK hash); a rejected verdict
     // or a nameless outcome fails closed here, before any
-    // publication. Without attestation selected nothing runs and the
-    // stage stays `WhenSelected`.
+    // publication. Round 11 Fase D, tarea 2: when the resolved
+    // profile requires the STRONG gate (attestation on in Hardened
+    // or Maximum), the stage promotes only on a verified outcome
+    // that achieved `MEETS_STRONG_INTEGRITY` — a DEVICE-only
+    // verdict fails the run closed with the exact reason, and no
+    // APK is published. Without attestation selected nothing runs
+    // and the stage stays `WhenSelected`.
     if context.policy().enabled(ProductionControl::Attestation) {
         let request = AttestationCheckRequest {
             application_id: rebuild.image.application_id.clone(),
@@ -1256,7 +1261,11 @@ pub fn execute_production_apk(
             output_sha256: rebuild.sha256.clone(),
         };
         let outcome = executor.attest(&request)?;
-        let detail = verify_attestation_outcome(&request, &outcome)?;
+        let detail = verify_strong_gate_outcome(
+            &request,
+            &outcome,
+            context.policy().requires_strong_attestation(),
+        )?;
         details.insert(ProductionStage::Attestation, detail);
     }
 

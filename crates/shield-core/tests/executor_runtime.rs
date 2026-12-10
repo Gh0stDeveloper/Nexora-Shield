@@ -134,7 +134,7 @@ fn absent_seed_fails_closed_when_diversity_is_required() {
 }
 
 #[test]
-fn attestation_wiring_binds_both_slots_and_refuses_second_attach() {
+fn attestation_wiring_binds_all_three_slots_and_refuses_second_attach() {
     // Round 11 Fase D, §6.5: the executor binds the attestation
     // flag (slot 4101) and the Cloud project number (slot 4100)
     // as Constant entries in the runtime image before the guard
@@ -177,30 +177,37 @@ fn attestation_wiring_binds_both_slots_and_refuses_second_attach() {
         .unwrap();
     assert!(plan.attestation_wiring().is_none());
     let plan = plan
-        .with_attestation_for_executor(true, 123_456_789_012)
+        .with_attestation_for_executor(true, 123_456_789_012, true)
         .unwrap();
     let wiring = plan.attestation_wiring().expect("wiring must be attached");
     assert!(wiring.enabled);
     assert_eq!(wiring.cloud_project_number, 123_456_789_012);
+    assert!(wiring.strong_gate);
     assert_eq!(plan.image().constant_bits(4101).unwrap(), 1);
     assert_eq!(plan.image().constant_bits(4100).unwrap(), 123_456_789_012);
-    let error = plan.with_attestation_for_executor(false, 0).unwrap_err();
+    assert_eq!(plan.image().constant_bits(4102).unwrap(), 1);
+    let error = plan
+        .with_attestation_for_executor(false, 0, false)
+        .unwrap_err();
     assert!(error
         .to_string()
         .contains("attestation install wiring is already attached"));
-    // The disabled defaults bind the same shape: flag 0, number 0.
+    // The disabled defaults bind the same shape: flag 0, number 0,
+    // gate 0.
     let plan = context
         .prepare_android_runtime(
             BuildIdentity::new("dev.nexora.shield.fixture", "executor-test-build").unwrap(),
         )
         .unwrap()
-        .with_attestation_for_executor(false, 0)
+        .with_attestation_for_executor(false, 0, false)
         .unwrap();
     let wiring = plan.attestation_wiring().expect("wiring must be attached");
     assert!(!wiring.enabled);
     assert_eq!(wiring.cloud_project_number, 0);
+    assert!(!wiring.strong_gate);
     assert_eq!(plan.image().constant_bits(4101).unwrap(), 0);
     assert_eq!(plan.image().constant_bits(4100).unwrap(), 0);
+    assert_eq!(plan.image().constant_bits(4102).unwrap(), 0);
     let _ = fs::remove_dir_all(&directory);
 }
 
