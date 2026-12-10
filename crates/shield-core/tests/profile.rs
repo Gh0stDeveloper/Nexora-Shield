@@ -135,9 +135,11 @@ fn no_profile_means_the_standard_default() {
         .resolve()
         .expect("default profile resolves");
     assert_eq!(resolved.base, ProfileBase::Standard);
-    // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): Standard runs
-    // neither DEX layer by default.
-    assert!(!resolved.rename);
+    // Round 11 Fase E, tarea 1 (PLAN §7.1: "Standard/Custom no
+    // cambian"): Standard keeps its round-10 behaviour — rename
+    // runs, the flow layers stay off (now by profile, before for
+    // want of a Diversity seed).
+    assert!(resolved.rename);
     assert!(!resolved.control_flow);
     let standard = EffectiveProductionPolicy::resolve(
         ProtectionProfile::Standard,

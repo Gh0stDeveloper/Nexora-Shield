@@ -136,14 +136,32 @@ pub struct ResolvedUserProfile {
 /// (rename + control-flow/string layers); Hardened runs safe rename
 /// only by default — the user opts into the full obfuscation
 /// explicitly (`control-flow: true` in the profile file); Standard
-/// and Custom run neither layer. An explicit option in the profile
-/// file (or, for built-in profiles, the CLI) overrides its default.
+/// runs safe rename only — its round-10 behaviour (rename ran; the
+/// flow layers stayed off for want of a Diversity seed, and the
+/// profile now records that directly). PLAN §7.1: "Standard/Custom
+/// no cambian". Custom keeps the pre-E1 always-on default, for the
+/// same reason. An explicit option in the profile file (or, for
+/// built-in profiles, the CLI) overrides its default.
+#[must_use]
+pub const fn default_dex_layers_for_base(base: ProfileBase) -> (bool, bool) {
+    // Maximum and Custom share the always-on default (Custom keeps
+    // its pre-E1 default); Hardened and Standard share safe-rename-
+    // only (Standard keeps its round-10 behaviour).
+    match base {
+        ProfileBase::Maximum | ProfileBase::Custom => (true, true),
+        ProfileBase::Hardened | ProfileBase::Standard => (true, false),
+    }
+}
+
+/// Same defaults keyed by the resolved carrier profile (the CLI
+/// `--profile` path has no Custom base to key on; Custom profiles
+/// only arrive via a profile file, which uses
+/// `default_dex_layers_for_base`).
 #[must_use]
 pub const fn default_dex_layers(profile: ProtectionProfile) -> (bool, bool) {
     match profile {
         ProtectionProfile::Maximum => (true, true),
-        ProtectionProfile::Hardened => (true, false),
-        ProtectionProfile::Standard => (false, false),
+        ProtectionProfile::Hardened | ProtectionProfile::Standard => (true, false),
     }
 }
 
@@ -203,9 +221,12 @@ impl UserProfile {
         let policy = EffectiveProductionPolicy::resolve(carrier, &overrides)?;
         // Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): the DEX layer
         // toggles default from the base profile
-        // (`default_dex_layers`), not always on — an omitted entry
-        // keeps the base default, an explicit entry overrides it.
-        let (default_rename, default_control_flow) = default_dex_layers(carrier);
+        // (`default_dex_layers_for_base`), not always on — an
+        // omitted entry keeps the base default, an explicit entry
+        // overrides it. Custom resolves through its own base (not
+        // the Standard carrier) so its pre-E1 always-on default
+        // survives: PLAN §7.1, "Standard/Custom no cambian".
+        let (default_rename, default_control_flow) = default_dex_layers_for_base(self.base);
         Ok(ResolvedUserProfile {
             base: self.base,
             policy,
@@ -494,8 +515,11 @@ mod tests {
 
     /// Round 11 Fase E, tarea 1 (PLAN §7.1/§8.4): the DEX-transform
     /// layer defaults follow the base profile — Maximum full,
-    /// Hardened safe-rename-only, Standard/Custom off — and an
-    /// explicit option overrides its default.
+    /// Hardened safe-rename-only, Standard safe-rename-only (its
+    /// round-10 behaviour: rename ran, flow stayed off for want of
+    /// a Diversity seed), Custom always-on (its pre-E1 default;
+    /// PLAN §7.1: "Standard/Custom no cambian") — and an explicit
+    /// option overrides its default.
     #[test]
     fn dex_layer_defaults_follow_the_base_profile() {
         use super::default_dex_layers;
@@ -507,8 +531,16 @@ mod tests {
         );
         assert_eq!(
             default_dex_layers(ProtectionProfile::Standard),
-            (false, false)
+            (true, false)
         );
+        // Custom resolves through its own base, not the Standard
+        // carrier: its pre-E1 always-on default survives.
+        let custom = parse_user_profile("profile: custom\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert!(custom.rename);
+        assert!(custom.control_flow);
         // An explicit `control-flow: true` under Hardened opts
         // into the full obfuscation.
         let full_hardened =

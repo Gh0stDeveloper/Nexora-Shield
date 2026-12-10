@@ -103,7 +103,8 @@ pub use production::{
     StageIntegration, StageRequirement,
 };
 pub use profile::{
-    default_dex_layers, parse_user_profile, ProfileBase, ResolvedUserProfile, UserProfile,
+    default_dex_layers, default_dex_layers_for_base, parse_user_profile, ProfileBase,
+    ResolvedUserProfile, UserProfile,
 };
 pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
 pub use report::{
