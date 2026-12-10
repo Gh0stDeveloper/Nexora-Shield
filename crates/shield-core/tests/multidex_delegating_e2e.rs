@@ -36,8 +36,12 @@
 //! `method_ids` table gains only the `NativeShield` runtime references
 //! the rewritten stubs call; `lib/<abi>/libnexora_runtime.so` is
 //! present for every ABI the input ships (here `arm64-v8a`); the
-//! foreign input `.so` (`lib/arm64-v8a/libmultidex.so`) is present
-//! byte-identical to the input; the fixture's own assets
+//! foreign input `.so` (`lib/arm64-v8a/libmultidex.so`) is sealed into
+//! its per-ABI native container
+//! (`assets/nexora-shield/native/native-arm64-v8a.dat`) and no longer
+//! ships in clear under `lib/` — round 11 B1 superseded the round-5
+//! byte-identical passthrough at Hardened/Maximum (§12.2: with
+//! selection `None` the default protects every library); the fixture's own assets
 //! (`assets/multidex/config.json`, `assets/multidex/data.bin`) are
 //! present byte-identical; no `key_share` / `share_a` / `share_b` /
 //! `root_key` bytes occur in any decoded entry.
@@ -85,8 +89,10 @@
 
 use nexora_shield_core::{
     packer::{unpack_dex, PACKER_MAGIC_V2},
-    protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest, SigningCertSource,
+    parse_native_container, protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest,
+    SigningCertSource,
 };
+use nexora_shield_crypto::{hex_lower, sha256};
 use nexora_shield_dex::{DexInput, MultiDexSet};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, verify_apk_structure};
 use std::fs;
@@ -131,6 +137,8 @@ const APPEND_LITERALS: [&str; 2] = ["hello-multidex", "multidex-fixture-main"];
 /// ABIs the input fixture ships a native library for.
 const INPUT_ABIS: [&str; 1] = ["arm64-v8a"];
 const FOREIGN_SO: &str = "lib/arm64-v8a/libmultidex.so";
+/// Per-ABI native container asset holding the sealed foreign library.
+const NATIVE_CONTAINER: &str = "assets/nexora-shield/native/native-arm64-v8a.dat";
 const FIXTURE_ASSETS: [&str; 2] = ["assets/multidex/config.json", "assets/multidex/data.bin"];
 const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 /// The stub Application as a binary class name (`Class.forName`
@@ -175,7 +183,12 @@ fn cleanup(path: &Path) {
     let _ = fs::remove_dir_all(path);
 }
 
-fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
+fn protection_request(
+    input: PathBuf,
+    output: PathBuf,
+    public_report: PathBuf,
+    private_report: PathBuf,
+) -> ProtectionRequest {
     ProtectionRequest {
         input,
         output,
@@ -187,8 +200,8 @@ fn protection_request(input: PathBuf, output: PathBuf) -> ProtectionRequest {
         signing_cert: Some(SigningCertSource::Play(PlayCert::Fingerprint([0x42; 32]))),
         zipalign: None,
         apksigner: None,
-        public_report: None,
-        private_report: None,
+        public_report: Some(public_report),
+        private_report: Some(private_report),
         native_library_selection: None,
     }
 }
@@ -336,7 +349,14 @@ fn multidex_e2e_fixture_full_cycle() {
     assert!(input.is_file(), "fixture APK missing: {}", input.display());
     let directory = test_directory("multidex-full-cycle");
     let output = directory.join("protected.apk");
-    let request = protection_request(input.clone(), output.clone());
+    let public_report = directory.join("evidence.json");
+    let private_report = directory.join("production-evidence-rich.json");
+    let request = protection_request(
+        input.clone(),
+        output.clone(),
+        public_report,
+        private_report.clone(),
+    );
 
     let input_set = {
         let mut inputs = Vec::new();
@@ -479,11 +499,79 @@ fn multidex_e2e_fixture_full_cycle() {
         );
     }
 
-    // 6. The foreign input .so passes through byte-identical.
+    // 6. Round 11 B1: at Hardened the foreign library is sealed into
+    // the per-ABI native container
+    // (`assets/nexora-shield/native/native-<abi>.dat`) and no longer
+    // ships in clear under lib/. (Round 5 asserted byte-identical
+    // passthrough; §12.2 superseded that contract for
+    // Hardened/Maximum.)
+    assert!(
+        !names.contains(&FOREIGN_SO),
+        "protected foreign library {FOREIGN_SO} still ships in clear under lib/"
+    );
+    assert!(
+        names.contains(&NATIVE_CONTAINER),
+        "native container for arm64-v8a missing from the protected APK: {names:?}"
+    );
+    let input_so = read_entry(&input, FOREIGN_SO);
+    let container_bytes = read_entry(&output, NATIVE_CONTAINER);
+    let container =
+        parse_native_container(&container_bytes).expect("parse native container directory");
+    assert_eq!(container.abi, "arm64-v8a", "native container ABI mismatch");
     assert_eq!(
-        read_entry(&output, FOREIGN_SO),
-        read_entry(&input, FOREIGN_SO),
-        "foreign input .so changed during protection"
+        container.entries.len(),
+        1,
+        "native container must hold exactly the one foreign library"
+    );
+    let sealed = &container.entries[0];
+    assert_eq!(sealed.entry, FOREIGN_SO, "container entry mismatch");
+    assert_eq!(sealed.abi, "arm64-v8a", "container entry ABI mismatch");
+    assert_eq!(
+        sealed.soname, "libmultidex.so",
+        "container entry SONAME mismatch"
+    );
+    assert_eq!(
+        sealed.plaintext_len,
+        input_so.len() as u64,
+        "container plaintext length mismatch"
+    );
+    assert_eq!(
+        sealed.plaintext_sha256,
+        sha256(&input_so),
+        "container plaintext digest mismatch: sealed content is not the input .so"
+    );
+
+    // The rich evidence records the sealed library with its digest,
+    // and the integrity-graph stage names the counts — the evidence
+    // cannot disagree with the shipped APK.
+    let rich = fs::read_to_string(&private_report).expect("read rich evidence report");
+    assert!(
+        rich.contains(FOREIGN_SO),
+        "rich evidence does not record foreign library {FOREIGN_SO}"
+    );
+    assert!(
+        rich.contains(&hex_lower(&sha256(&input_so))),
+        "rich evidence does not record the digest of {FOREIGN_SO}"
+    );
+    assert!(
+        rich.contains("\"selection_reason\": \"default-protect-all\""),
+        "rich evidence does not record the default-protect-all selection reason"
+    );
+    assert!(
+        rich.contains("foreign_libraries=1"),
+        "integrity-graph evidence does not name the foreign-library count"
+    );
+    assert!(
+        rich.contains("native_protected=1"),
+        "integrity-graph evidence does not name the protected native-library count"
+    );
+    assert!(
+        rich.contains("native_containers=1"),
+        "integrity-graph evidence does not name the native-container count"
+    );
+    assert!(
+        rich.contains(NATIVE_CONTAINER),
+        "rich evidence does not record the native container for arm64-v8a"
     );
 
     // 7. The fixture's own assets pass through byte-identical.
@@ -528,7 +616,9 @@ fn multidex_e2e_nexora_player_status() {
     );
     let directory = test_directory("player-status");
     let output = directory.join("must-not-exist.apk");
-    let request = protection_request(input, output.clone());
+    let public_report = directory.join("evidence.json");
+    let private_report = directory.join("production-evidence-rich.json");
+    let request = protection_request(input, output.clone(), public_report, private_report);
 
     let error = protect_production_apk(&request)
         .expect_err("the executor must reject Nexora Player fail-closed");
