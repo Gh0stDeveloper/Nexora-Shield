@@ -3465,7 +3465,7 @@ fn rewrap_loader_smali(
     const/4 v2, 0x1
     new-array v2, v2, [Ljava/lang/String;
     const/4 v3, 0x0
-    const-string v4, "NONE"
+    const-string v4, "NoPadding"
     aput-object v4, v2, v3
     invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setEncryptionPaddings([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
     move-result-object v1
@@ -6079,7 +6079,19 @@ mod tests {
         assert!(generate.contains("KeyGenParameterSpec$Builder"));
         assert!(generate.contains("0x100"), "256-bit key");
         assert!(generate.contains("\"GCM\""));
-        assert!(generate.contains("\"NONE\""));
+        // The padding name must be "NoPadding" (KeyProperties.
+        // ENCRYPTION_PADDING_NONE), never "NONE": real hardware
+        // KeyMint rejects "NONE" with "Unsupported encryption
+        // padding scheme: NONE" (proven on Pedro's Redmi 14C,
+        // 2026-12-10 — the emulator accepted "NONE" and hid the
+        // bug). The wrong name broke both the StrongBox and the
+        // TEE generation, so Maximum could never boot on a real
+        // phone; Standard only survived by tolerating the failure.
+        assert!(generate.contains("\"NoPadding\""));
+        assert!(
+            !generate.contains("\"NONE\""),
+            "\"NONE\" is not a valid Keystore padding name"
+        );
         assert!(generate.contains("setRandomizedEncryptionRequired"));
         assert!(generate.contains("setIsStrongBoxBacked"));
         // No user-authentication requirement anywhere in the
