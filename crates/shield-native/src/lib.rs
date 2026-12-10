@@ -15,6 +15,7 @@
 )]
 
 mod abi;
+mod cached_verdict;
 #[cfg(feature = "android-runtime")]
 mod cached_verdict_jni;
 mod content_decrypt;
@@ -49,6 +50,7 @@ mod runtime_jni;
 mod symbols;
 
 pub use abi::{Abi, AbiDecision, AbiPolicy, PRIMARY_ANDROID_ABIS};
+pub use cached_verdict::verify_cached_verdict_with;
 pub use content_decrypt::{
     build_constants, clear_strong_gate_evidence, content_derivation_poisoned, corrupt_key_material,
     open_packed_dex_v2, poison_content_derivation, reveal_runtime_image, set_strong_gate_evidence,

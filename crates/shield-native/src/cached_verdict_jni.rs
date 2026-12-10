@@ -14,6 +14,7 @@
 //! is "no cached verdict", never a boot failure — the loader falls
 //! back to local key attestation or denies.
 
+use crate::cached_verdict::verify_cached_verdict_with;
 use jni::{
     objects::{JByteArray, JClass},
     sys::{jint, jlong},
@@ -22,6 +23,10 @@ use jni::{
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// JNI entry: `NativeShield.nVerifyCachedVerdict([B[B[B[BJ)I`.
+/// Round 11 Fase D, tarea 5: this entry is only the byte
+/// conversion + config layer; verification and evidence
+/// registration live in [`verify_cached_verdict_with`] so the
+/// gate behaviour is host-testable without a JVM.
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_verify_cached_verdict(
     mut env: JNIEnv<'_>,
@@ -43,18 +48,16 @@ pub(crate) extern "system" fn nx_verify_cached_verdict(
         // read before the reveal; a missing pin fails closed.
         let (pin, max_ttl) = crate::runtime_jni::cached_verdict_config()?;
         let now_seconds = now_unix_ms.div_euclid(1_000);
-        let verifier = nexora_shield_attestation::CachedVerdictVerifier::with_pin(pin);
-        let binding = verifier
-            .verify(
-                &spki,
-                &canonical,
-                &signature,
-                &challenge,
-                now_seconds,
-                max_ttl,
-            )
-            .ok()?;
-        crate::content_decrypt::set_strong_gate_evidence(binding);
+        verify_cached_verdict_with(
+            pin,
+            &spki,
+            &canonical,
+            &signature,
+            &challenge,
+            now_seconds,
+            max_ttl,
+        )
+        .ok()?;
         Some(())
     }));
     match result {

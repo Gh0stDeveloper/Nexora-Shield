@@ -77,8 +77,8 @@ pub use integrated::{
     NativeToolchain, Workspace,
 };
 pub use keystore_rewrap::{
-    require_hardware_keystore_for, rewrapped_file_name, RewrapBacking, RewrapError, RewrapEvidence,
-    RewrapLoad, RewrapStore, HARDWARE_REQUIRED_NO_KEYSTORE_REASON,
+    require_hardware_keystore_for, rewrapped_file_name, MarkerEvidenceError, RewrapBacking,
+    RewrapError, RewrapEvidence, RewrapLoad, RewrapStore, HARDWARE_REQUIRED_NO_KEYSTORE_REASON,
     HARDWARE_REQUIRED_SOFTWARE_REASON, REWRAP_DIR_NAME, REWRAP_FILE_SUFFIX, REWRAP_GCM_IV_LEN,
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
