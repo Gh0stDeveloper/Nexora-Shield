@@ -3154,7 +3154,7 @@ fn rewrap_loader_smali(
     }
     let _ = write!(
         &mut out,
-        "    const-string v0, \"NexoraShield\"\n    const-string v1, \"NEXORA_REWRAP_LOADED:units={dex_count}\"\n    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I\n    const/4 v0, 0x1\n    return v0\n    :try_rewrapped_end\n    .catch Ljava/lang/Exception; {{:try_rewrapped .. :try_rewrapped_end}} :rewrapped_failed\n    :no_rewrapped\n    const/4 v0, 0x0\n    return v0\n    :evidence_mismatch\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:evidence-rotated\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n    :rewrapped_failed\n    move-exception v0\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n.end method\n",
+        "    const-string v0, \"NexoraShield\"\n    const-string v1, \"NEXORA_REWRAP_LOADED:units={dex_count}\"\n    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I\n    const/4 v0, 0x1\n    return v0\n    :try_rewrapped_end\n    .catch Ljava/lang/Throwable; {{:try_rewrapped .. :try_rewrapped_end}} :rewrapped_failed\n    :no_rewrapped\n    const/4 v0, 0x0\n    return v0\n    :evidence_mismatch\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:evidence-rotated\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n    :rewrapped_failed\n    move-exception v0\n    const-string v1, \"NEXORA_REWRAP_RECOVERED:rewrapped-copy-unopenable\"\n    invoke-static {{v1}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    const/4 v0, 0x0\n    return v0\n.end method\n",
     );
     out.push_str(
         r#"
@@ -3191,10 +3191,10 @@ fn rewrap_loader_smali(
     // without root and without any storage permission.
     out.push_str(
         r#"
-.method private static recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Exception;)V
+.method private static recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;)V
     .registers 8
     :try_record
-    invoke-virtual {p2}, Ljava/lang/Exception;->toString()Ljava/lang/String;
+    invoke-virtual {p2}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
     move-result-object v0
     new-instance v1, Ljava/lang/StringBuilder;
     invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
@@ -3221,7 +3221,7 @@ fn rewrap_loader_smali(
     invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->writeKeystoreDiagnosticFile(Landroid/content/Context;Ljava/lang/String;)V
     return-void
     :try_record_end
-    .catch Ljava/lang/Exception; {:try_record .. :try_record_end} :record_failed
+    .catch Ljava/lang/Throwable; {:try_record .. :try_record_end} :record_failed
     :record_failed
     return-void
 .end method
@@ -3295,7 +3295,7 @@ fn rewrap_loader_smali(
     :done
     return-void
     :try_write_end
-    .catch Ljava/lang/Exception; {:try_write .. :try_write_end} :write_failed
+    .catch Ljava/lang/Throwable; {:try_write .. :try_write_end} :write_failed
     :write_failed
     return-void
 .end method
@@ -3407,10 +3407,10 @@ fn rewrap_loader_smali(
     move-result-object v0
     return-object v0
     :try_ensure_end
-    .catch Ljava/lang/Exception; {:try_ensure .. :try_ensure_end} :ensure_failed
+    .catch Ljava/lang/Throwable; {:try_ensure .. :try_ensure_end} :ensure_failed
     :ensure_failed
     move-exception v0
-    invoke-static {p0, v3, v0}, Ldev/nexora/shield/PackedDexLoader;->recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Exception;)V
+    invoke-static {p0, v3, v0}, Ldev/nexora/shield/PackedDexLoader;->recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;)V
     const/4 v0, 0x0
     return-object v0
 .end method
@@ -3423,10 +3423,10 @@ fn rewrap_loader_smali(
     const/4 v0, 0x1
     return v0
     :try_sb_end
-    .catch Ljava/lang/Exception; {:try_sb .. :try_sb_end} :sb_failed
+    .catch Ljava/lang/Throwable; {:try_sb .. :try_sb_end} :sb_failed
     :sb_failed
     move-exception v0
-    invoke-virtual {v0}, Ljava/lang/Exception;->toString()Ljava/lang/String;
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
     move-result-object v0
     new-instance v1, Ljava/lang/StringBuilder;
     invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
@@ -3479,7 +3479,11 @@ fn rewrap_loader_smali(
     invoke-virtual {v1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->build()Landroid/security/keystore/KeyGenParameterSpec;
     move-result-object v1
     invoke-virtual {v0, v1}, Ljavax/crypto/KeyGenerator;->init(Ljava/security/spec/AlgorithmParameterSpec;)V
-    invoke-virtual {v0}, Ljavax/crypto/KeyGenerator;->generateKey()Ljava/security/Key;
+    # generateKey() returns SecretKey, not Key (KeyStore.getKey
+    # returns Key — easy to confuse): the ()Ljava/security/Key;
+    # descriptor does not resolve on a real phone (ART:
+    # NoSuchMethodError), proven on Pedro's Redmi 14C 2026-12-10.
+    invoke-virtual {v0}, Ljavax/crypto/KeyGenerator;->generateKey()Ljavax/crypto/SecretKey;
     return-void
 .end method
 
@@ -3604,7 +3608,7 @@ fn rewrap_loader_smali(
     const/4 v0, 0x1
     return v0
     :try_marker_ev_end
-    .catch Ljava/lang/Exception; {:try_marker_ev .. :try_marker_ev_end} :marker_ev_failed
+    .catch Ljava/lang/Throwable; {:try_marker_ev .. :try_marker_ev_end} :marker_ev_failed
     :marker_ev_failed
     const/4 v0, 0x0
     return v0
@@ -3645,7 +3649,7 @@ fn rewrap_loader_smali(
     invoke-virtual {v4}, Ljava/io/FileOutputStream;->close()V
     return-void
     :try_write_end
-    .catch Ljava/lang/Exception; {:try_write .. :try_write_end} :write_failed
+    .catch Ljava/lang/Throwable; {:try_write .. :try_write_end} :write_failed
     :write_failed
     move-exception v4
     invoke-virtual {v5}, Ljava/io/File;->delete()Z
@@ -3740,7 +3744,7 @@ fn rewrap_loader_smali(
     move-result v0
     return-void
     :try_delete_end
-    .catch Ljava/lang/Exception; {:try_delete .. :try_delete_end} :delete_swallow
+    .catch Ljava/lang/Throwable; {:try_delete .. :try_delete_end} :delete_swallow
     :delete_swallow
     return-void
 .end method
@@ -3815,7 +3819,7 @@ fn rewrap_loader_smali(
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->exportRevealedImage()[B
     move-result-object v0
     :try_export_end
-    .catch Ljava/lang/Exception; {{:try_export .. :try_export_end}} :export_failed
+    .catch Ljava/lang/Throwable; {{:try_export .. :try_export_end}} :export_failed
     goto :have_image
     :export_failed
     move-exception v0
@@ -3892,7 +3896,7 @@ fn rewrap_loader_smali(
     }
     let _ = write!(
         &mut out,
-        "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Exception; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
+        "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Throwable; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
     );
     out
 }
@@ -6092,6 +6096,28 @@ mod tests {
             !generate.contains("\"NONE\""),
             "\"NONE\" is not a valid Keystore padding name"
         );
+        // The descriptor must be generateKey()SecretKey, never
+        // generateKey()Key: KeyGenerator.generateKey() returns
+        // javax.crypto.SecretKey (KeyStore.getKey() returns Key —
+        // easy to confuse), and ART resolves the method reference
+        // by its exact descriptor. The wrong ()Ljava/security/Key;
+        // descriptor threw NoSuchMethodError on Pedro's Redmi 14C
+        // (Xiaomi 2409BRN2CL, SDK 36) on 2026-12-10 — the first
+        // real execution of generateRewrapKey ever (CI builds the
+        // Maximum fixture with require-hardware-keystore: false,
+        // so the emulator never calls it). The padding fix had
+        // just made init() pass, so the crash moved one line down
+        // to generateKey(). The correct descriptor is verified
+        // against the platform API 35 android.jar (javap:
+        // `public final javax.crypto.SecretKey generateKey()`).
+        assert!(
+            generate.contains("generateKey()Ljavax/crypto/SecretKey;"),
+            "generateKey() must return SecretKey, not Key"
+        );
+        assert!(
+            !generate.contains("generateKey()Ljava/security/Key;"),
+            "generateKey()Ljava/security/Key; does not resolve on a real phone"
+        );
         assert!(generate.contains("setRandomizedEncryptionRequired"));
         assert!(generate.contains("setIsStrongBoxBacked"));
         // No user-authentication requirement anywhere in the
@@ -6241,5 +6267,70 @@ mod tests {
             assert_generated_smali_registers_fit(&loader, "loader-keystore-diagnostic");
             assert_generated_smali_invoke_arity(&loader, "loader-keystore-diagnostic");
         }
+    }
+
+    /// Round 11 Keystore resilience (Pedro's Redmi 14C,
+    /// 2026-12-10): the `generateKey()` descriptor bug threw
+    /// `NoSuchMethodError` — an `Error`, not an `Exception` — and
+    /// every catch in the rewrap path caught only `Exception`,
+    /// so the failure escaped `ensureRewrapKey` without a
+    /// fallback: no TEE retry, no tolerant Standard boot, no
+    /// diagnostic file entry, and both fixture APKs crashed in
+    /// `NexoraProvider.onCreate`. The whole rewrap / first-boot
+    /// path must catch `Throwable`, and `recordKeystoreFailure`
+    /// must accept a `Throwable`, so any `Error` is recorded
+    /// (stage + exact exception) and the profile decision still
+    /// runs: Standard degrades to the boot key, Maximum fails
+    /// closed with the recorded detail in the refusal.
+    #[test]
+    fn loader_rewrap_path_catches_throwable() {
+        let loader = packed_dex_loader_smali(1, true);
+        // Every catch in the rewrap / first-boot path catches
+        // Throwable and none still catches only Exception.
+        for method in [
+            "tryLoadRewrapped",
+            "recordKeystoreFailure",
+            "writeKeystoreDiagnosticFile",
+            "ensureRewrapKey",
+            "tryGenerateStrongBoxKey",
+            "markerEvidenceMatches",
+            "writeRewrappedBytes",
+            "deleteRewrappedDir",
+            "rewrapFirstBoot",
+        ] {
+            let body = generated_method_body(&loader, method)
+                .unwrap_or_else(|| panic!("loader must define {method}"));
+            assert!(
+                body.contains(".catch Ljava/lang/Throwable;"),
+                "{method} must catch Throwable, not only Exception"
+            );
+            assert!(
+                !body.contains(".catch Ljava/lang/Exception;"),
+                "{method} must not leave an Exception-only catch that lets an Error escape"
+            );
+        }
+        // The recorder accepts a Throwable: its body only calls
+        // toString(), so no signature change is needed beyond
+        // the parameter type — and an Error must now reach the
+        // diagnostic file and the refusal detail.
+        let record = generated_method_body(&loader, "recordKeystoreFailure")
+            .expect("loader must define recordKeystoreFailure");
+        assert!(record.contains(
+            ".method private static recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;)V"
+        ));
+        let ensure = generated_method_body(&loader, "ensureRewrapKey")
+            .expect("loader must define ensureRewrapKey");
+        assert!(ensure.contains(
+            "recordKeystoreFailure(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;)V"
+        ));
+        // The profile decision itself is untouched: Maximum still
+        // throws SecurityException with the recorded detail when
+        // no keystore key exists, Standard still degrades.
+        let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+            .expect("loader must define rewrapFirstBoot");
+        assert!(first_boot.contains(":no_keystore"));
+        assert!(first_boot.contains(":degrade_no_keystore"));
+        assert_generated_smali_registers_fit(&loader, "loader-rewrap-throwable");
+        assert_generated_smali_invoke_arity(&loader, "loader-rewrap-throwable");
     }
 }
