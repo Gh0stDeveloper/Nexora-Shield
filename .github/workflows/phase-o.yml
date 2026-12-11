@@ -9,6 +9,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      force_tcg:
+        description: "Force software emulation (-accel off, TCG) even when /dev/kvm exists"
+        required: false
+        default: "false"
+        type: boolean
 
 permissions:
   contents: read
@@ -220,7 +226,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -e /dev/kvm ]; then
+          if [ "${{ inputs.force_tcg }}" = "true" ]; then
+            echo 'force_tcg requested: software emulation (-accel off, TCG) even though /dev/kvm exists.' >&2
+            echo 'Boot will take 8-20 minutes; the job timeout is 90 minutes.' >&2
+            echo 'NEXORA_EMULATOR_ACCEL=off' >> "$GITHUB_ENV"
+          elif [ -e /dev/kvm ]; then
             echo 'KVM available: using hardware acceleration (-accel on).'
             echo 'NEXORA_EMULATOR_ACCEL=on' >> "$GITHUB_ENV"
             ls -l /dev/kvm

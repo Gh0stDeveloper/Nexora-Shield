@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - feat/phase-m-security-lab
+  workflow_dispatch:
 
 permissions:
   contents: read
