@@ -26,6 +26,15 @@ if [[ "$runtime_accel" == "on" ]]; then
   runtime_boot_attempts=120
 else
   echo 'No KVM: emulator will run with software acceleration (-accel off, TCG).' >&2
+  # Emulator 37.x refuses -accel off unless the operator opts in
+  # explicitly: "Software CPU emulation (-accel off) is not
+  # supported. A hardware CPU accelerator is required (or set
+  # ANDROID_I_WANT_MY_TCG=yes to force TCG software emulation)."
+  # Without this the emulator exits immediately and every boot leg
+  # fails with "no emulator detected" (Phase O run 48772687082,
+  # force_tcg=true). The variable is scoped to this script: KVM
+  # boots never set it.
+  export ANDROID_I_WANT_MY_TCG=yes
   runtime_boot_attempts=750
 fi
 timeout 600 "$runtime_manager" "emulator" "$runtime_image"

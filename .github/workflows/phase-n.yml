@@ -144,7 +144,7 @@ jobs:
         run: cargo test --locked -p nexora-shield-lab --test phase_m m8_performance_farm_enforces_runtime_and_size_budgets -- --exact
 
   release-msrv:
-    name: N.1-N.14 Rust 1.81 MSRV
+    name: N.1-N.14 Rust 1.88 MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -152,11 +152,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust 1.81
-        uses: dtolnay/rust-toolchain@1.81.0
+      # The declared workspace MSRV is 1.88 (Cargo.toml
+      # rust-version, raised from 1.81 in round 11 Fase F.6:
+      # RUSTSEC-2026-0620, sha2 0.11.3 requires 1.88). This job
+      # tests the DECLARED MSRV, so it tracks that version; a
+      # stale 1.81 here fails cargo outright ("requires rustc
+      # 1.88") instead of testing anything (run 48772663922).
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Test release crate on declared MSRV
-        run: cargo +1.81.0 test --locked -p nexora-shield-release --all-targets
+        run: cargo +1.88.0 test --locked -p nexora-shield-release --all-targets
 
   inherited-regressions:
     name: Phase M K L inherited regressions

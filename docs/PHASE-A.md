@@ -238,6 +238,61 @@ nexora-shield protect app.apk \
   --no-align
 ~~~
 
+### Signing with the client's own keystore (route A)
+
+The packer signs the protected output with an external keystore
+supplied on the command line — the keystore the app's owner
+already signs with. No keystore is ever created, copied or
+uploaded by the run; only its path and the alias are read, and
+the passwords travel by environment-variable name, never on the
+command line, in a file, or in a report.
+
+~~~bash
+export ANDROID_KS_PASSWORD='...'   # keystore password (env only)
+export ANDROID_KEY_PASSWORD='...'  # key password, if different
+nexora-shield protect app.apk \
+  --output app-protected.apk \
+  --profile maximum \
+  --keystore /path/to/client-release.p12 \
+  --alias release \
+  --ks-pass-env ANDROID_KS_PASSWORD \
+  --key-pass-env ANDROID_KEY_PASSWORD \
+  --signing-cert keystore \
+  --public-report build/shield-report.json \
+  --private-report private/build-manifest.json
+~~~
+
+- `--keystore <path> --alias <alias> --ks-pass-env <ENV>`
+  signs the output with that key (`--key-pass-env` defaults to
+  the keystore password when the key password is the same).
+  `--unsigned` cannot be combined with `--keystore`.
+- `--signing-cert keystore` binds the encrypted packing to the
+  certificate of that same keystore: the content key is derived
+  from its SHA-256, so the protected app only boots when signed
+  with it. Without `--signing-cert` the binding follows the
+  input APK's signature instead, with a warning recorded in the
+  evidence. The other sources are `--signing-cert
+  play:<pem-or-fingerprint>` (the Play Console signing
+  certificate) and `--signing-cert generate[:<path>]` (the
+  protector generates a keypair; its password comes from
+  `NEXORA_SHIELD_GENERATED_KEYSTORE_PASS`).
+- Play App Signing warning: with `--signing-cert keystore` the
+  evidence records that Play re-signing breaks the binding — if
+  the AAB goes to Play with Play App Signing, bind to the Play
+  signing certificate (`--signing-cert play:...`) instead, or run
+  unsigned and let Play sign after upload. `--signing-cert
+  play:` cannot be combined with `--keystore` for exactly that
+  reason: the protector would sign with the upload key while the
+  content binds to a Play certificate it does not hold.
+- Verification: after the run, `apksigner verify --print-certs`
+  on the output shows the keystore's certificate, and the
+  private evidence records `signer_sha256` equal to that
+  certificate's SHA-256 fingerprint. A test keystore generated
+  with `keytool -genkeypair` exercises the whole flow without
+  touching a real signing key (see `scripts/testing/` fixtures,
+  which protect with an ephemeral test keystore on every
+  `verify_step0q` run).
+
 ### Inspect
 
 ~~~bash
