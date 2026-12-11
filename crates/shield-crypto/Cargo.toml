@@ -10,12 +10,18 @@ repository.workspace = true
 
 [dependencies]
 chacha20poly1305 = "0.10.1"
-hkdf = "0.12.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10.9"
 subtle = "2.6.1"
 zeroize = "=1.8.1"
+
+# The vendored `hkdf` crate is used ONLY by the cross-check test in
+# `hkdf.rs` (Fase A H5): production derivation runs on the crate's own
+# HKDF-SHA256 with zeroized pads, so the vendored crate's pads never
+# exist in the shipped `.so`.
+[dev-dependencies]
+hkdf = "0.12.4"
 
 [lints]
 workspace = true

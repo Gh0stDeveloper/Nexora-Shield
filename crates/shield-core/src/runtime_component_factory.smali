@@ -46,6 +46,20 @@
 # load point before onCreate, which is a design decision for
 # later, not part of this fix.
 #
+# API < 28 is NOT covered by this factory at all:
+# AppComponentFactory exists only from API 28, so the manifest
+# attribute is ignored below 28 (proven by Phase O run
+# 48750174262: zero NEXORA_FACTORY lines on API 24 while the
+# exempt activity reached NativeShield.string with the image
+# unrevealed). On API 24-27 the load hook is NexoraProvider
+# itself: its onCreate loads the packed DEX when SDK_INT < 28
+# (see runtime_provider.smali) — the only hook that works there,
+# and safe because on API < 28 only Standard can exist (the
+# profile gate refuses Hardened/Maximum on minSdk 24-25) and
+# Standard degrades on a not-ready Keystore instead of failing
+# closed. On API 28+ the provider does NOT load (Keystore timing
+# for Maximum); the factory above owns the load there.
+#
 # Fail-closed in the factory: PackedDexLoader.FAIL_CLOSED is
 # baked per profile (0x1 Maximum, 0x0 Standard — the same
 # require_hardware_keystore that feeds rewrap_loader_smali).

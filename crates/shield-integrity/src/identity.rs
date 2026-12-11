@@ -1,27 +1,33 @@
 use crate::error::{IntegrityError, Result};
 use crate::hash::{hash_components, Sha256Digest};
-use nexora_shield_crypto::deobfuscate;
+use nexora_shield_crypto::deobfuscate_seeded;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+/// HKDF/domain label, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5).
 const CERTIFICATE_BINDING_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x39,
-    0x3f, 0x28, 0x2e, 0x33, 0x3c, 0x33, 0x39, 0x3b, 0x2e, 0x3f, 0x77, 0x38, 0x33, 0x34, 0x3e, 0x33,
-    0x34, 0x3d, 0x60, 0x2c, 0x6b,
+    0xc0, 0x82, 0xc3, 0xf7, 0x8f, 0x46, 0xcc, 0x64, 0x8e, 0xcc, 0x9d, 0x8d, 0x78, 0x98, 0xca, 0x5f,
+    0x7c, 0x23, 0xc3, 0xb3, 0xe9, 0xfb, 0xa1, 0x2a, 0xee, 0x46, 0x81, 0x6c, 0xaf, 0x30, 0xa9, 0xe2,
+    0x61, 0x3b, 0x8a, 0xa1, 0x9d,
 ];
-/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const CERTIFICATE_BINDING_LABEL_SEED: u64 = 0x5eed_0000_0000_0008;
+/// HKDF/domain label, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5).
 const CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x39,
-    0x3f, 0x28, 0x2e, 0x33, 0x3c, 0x33, 0x39, 0x3b, 0x2e, 0x3f, 0x77, 0x35, 0x38, 0x29, 0x3f, 0x28,
-    0x2c, 0x3b, 0x2e, 0x33, 0x35, 0x34, 0x60, 0x2c, 0x6b,
+    0xec, 0xa8, 0xf5, 0x71, 0x5a, 0x9d, 0xb0, 0x05, 0x83, 0xb8, 0x4d, 0xec, 0x52, 0x0a, 0x71, 0x68,
+    0x04, 0xf9, 0xdc, 0xa7, 0x96, 0xcd, 0x8d, 0x59, 0x0d, 0x45, 0x60, 0x5e, 0x87, 0xe9, 0x27, 0xe4,
+    0xc0, 0x28, 0x72, 0x5f, 0x87, 0xe6, 0xad, 0xf3, 0xf0,
 ];
-/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const CERTIFICATE_OBSERVATION_LABEL_SEED: u64 = 0x5eed_0000_0000_0009;
+/// HKDF/domain label, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5).
 const PACKAGE_BINDING_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x2a,
-    0x3b, 0x39, 0x31, 0x3b, 0x3d, 0x3f, 0x77, 0x38, 0x33, 0x34, 0x3e, 0x33, 0x34, 0x3d, 0x60, 0x2c,
-    0x6b,
+    0xf2, 0xb6, 0xc0, 0x08, 0xef, 0xa7, 0xa4, 0x69, 0x67, 0xf8, 0x39, 0xda, 0xa3, 0x96, 0x39, 0x73,
+    0x0c, 0x9d, 0xf7, 0x16, 0x79, 0x56, 0x99, 0xe1, 0xae, 0xe8, 0x27, 0xf0, 0x59, 0x73, 0xd3, 0x6e,
+    0x48,
 ];
+const PACKAGE_BINDING_LABEL_SEED: u64 = 0x5eed_0000_0000_000a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +94,10 @@ impl CertificateBinding {
             components.push(digest.as_bytes().to_vec());
         }
         hash_components(
-            &deobfuscate(CERTIFICATE_BINDING_LABEL_OBFUSCATED),
+            &deobfuscate_seeded(
+                CERTIFICATE_BINDING_LABEL_OBFUSCATED,
+                CERTIFICATE_BINDING_LABEL_SEED,
+            ),
             components.iter().map(Vec::as_slice),
         )
     }
@@ -144,7 +153,10 @@ impl CertificateObservation {
             components.push(digest.as_bytes().to_vec());
         }
         hash_components(
-            &deobfuscate(CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED),
+            &deobfuscate_seeded(
+                CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED,
+                CERTIFICATE_OBSERVATION_LABEL_SEED,
+            ),
             components.iter().map(Vec::as_slice),
         )
     }
@@ -270,7 +282,7 @@ fn package_fingerprint(
 ) -> Sha256Digest {
     let version = version_code.to_le_bytes();
     hash_components(
-        &deobfuscate(PACKAGE_BINDING_LABEL_OBFUSCATED),
+        &deobfuscate_seeded(PACKAGE_BINDING_LABEL_OBFUSCATED, PACKAGE_BINDING_LABEL_SEED),
         [
             application_id.as_bytes(),
             version.as_slice(),
@@ -282,20 +294,26 @@ fn package_fingerprint(
 #[cfg(test)]
 mod obfuscated_labels_tests {
     use super::*;
-    use nexora_shield_crypto::deobfuscate;
+    use nexora_shield_crypto::deobfuscate_seeded;
 
     #[test]
     fn obfuscated_labels_decode_to_the_literals() {
         assert_eq!(
-            deobfuscate(CERTIFICATE_BINDING_LABEL_OBFUSCATED),
+            deobfuscate_seeded(
+                CERTIFICATE_BINDING_LABEL_OBFUSCATED,
+                CERTIFICATE_BINDING_LABEL_SEED
+            ),
             b"NexoraShield:D:certificate-binding:v1"
         );
         assert_eq!(
-            deobfuscate(CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED),
+            deobfuscate_seeded(
+                CERTIFICATE_OBSERVATION_LABEL_OBFUSCATED,
+                CERTIFICATE_OBSERVATION_LABEL_SEED
+            ),
             b"NexoraShield:D:certificate-observation:v1"
         );
         assert_eq!(
-            deobfuscate(PACKAGE_BINDING_LABEL_OBFUSCATED),
+            deobfuscate_seeded(PACKAGE_BINDING_LABEL_OBFUSCATED, PACKAGE_BINDING_LABEL_SEED),
             b"NexoraShield:D:package-binding:v1"
         );
     }

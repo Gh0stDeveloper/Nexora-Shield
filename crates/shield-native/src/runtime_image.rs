@@ -104,8 +104,8 @@ use crate::obfuscated_messages::{
     MSG_VM_RESULT_IS_NOT_AN_INTEGER,
 };
 use nexora_shield_crypto::{
-    deobfuscate, hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue, KeyDomain,
-    KeySchedule, SensitiveBytes,
+    deobfuscate_seeded, hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue,
+    KeyDomain, KeySchedule, ObfuscatedStr, SensitiveBytes,
 };
 use nexora_shield_vm::{
     ConstantPool, ExecutionConfig, Interpreter, NullHost, OpcodeAllocation, OpcodeStream,
@@ -133,19 +133,23 @@ pub const RUNTIME_IMAGE_SCHEMA_SEALED: u32 = 3;
 /// Seal and reveal both live in this module, so there is no
 /// second copy to keep in sync — unlike `ENTRY_DIGEST_DOMAIN`,
 /// which `build.rs` mirrors.
-/// Domain separator, XOR-obfuscated (round 11 Fase C tarea 3).
+/// Domain separator, seeded-keystream-obfuscated (round 11 Fase C
+/// tarea 3, re-keyed Fase A H5).
 const SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED: &[u8] = &[
-    0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x75, 0x28, 0x2f,
-    0x34, 0x2e, 0x33, 0x37, 0x3f, 0x77, 0x3f, 0x34, 0x2e, 0x28, 0x23, 0x75, 0x2c, 0x69,
+    0xfd, 0x70, 0x33, 0xf1, 0x85, 0x98, 0x3f, 0x9b, 0x35, 0x60, 0x25, 0xef, 0xc4, 0x08, 0xb2, 0xb5,
+    0x79, 0x53, 0x38, 0xfd, 0x5f, 0x46, 0xd1, 0xeb, 0x31, 0x16, 0x29, 0x6e, 0x09, 0x13,
 ];
+const SEALED_ENTRY_AAD_DOMAIN_SEED: u64 = 0x5eed_0000_0000_000e;
 
 /// Domain separator for per-entry integrity digests. It must match the
 /// copy in `build.rs` byte for byte.
-/// Domain separator, XOR-obfuscated (round 11 Fase C tarea 3).
+/// Domain separator, seeded-keystream-obfuscated (round 11 Fase C
+/// tarea 3, re-keyed Fase A H5).
 const ENTRY_DIGEST_DOMAIN_OBFUSCATED: &[u8] = &[
-    0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x75, 0x28, 0x2f,
-    0x34, 0x2e, 0x33, 0x37, 0x3f, 0x77, 0x3f, 0x34, 0x2e, 0x28, 0x23, 0x75, 0x2c, 0x68,
+    0xb0, 0xa1, 0x56, 0x9d, 0xb6, 0x7a, 0x07, 0xcc, 0xb4, 0x56, 0x34, 0xfa, 0xae, 0xa0, 0xc8, 0xa1,
+    0x2f, 0x35, 0x40, 0xa3, 0x6e, 0x44, 0x55, 0xb7, 0x47, 0x7a, 0x25, 0x05, 0xe9, 0xc4,
 ];
+const ENTRY_DIGEST_DOMAIN_SEED: u64 = 0x5eed_0000_0000_000d;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeEntryKind {
@@ -244,7 +248,7 @@ impl fmt::Debug for RuntimeEntry {
 
 /// The runtime's own error type (round 11 Fase C tarea 3): the message is
 /// an owned `Cow`, not a `&'static str`, so it can be decoded from the
-/// XOR-obfuscated table (`obfuscated_messages`) at construction time
+/// Seeded-keystream-obfuscated table (`obfuscated_messages`) at construction time
 /// instead of living as a plaintext literal in the `.so`. The decoded
 /// string is byte-identical to the literal it replaces — the existing
 /// tests assert the exact messages (`error.0 == "..."`), and the JNI
@@ -258,11 +262,11 @@ pub struct RuntimeError(pub std::borrow::Cow<'static, str>);
 impl RuntimeError {
     /// Build the error from an obfuscated message-table entry. Decodes
     /// once, into the owned `Cow`; the stored bytes stay obfuscated.
+    /// Takes the entry by value (`ObfuscatedStr` is `Copy`: a slice
+    /// plus a seed) so the 100+ call sites need no `&`.
     #[must_use]
-    pub(crate) fn obfuscated(message: &[u8]) -> Self {
-        Self(std::borrow::Cow::Owned(
-            nexora_shield_crypto::deobfuscate_str(message),
-        ))
+    pub(crate) fn obfuscated(message: ObfuscatedStr) -> Self {
+        Self(std::borrow::Cow::Owned(message.decode_str()))
     }
 }
 
@@ -302,7 +306,10 @@ fn entry_digest(
     plaintext: &[u8],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(deobfuscate(ENTRY_DIGEST_DOMAIN_OBFUSCATED));
+    hasher.update(deobfuscate_seeded(
+        ENTRY_DIGEST_DOMAIN_OBFUSCATED,
+        ENTRY_DIGEST_DOMAIN_SEED,
+    ));
     hasher.update(
         u64::try_from(application_id.len())
             .unwrap_or(u64::MAX)
@@ -363,7 +370,10 @@ fn sealed_entry_aad(
     let mut aad = Vec::with_capacity(
         SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED.len() + application_id.len() + build_id.len() + 41 + 32,
     );
-    aad.extend_from_slice(&deobfuscate(SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED));
+    aad.extend_from_slice(&deobfuscate_seeded(
+        SEALED_ENTRY_AAD_DOMAIN_OBFUSCATED,
+        SEALED_ENTRY_AAD_DOMAIN_SEED,
+    ));
     append_component(&mut aad, application_id.as_bytes());
     append_component(&mut aad, build_id.as_bytes());
     aad.push(kind_byte(kind));

@@ -102,7 +102,7 @@ use crate::obfuscated_messages::{
 };
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
-    deobfuscate, derive_content_root_gated, open_aead, sha256, unwrap_wrapped_content_key,
+    deobfuscate_seeded, derive_content_root_gated, open_aead, sha256, unwrap_wrapped_content_key,
     BuildIdentity, ContentKeyGate, KeyDomain, KeySchedule,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,21 +215,23 @@ pub const MAX_LINEAGE_CERTIFICATES: usize = 8;
 // (`"packed DEX failed to open"`, `"sealed runtime image failed to
 // open"`) name no internal cause: a wrong certificate, a tampered seal,
 // a corrupt header and a poisoned derivation all look the same from
-// outside. They live XOR-obfuscated in the message table
+// outside. They live seeded-obfuscated in the message table
 // (`obfuscated_messages::MSG_PACKED_DEX_FAILED_TO_OPEN`,
 // `MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN`) and are decoded only when
 // the error is constructed — they must never exist as plaintext
 // literals in the `.so` (round 11 Fase C tarea 3).
 
-/// Domain label of the identity-fallback constants, XOR-obfuscated
-/// (round 11 Fase C tarea 3). Must match the host side
+/// Domain label of the identity-fallback constants,
+/// seeded-keystream-obfuscated (round 11 Fase C tarea 3, re-keyed
+/// Fase A H5). Must match the host side
 /// (`AndroidRuntimePlan::derivation_build_constants`) byte for byte
 /// once decoded — the obfuscation is at rest only.
 const FALLBACK_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x38,
-    0x2f, 0x33, 0x36, 0x3e, 0x77, 0x39, 0x35, 0x34, 0x29, 0x2e, 0x3b, 0x34, 0x2e, 0x29, 0x77, 0x3c,
-    0x3b, 0x36, 0x36, 0x38, 0x3b, 0x39, 0x31, 0x60, 0x2c, 0x6b,
+    0x55, 0x43, 0x16, 0x42, 0x4d, 0x70, 0x0b, 0x77, 0x33, 0xbf, 0x4d, 0x2f, 0xf9, 0xa7, 0x31, 0xf4,
+    0x9e, 0x77, 0x3b, 0xe2, 0x8b, 0x27, 0xb6, 0x8b, 0x41, 0xfb, 0xc8, 0xc5, 0xe3, 0x0d, 0x24, 0x98,
+    0x6f, 0x1a, 0x0b, 0x93, 0xee, 0x77, 0x2a, 0xc3, 0x10, 0x66,
 ];
+const FALLBACK_LABEL_SEED: u64 = 0x5eed_0000_0000_000f;
 
 /// Phase-D poison flag: once set, no content key is derived for
 /// the life of the process. Set only by
@@ -403,7 +405,10 @@ fn identity_fallback_constants(application_id: &str, build_id: &str) -> [u8; 32]
     let mut input = Vec::with_capacity(
         FALLBACK_LABEL_OBFUSCATED.len() + application_id.len() + build_id.len() + 16,
     );
-    input.extend_from_slice(&deobfuscate(FALLBACK_LABEL_OBFUSCATED));
+    input.extend_from_slice(&deobfuscate_seeded(
+        FALLBACK_LABEL_OBFUSCATED,
+        FALLBACK_LABEL_SEED,
+    ));
     append_component(&mut input, application_id.as_bytes());
     append_component(&mut input, build_id.as_bytes());
     sha256(&input)

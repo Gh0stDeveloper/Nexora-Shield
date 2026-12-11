@@ -792,20 +792,21 @@ pub unsafe fn load_verified_libraries(
 mod android_load {
     use super::{generic, VerifiedNativeLibrary};
     use crate::runtime_image::RuntimeError;
-    use nexora_shield_crypto::deobfuscate_str;
+    use nexora_shield_crypto::deobfuscate_seeded_str;
     use std::ffi::{c_char, c_void, CString};
 
     /// "nexora-shield-native" — temp subdir under the code-cache
-    /// dir for the API 24–25 disk window. XOR-obfuscated like
-    /// every other runtime literal (Fase C tarea 3,
-    /// `obfuscated_messages` / `deobfuscate_str`): the decoded
-    /// value is byte-identical to the former plaintext literal,
-    /// only the stored form moved, so `strings` finds no
+    /// dir for the API 24–25 disk window. Seeded-keystream-obfuscated
+    /// like every other runtime literal (Fase C tarea 3, re-keyed
+    /// Fase A H5, `obfuscated_messages` / `deobfuscate_seeded_str`):
+    /// the decoded value is byte-identical to the former plaintext
+    /// literal, only the stored form moved, so `strings` finds no
     /// `nexora-shield` domain in the `.so`.
     const NATIVE_TEMP_DIR_OBFUSCATED: &[u8] = &[
-        0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x77, 0x34,
-        0x3b, 0x2e, 0x33, 0x2c, 0x3f,
+        0xa5, 0x8e, 0xdc, 0xc1, 0x46, 0x27, 0x0b, 0xca, 0xc0, 0x6a, 0xe4, 0xd7, 0x00, 0xbe, 0x4e,
+        0x8c, 0xb2, 0xc5, 0x5c, 0xdb,
     ];
+    const NATIVE_TEMP_DIR_SEED: u64 = 0x5eed_0000_0000_0013;
 
     /// `RTLD_NOW` per `<dlfcn.h>`: 0x2 on LP64, redefined to 0x0
     /// on LP32. Android always resolves with RTLD_NOW semantics.
@@ -1142,8 +1143,10 @@ mod android_load {
         library: &VerifiedNativeLibrary,
         code_cache_dir: &str,
     ) -> Result<(), RuntimeError> {
-        let dir =
-            std::path::Path::new(code_cache_dir).join(deobfuscate_str(NATIVE_TEMP_DIR_OBFUSCATED));
+        let dir = std::path::Path::new(code_cache_dir).join(deobfuscate_seeded_str(
+            NATIVE_TEMP_DIR_OBFUSCATED,
+            NATIVE_TEMP_DIR_SEED,
+        ));
         std::fs::create_dir_all(&dir).map_err(|_| generic())?;
         let safe_soname: String = library
             .soname

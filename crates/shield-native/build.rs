@@ -61,18 +61,40 @@ use std::{env, fs, path::PathBuf};
 /// `src/runtime_image.rs` byte for byte.
 const ENTRY_DIGEST_DOMAIN: &[u8] = b"nexora-shield/runtime-entry/v2";
 
-/// XOR key for the obfuscated application/build ids emitted into the
-/// generated image source. Must match
-/// `nexora_shield_crypto::OBFUSCATION_KEY` (round 11 Fase C tarea 3):
-/// the ids decode at runtime, inside `image()`, so the shipped `.so`
-/// never carries the app's package name (or its diversified build id)
-/// in clear. The fingerprint above is computed from the plaintext ids
-/// in the image document, so the commitment is unchanged — only the
-/// stored form moved.
-const OBFUSCATION_KEY: u8 = 0x5A;
+/// Seeded-keystream obfuscation for the application/build ids emitted
+/// into the generated image source. Must match the keystream in
+/// `nexora_shield_crypto::obfuscated` (round 11 Fase A H5 — the
+/// single-byte XOR-0x5A of Fase C tarea 3 fell to a trivial scan,
+/// A3.1): the ids decode at runtime, inside `image()`, so the shipped
+/// `.so` never carries the app's package name (or its diversified
+/// build id) in clear. The seeds are public salts, one per id. The
+/// fingerprint above is computed from the plaintext ids in the image
+/// document, so the commitment is unchanged — only the stored form
+/// moved.
+///
+/// This is a build script, so the keystream is duplicated here
+/// (a build script cannot import the library crate it builds).
+/// The reference-vector test in `obfuscated.rs` pins the agreement.
+const APP_ID_SEED: u64 = 0x5eed_0000_0000_00f0;
+const BUILD_ID_SEED: u64 = 0x5eed_0000_0000_00f1;
 
-fn obfuscate(bytes: &[u8]) -> Vec<u8> {
-    bytes.iter().map(|byte| byte ^ OBFUSCATION_KEY).collect()
+fn keystream_byte(seed: u64, index: usize) -> u8 {
+    let mut z = seed.wrapping_add(
+        (index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 56) as u8
+}
+
+fn obfuscate(bytes: &[u8], seed: u64) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| byte ^ keystream_byte(seed, index))
+        .collect()
 }
 
 fn rust_byte_array(bytes: &[u8]) -> String {
@@ -160,13 +182,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut seen_slots = std::collections::BTreeSet::new();
     let schema = value["schema"].as_u64().unwrap_or(2);
-    // The image identity is emitted XOR-obfuscated (task 3): the
-    // generated `image()` decodes it at runtime, so `strings` on the
-    // `.so` finds neither the package name nor the diversified build
-    // id. The fingerprint above still binds the plaintext ids.
-    let app_obfuscated = rust_byte_array(&obfuscate(app.as_bytes()));
-    let build_obfuscated = rust_byte_array(&obfuscate(build.as_bytes()));
-    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: {schema}, application_id: nexora_shield_crypto::deobfuscate_str({app_obfuscated}).into(), build_id: nexora_shield_crypto::deobfuscate_str({build_obfuscated}).into(), entries: vec![");
+    // The image identity is emitted seeded-obfuscated (task 3,
+    // re-keyed Fase A H5): the generated `image()` decodes it at
+    // runtime, so `strings` on the `.so` finds neither the package
+    // name nor the diversified build id. The fingerprint above still
+    // binds the plaintext ids.
+    let app_obfuscated = rust_byte_array(&obfuscate(app.as_bytes(), APP_ID_SEED));
+    let build_obfuscated = rust_byte_array(&obfuscate(build.as_bytes(), BUILD_ID_SEED));
+    let mut source = format!("pub const COMMITMENT: &str = \"NEXORA_RUNTIME_V1:{fingerprint}\";\npub fn image() -> Option<crate::RuntimeImage> {{ Some(crate::RuntimeImage {{ schema: {schema}, application_id: nexora_shield_crypto::deobfuscate_seeded_str({app_obfuscated}, 0x5eed_0000_0000_00f0).into(), build_id: nexora_shield_crypto::deobfuscate_seeded_str({build_obfuscated}, 0x5eed_0000_0000_00f1).into(), entries: vec![");
     for entry in entries {
         append_entry(
             &mut source,

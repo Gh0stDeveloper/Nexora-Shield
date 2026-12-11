@@ -79,28 +79,74 @@ impl VmHost for NullHost {
     }
 }
 
-/// `Ldev/nexora/shield/VmHostException;`, XOR-obfuscated (round
-/// 11 Fase C tarea 2, key 0x5A — the same key as the class names
-/// in `shield-native::jni_onload`): this type name is embedded in
-/// the runtime `.so` (the VM compares it in `exception_matches`),
-/// and the package name must not appear in the library. Decoded
-/// only at the call site, below. (shield-vm does not depend on
-/// shield-native, so the tiny decode is duplicated here instead
-/// of imported.)
+/// `Ldev/nexora/shield/VmHostException;`, seeded-keystream-obfuscated
+/// (round 11 Fase C tarea 2, re-keyed Fase A H5 — the same mechanism as
+/// the class names in `shield-native::jni_onload`): this type name is
+/// embedded in the runtime `.so` (the VM compares it in
+/// `exception_matches`), and the package name must not appear in the
+/// library. Decoded only at the call site, below. (shield-vm does not
+/// depend on shield-crypto, so the tiny keystream is duplicated here
+/// instead of imported — it must match `keystream_byte` in
+/// `shield-crypto::obfuscated` byte for byte; the decode below is
+/// pinned by `host_exception_decodes_to_the_literal`.)
 const VM_HOST_EXCEPTION_OBFUSCATED: &[u8] = &[
-    0x16, 0x3e, 0x3f, 0x2c, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x75, 0x29, 0x32, 0x33, 0x3f,
-    0x36, 0x3e, 0x75, 0x0c, 0x37, 0x12, 0x35, 0x29, 0x2e, 0x1f, 0x22, 0x39, 0x3f, 0x2a, 0x2e, 0x33,
-    0x35, 0x34, 0x61,
+    0xd9, 0x25, 0x64, 0x2c, 0x03, 0x2a, 0xc1, 0xde, 0xe3, 0x5e, 0xd4, 0x11, 0x90, 0x08, 0x4e, 0x71,
+    0x04, 0x0b, 0x53, 0x8e, 0x56, 0x4e, 0xaa, 0xc7, 0x05, 0x20, 0x88, 0x12, 0x4d, 0x5a, 0xf4, 0xa1,
+    0x15, 0xa2, 0x6c,
 ];
+const VM_HOST_EXCEPTION_SEED: u64 = 0x5eed_0000_0000_0012;
+
+/// One SplitMix64 keystream byte — byte-for-byte the function in
+/// `shield-crypto::obfuscated` (see there for the rationale).
+fn keystream_byte(seed: u64, index: usize) -> u8 {
+    let mut z = seed.wrapping_add(
+        (index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 56) as u8
+}
 
 fn host_exception() -> VmException {
     VmException {
         type_name: Some(
             VM_HOST_EXCEPTION_OBFUSCATED
                 .iter()
-                .map(|byte| char::from(byte ^ 0x5A))
+                .enumerate()
+                .map(|(index, byte)| {
+                    char::from(byte ^ keystream_byte(VM_HOST_EXCEPTION_SEED, index))
+                })
                 .collect(),
         ),
         value: VmValue::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_exception_decodes_to_the_literal() {
+        // The duplicated keystream above must stay byte-identical to
+        // `shield-crypto::obfuscated::keystream_byte` (Fase A H5):
+        // if it drifts, the VM host exception type name decodes to
+        // garbage and `exception_matches` never fires.
+        assert_eq!(
+            host_exception().type_name.as_deref(),
+            Some("Ldev/nexora/shield/VmHostException;")
+        );
+        // And the stored form must not contain the literal or any
+        // `nexora`/`shield` token in clear.
+        for needle in [b"nexora".as_slice(), b"Nexora", b"shield", b"Shield"] {
+            assert!(
+                !VM_HOST_EXCEPTION_OBFUSCATED
+                    .windows(needle.len())
+                    .any(|w| w == needle),
+                "stored host exception leaks {needle:?}"
+            );
+        }
     }
 }

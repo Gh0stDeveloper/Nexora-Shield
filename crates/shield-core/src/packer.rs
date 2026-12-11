@@ -1240,6 +1240,17 @@ fn delegate_forward_method(
     )
 }
 
+/// The generated stub `Application` (the manifest's `android:name`).
+/// Its `onCreate` calls `loadPackedDex` — the primary load path — but
+/// that load must not be trusted as the only hook: on Pedro's Redmi
+/// 14C (fixed4) and in Phase O run 48750174262 the `onCreate` load
+/// never executed before the first activity in practice. The load is
+/// therefore covered twice more: the component factory lazy-ensures
+/// it on API 28+ (`runtime_component_factory.smali`), and
+/// `NexoraProvider.onCreate` loads it when `SDK_INT < 28`
+/// (`runtime_provider.smali`) — the factory class does not exist
+/// below API 28, and on API < 28 only Standard can exist, which
+/// degrades on a not-ready Keystore instead of failing closed.
 #[must_use]
 #[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
 pub fn stub_application_smali(original_application: Option<&str>) -> String {

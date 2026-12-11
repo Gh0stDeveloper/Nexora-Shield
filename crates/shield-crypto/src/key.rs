@@ -1,7 +1,7 @@
 use crate::error::{DataProtectionError, Result};
-use crate::obfuscated::deobfuscate;
+use crate::hkdf::hkdf_sha256;
+use crate::obfuscated::{deobfuscate_seeded, deobfuscate_seeded_str};
 use crate::whitebox::WhiteBoxTables;
-use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::Zeroizing;
@@ -11,23 +11,53 @@ pub const ITEM_ID_LEN: usize = 32;
 pub const CONTENT_KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 24;
 
-/// HKDF labels, XOR-obfuscated (round 11 Fase C tarea 3). The decoded
-/// bytes are byte-identical to the literals they replace — the
-/// obfuscation is at rest only, so every derived key is unchanged
-/// (proven by `obfuscated_labels_derive_identical_keys` below, whose
-/// golden vectors come from an independent Python HKDF computation).
+/// HKDF labels, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5 — see `obfuscated.rs`). The decoded bytes are
+/// byte-identical to the literals they replace — the obfuscation is at
+/// rest only, so every derived key is unchanged (proven by
+/// `obfuscated_labels_derive_identical_keys` below, whose golden
+/// vectors come from an independent Python HKDF computation).
 const CONTEXT_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x39,
-    0x35, 0x34, 0x2e, 0x3f, 0x22, 0x2e, 0x60, 0x2c, 0x6b,
+    0xd6, 0x00, 0xa8, 0x29, 0x72, 0x8d, 0x60, 0x52, 0xca, 0x4f, 0x49, 0xa6, 0x3e, 0x22, 0x82, 0xc0,
+    0x27, 0x03, 0x7f, 0xfb, 0x42, 0x55, 0x4b, 0xff, 0x09,
 ];
+const CONTEXT_LABEL_SEED: u64 = 0x5eed_0000_0000_0001;
 const DERIVE_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x3e,
-    0x3f, 0x28, 0x33, 0x2c, 0x3f, 0x60, 0x2c, 0x6b,
+    0x18, 0x70, 0x2f, 0xbb, 0xd4, 0xfc, 0x68, 0x17, 0x3d, 0xae, 0x6a, 0x7d, 0xec, 0x29, 0xda, 0x52,
+    0x0e, 0x78, 0x46, 0x3f, 0x1f, 0x50, 0xef, 0x04,
 ];
+const DERIVE_LABEL_SEED: u64 = 0x5eed_0000_0000_0002;
 const CONTENT_ROOT_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x19, 0x60, 0x39,
-    0x35, 0x34, 0x2e, 0x3f, 0x34, 0x2e, 0x77, 0x28, 0x35, 0x35, 0x2e, 0x60, 0x2c, 0x6b,
+    0x41, 0xbe, 0x7e, 0x4b, 0xac, 0x80, 0xe0, 0xe2, 0xae, 0x7f, 0xd7, 0xee, 0xc5, 0x0c, 0xa6, 0x8e,
+    0x0a, 0x38, 0xee, 0xa4, 0xd7, 0xb9, 0xa3, 0x36, 0x9d, 0x55, 0xbc, 0x86, 0x37, 0x40,
 ];
+const CONTENT_ROOT_LABEL_SEED: u64 = 0x5eed_0000_0000_0003;
+
+/// HKDF `purpose` labels (Fase A H5): these are domain-separation
+/// inputs — their decoded bytes feed the derivation, so they must
+/// never appear in clear in the `.so`. Stored seeded-obfuscated like
+/// the labels above; the decoded bytes are byte-identical to the old
+/// plaintext literals (`b"whitebox-key"`, `b"content-key"`,
+/// `b"item-id"`), so every derived key is unchanged.
+const WHITEBOX_KEY_PURPOSE_OBFUSCATED: &[u8] = &[
+    0xb7, 0xa0, 0x25, 0xbd, 0x19, 0xa0, 0xb6, 0xfa, 0x9e, 0xff, 0x03, 0xf2,
+];
+const WHITEBOX_KEY_PURPOSE_SEED: u64 = 0x5eed_0000_0000_0064;
+const CONTENT_KEY_PURPOSE_OBFUSCATED: &[u8] = &[
+    0x17, 0x08, 0xee, 0xda, 0x26, 0x38, 0xbb, 0x3c, 0xdb, 0x01, 0x02,
+];
+const CONTENT_KEY_PURPOSE_SEED: u64 = 0x5eed_0000_0000_0065;
+const ITEM_ID_PURPOSE_OBFUSCATED: &[u8] = &[0xca, 0x0b, 0x56, 0x3c, 0x86, 0xd9, 0x88];
+const ITEM_ID_PURPOSE_SEED: u64 = 0x5eed_0000_0000_0066;
+
+/// The HKDF length error (Fase A H5): the message itself names the
+/// primitive, so it is stored obfuscated and decoded only when the
+/// error is constructed.
+const HKDF_LENGTH_ERROR_OBFUSCATED: &[u8] = &[
+    0x6a, 0xf8, 0x3a, 0x2d, 0x65, 0x7c, 0x47, 0xb0, 0xdc, 0x3a, 0x0b, 0x30, 0xe3, 0x9e, 0xa4, 0xa2,
+    0xa5, 0x16, 0x9d, 0xb1, 0xec, 0x7e, 0x99, 0x9f, 0xa8, 0xcc, 0x9b, 0xc7, 0xf5, 0x92, 0xdb,
+];
+const HKDF_LENGTH_ERROR_SEED: u64 = 0x5eed_0000_0000_0067;
 
 /// The domain label mixed into the content-root HKDF `info` when the
 /// STRONG gate is on (round 11 Fase D, tarea 2). A fixed label, not
@@ -199,7 +229,12 @@ impl KeySchedule {
                 "logical identifier must be non-empty and contain no NUL".into(),
             ));
         }
-        self.expand(domain, b"item-id", logical_id.as_bytes(), &[])
+        self.expand(
+            domain,
+            &deobfuscate_seeded(ITEM_ID_PURPOSE_OBFUSCATED, ITEM_ID_PURPOSE_SEED),
+            logical_id.as_bytes(),
+            &[],
+        )
     }
 
     pub(crate) fn content_key(
@@ -207,8 +242,13 @@ impl KeySchedule {
         domain: KeyDomain,
         item_id: &[u8; ITEM_ID_LEN],
     ) -> Result<Zeroizing<[u8; CONTENT_KEY_LEN]>> {
-        self.expand(domain, b"content-key", item_id, &[])
-            .map(Zeroizing::new)
+        self.expand(
+            domain,
+            &deobfuscate_seeded(CONTENT_KEY_PURPOSE_OBFUSCATED, CONTENT_KEY_PURPOSE_SEED),
+            item_id,
+            &[],
+        )
+        .map(Zeroizing::new)
     }
 
     /// Derive the content key for one logical item (round 10 phase A):
@@ -243,8 +283,12 @@ impl KeySchedule {
     /// Fails only if the HKDF expansion for the white-box key fails
     /// (never for a 32-byte output).
     pub fn white_box_tables(&self, build_constants: &[u8]) -> Result<WhiteBoxTables> {
-        let key: Zeroizing<[u8; 32]> =
-            Zeroizing::new(self.expand(KeyDomain::WhiteBoxWrap, b"whitebox-key", &[], &[])?);
+        let key: Zeroizing<[u8; 32]> = Zeroizing::new(self.expand(
+            KeyDomain::WhiteBoxWrap,
+            &deobfuscate_seeded(WHITEBOX_KEY_PURPOSE_OBFUSCATED, WHITEBOX_KEY_PURPOSE_SEED),
+            &[],
+            &[],
+        )?);
         Ok(WhiteBoxTables::generate_for_build(
             &key,
             &self.identity,
@@ -318,7 +362,6 @@ impl KeySchedule {
         primary: &[u8],
         secondary: &[u8],
     ) -> Result<[u8; N]> {
-        let hkdf = Hkdf::<Sha256>::new(Some(&self.context_hash), self.root_secret.as_ref());
         let mut info = Vec::with_capacity(
             DERIVE_LABEL_OBFUSCATED.len()
                 + domain.label().len()
@@ -327,17 +370,25 @@ impl KeySchedule {
                 + secondary.len()
                 + 8,
         );
-        append_component(&mut info, &deobfuscate(DERIVE_LABEL_OBFUSCATED));
+        append_component(
+            &mut info,
+            &deobfuscate_seeded(DERIVE_LABEL_OBFUSCATED, DERIVE_LABEL_SEED),
+        );
         append_component(&mut info, domain.label());
         append_component(&mut info, purpose);
         append_component(&mut info, primary);
         append_component(&mut info, secondary);
 
-        let mut output = [0_u8; N];
-        hkdf.expand(&info, &mut output).map_err(|_| {
-            DataProtectionError::KeyDerivation("HKDF output length was rejected".into())
-        })?;
-        Ok(output)
+        // H5 (residual H3 closed): the derivation runs on the crate's
+        // own HKDF-SHA256 (`crate::hkdf`), whose HMAC pads live in
+        // `Zeroizing` buffers — the vendored `hkdf`/`hmac` 0.12 crates
+        // are no longer instantiated on this path at all.
+        hkdf_sha256(Some(&self.context_hash), self.root_secret.as_ref(), &info).map_err(|()| {
+            DataProtectionError::KeyDerivation(deobfuscate_seeded_str(
+                HKDF_LENGTH_ERROR_OBFUSCATED,
+                HKDF_LENGTH_ERROR_SEED,
+            ))
+        })
     }
 }
 
@@ -419,22 +470,21 @@ pub fn derive_content_root_gated(
         ));
     }
 
-    // H3: the input key material (certificate hash + per-build
-    // constants) lives in a `Zeroizing` buffer, wiped the moment
-    // this returns. The HKDF instance itself is dropped here too,
-    // but its HMAC pads live inside the vendored `hkdf`/`hmac`
-    // 0.12 crates, which offer no zeroize hook in this version —
-    // the pads cannot be wiped from this code, only bounded to
-    // the lifetime of this call. Wiping them needs an `hmac`
-    // version with `ZeroizeOnDrop` support (or a custom extract);
-    // that is follow-up work, recorded in TEST_LOG, not part of
-    // H1–H3.
+    // H3 (Fase A H5 — residual CLOSED): the input key material
+    // (certificate hash + per-build constants) lives in a `Zeroizing`
+    // buffer, wiped the moment this returns, AND the HKDF itself now
+    // runs on the crate's own implementation (`crate::hkdf`), whose
+    // HMAC ipad/opad live in `Zeroizing` buffers. The vendored
+    // `hkdf`/`hmac` 0.12 crates — whose pads had no zeroize hook —
+    // are no longer instantiated on this path at all (the `hkdf`
+    // crate stays only as a dev-dependency for the cross-check test
+    // in `hkdf.rs`). No upgrade path existed: no hmac/hkdf version
+    // with `ZeroizeOnDrop` support has been published.
     let mut input_key_material =
         Zeroizing::new(Vec::with_capacity(ROOT_SECRET_LEN + build_constants.len()));
     input_key_material.extend_from_slice(certificate_sha256);
     input_key_material.extend_from_slice(build_constants);
 
-    let hkdf = Hkdf::<Sha256>::new(Some(&context_hash(identity)), &input_key_material);
     let mut info = Vec::with_capacity(
         CONTENT_ROOT_LABEL_OBFUSCATED.len()
             + identity.application_id.len()
@@ -446,17 +496,23 @@ pub fn derive_content_root_gated(
                 0
             },
     );
-    append_component(&mut info, &deobfuscate(CONTENT_ROOT_LABEL_OBFUSCATED));
+    append_component(
+        &mut info,
+        &deobfuscate_seeded(CONTENT_ROOT_LABEL_OBFUSCATED, CONTENT_ROOT_LABEL_SEED),
+    );
     append_component(&mut info, identity.application_id.as_bytes());
     append_component(&mut info, identity.build_id.as_bytes());
     if gate == ContentKeyGate::StrongGate {
         append_component(&mut info, STRONG_GATE_LABEL);
     }
 
-    let mut root = [0_u8; ROOT_SECRET_LEN];
-    hkdf.expand(&info, &mut root).map_err(|_| {
-        DataProtectionError::KeyDerivation("HKDF output length was rejected".into())
-    })?;
+    let root: [u8; ROOT_SECRET_LEN] =
+        hkdf_sha256(Some(&context_hash(identity)), &input_key_material, &info).map_err(|()| {
+            DataProtectionError::KeyDerivation(deobfuscate_seeded_str(
+                HKDF_LENGTH_ERROR_OBFUSCATED,
+                HKDF_LENGTH_ERROR_SEED,
+            ))
+        })?;
     Ok(Zeroizing::new(root))
 }
 
@@ -484,7 +540,10 @@ pub fn unwrap_wrapped_content_key(
 
 fn context_hash(identity: &BuildIdentity) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(deobfuscate(CONTEXT_LABEL_OBFUSCATED));
+    hasher.update(deobfuscate_seeded(
+        CONTEXT_LABEL_OBFUSCATED,
+        CONTEXT_LABEL_SEED,
+    ));
     hasher.update([0]);
     hasher.update(identity.application_id.as_bytes());
     hasher.update([0]);
@@ -586,14 +645,18 @@ mod tests {
         assert_eq!(okm, expected_okm);
     }
 
-    /// Extract + expand through the same `hkdf` crate the schedule
-    /// uses, returning (PRK, OKM). An empty salt means "no salt"
-    /// (`Hkdf::extract(None, ..)`), matching RFC 5869 case 3.
+    /// Extract + expand through the crate's own HKDF-SHA256
+    /// (`crate::hkdf`, Fase A H5 — the vendored `hkdf` crate is no
+    /// longer on the derivation path), returning (PRK, OKM). An empty
+    /// salt means "no salt" (`None`), matching RFC 5869 case 3. The
+    /// RFC vectors in the tests above therefore validate this
+    /// crate's implementation, not the vendored one.
     fn hkdf_extract_expand(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> (Vec<u8>, Vec<u8>) {
+        use crate::hkdf::{hkdf_expand_into, hkdf_extract};
         let salt = if salt.is_empty() { None } else { Some(salt) };
-        let (prk, hkdf) = Hkdf::<Sha256>::extract(salt, ikm);
+        let prk = hkdf_extract(salt, ikm);
         let mut okm = vec![0_u8; len];
-        hkdf.expand(info, &mut okm).expect("expand");
+        hkdf_expand_into(&*prk, info, &mut okm).expect("expand");
         (prk.as_slice().to_vec(), okm)
     }
 
@@ -886,24 +949,40 @@ mod tests {
 
     #[test]
     fn obfuscated_labels_derive_identical_keys() {
-        // Round 11 Fase C tarea 3: the HKDF labels live XOR-obfuscated
-        // in the binary and decode only at runtime. The decoded bytes
-        // must be byte-identical to the literals, and every derived
-        // value must match the golden vectors below — computed from
-        // the literal labels with an independent Python HKDF-SHA256
-        // implementation, so this test fails if the obfuscation ever
-        // changes a derived key.
+        // Round 11 Fase C tarea 3, re-keyed Fase A H5: the HKDF labels
+        // live seeded-obfuscated in the binary and decode only at
+        // runtime. The decoded bytes must be byte-identical to the
+        // literals, and every derived value must match the golden
+        // vectors below — computed from the literal labels with an
+        // independent Python HKDF-SHA256 implementation, so this test
+        // fails if the obfuscation ever changes a derived key.
         assert_eq!(
-            deobfuscate(CONTEXT_LABEL_OBFUSCATED),
+            deobfuscate_seeded(CONTEXT_LABEL_OBFUSCATED, CONTEXT_LABEL_SEED),
             b"NexoraShield:C:context:v1"
         );
         assert_eq!(
-            deobfuscate(DERIVE_LABEL_OBFUSCATED),
+            deobfuscate_seeded(DERIVE_LABEL_OBFUSCATED, DERIVE_LABEL_SEED),
             b"NexoraShield:C:derive:v1"
         );
         assert_eq!(
-            deobfuscate(CONTENT_ROOT_LABEL_OBFUSCATED),
+            deobfuscate_seeded(CONTENT_ROOT_LABEL_OBFUSCATED, CONTENT_ROOT_LABEL_SEED),
             b"NexoraShield:C:content-root:v1"
+        );
+        assert_eq!(
+            deobfuscate_seeded(WHITEBOX_KEY_PURPOSE_OBFUSCATED, WHITEBOX_KEY_PURPOSE_SEED),
+            b"whitebox-key"
+        );
+        assert_eq!(
+            deobfuscate_seeded(CONTENT_KEY_PURPOSE_OBFUSCATED, CONTENT_KEY_PURPOSE_SEED),
+            b"content-key"
+        );
+        assert_eq!(
+            deobfuscate_seeded(ITEM_ID_PURPOSE_OBFUSCATED, ITEM_ID_PURPOSE_SEED),
+            b"item-id"
+        );
+        assert_eq!(
+            deobfuscate_seeded_str(HKDF_LENGTH_ERROR_OBFUSCATED, HKDF_LENGTH_ERROR_SEED),
+            "HKDF output length was rejected"
         );
         // The stored form must not contain the literal (or any
         // `nexora`/`shield` token) in clear.
@@ -911,6 +990,10 @@ mod tests {
             CONTEXT_LABEL_OBFUSCATED,
             DERIVE_LABEL_OBFUSCATED,
             CONTENT_ROOT_LABEL_OBFUSCATED,
+            WHITEBOX_KEY_PURPOSE_OBFUSCATED,
+            CONTENT_KEY_PURPOSE_OBFUSCATED,
+            ITEM_ID_PURPOSE_OBFUSCATED,
+            HKDF_LENGTH_ERROR_OBFUSCATED,
         ] {
             for needle in [b"nexora".as_slice(), b"Nexora", b"shield", b"Shield"] {
                 assert!(

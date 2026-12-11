@@ -1,3 +1,31 @@
+# Android-target rustflags for direct `cargo build --target`
+# invocations (they read this file from the workspace root).
+#
+# They do NOT reach the NDK build in
+# `shield-core::integrated_native`: that build clears `RUSTFLAGS`
+# / `CARGO_ENCODED_RUSTFLAGS` for determinism (no ambient flags
+# leak in), and cargo treats a set `CARGO_ENCODED_RUSTFLAGS` as
+# the rustflags source, overriding these config entries entirely
+# — proven 2026-12-11: with both env vars set (even empty) none
+# of these flags reach rustc. The NDK build therefore applies the
+# H5 remap explicitly (`h5_encoded_rustflags()` in
+# `integrated_native.rs`); the test `ndk_remap_matches_cargo_config`
+# pins the two copies to the same pair. The other flags here
+# (`relro`, `gc-sections`, `exclude-libs`, `build-id`) are
+# direct-build-only by that same fact; strip in the NDK `.so`
+# comes from `[profile.release]`, not from here.
+#
+# The `--remap-path-prefix` entry is Fase A H5: the white-box source path
+# (`crates/shield-crypto/src/whitebox.rs`) reaches the `.so` as a panic
+# `Location` string — bounds-check sites in that file carry their source
+# path, and no code change can remove them short of unchecked indexing
+# (unsafe, rejected). The remap rewrites that one path to an opaque
+# token at compile time; panic messages keep their line numbers, so
+# diagnostics still point at the right line, only without the file
+# identity. The other ten `crates/*.rs` paths in the `.so` are the same
+# class of leak from other modules — same treatment, Fase C amplia, not
+# this stage (see MEASUREMENTS-E.md criterion 10).
+
 [target.aarch64-linux-android]
 rustflags = [
     "-C", "relocation-model=pic",
@@ -6,6 +34,7 @@ rustflags = [
     "-C", "link-arg=-Wl,--gc-sections",
     "-C", "link-arg=-Wl,--exclude-libs,ALL",
     "-C", "link-arg=-Wl,--build-id=none",
+    "--remap-path-prefix", "crates/shield-crypto/src/whitebox.rs=s/w.rs",
 ]
 
 [target.x86_64-linux-android]
@@ -16,4 +45,5 @@ rustflags = [
     "-C", "link-arg=-Wl,--gc-sections",
     "-C", "link-arg=-Wl,--exclude-libs,ALL",
     "-C", "link-arg=-Wl,--build-id=none",
+    "--remap-path-prefix", "crates/shield-crypto/src/whitebox.rs=s/w.rs",
 ]

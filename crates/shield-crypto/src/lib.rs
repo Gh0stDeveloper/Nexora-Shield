@@ -25,6 +25,7 @@ mod constant;
 mod container;
 mod entry_obfuscation;
 mod error;
+mod hkdf;
 mod key;
 mod metadata;
 mod obfuscated;
@@ -54,7 +55,7 @@ pub use key::{
 pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,
 };
-pub use obfuscated::{deobfuscate, deobfuscate_str, OBFUSCATION_KEY};
+pub use obfuscated::{deobfuscate_seeded, deobfuscate_seeded_str, ObfuscatedStr};
 pub use resource::{
     build_resource_bundle, normalize_resource_path, ProtectedResourceRecord, ResourceBundle,
     ResourceBundleBuild, ResourceDecision, ResourceInput, ResourceSelector,

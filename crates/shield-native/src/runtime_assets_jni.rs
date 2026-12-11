@@ -15,19 +15,23 @@ use jni::{
     sys::{jint, jobject},
     JNIEnv,
 };
+use nexora_shield_crypto::ObfuscatedStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use zeroize::Zeroizing;
 
-/// `dev/nexora/shield/ResourceInputStream`, XOR-obfuscated (round
-/// 11 Fase C tarea 2, key 0x5A — the same key as the class name in
-/// `jni_onload`): the class is instantiated from the `.so`, and
-/// the package name must not appear in the library. Decoded only
-/// at the call site, below.
-const RESOURCE_INPUT_STREAM_OBFUSCATED: &[u8] = &[
-    0x3e, 0x3f, 0x2c, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x75, 0x29, 0x32, 0x33, 0x3f, 0x36,
-    0x3e, 0x75, 0x08, 0x3f, 0x29, 0x35, 0x2f, 0x28, 0x39, 0x3f, 0x13, 0x34, 0x2a, 0x2f, 0x2e, 0x09,
-    0x2e, 0x28, 0x3f, 0x3b, 0x37,
-];
+/// `dev/nexora/shield/ResourceInputStream`, seeded-keystream-obfuscated
+/// (round 11 Fase C tarea 2, re-keyed Fase A H5 — the same mechanism as
+/// the class name in `jni_onload`): the class is instantiated from the
+/// `.so`, and the package name must not appear in the library. Decoded
+/// only at the call site, below.
+const RESOURCE_INPUT_STREAM_OBFUSCATED: ObfuscatedStr = ObfuscatedStr::new(
+    &[
+        0x0d, 0x57, 0x98, 0x77, 0x09, 0xa6, 0xa2, 0xb7, 0x3f, 0x37, 0x52, 0x2a, 0xd9, 0x2c, 0x6e,
+        0xdc, 0x66, 0xaa, 0x0b, 0xa7, 0x5c, 0xff, 0xc7, 0xaf, 0x79, 0x77, 0xa3, 0xa0, 0x0f, 0xf4,
+        0x39, 0x10, 0x9c, 0x7a, 0xdf, 0x32, 0xbb,
+    ],
+    0x5eed_0000_0000_0011,
+);
 
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_open_asset(

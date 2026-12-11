@@ -1379,58 +1379,82 @@ mod tests {
     }
 
     #[test]
-    fn provider_installs_the_guard_without_loading_the_packed_dex() {
-        // Round 11 Fase E, fix del rewrap (2026-12-10): the
-        // provider used to load the packed DEX before the guard
-        // (Paso 0, attempts 4/5/8: loadPackedDexIfPresent, gated
-        // on hasPackedDex, with its own NoClassDefFoundError
-        // catch for guard-only APKs) — but the rewrap runs inside
+    fn provider_loads_the_packed_dex_only_below_api_28() {
+        // Round 11 Fase A, fix API 24 (2026-12-11, Phase O run
+        // 48750174262): the provider loads the packed DEX, but
+        // ONLY on API < 28. History: the provider used to load it
+        // on every API (Paso 0, attempts 4/5/8:
+        // loadPackedDexIfPresent, gated on hasPackedDex, with its
+        // own NoClassDefFoundError catch for guard-only APKs)
+        // until 585b18e9 removed the load — the rewrap runs inside
         // loadPackedDex, and the AndroidKeyStore provider is not
-        // ready inside a ContentProvider: the probe proved the
-        // same KeyGenerator.getInstance("AES", "AndroidKeyStore")
-        // fails in NexoraProvider.onCreate and succeeds one
-        // second later in MainActivity.onCreate on Pedro's Redmi
-        // 14C, so Maximum died closed inside this provider on
-        // every boot. The load moved to PackedApplication.onCreate
-        // (after every provider, before any Activity). The
-        // provider now only installs the guard, which needs no
-        // keystore and no packed DEX — and it must not reference
-        // PackedDexLoader at all, which also removes the
-        // attempt-8 case (a guard-only APK has no packed loader
-        // class, so any reference to it threw
-        // NoClassDefFoundError here). A guard failure is still
-        // caught below, logged (NEXORA_GUARD_REJECTED /
-        // UNEXPECTED_FAILURE) and rethrown: fail-closed, never
-        // silent.
+        // ready inside a ContentProvider, so Maximum died closed
+        // inside this provider on Pedro's Redmi 14C on every boot.
+        // The load moved to PackedApplication.onCreate + the
+        // factory lazy-ensure (f2be141c), but that left API 24-27
+        // with NO load hook at all: the factory
+        // (AppComponentFactory) exists only from API 28, and
+        // PackedApplication.onCreate's load never executes before
+        // the first activity in practice (fixed4; Phase O
+        // 48750174262 logcat: zero NEXORA_LOAD lines on API 24
+        // while the exempt activity reached NativeShield.string
+        // with the image unrevealed). The provider is the only
+        // hook that works on 24-27, so the load is restored here,
+        // gated to SDK_INT < 28. On API 28+ the provider still
+        // does NOT load (the factory covers it, and the Keystore
+        // timing for Maximum stays fixed). On API < 28 only
+        // Standard can exist (the profile gate refuses
+        // Hardened/Maximum on minSdk 24-25), and Standard degrades
+        // on a not-ready Keystore instead of failing closed.
+        // A guard failure is still caught below, logged
+        // (NEXORA_GUARD_REJECTED / UNEXPECTED_FAILURE) and
+        // rethrown: fail-closed, never silent.
         let source = provider();
         assert_generated_smali_registers_fit(&source, "provider");
-        // Code references, not comment words: the smali comments
-        // above still narrate the removed load (attempts 4/5/8),
-        // so the assertions must target invoke references and
-        // the helper definition, not bare substrings.
+        // The API gate: SDK_INT read + compare against 28 (0x1c).
         assert!(
-            !source.contains("Ldev/nexora/shield/PackedDexLoader;->"),
-            "the provider must not call into the packed loader anymore"
+            source.contains("Landroid/os/Build$VERSION;->SDK_INT:I"),
+            "onCreate must read SDK_INT for the API gate"
         );
         assert!(
-            !source.contains(".method private loadPackedDexIfPresent"),
-            "the load helper is gone with the load"
+            source.contains("const/16 v2, 0x1c"),
+            "onCreate must compare SDK_INT against 28"
         );
         assert!(
-            !source.contains("NexoraProvider;->loadPackedDexIfPresent"),
-            "onCreate must not call the load helper anymore"
+            source.contains("if-ge v1, v2, :skip_packed_load"),
+            "onCreate must skip the load on API 28+"
         );
+        // The helper exists, with its NoClassDefFoundError catch
+        // for guard-only APKs (attempt-8 case).
+        assert!(
+            source.contains(".method private loadPackedDexIfPresent"),
+            "the load helper must exist for the API < 28 leg"
+        );
+        assert!(
+            source.contains(".catch Ljava/lang/NoClassDefFoundError;"),
+            "the helper must catch NoClassDefFoundError for guard-only APKs"
+        );
+        // The call is gated: it sits after the if-ge, before the
+        // guard install. Code references, not comment words: the
+        // smali comments above still narrate the removed load, so
+        // the assertions target invoke references and positions.
         let on_create = source
             .split(".method public onCreate()Z")
             .nth(1)
             .expect("the provider must define onCreate");
+        let gate = on_create
+            .find("if-ge v1, v2, :skip_packed_load")
+            .expect("onCreate must gate the load on SDK_INT");
+        let load = on_create
+            .find("NexoraProvider;->loadPackedDexIfPresent")
+            .expect("onCreate must call the load helper on API < 28");
         let install = on_create
             .find("NativeShield;->install(Landroid/content/Context;)V")
             .expect("onCreate must install the guard");
         let ret = on_create.find("return v0").expect("onCreate must return");
         assert!(
-            install < ret,
-            "the guard install must run before the return"
+            gate < load && load < install && install < ret,
+            "the gated load must run before the guard install, which runs before the return"
         );
         assert!(
             source.contains("NEXORA_GUARD_REJECTED"),

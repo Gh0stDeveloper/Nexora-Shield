@@ -8,7 +8,7 @@
 //! them with the rest of the symbols (task 1). What a reader of
 //! the binary sees is `JNI_OnLoad` plus the Java method names and
 //! signatures the table registers; the package name appears
-//! nowhere, because even the class name is stored XOR-obfuscated
+//! nowhere, because even the class name is stored seeded-obfuscated
 //! and decoded only at runtime (task 3 owns string encryption in
 //! general — these literals are obfuscated now because the
 //! package name must not appear in the `.so` at all after task 2).
@@ -45,24 +45,31 @@ use crate::jni_bridge::bridge_registrations;
 #[cfg(feature = "android-runtime")]
 use crate::runtime_jni::android_registrations;
 use crate::symbols::NATIVE_SHIELD_JNI_CLASS;
+use nexora_shield_crypto::ObfuscatedStr;
 
 /// The obfuscated class-name literals decode through the shared
-/// mechanism (`nexora_shield_crypto::deobfuscate_str`, XOR 0x5A —
+/// mechanism (`nexora_shield_crypto::ObfuscatedStr`, seeded keystream —
 /// round 11 Fase C tarea 3 centralized the task-2 helper here so every
-/// crate linked into the `.so` uses the same key). A key derivation
-/// would be theater — the key would sit next to the ciphertext either
-/// way — so the key stays a plain constant; the guarantee is the one
-/// documented in `shield-crypto::obfuscated` (no plaintext window can
-/// appear in the ciphertext).
-pub(crate) use nexora_shield_crypto::deobfuscate_str as decode_obfuscated;
+/// crate linked into the `.so` uses the same mechanism; Fase A H5
+/// re-keyed it from the single-byte XOR-0x5A, which fell to a trivial
+/// scan, A3.1). A key derivation would be theater — the key would sit
+/// next to the ciphertext either way — so the seed stays a plain
+/// constant; the guarantee is the one documented in
+/// `shield-crypto::obfuscated`.
+pub(crate) fn decode_obfuscated(message: ObfuscatedStr) -> String {
+    message.decode_str()
+}
 
-/// The `NativeShield` class name, XOR-obfuscated so the package
-/// name does not appear in the `.so`. Decoded only at runtime,
-/// inside `JNI_OnLoad`.
-const NATIVE_SHIELD_JNI_CLASS_OBFUSCATED: &[u8] = &[
-    0x3e, 0x3f, 0x2c, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x75, 0x29, 0x32, 0x33, 0x3f, 0x36,
-    0x3e, 0x75, 0x14, 0x3b, 0x2e, 0x33, 0x2c, 0x3f, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e,
-];
+/// The `NativeShield` class name, seeded-keystream-obfuscated so
+/// the package name does not appear in the `.so`. Decoded only at
+/// runtime, inside `JNI_OnLoad`.
+const NATIVE_SHIELD_JNI_CLASS_OBFUSCATED: ObfuscatedStr = ObfuscatedStr::new(
+    &[
+        0xb4, 0x41, 0x2b, 0x24, 0x94, 0x32, 0xec, 0x97, 0xfe, 0xcc, 0x8a, 0x7e, 0x8c, 0x94, 0xd7,
+        0xed, 0x71, 0x7b, 0xb0, 0x2a, 0x46, 0x38, 0xd7, 0xa7, 0x23, 0x58, 0x27, 0xef, 0xf8, 0xbe,
+    ],
+    0x5eed_0000_0000_0010,
+);
 
 /// One entry of the `RegisterNatives` table: the Java method name
 /// and JNI signature `JNI_OnLoad` registers, plus the native
@@ -191,9 +198,11 @@ mod tests {
         // The obfuscated bytes must not contain the package name
         // in clear: `strings` on the built `.so` must not find it.
         assert!(!NATIVE_SHIELD_JNI_CLASS_OBFUSCATED
+            .bytes
             .windows(6)
             .any(|window| window == b"nexora"));
         assert!(!NATIVE_SHIELD_JNI_CLASS_OBFUSCATED
+            .bytes
             .windows(6)
             .any(|window| window == b"shield"));
     }

@@ -100,11 +100,40 @@
 //! closed with wrong output instead of the right plaintext (tested).
 //! Red-team validation (worker A3) is still required before this
 //! construction is trusted in production.
+//!
+//! H6 (Fase A, 2026-12-11 — design assertion, not code): the
+//! white-box alone must never be presented as the defense against a
+//! runtime memory dump with root. The tables, dumped, ARE the key
+//! (they compute the same function as the key); the real mitigation
+//! against extraction in runtime is Fase D — the hardware gate plus
+//! RASP, which corrupts the key the moment instrumentation is
+//! detected and refuses to derive without STRONG hardware evidence.
+//! The white-box narrows the window (per unit, briefly, never a flat
+//! key at rest); Fase D is what closes it.
 
 use crate::key::BuildIdentity;
+use crate::obfuscated::deobfuscate_seeded;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
+
+/// White-box domain labels (Fase A H5): the table-generation and
+/// diversification labels are domain-separation inputs to SHA-256,
+/// so they must not appear in clear in the `.so`. Stored
+/// seeded-obfuscated (see `obfuscated.rs`); the decoded bytes are
+/// byte-identical to the old plaintext literals, so the tables for a
+/// given key/seed are unchanged — pinned by
+/// `tables_digest_pinned_for_known_key_and_seed`.
+const WHITEBOX_TABLES_LABEL_OBFUSCATED: &[u8] = &[
+    0xd3, 0x8c, 0x17, 0x35, 0x51, 0x03, 0xfe, 0x92, 0x73, 0x28, 0x0d, 0xdc, 0xd7, 0x97, 0x10, 0x87,
+    0x28, 0x80,
+];
+const WHITEBOX_TABLES_LABEL_SEED: u64 = 0x5eed_0000_0000_0068;
+const WHITEBOX_DIVERSIFY_LABEL_OBFUSCATED: &[u8] = &[
+    0x42, 0x1b, 0x31, 0x43, 0xb7, 0x3f, 0x39, 0xb8, 0x32, 0xf3, 0xc6, 0x78, 0x71, 0x17, 0x12, 0xb9,
+    0x7e, 0x30, 0xf9, 0xfd, 0xc1,
+];
+const WHITEBOX_DIVERSIFY_LABEL_SEED: u64 = 0x5eed_0000_0000_0069;
 
 /// AES-256 round count (also the number of T-box rounds).
 const N_ROUNDS: usize = 14;
@@ -179,7 +208,10 @@ impl WhiteBoxTables {
     #[must_use]
     pub fn generate(key: &[u8; 32], diversification_seed: &[u8]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(b"whitebox-tables-v1");
+        hasher.update(deobfuscate_seeded(
+            WHITEBOX_TABLES_LABEL_OBFUSCATED,
+            WHITEBOX_TABLES_LABEL_SEED,
+        ));
         hasher.update([0]);
         hasher.update((diversification_seed.len() as u64).to_le_bytes());
         hasher.update(diversification_seed);
@@ -535,7 +567,10 @@ fn identity_encodings() -> TableEncodings {
 #[must_use]
 pub fn diversification_for_build(identity: &BuildIdentity, build_constants: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"whitebox-diversify-v1");
+    hasher.update(deobfuscate_seeded(
+        WHITEBOX_DIVERSIFY_LABEL_OBFUSCATED,
+        WHITEBOX_DIVERSIFY_LABEL_SEED,
+    ));
     hasher.update([0]);
     hasher.update(identity.application_id.as_bytes());
     hasher.update([0]);

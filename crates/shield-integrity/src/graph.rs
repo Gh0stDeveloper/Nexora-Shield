@@ -3,21 +3,25 @@ use crate::error::{IntegrityError, Result};
 use crate::hash::{hash_components, Sha256Digest};
 use crate::identity::{CertificateBinding, PackageBinding};
 use crate::region::DexIntegrity;
-use nexora_shield_crypto::deobfuscate;
+use nexora_shield_crypto::deobfuscate_seeded;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+/// HKDF/domain label, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5).
 const INTEGRITY_NODE_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x33,
-    0x34, 0x2e, 0x3f, 0x3d, 0x28, 0x33, 0x2e, 0x23, 0x77, 0x34, 0x35, 0x3e, 0x3f, 0x60, 0x2c, 0x6b,
+    0xcb, 0x89, 0x4c, 0x97, 0x51, 0xd5, 0x4d, 0x3b, 0xb0, 0x0f, 0x99, 0xc6, 0x15, 0x1b, 0xbe, 0x45,
+    0x45, 0x14, 0x69, 0x84, 0x50, 0x62, 0xa1, 0xc1, 0xd4, 0xb7, 0x3e, 0xc2, 0x97, 0xb8, 0x25, 0x78,
 ];
-/// HKDF/domain label, XOR-obfuscated (round 11 Fase C tarea 3).
+const INTEGRITY_NODE_LABEL_SEED: u64 = 0x5eed_0000_0000_0006;
+/// HKDF/domain label, seeded-keystream-obfuscated (round 11 Fase C tarea 3,
+/// re-keyed Fase A H5).
 const INTEGRITY_GRAPH_ROOT_LABEL_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x1e, 0x60, 0x33,
-    0x34, 0x2e, 0x3f, 0x3d, 0x28, 0x33, 0x2e, 0x23, 0x77, 0x3d, 0x28, 0x3b, 0x2a, 0x32, 0x77, 0x28,
-    0x35, 0x35, 0x2e, 0x60, 0x2c, 0x6b,
+    0xf4, 0x76, 0x1c, 0xc1, 0x30, 0x79, 0x29, 0xff, 0x1f, 0xe5, 0x5a, 0xc7, 0xd0, 0xe3, 0xbe, 0x2a,
+    0x11, 0x0a, 0xaa, 0xd9, 0x97, 0x91, 0xaa, 0x8a, 0x1e, 0xe0, 0x9c, 0xd0, 0x2d, 0x85, 0x9e, 0x80,
+    0x66, 0xea, 0x39, 0xd6, 0x74, 0x98,
 ];
+const INTEGRITY_GRAPH_ROOT_LABEL_SEED: u64 = 0x5eed_0000_0000_0007;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +198,7 @@ fn node(
     critical: bool,
 ) -> IntegrityNode {
     let id = hash_components(
-        &deobfuscate(INTEGRITY_NODE_LABEL_OBFUSCATED),
+        &deobfuscate_seeded(INTEGRITY_NODE_LABEL_OBFUSCATED, INTEGRITY_NODE_LABEL_SEED),
         [kind.label(), label.as_bytes()],
     );
     IntegrityNode {
@@ -310,7 +314,10 @@ fn graph_root(nodes: &[IntegrityNode], edges: &[IntegrityEdge]) -> Sha256Digest 
         components.push(edge.to.as_bytes().to_vec());
     }
     hash_components(
-        &deobfuscate(INTEGRITY_GRAPH_ROOT_LABEL_OBFUSCATED),
+        &deobfuscate_seeded(
+            INTEGRITY_GRAPH_ROOT_LABEL_OBFUSCATED,
+            INTEGRITY_GRAPH_ROOT_LABEL_SEED,
+        ),
         components.iter().map(Vec::as_slice),
     )
 }
@@ -329,16 +336,19 @@ const fn kind_text(kind: IntegrityNodeKind) -> &'static str {
 #[cfg(test)]
 mod obfuscated_labels_tests {
     use super::*;
-    use nexora_shield_crypto::deobfuscate;
+    use nexora_shield_crypto::deobfuscate_seeded;
 
     #[test]
     fn obfuscated_labels_decode_to_the_literals() {
         assert_eq!(
-            deobfuscate(INTEGRITY_NODE_LABEL_OBFUSCATED),
+            deobfuscate_seeded(INTEGRITY_NODE_LABEL_OBFUSCATED, INTEGRITY_NODE_LABEL_SEED),
             b"NexoraShield:D:integrity-node:v1"
         );
         assert_eq!(
-            deobfuscate(INTEGRITY_GRAPH_ROOT_LABEL_OBFUSCATED),
+            deobfuscate_seeded(
+                INTEGRITY_GRAPH_ROOT_LABEL_OBFUSCATED,
+                INTEGRITY_GRAPH_ROOT_LABEL_SEED
+            ),
             b"NexoraShield:D:integrity-graph-root:v1"
         );
     }

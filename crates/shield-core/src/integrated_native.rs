@@ -47,6 +47,43 @@
 /// directly) needs a `[lib] name` change in
 /// `crates/shield-native/Cargo.toml` and is left for that same round.
 pub(crate) const DISCREET_LIBRARY_FILE_NAME: &str = "libnexora_runtime.so";
+
+/// Fase A H5: the white-box source path remap, applied to the NDK
+/// build below. The path `crates/shield-crypto/src/whitebox.rs`
+/// reaches the `.so` as a panic `Location` string (bounds-check
+/// sites in that file); the remap rewrites it to the opaque token
+/// `s/w.rs` at compile time, keeping line numbers so diagnostics
+/// still point at the right line without the file identity.
+///
+/// Why this const exists instead of relying on
+/// `.cargo/config.toml` alone: this build clears `RUSTFLAGS` /
+/// `CARGO_ENCODED_RUSTFLAGS` for determinism (no ambient flags
+/// leak into the native build — same reason `CARGO` / `RUSTC`
+/// resolve from `PATH` and the toolchain is pinned), and cargo
+/// treats a set `CARGO_ENCODED_RUSTFLAGS` as the rustflags source,
+/// overriding the config `[target] rustflags` entirely — proven
+/// 2026-12-11: with both env vars set (even empty) the remap,
+/// the `-C strip`, and the link args never reach rustc, and the
+/// fresh step0q `.so` still contained the path while a direct
+/// `cargo build --target` (no env vars) remapped it to `s/w.rs`.
+/// The config entry therefore covers direct builds only; the NDK
+/// build applies the same pair explicitly here, as the encoded
+/// flag (args are `\u{1f}`-separated). The test
+/// `ndk_remap_matches_cargo_config` below pins the two copies to
+/// the same pair so they cannot drift. The other config rustflags
+/// (`relro`, `gc-sections`, `exclude-libs`, `build-id`) deliberately
+/// do NOT apply to the NDK build — strip comes from
+/// `[profile.release]` instead, and the `.so` properties the
+/// criteria measured (stripped, 1 defined dynsym, no symtab) hold
+/// without them.
+const H5_REMAP_FROM: &str = "crates/shield-crypto/src/whitebox.rs";
+const H5_REMAP_TO: &str = "s/w.rs";
+
+/// The `CARGO_ENCODED_RUSTFLAGS` value for the NDK build: exactly
+/// the H5 remap, nothing else.
+fn h5_encoded_rustflags() -> String {
+    format!("--remap-path-prefix\u{1f}{H5_REMAP_FROM}={H5_REMAP_TO}")
+}
 use super::{
     config::{read_private, BuildTools},
     workspace::Workspace,
@@ -434,7 +471,13 @@ impl BuildSession<'_> {
             .env("RUSTC_WRAPPER", "")
             .env("RUSTC_WORKSPACE_WRAPPER", "")
             .env("RUSTFLAGS", "")
-            .env("CARGO_ENCODED_RUSTFLAGS", "");
+            // Fase A H5: the source-path remap is passed explicitly
+            // (see H5_REMAP_FROM / H5_REMAP_TO above) because a set
+            // CARGO_ENCODED_RUSTFLAGS overrides the config
+            // [target] rustflags — an empty value here used to
+            // silently drop the remap, and the fresh `.so` still
+            // contained `crates/shield-crypto/src/whitebox.rs`.
+            .env("CARGO_ENCODED_RUSTFLAGS", h5_encoded_rustflags());
         let _ = run(
             &mut c,
             self.work,
@@ -890,6 +933,31 @@ mod tests {
 
     fn workspace_source() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn ndk_remap_matches_cargo_config() -> Result<()> {
+        // Fase A H5: the source-path remap lives in two places —
+        // `.cargo/config.toml` (direct `cargo build --target`) and
+        // `h5_encoded_rustflags()` above (the NDK build, whose
+        // CARGO_ENCODED_RUSTFLAGS overrides the config rustflags).
+        // The pair must agree, or one build leaks the path while
+        // the other remaps it — exactly what happened before this
+        // test existed (fresh step0q `.so` still contained
+        // `crates/shield-crypto/src/whitebox.rs`).
+        let config = fs::read_to_string(workspace_source().join(".cargo/config.toml"))
+            .map_err(|_| refuse("the workspace .cargo/config.toml must exist"))?;
+        let pair = format!("{H5_REMAP_FROM}={H5_REMAP_TO}");
+        assert!(
+            config.contains(&pair),
+            "config.toml must carry the same remap pair as the NDK build: {pair}"
+        );
+        assert_eq!(
+            h5_encoded_rustflags(),
+            format!("--remap-path-prefix\u{1f}{pair}"),
+            "the encoded NDK rustflags must be exactly the H5 remap"
+        );
+        Ok(())
     }
 
     fn test_image() -> Result<RuntimeImage> {

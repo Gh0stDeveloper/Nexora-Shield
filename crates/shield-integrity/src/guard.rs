@@ -1,18 +1,20 @@
 //! Detached, signed APK graph: never hash the envelope into itself.
 use crate::{hash::Sha256Digest, IntegrityError, IntegrityManifest, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use nexora_shield_crypto::{deobfuscate, deobfuscate_str};
+use nexora_shield_crypto::{deobfuscate_seeded, deobfuscate_seeded_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Path of the signed guard entry inside a protected APK, XOR-obfuscated
-/// (round 11 Fase C tarea 3): the literal `assets/nexora-shield/guard.v1`
-/// must not be recoverable with `strings` from the runtime `.so`.
+/// Path of the signed guard entry inside a protected APK,
+/// seeded-keystream-obfuscated (round 11 Fase C tarea 3, re-keyed
+/// Fase A H5): the literal `assets/nexora-shield/guard.v1` must not
+/// be recoverable with `strings` from the runtime `.so`.
 /// Decoded only at runtime, at the point of use.
 const APK_GUARD_PATH_OBFUSCATED: &[u8] = &[
-    0x3b, 0x29, 0x29, 0x3f, 0x2e, 0x29, 0x75, 0x34, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x77, 0x29, 0x32,
-    0x33, 0x3f, 0x36, 0x3e, 0x75, 0x3d, 0x2f, 0x3b, 0x28, 0x3e, 0x74, 0x2c, 0x6b,
+    0xe3, 0x8d, 0x5f, 0x78, 0x81, 0x41, 0xc6, 0x71, 0x58, 0x78, 0x00, 0x58, 0xce, 0x85, 0xad, 0x0c,
+    0x59, 0xaf, 0x5e, 0xec, 0x65, 0xe0, 0x4c, 0xcd, 0xf1, 0xcc, 0xbc, 0x20, 0xf1,
 ];
+const APK_GUARD_PATH_SEED: u64 = 0x5eed_0000_0000_000c;
 pub const MAX_APK_GUARD_BYTES: usize = 4 * 1024 * 1024;
 
 /// The signed guard entry path, decoded at runtime. This replaces the
@@ -22,16 +24,18 @@ pub const MAX_APK_GUARD_BYTES: usize = 4 * 1024 * 1024;
 /// bytes instead of sharing one literal.
 #[must_use]
 pub fn apk_guard_path() -> String {
-    deobfuscate_str(APK_GUARD_PATH_OBFUSCATED)
+    deobfuscate_seeded_str(APK_GUARD_PATH_OBFUSCATED, APK_GUARD_PATH_SEED)
 }
 
-/// Domain separator of the guard message (`DOMAIN` below), XOR-obfuscated
-/// (task 3). The decoded bytes keep the trailing NUL byte the original
-/// literal carried.
+/// Domain separator of the guard message (`DOMAIN` below),
+/// seeded-keystream-obfuscated (task 3, re-keyed Fase A H5). The
+/// decoded bytes keep the trailing NUL byte the original literal
+/// carried.
 const DOMAIN_OBFUSCATED: &[u8] = &[
-    0x14, 0x3f, 0x22, 0x35, 0x28, 0x3b, 0x09, 0x32, 0x33, 0x3f, 0x36, 0x3e, 0x60, 0x15, 0x6b, 0x60,
-    0x1b, 0x0a, 0x11, 0x77, 0x3d, 0x2f, 0x3b, 0x28, 0x3e, 0x60, 0x2c, 0x6b, 0x5a,
+    0xfa, 0xd3, 0xa6, 0x50, 0x63, 0xfd, 0x91, 0x3f, 0xba, 0x04, 0xba, 0x66, 0x67, 0xf6, 0xe8, 0x04,
+    0xfc, 0x57, 0x2c, 0x31, 0x3b, 0x1e, 0x82, 0x36, 0xa2, 0x69, 0xf5, 0xa6, 0x3e,
 ];
+const DOMAIN_SEED: u64 = 0x5eed_0000_0000_000b;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +142,7 @@ fn message(payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > MAX_APK_GUARD_BYTES {
         return Err(invalid());
     }
-    let mut message = deobfuscate(DOMAIN_OBFUSCATED);
+    let mut message = deobfuscate_seeded(DOMAIN_OBFUSCATED, DOMAIN_SEED);
     message.extend_from_slice(payload);
     Ok(message)
 }
@@ -227,7 +231,7 @@ mod obfuscated_labels_tests {
     #[test]
     fn obfuscated_guard_strings_decode_to_the_literals() {
         assert_eq!(
-            deobfuscate(DOMAIN_OBFUSCATED),
+            deobfuscate_seeded(DOMAIN_OBFUSCATED, DOMAIN_SEED),
             b"NexoraShield:O1:APK-guard:v1\0"
         );
         assert_eq!(apk_guard_path(), "assets/nexora-shield/guard.v1");
