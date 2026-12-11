@@ -43,12 +43,12 @@ pub use identity::{
     PackageBinding, PackageCheck, PackageObservation,
 };
 pub use manifest::{
-    DistributionConfig, IntegrityManifest, IntegrityManifestInput, ManifestTopology,
-    INTEGRITY_MANIFEST_SCHEMA,
+    AppliedModule, DistributionConfig, IntegrityManifest, IntegrityManifestInput, ManifestTopology,
+    ValidationMode, INTEGRITY_MANIFEST_SCHEMA,
 };
 pub use play_signing::PlayAppSigningConfig;
 pub use region::{DexIntegrity, IntegrityRegion, RegionCheck, DEFAULT_DEX_CHUNK_BYTES};
-pub use response::{IntegrityResponse, IntegritySeverity, ResponsePolicy};
+pub use response::{IntegrityResponse, IntegritySeverity, ModuleResponse, ResponsePolicy};
 pub use verify::{
     IntegrityEvidence, IntegrityFailure, IntegrityFailureKind, IntegrityVerdict, IntegrityVerifier,
 };

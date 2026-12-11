@@ -4,11 +4,107 @@ use crate::error::{IntegrityError, Result};
 use crate::graph::{IntegrityGraph, IntegrityNodeKind};
 use crate::identity::{CertificateBinding, PackageBinding};
 use crate::region::DexIntegrity;
-use crate::response::ResponsePolicy;
+use crate::response::{ModuleResponse, ResponsePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const INTEGRITY_MANIFEST_SCHEMA: u32 = 1;
+
+/// Fase 1, plan addendum §8: how the protected app validates
+/// itself. The mode is chosen by the user who protects the app
+/// (not by the app's end user) and is recorded in `guard.v1`.
+///
+/// * `Local` — on-device checks only (guard.v1, integrity, RASP).
+///   This is Shield's current behaviour and the default.
+/// * `Mixed` — works offline with local checks; when the connection
+///   returns, it verifies everything with the server, which blocks
+///   the app immediately on manipulation. A cached verdict is
+///   explicit opt-in with expiry (rule D4, unchanged).
+/// * `Online` — only works with internet; no connection, no boot
+///   (fail-closed); the server verifies signature, hashes and
+///   package on every start.
+///
+/// Fase 1 has NO server (Fase 3): `Online` and `Mixed` only record
+/// the mode and the client hooks here. Local behaviour does not
+/// change, and no server key delivery is designed or implemented
+/// in this scaffold (Pedro: that is planned later).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationMode {
+    #[default]
+    Local,
+    Mixed,
+    Online,
+}
+
+impl ValidationMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Mixed => "mixed",
+            Self::Online => "online",
+        }
+    }
+
+    fn is_local(self) -> bool {
+        self == Self::Local
+    }
+}
+
+// Serde calls `skip_serializing_if` with a reference, so this
+// takes `&ValidationMode` even though the enum is `Copy`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn validation_mode_is_local(mode: &ValidationMode) -> bool {
+    mode.is_local()
+}
+
+impl core::fmt::Display for ValidationMode {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ValidationMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "mixed" => Ok(Self::Mixed),
+            "online" => Ok(Self::Online),
+            _ => Err(format!(
+                "unknown validation mode '{value}': expected 'local', 'mixed' or 'online'"
+            )),
+        }
+    }
+}
+
+/// Fase 1, plan §2.5: one Fase 1 module recorded in `guard.v1`.
+/// The manifest says exactly which modules (and which version of
+/// each, and with which configured response) a protected APK
+/// carries, so a failure can be traced to what the build applied.
+/// The module id is the registry id (`o1`..`a2`, see
+/// `shield-core::modules::ModuleId`); the version is the module
+/// version (`MODULE_VERSION`, 1 for every module in this scaffold —
+/// behaviour modules do not exist yet, only the record).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedModule {
+    pub id: String,
+    pub version: u32,
+    pub response: ModuleResponse,
+}
+
+impl AppliedModule {
+    #[must_use]
+    pub const fn new(id: String, version: u32, response: ModuleResponse) -> Self {
+        Self {
+            id,
+            version,
+            response,
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +146,12 @@ pub struct IntegrityManifestInput {
     pub artifacts: Vec<ArtifactIntegrity>,
     pub distribution: DistributionConfig,
     pub response_policy: ResponsePolicy,
+    /// Fase 1 modules applied to this build, in id order (the
+    /// builder sorts them). Empty means no Fase 1 module was
+    /// selected: the pre-Fase-1 build.
+    pub applied_modules: Vec<AppliedModule>,
+    /// Fase 1 validation mode chosen for this build.
+    pub validation_mode: ValidationMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +167,21 @@ pub struct IntegrityManifest {
     pub topology: ManifestTopology,
     pub distribution: DistributionPlan,
     pub response_policy: ResponsePolicy,
+    /// Fase 1, plan §2.5: the Fase 1 modules applied to this build,
+    /// sorted by id, each with its module version and configured
+    /// response. Empty for a pre-Fase-1 build. `guard.v1` stays a
+    /// signed plaintext manifest by design: it carries digests,
+    /// sizes, policy and this module list — no keys, no code, no
+    /// app strings — and tampering is still detected by the
+    /// signature. Encrypting it is Pedro's open decision, not done
+    /// here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_modules: Vec<AppliedModule>,
+    /// Fase 1, plan addendum §8: the validation mode chosen for
+    /// this build. `Local` (the default) serializes away, so a
+    /// pre-Fase-1 manifest parses unchanged.
+    #[serde(default, skip_serializing_if = "validation_mode_is_local")]
+    pub validation_mode: ValidationMode,
 }
 
 impl IntegrityManifest {
@@ -82,6 +199,10 @@ impl IntegrityManifest {
             .artifacts
             .sort_by(|left, right| left.path.cmp(&right.path));
         validate_unique_inputs(&input.dex_files, &input.artifacts)?;
+        input
+            .applied_modules
+            .sort_by(|left, right| left.id.cmp(&right.id));
+        validate_applied_modules(&input.applied_modules)?;
 
         let graph = IntegrityGraph::build(
             &input.certificate,
@@ -107,6 +228,8 @@ impl IntegrityManifest {
             topology: ManifestTopology::Canonical,
             distribution,
             response_policy: input.response_policy,
+            applied_modules: input.applied_modules,
+            validation_mode: input.validation_mode,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -125,6 +248,7 @@ impl IntegrityManifest {
             ));
         }
         validate_unique_inputs(&self.dex_files, &self.artifacts)?;
+        validate_applied_modules(&self.applied_modules)?;
 
         let rebuilt = IntegrityGraph::build(
             &self.certificate,
@@ -205,6 +329,30 @@ fn validate_tree(graph: &IntegrityGraph) -> Result<()> {
         return Err(IntegrityError::InvalidGraph(
             "invalid certificate tree topology".into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_applied_modules(modules: &[AppliedModule]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for module in modules {
+        if module.id.trim().is_empty() {
+            return Err(IntegrityError::InvalidManifest(
+                "applied module id must be non-empty".into(),
+            ));
+        }
+        if module.version == 0 {
+            return Err(IntegrityError::InvalidManifest(format!(
+                "applied module '{}' has version 0",
+                module.id
+            )));
+        }
+        if !seen.insert(module.id.as_str()) {
+            return Err(IntegrityError::InvalidManifest(format!(
+                "duplicate applied module '{}'",
+                module.id
+            )));
+        }
     }
     Ok(())
 }

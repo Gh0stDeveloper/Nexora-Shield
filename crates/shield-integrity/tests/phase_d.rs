@@ -2,10 +2,11 @@
 
 use nexora_shield_dex::{refresh_integrity, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE};
 use nexora_shield_integrity::{
-    ArtifactIntegrity, ArtifactKind, CertificateBinding, CertificateObservation, CertificatePolicy,
-    DexIntegrity, DistributionConfig, DistributionPlan, IntegrityEvidence, IntegrityManifest,
-    IntegrityManifestInput, IntegrityResponse, IntegritySeverity, IntegrityVerifier,
-    PackageBinding, PackageObservation, ResponsePolicy, Sha256Digest, DEFAULT_DEX_CHUNK_BYTES,
+    AppliedModule, ArtifactIntegrity, ArtifactKind, CertificateBinding, CertificateObservation,
+    CertificatePolicy, DexIntegrity, DistributionConfig, DistributionPlan, IntegrityEvidence,
+    IntegrityManifest, IntegrityManifestInput, IntegrityResponse, IntegritySeverity,
+    IntegrityVerifier, ModuleResponse, PackageBinding, PackageObservation, ResponsePolicy,
+    Sha256Digest, ValidationMode, DEFAULT_DEX_CHUNK_BYTES,
 };
 use std::collections::BTreeMap;
 
@@ -49,6 +50,8 @@ fn manifest_and_evidence() -> (IntegrityManifest, IntegrityEvidence) {
         artifacts: vec![resource, native],
         distribution: DistributionConfig::new(b"phase-d-distribution-seed".to_vec(), 5, 2),
         response_policy: ResponsePolicy::default(),
+        applied_modules: Vec::new(),
+        validation_mode: ValidationMode::Local,
     })
     .expect("integrity manifest");
 
@@ -605,4 +608,47 @@ fn integrity_graph_rejects_disconnected_cycles_and_tree_rejects_certificate_bran
     assert!(manifest
         .with_certificate_tree(dag, &DistributionConfig::new(b"seed", 5, 2))
         .is_err());
+}
+
+/// Round 11 Fase 1: `guard.v1` records the applied modules and
+/// the validation mode, round-trips through JSON, rejects
+/// duplicate module ids, and stays backward compatible — a
+/// pre-Fase-1 manifest (no `applied_modules` / `validation_mode`
+/// fields) parses with an empty module list and `local` mode.
+#[test]
+fn fase1_applied_modules_round_trip_and_backward_compat() {
+    let (mut manifest, _) = manifest_and_evidence();
+    manifest.applied_modules = vec![
+        AppliedModule::new("o1".to_owned(), 1, ModuleResponse::LogOnly),
+        AppliedModule::new("m4".to_owned(), 1, ModuleResponse::Close),
+    ];
+    manifest.validation_mode = ValidationMode::Mixed;
+    let json = manifest.to_json_pretty().expect("manifest JSON");
+    let round_trip = IntegrityManifest::from_json(&json).expect("manifest parse");
+    assert_eq!(round_trip.applied_modules, manifest.applied_modules);
+    assert_eq!(round_trip.validation_mode, ValidationMode::Mixed);
+    assert_eq!(round_trip.applied_modules[0].id, "o1");
+    assert_eq!(
+        round_trip.applied_modules[1].response,
+        ModuleResponse::Close
+    );
+
+    // Duplicate module ids are rejected on parse.
+    let mut duplicate = manifest.clone();
+    duplicate.applied_modules.push(AppliedModule::new(
+        "o1".to_owned(),
+        1,
+        ModuleResponse::Notify,
+    ));
+    let duplicate_json = serde_json::to_string(&duplicate).expect("duplicate JSON");
+    assert!(IntegrityManifest::from_json(&duplicate_json).is_err());
+
+    // Pre-Fase-1 JSON: the two fields are absent, defaults apply.
+    let (plain, _) = manifest_and_evidence();
+    let plain_json = plain.to_json_pretty().expect("plain manifest JSON");
+    assert!(!plain_json.contains("applied_modules"));
+    assert!(!plain_json.contains("validation_mode"));
+    let parsed = IntegrityManifest::from_json(&plain_json).expect("plain manifest parse");
+    assert_eq!(parsed.applied_modules.len(), 0);
+    assert_eq!(parsed.validation_mode, ValidationMode::Local);
 }

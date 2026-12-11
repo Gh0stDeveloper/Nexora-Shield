@@ -220,6 +220,28 @@ impl AndroidRuntimePlan {
         self.guard.as_ref().map(|guard| guard.policy.mode)
     }
 
+    /// Round 11 Fase 1: attach the resolved Fase 1 module
+    /// selection to this plan. The packer records exactly this
+    /// selection in `guard.v1` (`applied_modules` +
+    /// `validation_mode`) when the guard is added. This is the
+    /// hook the executor uses: it takes
+    /// `ResolvedUserProfile::modules` and attaches it here, before
+    /// staging. Attaching a selection records the modules; it
+    /// does not implement them — a selected module with no
+    /// behaviour group yet is recorded and does nothing else.
+    #[must_use]
+    pub fn with_modules(mut self, modules: crate::ResolvedModuleSelection) -> Self {
+        self.modules = modules;
+        self
+    }
+
+    /// Round 11 Fase 1: the module selection attached to this
+    /// plan (empty until `with_modules` is called).
+    #[must_use]
+    pub fn modules(&self) -> &crate::ResolvedModuleSelection {
+        &self.modules
+    }
+
     pub(super) fn add_guard(
         &self,
         replacements: &mut RuntimePayloads,
@@ -303,6 +325,12 @@ impl AndroidRuntimePlan {
                 2,
             ),
             response_policy: ResponsePolicy::default(),
+            // Round 11 Fase 1: the resolved module selection
+            // attached to this plan is recorded verbatim in
+            // guard.v1 (plan §2.5). No Fase 1 behaviour runs
+            // here — this is the record, not the protection.
+            applied_modules: self.modules.applied_modules(),
+            validation_mode: self.modules.validation_mode,
         })
         .map_err(|_| refuse("APK graph generation failed"))?;
         if let Some(diversity) = &self.diversity {

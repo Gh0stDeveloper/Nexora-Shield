@@ -239,6 +239,15 @@ pub struct AndroidRuntimePlan {
     /// it (all six slots are always written, even when the
     /// feature is off, so the stub logic is uniform).
     cached_verdict_wiring: Option<CachedVerdictWiring>,
+    /// Round 11 Fase 1: the resolved Fase 1 module selection
+    /// attached to this plan (`AndroidRuntimePlan::with_modules`).
+    /// Empty (no module selected, validation `local`) until the
+    /// executor attaches a resolved profile's selection — the
+    /// packer records exactly this in `guard.v1`
+    /// (`applied_modules` + `validation_mode`). Selecting a
+    /// module here records it; it does not implement it (the
+    /// behaviour groups own that, reading the same selection).
+    modules: crate::ResolvedModuleSelection,
 }
 
 /// Cached-verdict wiring attached to a runtime plan (round 11
@@ -617,6 +626,7 @@ impl ProductionBuildContext {
             native_encryption: None,
             attestation_wiring: None,
             cached_verdict_wiring: None,
+            modules: crate::ResolvedModuleSelection::default(),
         })
     }
 }

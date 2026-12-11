@@ -20,6 +20,7 @@ mod executor;
 mod input_snapshot;
 mod integrated;
 mod keystore_rewrap;
+mod modules;
 pub mod native_container;
 mod obfuscation_inventory;
 // The packer is wired into data-protection by the registered executor
@@ -82,6 +83,11 @@ pub use keystore_rewrap::{
     HARDWARE_REQUIRED_SOFTWARE_REASON, REWRAP_DIR_NAME, REWRAP_FILE_SUFFIX, REWRAP_GCM_IV_LEN,
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
+pub use modules::{
+    default_response_for, module_card, preset_modules, resolve_modules, ModuleCard, ModuleChoice,
+    ModuleId, ModuleKind, ModuleSelection, ResolvedModuleSelection, MODULE_REGISTRY,
+    MODULE_VERSION,
+};
 pub use native_container::{
     elf_dynamic_info, is_native_container_asset, is_system_library, native_container_asset_name,
     native_load_order, open_native_container, pack_native_container, parse_native_container,
@@ -89,6 +95,7 @@ pub use native_container::{
     NativeContainerEntryInfo, NativeContainerError, NativeLibraryNode, NativeLibrarySealInput,
     NativeLibrarySelection, OpenedNativeLibrary, PackedNativeContainer, SuggestedClassification,
 };
+pub use nexora_shield_integrity::{AppliedModule, ModuleResponse, ValidationMode};
 pub use obfuscation_inventory::{
     build_inventory_for_apk, inventory_rename_selection, ExclusionReason,
     ObfuscationExclusionSummary, ObfuscationInventory, ObfuscationInventorySummary,

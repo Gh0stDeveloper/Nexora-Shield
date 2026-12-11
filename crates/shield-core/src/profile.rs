@@ -1,12 +1,17 @@
 //! User-supplied protection profiles (round 8, `UNIVERSAL-PLAN.md` §R5).
 //!
-//! A profile is a small YAML document with two top-level keys:
+//! A profile is a small YAML document with three top-level keys:
 //!
 //! ```yaml
 //! profile: hardened
+//! validation: mixed
 //! protections:
 //!   rename: true
 //!   vm: false
+//! modules:
+//!   o1: true
+//!   m4: notify
+//!   o3-functions: com.example.Lic.check
 //! ```
 //!
 //! `profile` is the optional base (`standard`, `hardened`, `maximum` or
@@ -19,6 +24,21 @@
 //! profile, and the transform records the exact reason when a layer is
 //! off instead of refusing the profile.
 //!
+//! Round 11 Fase 1 adds two more top-level keys, parsed by the same
+//! strict parser (no YAML crate is in `Cargo.lock`, so only the
+//! documented shape is accepted):
+//!
+//! * `validation` — the validation mode (`local`, `mixed` or `online`;
+//!   omitted means `local`, the current behaviour). Recorded in
+//!   `guard.v1`; in Fase 1 there is no server, so `mixed`/`online`
+//!   only record the mode and the client hooks.
+//! * `modules:` — one entry per Fase 1 module (`o1`..`a2`). The
+//!   value is `true` / `false`, or a response word (`close`,
+//!   `degrade`, `notify`, `log-only`) which enables the module with
+//!   that response. An omitted module keeps its preset default
+//!   (see `shield-core::modules::preset_modules`). `o3-functions`
+//!   and `v1-functions` take comma-separated function names.
+//!
 //! Only a strict subset of YAML is accepted on purpose: the workspace builds
 //! offline with `--locked` and no YAML crate is in `Cargo.lock`, so the
 //! parser below accepts exactly the shape above (two-space block mappings,
@@ -26,8 +46,9 @@
 //! and rejects anything else with an exact error instead of guessing.
 
 use crate::{
+    modules::{resolve_modules, ModuleChoice, ModuleSelection, ResolvedModuleSelection},
     CoreError, EffectiveProductionPolicy, ProductionControl, ProductionOverrides,
-    ProtectionProfile, Result,
+    ProtectionProfile, Result, ValidationMode,
 };
 
 /// Base profile a user profile starts from.
@@ -90,6 +111,11 @@ impl core::fmt::Display for ProfileBase {
 ///   Keystore (TEE or `StrongBox`). Omitted means the base default
 ///   (`Hardened`/`Maximum` require hardware, `Standard`/`Custom`
 ///   degrade with evidence).
+/// * `modules` — round 11 Fase 1: explicit per-module choices; an
+///   omitted module keeps its preset default (see
+///   `shield-core::modules::preset_modules`).
+/// * `validation_mode` — round 11 Fase 1: the validation mode
+///   (`local` by default); recorded in `guard.v1`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UserProfile {
     pub base: ProfileBase,
@@ -103,6 +129,8 @@ pub struct UserProfile {
     pub diversity: Option<bool>,
     pub attestation: Option<bool>,
     pub require_hardware_keystore: Option<bool>,
+    pub modules: ModuleSelection,
+    pub validation_mode: Option<ValidationMode>,
 }
 
 /// A user profile resolved to the executable contract.
@@ -127,6 +155,15 @@ pub struct ResolvedUserProfile {
     /// Keystore. Resolved from the explicit option or the base
     /// default.
     pub require_hardware_keystore: bool,
+    /// Round 11 Fase 1: the resolved Fase 1 module selection
+    /// (preset defaults + explicit `modules:` overrides +
+    /// compatibility validation). The executor attaches it to the
+    /// runtime plan (`AndroidRuntimePlan::with_modules`); the
+    /// packer records it in `guard.v1`.
+    pub modules: ResolvedModuleSelection,
+    /// Round 11 Fase 1, plan addendum §8: the validation mode
+    /// chosen for this build, recorded in `guard.v1`.
+    pub validation_mode: ValidationMode,
     carrier: ProtectionProfile,
     overrides: ProductionOverrides,
 }
@@ -227,12 +264,22 @@ impl UserProfile {
         // the Standard carrier) so its pre-E1 always-on default
         // survives: PLAN §7.1, "Standard/Custom no cambian".
         let (default_rename, default_control_flow) = default_dex_layers_for_base(self.base);
+        // Round 11 Fase 1: the module selection resolves from the
+        // same base (preset defaults + explicit `modules:`
+        // overrides) and is validated here, so an incompatible
+        // selection fails at resolve time with an exact error,
+        // before any build work starts. The validation mode
+        // defaults to `local` (current behaviour).
+        let validation_mode = self.validation_mode.unwrap_or_default();
+        let modules = resolve_modules(self.base, &self.modules, validation_mode)?;
         Ok(ResolvedUserProfile {
             base: self.base,
             policy,
             rename: self.rename.unwrap_or(default_rename),
             control_flow: self.control_flow.unwrap_or(default_control_flow),
             require_hardware_keystore,
+            modules,
+            validation_mode,
             carrier,
             overrides,
         })
@@ -262,6 +309,68 @@ impl UserProfile {
             )));
         }
         *slot = Some(enabled);
+        Ok(())
+    }
+
+    /// Round 11 Fase 1: record one explicit module choice from a
+    /// `modules:` entry. `value` is `true` / `false`, or a response
+    /// word (`close`, `degrade`, `notify`, `log-only`) which
+    /// enables the module with that response. The `o3-functions`
+    /// / `v1-functions` lists are handled by
+    /// [`UserProfile::set_module_functions`].
+    fn set_module(&mut self, key: &str, value: &str) -> Result<()> {
+        use std::str::FromStr;
+        let id = crate::ModuleId::from_str(key)?;
+        let choice = match value {
+            "true" => ModuleChoice {
+                enabled: true,
+                response: None,
+            },
+            "false" => ModuleChoice {
+                enabled: false,
+                response: None,
+            },
+            _ => ModuleChoice {
+                enabled: true,
+                response: Some(crate::ModuleResponse::from_str(value).map_err(|message| {
+                    CoreError::InvalidRequest(format!(
+                        "invalid value for module '{key}': {message}"
+                    ))
+                })?),
+            },
+        };
+        self.modules.set(id, choice)
+    }
+
+    /// Round 11 Fase 1: record the comma-separated function list
+    /// for `o3-functions` / `v1-functions`. A second list for the
+    /// same key is an error.
+    fn set_module_functions(&mut self, key: &str, value: &str) -> Result<()> {
+        let slot = match key {
+            "o3-functions" => &mut self.modules.o3_functions,
+            "v1-functions" => &mut self.modules.v1_functions,
+            _ => {
+                return Err(CoreError::InvalidRequest(format!(
+                    "unknown module key '{key}'"
+                )))
+            }
+        };
+        if !slot.is_empty() {
+            return Err(CoreError::InvalidRequest(format!(
+                "duplicate module key '{key}'"
+            )));
+        }
+        let names: Vec<String> = value
+            .split(',')
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err(CoreError::InvalidRequest(format!(
+                "invalid value for module key '{key}': expected a comma-separated function list"
+            )));
+        }
+        *slot = names;
         Ok(())
     }
 }
@@ -299,11 +408,19 @@ impl ResolvedUserProfile {
 /// unknown protection, unknown base profile, invalid value, duplicate key
 /// or malformed YAML (with line number). Nothing is guessed: a document
 /// that is not exactly the documented shape is rejected.
+// The parser is long because it is a hand-written strict parser
+// for three block sections (`profile` / `protections` / `modules`)
+// with exact per-line errors; splitting it would scatter the
+// line-number bookkeeping.
+#[allow(clippy::too_many_lines)]
 pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
     let mut parsed = UserProfile::default();
     let mut seen_profile = false;
     let mut seen_protections = false;
+    let mut seen_validation = false;
+    let mut seen_modules = false;
     let mut in_protections = false;
+    let mut in_modules = false;
 
     for (index, raw_line) in text.lines().enumerate() {
         let line_no = index + 1;
@@ -319,6 +436,7 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
         let content = without_comment.trim();
         if indent == 0 {
             in_protections = false;
+            in_modules = false;
             let (key, value) = split_key_value(content, line_no)?;
             match key {
                 "profile" => {
@@ -341,6 +459,20 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                         }
                     };
                 }
+                "validation" => {
+                    if seen_validation {
+                        return Err(CoreError::InvalidRequest(
+                            "duplicate profile field 'validation'".into(),
+                        ));
+                    }
+                    seen_validation = true;
+                    let scalar = parse_scalar(value, line_no)?;
+                    parsed.validation_mode = Some(
+                        scalar
+                            .parse::<ValidationMode>()
+                            .map_err(CoreError::InvalidRequest)?,
+                    );
+                }
                 "protections" => {
                     if seen_protections {
                         return Err(CoreError::InvalidRequest(
@@ -357,6 +489,22 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                         ));
                     }
                 }
+                "modules" => {
+                    if seen_modules {
+                        return Err(CoreError::InvalidRequest(
+                            "duplicate profile field 'modules'".into(),
+                        ));
+                    }
+                    seen_modules = true;
+                    if value.is_empty() {
+                        in_modules = true;
+                    } else if value != "{}" {
+                        return Err(malformed(
+                            line_no,
+                            "modules must use a block mapping with two-space indented entries",
+                        ));
+                    }
+                }
                 _ => {
                     return Err(CoreError::InvalidRequest(format!(
                         "unknown profile field '{key}'"
@@ -364,24 +512,37 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                 }
             }
         } else {
-            if !in_protections {
+            if !in_protections && !in_modules {
                 return Err(malformed(
                     line_no,
-                    "unexpected indentation; only 'protections' entries may be indented",
+                    "unexpected indentation; only 'protections' and 'modules' entries may be indented",
                 ));
             }
             if indent != 2 {
                 return Err(malformed(
                     line_no,
-                    "protections entries must be indented with two spaces",
+                    if in_modules {
+                        "modules entries must be indented with two spaces"
+                    } else {
+                        "protections entries must be indented with two spaces"
+                    },
                 ));
             }
             let (key, value) = split_key_value(content, line_no)?;
             if value.is_empty() {
-                return Err(malformed(
-                    line_no,
-                    &format!("protection '{key}' requires a value"),
-                ));
+                return Err(malformed(line_no, &format!("'{key}' requires a value")));
+            }
+            if in_modules {
+                // Round 11 Fase 1: `o3-functions` / `v1-functions`
+                // take comma-separated function lists; every other
+                // key is a module id with `true` / `false` or a
+                // response word.
+                if key == "o3-functions" || key == "v1-functions" {
+                    parsed.set_module_functions(key, value)?;
+                } else {
+                    parsed.set_module(key, value)?;
+                }
+                continue;
             }
             let enabled = match value {
                 "true" => true,
@@ -559,6 +720,88 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!());
         assert!(renamed_standard.rename);
         assert!(!renamed_standard.control_flow);
+    }
+
+    /// Round 11 Fase 1: the `modules:` section and the
+    /// `validation:` key parse, resolve to the preset defaults
+    /// with explicit overrides, and the validation mode is
+    /// recorded on the resolved profile.
+    #[test]
+    fn fase1_modules_section_and_validation_mode_parse_and_resolve() {
+        use crate::{ModuleId, ModuleResponse, ValidationMode};
+        // Hardened + M4 with an explicit `notify` response (its
+        // preset default) and A1 on: A1 warns, it does not fail.
+        let parsed = parse_user_profile(
+            "profile: hardened\nvalidation: mixed\nmodules:\n  m4: notify\n  a1: true\n",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let resolved = parsed.resolve().unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.validation_mode, ValidationMode::Mixed);
+        assert_eq!(resolved.modules.validation_mode, ValidationMode::Mixed);
+        assert!(resolved.modules.is_enabled(ModuleId::M4));
+        assert_eq!(
+            resolved.modules.response_for(ModuleId::M4),
+            ModuleResponse::Notify
+        );
+        assert!(resolved.modules.is_enabled(ModuleId::A1));
+        assert!(resolved.modules.is_enabled(ModuleId::R1), "preset kept");
+        assert!(
+            resolved.modules.warnings.iter().any(|w| w.contains("a1")),
+            "warnings: {:?}",
+            resolved.modules.warnings
+        );
+        // Standard keeps its preset (O1 + O2) with no modules:.
+        let standard = parse_user_profile("profile: standard\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(standard.validation_mode, ValidationMode::Local);
+        assert!(standard.modules.is_enabled(ModuleId::O1));
+        assert!(standard.modules.is_enabled(ModuleId::O2));
+        assert!(!standard.modules.is_enabled(ModuleId::R1));
+        // Custom with a single explicit module and function lists.
+        let custom = parse_user_profile(
+            "profile: custom\nmodules:\n  o3: true\n  v1: true\n  o3-functions: com.example.Lic.check\n  v1-functions: com.example.Other.run\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(custom.modules.enabled.len(), 2);
+        assert_eq!(
+            custom.modules.functions_for(ModuleId::O3),
+            ["com.example.Lic.check"]
+        );
+        assert_eq!(
+            custom.modules.functions_for(ModuleId::V1),
+            ["com.example.Other.run"]
+        );
+    }
+
+    /// Round 11 Fase 1: the parser rejects unknown modules,
+    /// unknown validation modes, bad module values and duplicate
+    /// module entries — and resolve rejects an O3/V1 overlap
+    /// written in the profile file.
+    #[test]
+    fn fase1_module_parse_and_overlap_errors_are_exact() {
+        assert!(parse_user_profile("modules:\n  z9: true\n").is_err());
+        assert!(parse_user_profile("modules:\n  o1: maybe\n").is_err());
+        assert!(parse_user_profile("validation: sometimes\n").is_err());
+        assert!(parse_user_profile("modules:\n  o1: true\n  o1: false\n").is_err());
+        assert!(
+            parse_user_profile("modules:\n  o3-functions: a.b.C.m\n  o3-functions: a.b.D.n\n")
+                .is_err()
+        );
+        let overlapping = parse_user_profile(
+            "profile: custom\nmodules:\n  o3: true\n  v1: true\n  o3-functions: com.example.Lic.check\n  v1-functions: com.example.Lic.check\n",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let Err(error) = overlapping.resolve() else {
+            unreachable!()
+        };
+        assert!(
+            error.to_string().contains("com.example.Lic.check"),
+            "{error}"
+        );
     }
 
     /// Round 10 phase B: `require-hardware-keystore` parses as a

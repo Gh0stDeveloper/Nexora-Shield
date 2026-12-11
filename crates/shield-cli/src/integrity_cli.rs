@@ -2,7 +2,7 @@ use nexora_shield_integrity::{
     ArtifactIntegrity, ArtifactKind, CertificateBinding, CertificateObservation, CertificatePolicy,
     DexIntegrity, DistributionConfig, IntegrityEvidence, IntegrityManifest, IntegrityManifestInput,
     IntegrityVerifier, PackageBinding, PackageObservation, ResponsePolicy, Sha256Digest,
-    DEFAULT_DEX_CHUNK_BYTES,
+    ValidationMode, DEFAULT_DEX_CHUNK_BYTES,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -170,6 +170,10 @@ pub(crate) fn run_integrity_create(args: &[String]) -> Result<(), String> {
         artifacts,
         distribution: DistributionConfig::new(seed, checks, redundancy),
         response_policy: ResponsePolicy::default(),
+        // The standalone manifest CLI builds a pre-Fase-1 manifest:
+        // no Fase 1 modules selected, validation local.
+        applied_modules: Vec::new(),
+        validation_mode: ValidationMode::Local,
     })
     .map_err(|error| error.to_string())?;
     let json = manifest

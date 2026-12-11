@@ -1,0 +1,1001 @@
+//! Fase 1 module registry, selection, presets and validation —
+//! the scaffold the behaviour groups build against (plan
+//! `plan-protecciones-nivel-top.md` §1, §2).
+//!
+//! This module contains NO module behaviour. It is the contract:
+//!
+//! * the **registry** ([`MODULE_REGISTRY`]) — one card per module
+//!   with id, plain-words name, what it does, what it costs, what
+//!   it needs and what it does not combine with. This is the card
+//!   the client app shows the user (plan §2.1).
+//! * the **selection** ([`ModuleSelection`], parsed from the
+//!   `modules:` section of a user profile) and the **resolved
+//!   selection** ([`ResolvedModuleSelection`], preset defaults +
+//!   explicit overrides + validation).
+//! * the **presets** (plan §2.2): Standard, Hardened, Maximum,
+//!   Custom — see [`preset_modules`].
+//! * the **compatibility validation** (plan §2.3):
+//!   [`validate_selection`], with exact errors for what is
+//!   rejected and recorded warnings for what is only advised.
+//!
+//! # Where the behaviour groups hook in
+//!
+//! * The executor receives the resolved selection on
+//!   [`ResolvedUserProfile::modules`](crate::ResolvedUserProfile)
+//!   and attaches it to the runtime plan with
+//!   `AndroidRuntimePlan::with_modules`. The packer records it in
+//!   `guard.v1` through [`ResolvedModuleSelection::applied_modules`]
+//!   — that is the only thing the scaffold wires end to end.
+//! * A module group reads the selection at its own stage with
+//!   [`ResolvedModuleSelection::is_enabled`] (its module id) and
+//!   [`ResolvedModuleSelection::response_for`] (what to do when
+//!   its signal fires). O3 and V1 read the marked functions with
+//!   [`ResolvedModuleSelection::functions_for`].
+//! * `is_enabled` returning `true` means **selected, not
+//!   implemented**: until a group's behaviour lands, the module is
+//!   recorded in `guard.v1` and nothing else happens. A group must
+//!   never present a selected-but-unimplemented module as applied.
+//! * The runtime side (stub/native verifier) reads the recorded
+//!   list from `guard.v1` (`applied_modules` + `validation_mode`);
+//!   no runtime code is added here.
+//!
+//! # Rules the scaffold enforces (and does not redesign)
+//!
+//! * Every module is opt-in and off by default; an explicit
+//!   `modules:` entry overrides its preset default, an omitted
+//!   entry keeps it.
+//! * Attestation (A1) stays off by default; a cached verdict stays
+//!   explicit opt-in with expiry (rule D4, owned by the
+//!   attestation wiring, not redesigned here).
+//! * Maximum fixes the response of every RASP/memory module to
+//!   close + wipe (the pre-existing Maximum exception). "Wipe" is
+//!   M4 behaviour, implemented by the M4 group; this scaffold only
+//!   records `close`.
+//! * O3 and V1 never apply to the same function. The selection
+//!   validator rejects overlapping `o3-functions` / `v1-functions`
+//!   sets; the fine per-function check inside a method body is the
+//!   O3/V1 groups' job — the hook is
+//!   [`ResolvedModuleSelection::functions_for`].
+//! * No server exists in Fase 1 (Fase 3): `online` / `mixed`
+//!   validation modes only record the mode. Server key delivery
+//!   is NOT designed here (Pedro: planned later).
+
+use crate::{CoreError, ProfileBase, Result};
+use nexora_shield_integrity::{AppliedModule, ModuleResponse, ValidationMode};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+/// Version recorded in `guard.v1` for every Fase 1 module in this
+/// scaffold. Behaviour groups bump their module's version when
+/// their implementation changes what the module does; the registry
+/// version here is the scaffold version, shared until then.
+pub const MODULE_VERSION: u32 = 1;
+
+/// The 18 Fase 1 modules (plan §1). The id is what the user
+/// writes in the profile (`modules: { o1: true }`) and what
+/// `guard.v1` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleId {
+    O1,
+    O2,
+    O3,
+    O4,
+    V1,
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    R6,
+    R7,
+    M1,
+    M2,
+    M3,
+    M4,
+    A1,
+    A2,
+}
+
+impl ModuleId {
+    /// All 14 module ids, in registry order.
+    pub const ALL: [Self; 18] = [
+        Self::O1,
+        Self::O2,
+        Self::O3,
+        Self::O4,
+        Self::V1,
+        Self::R1,
+        Self::R2,
+        Self::R3,
+        Self::R4,
+        Self::R5,
+        Self::R6,
+        Self::R7,
+        Self::M1,
+        Self::M2,
+        Self::M3,
+        Self::M4,
+        Self::A1,
+        Self::A2,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::O1 => "o1",
+            Self::O2 => "o2",
+            Self::O3 => "o3",
+            Self::O4 => "o4",
+            Self::V1 => "v1",
+            Self::R1 => "r1",
+            Self::R2 => "r2",
+            Self::R3 => "r3",
+            Self::R4 => "r4",
+            Self::R5 => "r5",
+            Self::R6 => "r6",
+            Self::R7 => "r7",
+            Self::M1 => "m1",
+            Self::M2 => "m2",
+            Self::M3 => "m3",
+            Self::M4 => "m4",
+            Self::A1 => "a1",
+            Self::A2 => "a2",
+        }
+    }
+
+    /// Whether this module detects something at runtime (RASP or
+    /// memory). Only these modules have a meaningful response;
+    /// obfuscation, virtualization and reporting modules record
+    /// `log-only` unless the user configures otherwise.
+    #[must_use]
+    pub const fn is_runtime_response_module(self) -> bool {
+        matches!(
+            self,
+            Self::R1
+                | Self::R2
+                | Self::R3
+                | Self::R4
+                | Self::R5
+                | Self::R6
+                | Self::R7
+                | Self::M1
+                | Self::M2
+                | Self::M3
+                | Self::M4
+        )
+    }
+}
+
+impl core::fmt::Display for ModuleId {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModuleId {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "o1" => Ok(Self::O1),
+            "o2" => Ok(Self::O2),
+            "o3" => Ok(Self::O3),
+            "o4" => Ok(Self::O4),
+            "v1" => Ok(Self::V1),
+            "r1" => Ok(Self::R1),
+            "r2" => Ok(Self::R2),
+            "r3" => Ok(Self::R3),
+            "r4" => Ok(Self::R4),
+            "r5" => Ok(Self::R5),
+            "r6" => Ok(Self::R6),
+            "r7" => Ok(Self::R7),
+            "m1" => Ok(Self::M1),
+            "m2" => Ok(Self::M2),
+            "m3" => Ok(Self::M3),
+            "m4" => Ok(Self::M4),
+            "a1" => Ok(Self::A1),
+            "a2" => Ok(Self::A2),
+            _ => Err(CoreError::InvalidRequest(format!(
+                "unknown Fase 1 module '{value}': expected one of o1, o2, o3, o4, v1, r1, r2, r3, r4, r5, r6, r7, m1, m2, m3, m4, a1, a2"
+            ))),
+        }
+    }
+}
+
+/// Which family a module belongs to (plan §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    /// Ofuscación (O1–O4).
+    Obfuscation,
+    /// Virtualización (V1).
+    Virtualization,
+    /// Defensa en ejecución — RASP (R1–R7).
+    Rasp,
+    /// Defensa de memoria (M1–M4).
+    Memory,
+    /// Atestación y monitoreo (A1–A2).
+    Attestation,
+}
+
+/// One registry card (plan §2.1): the fact sheet the client app
+/// shows the user. Costs are qualitative on purpose — the plan
+/// says O3 and V1 raise size and lower performance, but no
+/// numbers are invented here; the corpus (Fase 5) measures them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleCard {
+    pub id: ModuleId,
+    pub kind: ModuleKind,
+    /// Plain-words name, as the client app shows it.
+    pub name: &'static str,
+    /// What it does, in plain words.
+    pub description: &'static str,
+    /// What it costs (APK size, performance), in words.
+    pub cost: &'static str,
+    /// What it needs (minimum API, hardware, internet).
+    pub requires: &'static str,
+    /// What it does not combine with, in words.
+    pub incompatible_with: &'static str,
+}
+
+/// The full registry: 18 cards, one per Fase 1 module.
+pub const MODULE_REGISTRY: [ModuleCard; 18] = [
+    ModuleCard {
+        id: ModuleId::O1,
+        kind: ModuleKind::Obfuscation,
+        name: "Cifrado de strings",
+        description: "Los textos del código (URLs, nombres, mensajes) van cifrados en el DEX y se descifran solo cuando se usan.",
+        cost: "Tamaño algo mayor; rendimiento casi igual (la misma cadena se descifra una vez y se guarda).",
+        requires: "Nada especial.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::O2,
+        kind: ModuleKind::Obfuscation,
+        name: "Ofuscación de nombres",
+        description: "Renombra clases, métodos y campos a nombres sin sentido, para que el código no revele lo que hace.",
+        cost: "Sin coste apreciable de tamaño ni rendimiento.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada. Lo que Android exige que no se renombre (Activities, recursos) se respeta siempre.",
+    },
+    ModuleCard {
+        id: ModuleId::O3,
+        kind: ModuleKind::Obfuscation,
+        name: "Ofuscación de flujo de control",
+        description: "Mete ramas falsas y aplana el flujo de las funciones marcadas, para que el código se lea como un laberinto.",
+        cost: "Sube el tamaño y baja el rendimiento de las funciones marcadas.",
+        requires: "Funciones marcadas por el usuario; nunca se aplica a todo el DEX.",
+        incompatible_with: "V1 sobre la misma función: una función lleva O3 o V1, nunca las dos.",
+    },
+    ModuleCard {
+        id: ModuleId::O4,
+        kind: ModuleKind::Obfuscation,
+        name: "Cifrado de assets y recursos",
+        description: "Cifra archivos y recursos sensibles dentro del APK; se descifran cuando se usan.",
+        cost: "Tamaño algo mayor; pequeño coste al abrir cada recurso cifrado.",
+        requires: "Nada especial. Los recursos que Android lee directamente (manifiesto, layouts) no se cifran.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::V1,
+        kind: ModuleKind::Virtualization,
+        name: "Virtualización de funciones críticas",
+        description: "Convierte funciones elegidas en instrucciones de una máquina virtual propia: el código original desaparece y solo queda el bytecode de la VM.",
+        cost: "Sube mucho el tamaño y baja mucho el rendimiento de las funciones virtualizadas. Es la protección más costosa.",
+        requires: "Funciones críticas marcadas por el usuario; nunca se aplica a todo el DEX.",
+        incompatible_with: "O3 sobre la misma función: una función lleva V1 o O3, nunca las dos.",
+    },
+    ModuleCard {
+        id: ModuleId::R1,
+        kind: ModuleKind::Rasp,
+        name: "Anti-debugging",
+        description: "Detecta un depurador enganchado a la app mientras corre.",
+        cost: "Sin coste apreciable.",
+        requires: "Nada especial. En modo prueba (desarrollo) no protege de verdad: depurar la propia app lo activaría.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R2,
+        kind: ModuleKind::Rasp,
+        name: "Anti-hooking (Frida / Xposed)",
+        description: "Busca huellas de Frida, Xposed y LSPosed enganchados a la app.",
+        cost: "Sin coste apreciable.",
+        requires: "Nada especial. Las huellas cambian con cada versión de Frida y hay que actualizarlas.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R3,
+        kind: ModuleKind::Rasp,
+        name: "Anti-inyección de .so",
+        description: "Compara las librerías cargadas contra la lista firmada en guard.v1: una .so que no estaba en el APK original es inyección.",
+        cost: "Sin coste apreciable.",
+        requires: "La lista firmada de guard.v1 completa.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R4,
+        kind: ModuleKind::Rasp,
+        name: "Detección de root",
+        description: "Detecta señales de root en el dispositivo. Es una señal más, nunca bloquea sola.",
+        cost: "Sin coste apreciable.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R5,
+        kind: ModuleKind::Rasp,
+        name: "Detección de emulador",
+        description: "Detecta huellas de emulador o entorno virtual. Es una señal más, nunca bloquea sola.",
+        cost: "Sin coste apreciable.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R6,
+        kind: ModuleKind::Rasp,
+        name: "Verificación de firma e integridad en ejecución",
+        description: "Comprueba al arrancar y durante el uso que la firma y los hashes del APK no cambiaron.",
+        cost: "Sin coste apreciable.",
+        requires: "El manifiesto guard.v1 firmado.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::R7,
+        kind: ModuleKind::Rasp,
+        name: "Anti-overlay / anti-captura",
+        description: "Bloquea capturas y grabación de pantalla y detecta ventanas superpuestas que tapan la app.",
+        cost: "Sin coste apreciable.",
+        requires: "Nada especial. Puede molestar al usuario legítimo que graba su pantalla.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::M1,
+        kind: ModuleKind::Memory,
+        name: "Hilo vigilante",
+        description: "Un hilo nativo revisa cada pocos segundos si algo cambió en la app (depurador, librerías, huellas, regiones de código) y dispara la respuesta.",
+        cost: "Pequeño coste de CPU cada pocos segundos.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada. La respuesta ante captura (M4) necesita M1 para dispararse.",
+    },
+    ModuleCard {
+        id: ModuleId::M2,
+        kind: ModuleKind::Memory,
+        name: "Integridad continua de memoria",
+        description: "Vuelve a verificar el hash de las regiones críticas cada cierto tiempo, no solo al arrancar, para notar si alguien parchea la memoria en caliente.",
+        cost: "Coste de CPU según el intervalo; el intervalo es configurable.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::M3,
+        kind: ModuleKind::Memory,
+        name: "Ventana mínima de exposición + wipe",
+        description: "El código y las llaves solo están descifrados mientras se usan; después se vuelven a cifrar o se borran de memoria.",
+        cost: "Pequeño coste al descifrar y borrar en cada uso.",
+        requires: "Nada especial.",
+        incompatible_with: "Nada.",
+    },
+    ModuleCard {
+        id: ModuleId::M4,
+        kind: ModuleKind::Memory,
+        name: "Respuesta ante captura",
+        description: "Cuando salta una señal grave: cierre inmediato del proceso y borrado de llaves antes de cerrar. Opcional: aviso al usuario.",
+        cost: "Sin coste hasta que salta.",
+        requires: "M1 (el hilo vigilante) para detectar la captura. Sin M1, M4 no se dispara.",
+        incompatible_with: "Nada. Con A2 (reporte): el reporte se envía antes de cerrar o no se envía.",
+    },
+    ModuleCard {
+        id: ModuleId::A1,
+        kind: ModuleKind::Attestation,
+        name: "Atestación en línea",
+        description: "El servidor pregunta si la app que corre es la original y no está manipulada (Play Integrity o servidor propio). Apagada por defecto.",
+        cost: "Una llamada de red en cada verificación; si el servicio falla, la app no debe morir por eso.",
+        requires: "Internet y cuenta de Play (para Play Integrity). Sin internet no tiene sentido.",
+        incompatible_with: "Nada. En modo local no verifica nada: necesita modo mixed u online para actuar.",
+    },
+    ModuleCard {
+        id: ModuleId::A2,
+        kind: ModuleKind::Attestation,
+        name: "Reporte de amenazas",
+        description: "La app envía al servidor (anonimizado) qué señales saltaron y cuándo, para que el desarrollador vea los ataques. Sin datos del usuario.",
+        cost: "Una llamada de red por evento.",
+        requires: "Internet para enviar. Sin conexión, los eventos se pierden o se guardan para después (lo decide el grupo A2).",
+        incompatible_with: "Nada. Con M4 (cierre): el reporte se envía antes de cerrar o no se envía.",
+    },
+];
+
+/// The registry card for one module id.
+#[must_use]
+pub fn module_card(id: ModuleId) -> &'static ModuleCard {
+    &MODULE_REGISTRY[id as usize]
+}
+
+/// One explicit per-module choice from the profile: whether the
+/// module is on, and — for runtime-response modules — what it does
+/// when its signal fires. `response: None` means "the preset
+/// default for this module".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleChoice {
+    pub enabled: bool,
+    pub response: Option<ModuleResponse>,
+}
+
+/// The `modules:` section of a user profile, as parsed. Every field
+/// is explicit-only: anything omitted keeps the preset default
+/// (see [`resolve_modules`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleSelection {
+    /// Explicit per-module choices, keyed by module id. An entry
+    /// here overrides the preset default for that module only.
+    pub choices: BTreeMap<ModuleId, ModuleChoice>,
+    /// Functions O3 applies to, as written in
+    /// `o3-functions: a.b.C.m, ...`. Empty means "none marked".
+    pub o3_functions: Vec<String>,
+    /// Functions V1 applies to, as written in
+    /// `v1-functions: a.b.C.m, ...`. Empty means "none marked".
+    pub v1_functions: Vec<String>,
+}
+
+impl ModuleSelection {
+    /// Record an explicit choice. A second choice for the same
+    /// module is an error (the profile parser rejects duplicates
+    /// with an exact message instead of last-value-wins).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the module already has a choice.
+    pub fn set(&mut self, id: ModuleId, choice: ModuleChoice) -> Result<()> {
+        if self.choices.insert(id, choice).is_some() {
+            return Err(CoreError::InvalidRequest(format!(
+                "duplicate module '{}'",
+                id.as_str()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The preset module sets (plan §2.2). These are the modules a
+/// base profile enables before any explicit `modules:` entry.
+#[must_use]
+pub fn preset_modules(base: ProfileBase) -> BTreeSet<ModuleId> {
+    match base {
+        // Standard: the current base + O1 + O2.
+        ProfileBase::Standard => [ModuleId::O1, ModuleId::O2].into_iter().collect(),
+        // Hardened: Standard + R1 + R2 + R3 + R6 + M1 + M4.
+        ProfileBase::Hardened => [
+            ModuleId::O1,
+            ModuleId::O2,
+            ModuleId::R1,
+            ModuleId::R2,
+            ModuleId::R3,
+            ModuleId::R6,
+            ModuleId::M1,
+            ModuleId::M4,
+        ]
+        .into_iter()
+        .collect(),
+        // Maximum: Hardened + M2 + M3 + O3 + V1 (critical
+        // functions only).
+        ProfileBase::Maximum => [
+            ModuleId::O1,
+            ModuleId::O2,
+            ModuleId::R1,
+            ModuleId::R2,
+            ModuleId::R3,
+            ModuleId::R6,
+            ModuleId::M1,
+            ModuleId::M4,
+            ModuleId::M2,
+            ModuleId::M3,
+            ModuleId::O3,
+            ModuleId::V1,
+        ]
+        .into_iter()
+        .collect(),
+        // Custom: everything explicit, nothing by default (except
+        // the integrity guard, which the policy already requires).
+        ProfileBase::Custom => BTreeSet::new(),
+    }
+}
+
+/// Default response for a module under a base profile, when the
+/// user did not configure one explicitly. Runtime-response
+/// modules warn (notify) by default and close under Maximum;
+/// every other module only records (`log-only`).
+#[must_use]
+pub fn default_response_for(id: ModuleId, base: ProfileBase) -> ModuleResponse {
+    if !id.is_runtime_response_module() {
+        return ModuleResponse::LogOnly;
+    }
+    if base == ProfileBase::Maximum {
+        ModuleResponse::Close
+    } else {
+        ModuleResponse::Notify
+    }
+}
+
+/// A user profile resolved to the executable module contract.
+/// This is what the executor attaches to the runtime plan and
+/// what the packer records in `guard.v1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedModuleSelection {
+    /// Base the selection started from.
+    pub base: ProfileBase,
+    /// Modules on after preset defaults + explicit overrides.
+    pub enabled: BTreeSet<ModuleId>,
+    /// Configured response per enabled module (every enabled
+    /// module has one: explicit, preset default, or — under
+    /// Maximum — forced `close` for runtime-response modules).
+    pub responses: BTreeMap<ModuleId, ModuleResponse>,
+    /// Functions O3 applies to (sorted, de-duplicated).
+    pub o3_functions: Vec<String>,
+    /// Functions V1 applies to (sorted, de-duplicated).
+    pub v1_functions: Vec<String>,
+    /// Validation mode chosen for this build (plan addendum §8).
+    pub validation_mode: ValidationMode,
+    /// Non-fatal notes from validation (see
+    /// [`validate_selection`]): the user was warned, the run was
+    /// not refused.
+    pub warnings: Vec<String>,
+}
+
+impl ResolvedModuleSelection {
+    /// Whether a module is selected. Selected means the profile
+    /// asked for it — NOT that its behaviour exists yet (see the
+    /// module docs at the top of this file).
+    #[must_use]
+    pub fn is_enabled(&self, id: ModuleId) -> bool {
+        self.enabled.contains(&id)
+    }
+
+    /// The configured response for a module. `LogOnly` when the
+    /// module is not enabled (nothing to respond to).
+    #[must_use]
+    pub fn response_for(&self, id: ModuleId) -> ModuleResponse {
+        self.responses
+            .get(&id)
+            .copied()
+            .unwrap_or(ModuleResponse::LogOnly)
+    }
+
+    /// The functions a function-scoped module (O3, V1) applies
+    /// to. Any other id returns an empty list: only O3 and V1
+    /// take function sets.
+    #[must_use]
+    pub fn functions_for(&self, id: ModuleId) -> &[String] {
+        match id {
+            ModuleId::O3 => &self.o3_functions,
+            ModuleId::V1 => &self.v1_functions,
+            _ => &[],
+        }
+    }
+
+    /// The `guard.v1` record for this selection: one entry per
+    /// enabled module, in id order, with the module version and
+    /// the configured response. The packer writes exactly this
+    /// into the manifest; nothing else is recorded.
+    #[must_use]
+    pub fn applied_modules(&self) -> Vec<AppliedModule> {
+        self.enabled
+            .iter()
+            .map(|id| {
+                AppliedModule::new(
+                    id.as_str().to_owned(),
+                    MODULE_VERSION,
+                    self.response_for(*id),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Resolve a parsed module selection against a base profile:
+/// preset defaults, explicit overrides, Maximum's forced
+/// close response, then compatibility validation (plan §2.3).
+///
+/// # Errors
+///
+/// Returns an exact error when the selection is incompatible
+/// (O3 and V1 covering the same function). Warnings (A1 needs
+/// internet, M4 + A2 ordering, V1 without marked functions) are
+/// recorded on the resolved selection, not rejected.
+pub fn resolve_modules(
+    base: ProfileBase,
+    selection: &ModuleSelection,
+    validation_mode: ValidationMode,
+) -> Result<ResolvedModuleSelection> {
+    let mut enabled = preset_modules(base);
+    for (id, choice) in &selection.choices {
+        if choice.enabled {
+            enabled.insert(*id);
+        } else {
+            enabled.remove(id);
+        }
+    }
+    let mut responses = BTreeMap::new();
+    for id in &enabled {
+        let explicit = selection.choices.get(id).and_then(|choice| choice.response);
+        let response = if base == ProfileBase::Maximum && id.is_runtime_response_module() {
+            // Maximum fixes the response to close + wipe (the
+            // pre-existing Maximum exception, plan §2.4): an
+            // explicit softer response under Maximum is refused
+            // by overriding it, not by failing — the profile
+            // definition wins over the per-module choice.
+            ModuleResponse::Close
+        } else {
+            explicit.unwrap_or_else(|| default_response_for(*id, base))
+        };
+        responses.insert(*id, response);
+    }
+    let mut resolved = ResolvedModuleSelection {
+        base,
+        enabled,
+        responses,
+        o3_functions: sorted_unique(&selection.o3_functions),
+        v1_functions: sorted_unique(&selection.v1_functions),
+        validation_mode,
+        warnings: Vec::new(),
+    };
+    validate_selection(&mut resolved)?;
+    Ok(resolved)
+}
+
+/// Compatibility validation (plan §2.3). Rejects with an exact
+/// error; records the rest as warnings on the selection.
+///
+/// Rejected:
+/// * O3 and V1 covering the same function (the overlap is named).
+///
+/// Warned, not rejected (the run cannot know what the validator
+/// cannot see):
+/// * A1 attestation needs internet — whether the user's app works
+///   offline is unknowable here, so this is a recorded warning,
+///   not a rejection.
+/// * M4 close + A2 report: if the app closes on capture, the
+///   report is sent before closing or not sent at all.
+/// * V1 enabled without marked critical functions: V1 applies to
+///   no function until functions are marked.
+/// * O3 and V1 both enabled with an empty function list on either
+///   side: the overlap check cannot run until functions are marked.
+fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
+    if resolved.enabled.contains(&ModuleId::O3) && resolved.enabled.contains(&ModuleId::V1) {
+        let overlap: Vec<&String> = resolved
+            .o3_functions
+            .iter()
+            .filter(|name| resolved.v1_functions.contains(name))
+            .collect();
+        if !overlap.is_empty() {
+            let names = overlap
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CoreError::InvalidRequest(format!(
+                "modules o3 and v1 must not cover the same function: {names} is in both o3-functions and v1-functions; apply o3 or v1 to each function, never both"
+            )));
+        }
+        if resolved.o3_functions.is_empty() || resolved.v1_functions.is_empty() {
+            resolved.warnings.push(
+                "o3 and v1 are both enabled but at least one of o3-functions / v1-functions is empty: the per-function overlap check cannot run until functions are marked"
+                    .to_owned(),
+            );
+        }
+    }
+    if resolved.enabled.contains(&ModuleId::V1) && resolved.v1_functions.is_empty() {
+        resolved.warnings.push(
+            "v1 is enabled without marked critical functions: v1 applies to no function until critical functions are marked in v1-functions"
+                .to_owned(),
+        );
+    }
+    if resolved.enabled.contains(&ModuleId::A1) {
+        resolved.warnings.push(
+            "a1 attestation needs internet: if the protected app is meant to work offline, a1 cannot verify anything while offline"
+                .to_owned(),
+        );
+    }
+    if resolved.enabled.contains(&ModuleId::M4)
+        && resolved.response_for(ModuleId::M4) == ModuleResponse::Close
+        && resolved.enabled.contains(&ModuleId::A2)
+    {
+        resolved.warnings.push(
+            "m4 closes the app on capture and a2 is enabled: the a2 report is sent before closing or not sent at all"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn sorted_unique(names: &[String]) -> Vec<String> {
+    let mut sorted: Vec<String> = names
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    sorted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        default_response_for, module_card, preset_modules, resolve_modules, ModuleChoice, ModuleId,
+        ModuleResponse, ModuleSelection, ProfileBase, ValidationMode, MODULE_REGISTRY,
+        MODULE_VERSION,
+    };
+
+    fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                choice,
+                ModuleChoice {
+                    enabled,
+                    response: None,
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        selection
+    }
+
+    #[test]
+    fn registry_has_eighteen_modules_with_distinct_ids_and_cards() {
+        assert_eq!(MODULE_REGISTRY.len(), 18);
+        assert_eq!(ModuleId::ALL.len(), 18);
+        let mut ids = std::collections::BTreeSet::new();
+        for card in &MODULE_REGISTRY {
+            assert!(ids.insert(card.id), "duplicate card {}", card.id);
+            assert_ne!(card.name, "");
+            assert_ne!(card.description, "");
+            assert_ne!(card.cost, "");
+            assert_ne!(card.requires, "");
+            assert_ne!(card.incompatible_with, "");
+            assert_eq!(module_card(card.id).id, card.id);
+        }
+        for id in ModuleId::ALL {
+            assert!(ids.contains(&id), "missing card for {id}");
+            assert_eq!(id.as_str(), module_card(id).id.as_str());
+            assert_eq!(
+                id,
+                id.as_str()
+                    .parse::<ModuleId>()
+                    .unwrap_or_else(|_| unreachable!())
+            );
+        }
+        assert!("zz".parse::<ModuleId>().is_err());
+    }
+
+    #[test]
+    fn presets_match_plan_section_2_2() {
+        let standard = preset_modules(ProfileBase::Standard);
+        assert_eq!(standard, [ModuleId::O1, ModuleId::O2].into_iter().collect());
+        let hardened = preset_modules(ProfileBase::Hardened);
+        assert_eq!(
+            hardened,
+            [
+                ModuleId::O1,
+                ModuleId::O2,
+                ModuleId::R1,
+                ModuleId::R2,
+                ModuleId::R3,
+                ModuleId::R6,
+                ModuleId::M1,
+                ModuleId::M4,
+            ]
+            .into_iter()
+            .collect()
+        );
+        let maximum = preset_modules(ProfileBase::Maximum);
+        assert!(hardened.is_subset(&maximum));
+        assert!(maximum.contains(&ModuleId::M2));
+        assert!(maximum.contains(&ModuleId::M3));
+        assert!(maximum.contains(&ModuleId::O3));
+        assert!(maximum.contains(&ModuleId::V1));
+        assert!(
+            !maximum.contains(&ModuleId::A1),
+            "attestation stays off by default"
+        );
+        assert!(!maximum.contains(&ModuleId::A2));
+        assert!(preset_modules(ProfileBase::Custom).is_empty());
+    }
+
+    #[test]
+    fn explicit_choice_overrides_only_that_module_preset() {
+        // Hardened without M4: the rest of the preset survives.
+        let without_m4 = resolve_modules(
+            ProfileBase::Hardened,
+            &selection_with(ModuleId::M4, false),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(!without_m4.is_enabled(ModuleId::M4));
+        assert!(without_m4.is_enabled(ModuleId::M1));
+        assert!(without_m4.is_enabled(ModuleId::R1));
+        // Custom with only R2 on: nothing else comes along.
+        let custom = resolve_modules(
+            ProfileBase::Custom,
+            &selection_with(ModuleId::R2, true),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(custom.enabled.len(), 1);
+        assert!(custom.is_enabled(ModuleId::R2));
+        // A duplicate choice is an error, not last-value-wins.
+        let mut selection = selection_with(ModuleId::R2, true);
+        assert!(selection
+            .set(
+                ModuleId::R2,
+                ModuleChoice {
+                    enabled: false,
+                    response: None,
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn responses_default_by_profile_and_maximum_forces_close() {
+        // Hardened M4 warns (notify), per plan §2.2.
+        let hardened = resolve_modules(
+            ProfileBase::Hardened,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(hardened.response_for(ModuleId::M4), ModuleResponse::Notify);
+        assert_eq!(hardened.response_for(ModuleId::R1), ModuleResponse::Notify);
+        assert_eq!(hardened.response_for(ModuleId::O1), ModuleResponse::LogOnly);
+        // Maximum fixes every runtime-response module to close,
+        // even an explicit softer choice.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::M4,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Notify),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let maximum = resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(maximum.response_for(ModuleId::M4), ModuleResponse::Close);
+        assert_eq!(maximum.response_for(ModuleId::R2), ModuleResponse::Close);
+        assert_eq!(maximum.response_for(ModuleId::V1), ModuleResponse::LogOnly);
+        // An explicit response under Standard is honoured.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::R1,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Degrade),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let standard = resolve_modules(ProfileBase::Standard, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(standard.response_for(ModuleId::R1), ModuleResponse::Degrade);
+        assert_eq!(
+            default_response_for(ModuleId::A1, ProfileBase::Maximum),
+            ModuleResponse::LogOnly
+        );
+    }
+
+    #[test]
+    fn o3_v1_overlap_is_rejected_with_the_function_named() {
+        let selection = ModuleSelection {
+            o3_functions: vec!["com.example.Lic.check".to_owned()],
+            v1_functions: vec![
+                "com.example.Other.run".to_owned(),
+                "com.example.Lic.check".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let Err(error) = resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Local)
+        else {
+            unreachable!()
+        };
+        assert!(
+            error.to_string().contains("com.example.Lic.check"),
+            "overlap must name the function: {error}"
+        );
+        assert!(error.to_string().contains("o3 and v1"));
+        // Disjoint sets pass.
+        let selection = ModuleSelection {
+            o3_functions: vec!["com.example.Lic.check".to_owned()],
+            v1_functions: vec!["com.example.Other.run".to_owned()],
+            ..Default::default()
+        };
+        assert!(resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Local).is_ok());
+    }
+
+    #[test]
+    fn validation_warnings_are_recorded_not_rejected() {
+        // A1: internet warning.
+        let a1 = resolve_modules(
+            ProfileBase::Custom,
+            &selection_with(ModuleId::A1, true),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(
+            a1.warnings
+                .iter()
+                .any(|w| w.contains("a1 attestation needs internet")),
+            "warnings: {:?}",
+            a1.warnings
+        );
+        // Maximum enables V1 with no marked functions: warned.
+        let maximum = resolve_modules(
+            ProfileBase::Maximum,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(
+            maximum
+                .warnings
+                .iter()
+                .any(|w| w.contains("v1 is enabled without marked critical functions")),
+            "warnings: {:?}",
+            maximum.warnings
+        );
+        // M4 close + A2: ordering warning.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::A2,
+                ModuleChoice {
+                    enabled: true,
+                    response: None,
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let maximum_a2 = resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            maximum_a2
+                .warnings
+                .iter()
+                .any(|w| w.contains("m4 closes the app on capture")),
+            "warnings: {:?}",
+            maximum_a2.warnings
+        );
+    }
+
+    #[test]
+    fn applied_modules_record_id_version_and_response_in_order() {
+        let resolved = resolve_modules(
+            ProfileBase::Standard,
+            &ModuleSelection::default(),
+            ValidationMode::Mixed,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let applied = resolved.applied_modules();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].id, "o1");
+        assert_eq!(applied[1].id, "o2");
+        assert!(applied.iter().all(|m| m.version == MODULE_VERSION));
+        assert!(applied
+            .iter()
+            .all(|m| m.response == ModuleResponse::LogOnly));
+        assert_eq!(resolved.validation_mode, ValidationMode::Mixed);
+        // O3/V1 function sets are what the groups read.
+        let selection = ModuleSelection {
+            o3_functions: vec!["b".to_owned(), "a".to_owned(), "a".to_owned()],
+            v1_functions: vec!["c".to_owned()],
+            ..Default::default()
+        };
+        let resolved = resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Online)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.functions_for(ModuleId::O3), ["a", "b"]);
+        assert_eq!(resolved.functions_for(ModuleId::V1), ["c"]);
+        assert_eq!(resolved.functions_for(ModuleId::R1).len(), 0);
+        assert!(resolved
+            .functions_for(ModuleId::O3)
+            .windows(2)
+            .all(|w| w[0] < w[1]));
+    }
+}
