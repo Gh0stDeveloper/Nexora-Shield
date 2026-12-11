@@ -703,6 +703,127 @@ fn o13_virtual_method_with_external_superclass_is_kept() {
     assert_eq!(outputs[0].audit.changed_symbol_strings, 0);
 }
 
+/// Round 11 regression test (real-fixture `onClick` crash): the
+/// single-unit rename pass used to rename virtual methods whose
+/// owner class has an open hierarchy — an external superclass or an
+/// external interface — so the renamed Activity no longer
+/// implemented `View.OnClickListener` and every button tap threw
+/// `AbstractMethodError`. The pass must keep such names, mirroring
+/// the linked path's `hierarchy.closed()` gate.
+#[test]
+fn single_dex_virtual_method_with_external_superclass_keeps_name() {
+    let mut bytes =
+        build_test_dex_with_superclass("Lcom/test/A;", "onClick", "Landroid/app/Activity;");
+    virtualize_fixture_method(&mut bytes);
+    let dex = DexParser::parse(&bytes).expect("parse virtual fixture");
+    let onclick_idx = dex
+        .strings
+        .iter()
+        .position(|string| string.value == "onClick")
+        .expect("onClick string") as u32;
+    let result = RenamePass::apply(&dex, &RenameConfig::default()).expect("rename");
+    let renamed = DexParser::parse(&result.bytes).expect("parse renamed");
+    assert_eq!(renamed.method_name(0), Some("onClick"));
+    // The class itself is still renamed; only the method name is kept.
+    assert_ne!(renamed.type_descriptor(0), Some("Lcom/test/A;"));
+    assert!(
+        result.report.skipped_open_hierarchy.contains(&onclick_idx),
+        "onClick must be reported as skipped for open hierarchy"
+    );
+}
+
+/// Same name, but the owner only extends `java.lang.Object`: no
+/// external dispatch can call it, so renaming stays safe.
+#[test]
+fn single_dex_virtual_method_with_closed_hierarchy_is_renamed() {
+    let mut bytes = build_test_dex("Lcom/test/A;", "onClick");
+    virtualize_fixture_method(&mut bytes);
+    let dex = DexParser::parse(&bytes).expect("parse virtual fixture");
+    let result = RenamePass::apply(&dex, &RenameConfig::default()).expect("rename");
+    let renamed = DexParser::parse(&result.bytes).expect("parse renamed");
+    assert_ne!(renamed.method_name(0), Some("onClick"));
+    assert!(result.report.skipped_open_hierarchy.is_empty());
+}
+
+/// A virtual override of a `java.lang.Object` contract method keeps
+/// its name even in a closed hierarchy: the framework dispatches
+/// `toString`/`equals`/… under the original name.
+#[test]
+fn single_dex_object_contract_override_keeps_name() {
+    let mut bytes = build_test_dex("Lcom/test/A;", "toString");
+    virtualize_fixture_method(&mut bytes);
+    let dex = DexParser::parse(&bytes).expect("parse virtual fixture");
+    let result = RenamePass::apply(&dex, &RenameConfig::default()).expect("rename");
+    let renamed = DexParser::parse(&result.bytes).expect("parse renamed");
+    assert_eq!(renamed.method_name(0), Some("toString"));
+}
+
+/// A native method keeps its name: it is a JNI entry point whose
+/// name is ABI, whatever its owner's hierarchy looks like.
+#[test]
+fn single_dex_native_method_keeps_name() {
+    let mut bytes = build_test_dex("Lcom/test/A;", "nativeValue");
+    virtualize_fixture_method(&mut bytes);
+    nativize_fixture_method(&mut bytes);
+    let dex = DexParser::parse(&bytes).expect("parse native fixture");
+    let result = RenamePass::apply(&dex, &RenameConfig::default()).expect("rename");
+    let renamed = DexParser::parse(&result.bytes).expect("parse renamed");
+    assert_eq!(renamed.method_name(0), Some("nativeValue"));
+}
+
+/// Move the single method of a `build_test_dex*` fixture from
+/// `direct_methods` to `virtual_methods` and drop the static bit
+/// from its access flags, so the rename gate sees a virtual method.
+/// Layout of the fixture class_data (all single-byte ULEBs except
+/// the code offset):
+/// `[static_fields=0, instance_fields=0, direct=1, virtual=0,
+///  method_idx_delta=0, access_flags=0x09, code_off]`.
+fn virtualize_fixture_method(bytes: &mut [u8]) {
+    let dex = DexParser::parse(bytes).expect("parse fixture for virtualization");
+    let at = dex.classes[0].class_data_off as usize;
+    assert_eq!(bytes[at], 0, "static fields");
+    assert_eq!(bytes[at + 1], 0, "instance fields");
+    assert_eq!(bytes[at + 2], 1, "direct methods");
+    assert_eq!(bytes[at + 3], 0, "virtual methods");
+    assert_eq!(bytes[at + 4], 0, "method index delta");
+    assert_eq!(bytes[at + 5], 0x09, "access flags");
+    bytes[at + 2] = 0;
+    bytes[at + 3] = 1;
+    bytes[at + 5] = 0x01; // public, no longer static
+                          // A virtual method has an implicit receiver, so its code item
+                          // must declare one incoming word (`ins_size` 1): the fixture
+                          // code was built for a static method (`ins_size` 0).
+    let code_off = *dex.code_items.keys().next().expect("fixture code item") as usize;
+    assert_eq!(bytes[code_off], 0, "code registers_size");
+    assert_eq!(bytes[code_off + 2], 0, "code ins_size");
+    bytes[code_off] = 1;
+    bytes[code_off + 2] = 1;
+    refresh_integrity(bytes).expect("refresh virtualized fixture integrity");
+}
+
+/// Rebuild the fixture's `class_data` tail as a native virtual
+/// method (no code item: the validator rejects a native method with
+/// `code_off != 0`). `class_data` is the last section of the
+/// fixture file, so truncating and re-emitting it only needs the
+/// header file/data sizes updated.
+fn nativize_fixture_method(bytes: &mut Vec<u8>) {
+    let dex = DexParser::parse(bytes).expect("parse fixture for nativization");
+    let at = dex.classes[0].class_data_off as usize;
+    let data_off = dex.header.data_off;
+    bytes.truncate(at);
+    write_uleb128(bytes, 0); // static fields
+    write_uleb128(bytes, 0); // instance fields
+    write_uleb128(bytes, 0); // direct methods
+    write_uleb128(bytes, 1); // virtual methods
+    write_uleb128(bytes, 0); // method index delta
+    write_uleb128(bytes, 0x0101); // public|native
+    write_uleb128(bytes, 0); // code_off: none for a native method
+    let file_size = len_u32(bytes.len());
+    put_u32(bytes, 32, file_size);
+    put_u32(bytes, 104, file_size - data_off);
+    refresh_integrity(bytes).expect("refresh nativized fixture integrity");
+}
+
 #[test]
 fn o13_interface_method_and_inherited_implementation_share_one_name() {
     let set = MultiDexSet::parse(vec![

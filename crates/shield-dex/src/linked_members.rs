@@ -508,7 +508,11 @@ fn collect_usage(
     Ok(usage)
 }
 
-fn is_object_contract_name(name: &str) -> bool {
+// Round 11: shared with the single-unit rename gate in
+// `transform.rs` — a virtual override of a java.lang.Object
+// method keeps its name there too, for the same reason (the
+// framework dispatches it under its original name).
+pub(crate) fn is_object_contract_name(name: &str) -> bool {
     matches!(
         name,
         "toString"

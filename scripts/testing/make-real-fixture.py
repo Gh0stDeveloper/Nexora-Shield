@@ -17,6 +17,17 @@ manual testing): native value + file round-trip, logged as
 NEXORA_REAL_FIXTURE_OK / NEXORA_REAL_FIXTURE_FAIL under the tag
 NexoraRealFixture and shown in the status line.
 
+Redesign (2026-12-11, Pedro's request): the fixture now looks like
+a real app instead of a test layout — true-black AMOLED UI
+(#000000 background, #242424 surfaces, #F7F7F7 text, sober green
+#38A36D accent), its own launcher icon (shield motif, generated
+here with PIL), a short splash screen with logo/name before the
+main screen, the 4 action buttons well spaced with clear hierarchy
+and comfortable touch size, and a floating glassmorphism bottom
+bar (translucent dark, thin light stroke) with the 4 main actions.
+All behaviour is unchanged: same IDs, same onClick branches, same
+self-check, same logs.
+
 Build notes (deliberate constraints, learned from the runtime
 fixture):
   - Java sources, compiled with javac against android.jar and
@@ -159,16 +170,81 @@ public class FixtureService extends Service {
 }
 ''', encoding='utf-8')
 
+(java_dir / 'ShieldView.java').write_text('''package dev.nexora.fixture;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.view.View;
+
+// Draws the Nexora shield mark (green outline + check) used by the
+// splash screen and the header. Pure Canvas drawing: no drawable
+// resource needed, so the packer has no extra resource to rewrite.
+public class ShieldView extends View {
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint checkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path shieldPath = new Path();
+    private final Path checkPath = new Path();
+
+    public ShieldView(Context context) {
+        super(context);
+        fillPaint.setStyle(Paint.Style.FILL);
+        fillPaint.setColor(0x1A38A36D);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setColor(0xFF38A36D);
+        strokePaint.setStrokeWidth(7f);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        checkPaint.setStyle(Paint.Style.STROKE);
+        checkPaint.setColor(0xFF38A36D);
+        checkPaint.setStrokeWidth(8f);
+        checkPaint.setStrokeCap(Paint.Cap.ROUND);
+        checkPaint.setStrokeJoin(Paint.Join.ROUND);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        float w = getWidth();
+        float h = getHeight();
+        shieldPath.reset();
+        shieldPath.moveTo(w * 0.50f, h * 0.06f);
+        shieldPath.lineTo(w * 0.90f, h * 0.20f);
+        shieldPath.lineTo(w * 0.90f, h * 0.55f);
+        shieldPath.quadTo(w * 0.90f, h * 0.78f, w * 0.50f, h * 0.95f);
+        shieldPath.quadTo(w * 0.10f, h * 0.78f, w * 0.10f, h * 0.55f);
+        shieldPath.lineTo(w * 0.10f, h * 0.20f);
+        shieldPath.close();
+        canvas.drawPath(shieldPath, fillPaint);
+        canvas.drawPath(shieldPath, strokePaint);
+        checkPath.reset();
+        checkPath.moveTo(w * 0.32f, h * 0.50f);
+        checkPath.lineTo(w * 0.45f, h * 0.64f);
+        checkPath.lineTo(w * 0.70f, h * 0.36f);
+        canvas.drawPath(checkPath, checkPaint);
+    }
+}
+''', encoding='utf-8')
+
 (java_dir / 'MainActivity.java').write_text('''package dev.nexora.fixture;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -189,6 +265,21 @@ public class MainActivity extends Activity
     static final int ID_READ = 2;
     static final int ID_NET = 3;
     static final int ID_SERVICE = 4;
+    static final int ID_SAVE_NAV = 11;
+    static final int ID_READ_NAV = 12;
+    static final int ID_NET_NAV = 13;
+    static final int ID_SERVICE_NAV = 14;
+
+    // AMOLED palette: true black, dark surfaces, light text, sober green.
+    static final int BG = 0xFF000000;
+    static final int SURFACE = 0xFF242424;
+    static final int CARD = 0xFF1C1C1C;
+    static final int TEXT = 0xFFF7F7F7;
+    static final int MUTED = 0xFFA8A8A8;
+    static final int GREEN = 0xFF38A36D;
+    static final int GREEN_SOFT = 0xFF7ED9A8;
+    static final int GLASS = 0xD91E1E1E;
+    static final int GLASS_STROKE = 0x33FFFFFF;
 
     private TextView status;
     private boolean serviceRunning;
@@ -250,31 +341,212 @@ public class MainActivity extends Activity
         }
     }
 
+    private static final class SplashSwitcher implements Runnable {
+        private final MainActivity activity;
+
+        SplashSwitcher(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public void run() {
+            activity.showMain();
+        }
+    }
+
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private GradientDrawable rounded(int fill, int radiusDp, int strokeColor, int strokeDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeDp > 0) {
+            d.setStroke(dp(strokeDp), strokeColor);
+        }
+        return d;
+    }
+
     private void setStatus(String text) {
         status.setText(text);
     }
 
-    private Button makeButton(LinearLayout parent, int id, String label) {
+    private Button makeButton(LinearLayout parent, int id, String label, boolean primary) {
         Button b = new Button(this);
         b.setId(id);
         b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setAllCaps(false);
+        if (primary) {
+            b.setBackground(rounded(GREEN, 14, 0, 0));
+            b.setTextColor(Color.BLACK);
+        } else {
+            b.setBackground(rounded(SURFACE, 14, 0x8038A36D, 1));
+            b.setTextColor(TEXT);
+        }
         b.setOnClickListener(this);
-        parent.addView(b);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
+        lp.bottomMargin = dp(12);
+        parent.addView(b, lp);
         return b;
     }
 
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+    private Button makeGlassButton(LinearLayout parent, int id, String label) {
+        Button b = new Button(this);
+        b.setId(id);
+        b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setAllCaps(false);
+        b.setBackground(rounded(0x33FFFFFF, 12, 0, 0));
+        b.setTextColor(TEXT);
+        b.setOnClickListener(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, dp(48), 1f);
+        lp.leftMargin = dp(4);
+        lp.rightMargin = dp(4);
+        parent.addView(b, lp);
+        return b;
+    }
+
+    private TextView sectionLabel(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(MUTED);
+        t.setLetterSpacing(0.12f);
+        return t;
+    }
+
+    private void showSplash() {
+        LinearLayout splash = new LinearLayout(this);
+        splash.setOrientation(LinearLayout.VERTICAL);
+        splash.setGravity(Gravity.CENTER);
+        splash.setBackgroundColor(BG);
+        splash.setPadding(dp(32), dp(32), dp(32), dp(32));
+        ShieldView logo = new ShieldView(this);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(120), dp(120));
+        logoLp.bottomMargin = dp(24);
+        splash.addView(logo, logoLp);
+        TextView title = new TextView(this);
+        title.setText("NEXORA SHIELD");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(TEXT);
+        title.setLetterSpacing(0.15f);
+        title.setGravity(Gravity.CENTER);
+        splash.addView(title);
+        TextView sub = new TextView(this);
+        sub.setText("Protección de aplicaciones");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sub.setTextColor(MUTED);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(8);
+        subLp.bottomMargin = dp(32);
+        splash.addView(sub, subLp);
+        View bar = new View(this);
+        bar.setBackgroundColor(GREEN);
+        splash.addView(bar, new LinearLayout.LayoutParams(dp(120), dp(3)));
+        TextView loading = new TextView(this);
+        loading.setText("Cargando…");
+        loading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        loading.setTextColor(MUTED);
+        loading.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams loadLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        loadLp.topMargin = dp(16);
+        splash.addView(loading, loadLp);
+        setContentView(splash);
+        new Handler(Looper.getMainLooper()).postDelayed(new SplashSwitcher(this), 1400);
+    }
+
+    private void showMain() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(20), dp(20), dp(20));
+        FrameLayout.LayoutParams contentLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        root.addView(content, contentLp);
+
+        // Header: shield mark + title.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ShieldView mark = new ShieldView(this);
+        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        markLp.rightMargin = dp(12);
+        header.addView(mark, markLp);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("Nexora Shield");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(TEXT);
+        titles.addView(title);
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Fixture real · Protección activa");
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        subtitle.setTextColor(MUTED);
+        titles.addView(subtitle);
+        header.addView(titles);
+        LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = dp(20);
+        content.addView(header, headerLp);
+
+        // Status card.
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(CARD, 16, 0, 0));
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        TextView cardLabel = new TextView(this);
+        cardLabel.setText("ESTADO");
+        cardLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        cardLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        cardLabel.setTextColor(MUTED);
+        cardLabel.setLetterSpacing(0.12f);
+        card.addView(cardLabel);
         status = new TextView(this);
         status.setText("Nexora Real Fixture: iniciando autoprueba...");
-        root.addView(status);
-        makeButton(root, ID_SAVE, "Guardar nota");
-        makeButton(root, ID_READ, "Leer nota");
-        makeButton(root, ID_NET, "Llamar red");
-        makeButton(root, ID_SERVICE, "Iniciar servicio");
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        status.setTextColor(TEXT);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(6);
+        card.addView(status, statusLp);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dp(20);
+        content.addView(card, cardLp);
+
+        // Action buttons: primary first, then the rest, well spaced.
+        TextView actionsLabel = sectionLabel("ACCIONES");
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        labelLp.bottomMargin = dp(10);
+        content.addView(actionsLabel, labelLp);
+        makeButton(content, ID_SAVE, "Guardar nota", true);
+        makeButton(content, ID_READ, "Leer nota", false);
+        makeButton(content, ID_NET, "Llamar red", false);
+        makeButton(content, ID_SERVICE, "Iniciar servicio", false);
+
+        // List section.
+        TextView listLabel = sectionLabel("ELEMENTOS");
+        LinearLayout.LayoutParams listLabelLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        listLabelLp.topMargin = dp(8);
+        listLabelLp.bottomMargin = dp(10);
+        content.addView(listLabel, listLabelLp);
         ListView list = new ListView(this);
         String[] items = new String[]{
                 "Primer elemento", "Segundo elemento", "Tercer elemento",
@@ -284,7 +556,31 @@ public class MainActivity extends Activity
                 this, android.R.layout.simple_list_item_1, items);
         list.setAdapter(adapter);
         list.setOnItemClickListener(this);
-        root.addView(list);
+        list.setCacheColorHint(BG);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        listLp.bottomMargin = dp(88);
+        content.addView(list, listLp);
+
+        // Floating glass navigation bar with the 4 main actions.
+        LinearLayout glass = new LinearLayout(this);
+        glass.setOrientation(LinearLayout.HORIZONTAL);
+        glass.setGravity(Gravity.CENTER_VERTICAL);
+        glass.setBackground(rounded(GLASS, 20, GLASS_STROKE, 1));
+        glass.setElevation(dp(8));
+        glass.setPadding(dp(8), dp(8), dp(8), dp(8));
+        makeGlassButton(glass, ID_SAVE_NAV, "Guardar");
+        makeGlassButton(glass, ID_READ_NAV, "Leer");
+        makeGlassButton(glass, ID_NET_NAV, "Red");
+        makeGlassButton(glass, ID_SERVICE_NAV, "Servicio");
+        FrameLayout.LayoutParams glassLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        glassLp.gravity = Gravity.BOTTOM;
+        glassLp.leftMargin = dp(16);
+        glassLp.rightMargin = dp(16);
+        glassLp.bottomMargin = dp(16);
+        root.addView(glass, glassLp);
+
         setContentView(root);
 
         // Startup self-check: native call + file round-trip. Never
@@ -330,9 +626,15 @@ public class MainActivity extends Activity
     }
 
     @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        showSplash();
+    }
+
+    @Override
     public void onClick(View v) {
         int id = v.getId();
-        if (id == ID_SAVE) {
+        if (id == ID_SAVE || id == ID_SAVE_NAV) {
             String note = "Nota de prueba Nexora Shield - " + System.currentTimeMillis();
             try {
                 File out = new File(getFilesDir(), "nota.txt");
@@ -347,7 +649,7 @@ public class MainActivity extends Activity
             } catch (IOException e) {
                 setStatus("Guardar nota: error de escritura");
             }
-        } else if (id == ID_READ) {
+        } else if (id == ID_READ || id == ID_READ_NAV) {
             try {
                 File in = new File(getFilesDir(), "nota.txt");
                 FileInputStream fis = new FileInputStream(in);
@@ -366,10 +668,10 @@ public class MainActivity extends Activity
             } catch (IOException e) {
                 setStatus("Leer nota: aun no hay nota guardada");
             }
-        } else if (id == ID_NET) {
+        } else if (id == ID_NET || id == ID_NET_NAV) {
             setStatus("Red: llamando a https://example.com/ ...");
             new Thread(new NetworkTask(this)).start();
-        } else if (id == ID_SERVICE) {
+        } else if (id == ID_SERVICE || id == ID_SERVICE_NAV) {
             Intent intent = new Intent(this, FixtureService.class);
             if (serviceRunning) {
                 stopService(intent);
@@ -400,6 +702,7 @@ subprocess.run([javac, '-source', '8', '-target', '8',
                 str(java_dir / 'Probe.java'),
                 str(java_dir / 'NativeProbe.java'),
                 str(java_dir / 'FixtureService.java'),
+                str(java_dir / 'ShieldView.java'),
                 str(java_dir / 'MainActivity.java')],
                check=True)
 dex_dir = args.output / 'dex'
@@ -411,18 +714,52 @@ subprocess.run([d8, '--min-api', '24', '--output', str(dex_dir),
                 *class_files],
                check=True)
 
+# Launcher icon: shield motif on a near-black rounded tile,
+# generated with PIL at every mipmap density.
+def shield_icon(size):
+    from PIL import Image, ImageDraw
+    img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    r = int(size * 0.16)
+    draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=r,
+                           fill=(11, 11, 11, 255), outline=(38, 38, 38, 255),
+                           width=max(1, size // 96))
+    s = size / 192.0
+    # Shield outline (same geometry as ShieldView.onDraw).
+    pts = [(96 * s, 12 * s), (173 * s, 38 * s), (173 * s, 106 * s),
+           (96 * s, 182 * s), (19 * s, 106 * s), (19 * s, 38 * s)]
+    w = max(2, int(7 * s))
+    draw.line(pts + [pts[0]], fill=(56, 163, 109, 255), width=w, joint='curve')
+    # Check mark.
+    check = [(61 * s, 96 * s), (86 * s, 123 * s), (134 * s, 69 * s)]
+    draw.line(check, fill=(56, 163, 109, 255), width=max(2, int(9 * s)),
+              joint='curve')
+    return img
+
+res_dir = args.output / 'res'
+for density, size in (('mdpi', 48), ('hdpi', 72), ('xhdpi', 96),
+                      ('xxhdpi', 144), ('xxxhdpi', 192)):
+    d = res_dir / f'mipmap-{density}'
+    d.mkdir(parents=True)
+    shield_icon(size).save(d / 'ic_launcher.png')
+
+compiled_res = args.output / 'compiled-res.zip'
+subprocess.run([str(args.aapt2), 'compile', '--dir', str(res_dir),
+                '-o', str(compiled_res)], check=True)
+
 manifest = args.output / 'AndroidManifest.xml'
 manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.nexora.fixture">
 <uses-sdk android:minSdkVersion="{args.min_sdk}" android:targetSdkVersion="35"/>
 <uses-permission android:name="android.permission.INTERNET"/>
-<application android:label="Nexora Real Fixture" android:hasCode="true" android:extractNativeLibs="true">
+<application android:label="Nexora Real Fixture" android:icon="@mipmap/ic_launcher" android:hasCode="true" android:extractNativeLibs="true">
 <activity android:name=".MainActivity" android:exported="true"><intent-filter>
 <action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>
 </intent-filter></activity>
 <service android:name=".FixtureService" android:exported="false"/>
 </application></manifest>''')
 subprocess.run([str(args.aapt2), 'link', '-o', str(args.output / 'resources.apk'),
-                '--manifest', str(manifest), '-I', str(args.android_jar)], check=True)
+                '--manifest', str(manifest), '-I', str(args.android_jar),
+                '-R', str(compiled_res)], check=True)
 
 # Real native libs: libfixtureb.so is the dependency (DT_NEEDED
 # target); libfixturea.so links against it and exports the JNI
@@ -487,3 +824,4 @@ with os.fdopen(fd, 'wb') as handle:
     handle.write(os.urandom(32))
 print('Real fixture built; private root not printed')
 print(f'Native fixture libs built: {sorted(native_libs)}')
+print('Launcher icon built: mipmap ic_launcher 48/72/96/144/192')

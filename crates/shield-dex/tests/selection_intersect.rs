@@ -296,8 +296,8 @@ fn build_two_class_dex() -> Vec<u8> {
     for (index, class_data_off) in class_data_offs.iter().enumerate() {
         let base = class_defs_off as usize + index * 32;
         put_u32(&mut bytes, base, len_u32(index));
-        put_u32(&mut bytes, base + 4, 2);
-        put_u32(&mut bytes, base + 8, 1);
+        put_u32(&mut bytes, base + 4, 1);
+        put_u32(&mut bytes, base + 8, 2);
         put_u32(&mut bytes, base + 12, 0);
         put_u32(&mut bytes, base + 16, len_u32(6 + index));
         put_u32(&mut bytes, base + 20, 0);

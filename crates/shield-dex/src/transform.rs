@@ -2,7 +2,10 @@ use crate::checksum::refresh_integrity;
 use crate::compatibility::{CompatibilityAnalyzer, CompatibilityReport};
 use crate::emit::{emit_dex, OpaqueBlobCounts, RewritePlan};
 use crate::error::{DexError, Result};
-use crate::model::{DexFile, NO_INDEX};
+use crate::hierarchy::DexHierarchy;
+use crate::linked_members::is_object_contract_name;
+use crate::model::{DexFile, ACC_NATIVE, NO_INDEX};
+use crate::multidex::{DexUnit, MultiDexSet};
 use crate::parser::DexParser;
 use crate::reflection::ReflectionAllowlist;
 use crate::selector::{Selection, Selector, SelectorResolver};
@@ -924,6 +927,18 @@ pub struct RenameReport {
     /// [`RenameConfig::excluded_classes`] (round 7, R4): the class is
     /// bound outside the DEX, so it keeps its original name.
     pub skipped_excluded_classes: Vec<u32>,
+    /// Method names kept because a virtual method with that name is
+    /// dispatched by the framework under its original name (round 11
+    /// fix for the real-fixture `onClick` crash): the method's owner
+    /// class has an open hierarchy (an external superclass or an
+    /// external interface), the name overrides a `java.lang.Object`
+    /// contract method, or the method is native. This mirrors the
+    /// linked path's `hierarchy.closed()` gate, which the single-unit
+    /// path lacked: without it the rename turned `onClick` into a
+    /// random token, so the renamed Activity no longer implemented
+    /// `View.OnClickListener` and every tap threw
+    /// `AbstractMethodError`.
+    pub skipped_open_hierarchy: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -965,6 +980,49 @@ impl RenamePass {
         };
         let mut report = RenameReport::default();
         let users = collect_name_users(dex);
+        // Round 11 fix (real-fixture `onClick` crash): the linked
+        // path refuses to rename a virtual method whose owner class
+        // has an open hierarchy (`hierarchy.closed()`), because the
+        // framework dispatches such methods under their original
+        // names. The single-unit path had no such gate and renamed
+        // `onClick`/`onItemClick`/`onBind`/`run`, so the renamed
+        // Activity no longer implemented `View.OnClickListener` and
+        // every button tap threw `AbstractMethodError`. Build the
+        // same hierarchy here and refuse those names, mirroring the
+        // linked rule exactly: direct (static/private) methods stay
+        // renameable, virtual methods only in a closed local
+        // hierarchy, native methods never, and `java.lang.Object`
+        // contract overrides never.
+        let hierarchy = DexHierarchy::build(&MultiDexSet {
+            units: vec![DexUnit {
+                name: "classes.dex".to_owned(),
+                index: 0,
+                dex: dex.clone(),
+            }],
+        })?;
+        let mut method_defs = BTreeMap::<u32, MethodDef>::new();
+        for class in &dex.classes {
+            let Some(owner) = dex.type_descriptor(class.class_idx) else {
+                continue;
+            };
+            let Some(data) = dex.class_data.get(&class.class_idx) else {
+                continue;
+            };
+            for encoded in &data.direct_methods {
+                method_defs.entry(encoded.method_idx).or_insert(MethodDef {
+                    owner: owner.to_owned(),
+                    virtual_method: false,
+                    native: encoded.access_flags & ACC_NATIVE != 0,
+                });
+            }
+            for encoded in &data.virtual_methods {
+                method_defs.entry(encoded.method_idx).or_insert(MethodDef {
+                    owner: owner.to_owned(),
+                    virtual_method: true,
+                    native: encoded.access_flags & ACC_NATIVE != 0,
+                });
+            }
+        }
         // Every string that backs a `type_id`. A candidate that is a
         // type descriptor but not the descriptor of a class being
         // renamed must be skipped: the same string is a type, and
@@ -1015,6 +1073,31 @@ impl RenamePass {
             }
             if selected != symbols.len() {
                 report.skipped_shared.push(string_idx);
+                continue;
+            }
+
+            // Open-hierarchy virtual methods, `java.lang.Object`
+            // contract overrides and native methods keep their names
+            // (see the hierarchy build above). A name shared by such
+            // a method and a renameable one is kept as a whole: the
+            // dispatch would break for the open one otherwise.
+            let mut open_hierarchy = false;
+            for symbol in &symbols {
+                if let SymbolUse::Method(index) = symbol {
+                    if let Some(def) = method_defs.get(index) {
+                        if def.native
+                            || (def.virtual_method
+                                && (is_object_contract_name(old)
+                                    || !hierarchy.closed(&def.owner)?))
+                        {
+                            open_hierarchy = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if open_hierarchy {
+                report.skipped_open_hierarchy.push(string_idx);
                 continue;
             }
 
@@ -1083,6 +1166,8 @@ impl RenamePass {
         report.skipped_shorty_descriptors.dedup();
         report.skipped_excluded_classes.sort_unstable();
         report.skipped_excluded_classes.dedup();
+        report.skipped_open_hierarchy.sort_unstable();
+        report.skipped_open_hierarchy.dedup();
 
         // Renames go through the full emitter, so a new name may have any
         // length: the old fixed-width writer (`DexWriter::patch_strings`,
@@ -1139,6 +1224,17 @@ enum SymbolUse {
     Class(u32),
     Method(u32),
     Field(u32),
+}
+
+/// One defined method, for the round 11 open-hierarchy gate: its
+/// owner class descriptor, whether it is a virtual method (defined
+/// in `virtual_methods`, so the framework can dispatch it), and
+/// whether it is native (a JNI entry point whose name is ABI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MethodDef {
+    owner: String,
+    virtual_method: bool,
+    native: bool,
 }
 
 impl SymbolUse {
