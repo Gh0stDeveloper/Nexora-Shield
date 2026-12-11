@@ -175,6 +175,25 @@ digest = base64.b64encode(hashlib.sha256(probe.encode()).digest()).decode()
     const-string v1, "NexoraRuntime"
     invoke-static {{v1, v0}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
     invoke-virtual {{p0, v0}}, Landroid/app/Activity;->setTitle(Ljava/lang/CharSequence;)V
+    # Round 11 keystore probe (2026-12-10, Pedro's Redmi 14C):
+    # the rewrap fails at boot inside NexoraProvider.onCreate
+    # with NoSuchAlgorithmException for AES in AndroidKeyStore,
+    # and Maximum dies there — so the question (timing vs the
+    # phone's keystore) can only be answered LATE, once the app
+    # has fully booted. This call runs the probe here, in the
+    # launcher activity's onCreate, after the runtime check
+    # above has already reported its marker: it appends a PROBE
+    # section to the same diagnostic file the boot failure
+    # wrote, and it never affects the marker — its own try
+    # region swallows any Throwable, and the probe itself is
+    # best-effort (runKeystoreProbe never throws). The call
+    # goes through the PackedApplication trampoline because the
+    # packed DEX cannot reference PackedDexLoader directly.
+    :try_probe
+    invoke-static {{p0}}, Ldev/nexora/shield/PackedApplication;->runKeystoreProbe(Landroid/content/Context;)V
+    :try_probe_end
+    .catch Ljava/lang/Throwable; {{:try_probe .. :try_probe_end}} :probe_failed
+    :probe_failed
     return-void
 .end method
 ''', encoding='utf-8')

@@ -1283,8 +1283,31 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
         ));
         lifecycle.push('\n');
     }
+    // Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
+    // the post-boot probe lives in `PackedDexLoader`
+    // (`runKeystoreProbe`), but the packed DEX cannot call it
+    // directly: `inspect_access` refuses any packed type whose
+    // descriptor contains `ClassLoader;`, and
+    // `Ldev/nexora/shield/PackedDexLoader;` trips it. This
+    // trampoline is the app-facing entry point the fixture's
+    // MainActivity calls (after its own runtime check, in its
+    // own try/catch): it only forwards to the loader, and it
+    // swallows everything itself, so a probe failure can never
+    // break the activity launch. The loader method is itself
+    // best-effort; the double guard is deliberate.
+    let probe = r".method public static runKeystoreProbe(Landroid/content/Context;)V
+    .registers 3
+    :try_probe_trampoline
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->runKeystoreProbe(Landroid/content/Context;)V
+    return-void
+    :try_probe_trampoline_end
+    .catch Ljava/lang/Throwable; {:try_probe_trampoline .. :try_probe_trampoline_end} :probe_trampoline_failed
+    :probe_trampoline_failed
+    return-void
+.end method
+";
     format!(
-        ".class public Ldev/nexora/shield/PackedApplication;\n.super Landroid/app/Application;\n\n.field private static delegate:Landroid/app/Application;\n\n{attach}\n{lifecycle}{context}"
+        ".class public Ldev/nexora/shield/PackedApplication;\n.super Landroid/app/Application;\n\n.field private static delegate:Landroid/app/Application;\n\n{attach}\n{lifecycle}{context}\n{probe}"
     )
 }
 
@@ -1490,6 +1513,13 @@ pub fn packed_dex_loader_smali_for_profile(
 .field private static loader:Ljava/lang/ClassLoader;
 
 .field private static keystoreFailureDetail:Ljava/lang/String;
+
+# Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10): the
+# post-boot probe runs once per process (see `runKeystoreProbe`
+# in `rewrap_loader_smali`); this flag is the idempotency guard
+# so an activity recreation does not append a second PROBE
+# section in the same process.
+.field private static probeRan:Z
 
 .method public static loadPackedDex(Landroid/content/Context;)V
     .registers 12
@@ -3226,9 +3256,18 @@ fn rewrap_loader_smali(
     return-void
 .end method
 
-.method private static writeKeystoreDiagnosticFile(Landroid/content/Context;Ljava/lang/String;)V
-    .registers 9
-    :try_write
+# Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
+# the diagnostic file has TWO writers now — the boot-failure
+# writer below (overwrite) and the post-boot probe appender
+# (`appendKeystoreDiagnosticSection`, append) — and both must
+# resolve the file the same way. This helper is the single
+# place that resolves the external files dir in the whole loader
+# (the `loader_never_touches_external_storage` test pins it to
+# exactly one occurrence): it returns the diagnostic file, or
+# null when the external files dir is unavailable. Callers are
+# best-effort and treat null as "no diagnostic file".
+.method private static diagnosticFile(Landroid/content/Context;)Ljava/io/File;
+    .registers 4
     const/4 v0, 0x0
     invoke-virtual {p0, v0}, Landroid/content/Context;->getExternalFilesDir(Ljava/lang/String;)Ljava/io/File;
     move-result-object v0
@@ -3236,6 +3275,18 @@ fn rewrap_loader_smali(
     new-instance v1, Ljava/io/File;
     const-string v2, "nexora-shield-keystore-diagnostic.txt"
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    return-object v1
+    :done
+    const/4 v0, 0x0
+    return-object v0
+.end method
+
+.method private static writeKeystoreDiagnosticFile(Landroid/content/Context;Ljava/lang/String;)V
+    .registers 9
+    :try_write
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosticFile(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v1
+    if-eqz v1, :done
     new-instance v0, Ljava/io/FileWriter;
     invoke-direct {v0, v1}, Ljava/io/FileWriter;-><init>(Ljava/io/File;)V
     new-instance v1, Ljava/lang/StringBuilder;
@@ -3297,6 +3348,89 @@ fn rewrap_loader_smali(
     :try_write_end
     .catch Ljava/lang/Throwable; {:try_write .. :try_write_end} :write_failed
     :write_failed
+    return-void
+.end method
+"#,
+    );
+    // Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
+    // the post-boot probe appends its PROBE section to the SAME
+    // diagnostic file — it must NEVER overwrite the boot-failure
+    // record (that record is the control: boot failure vs late
+    // probe result in the same process). Append mode
+    // (`FileWriter(file, true)`); when the file does not exist
+    // yet (Standard tolerated the boot failure without writing,
+    // or the boot wrote nothing), the section is preceded by the
+    // same header the boot writer writes (title/profile/date/
+    // device/sdk) — minus the `failure:` line, because the probe
+    // is not a failure. Best-effort throughout: the whole body
+    // is one try/catch that swallows everything.
+    out.push_str(
+        r#"
+.method private static appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V
+    .registers 9
+    :try_append
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosticFile(Landroid/content/Context;)Ljava/io/File;
+    move-result-object v0
+    if-eqz v0, :done
+    invoke-virtual {v0}, Ljava/io/File;->exists()Z
+    move-result v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    if-nez v1, :have_file
+    const-string v3, "nexora-shield keystore diagnostic\n"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+"#,
+    );
+    out.push_str("    const-string v3, \"profile: ");
+    out.push_str(profile_label);
+    out.push_str("\\n\"\n    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n");
+    out.push_str(
+        r#"    const-string v3, "date: "
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    new-instance v3, Ljava/util/Date;
+    invoke-direct {v3}, Ljava/util/Date;-><init>()V
+    invoke-virtual {v3}, Ljava/util/Date;->toString()Ljava/lang/String;
+    move-result-object v3
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, "\ndevice: "
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    sget-object v3, Landroid/os/Build;->MANUFACTURER:Ljava/lang/String;
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, " "
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    sget-object v3, Landroid/os/Build;->MODEL:Ljava/lang/String;
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, "\nandroid_sdk: "
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    sget v3, Landroid/os/Build$VERSION;->SDK_INT:I
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    move-result-object v2
+    const-string v3, "\n"
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    :have_file
+    invoke-virtual {v2, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/io/FileWriter;
+    const/4 v3, 0x1
+    invoke-direct {v2, v0, v3}, Ljava/io/FileWriter;-><init>(Ljava/io/File;Z)V
+    invoke-virtual {v2, v1}, Ljava/io/FileWriter;->write(Ljava/lang/String;)V
+    invoke-virtual {v2}, Ljava/io/FileWriter;->close()V
+    :done
+    return-void
+    :try_append_end
+    .catch Ljava/lang/Throwable; {:try_append .. :try_append_end} :append_failed
+    :append_failed
     return-void
 .end method
 "#,
@@ -3897,6 +4031,482 @@ fn rewrap_loader_smali(
     let _ = write!(
         &mut out,
         "    const v3, 0x{dex_count:x}\n    invoke-static {{p0, v1, v3, v6, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V\n    new-instance v2, Ljava/lang/StringBuilder;\n    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v3, \"NEXORA_REWRAP_FIRST_BOOT:backing=\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2, v1}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    const-string v3, \";units={dex_count};require_hardware={require_word}\"\n    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v2\n    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v2\n    invoke-static {{v2}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    return-void\n    :try_rewrap_end\n    .catch Ljava/lang/Throwable; {{:try_rewrap .. :try_rewrap_end}} :rewrap_failed\n    :rewrap_failed\n    move-exception v0\n    const-string v0, \"NEXORA_REWRAP_FAILED:rewrap-incomplete\"\n    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->deleteRewrappedDir(Landroid/content/Context;)V\n    return-void\n.end method\n",
+    );
+    // Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
+    // ONE question — is the `KeyGenerator.getInstance("AES",
+    // "AndroidKeyStore")` failure TIMING (the rewrap runs inside
+    // `NexoraProvider.onCreate`, before the AndroidKeyStore
+    // provider is ready in the process) or the PHONE's keystore
+    // (it never offers AES to the app)? Maximum dies in the
+    // provider, so the probe cannot run there: it runs LATE, in
+    // the fixture's `MainActivity.onCreate` (via the
+    // `PackedApplication.runKeystoreProbe` trampoline — the
+    // packed DEX cannot reference `PackedDexLoader` directly,
+    // `inspect_access` refuses the `ClassLoader;` substring),
+    // after the app has fully booted, in the same process and
+    // on the same phone. It appends a PROBE section to the same
+    // diagnostic file (never overwriting the boot-failure
+    // record) with one line per attempt and its exact outcome.
+    // Reading it: a late AES success means TIMING (the fix is
+    // to move the rewrap out of the provider); a late failure
+    // identical to the boot one means the PHONE's keystore.
+    // The probe NEVER touches the real alias
+    // `nexora-shield-rewrap-v1`: its test keys use the
+    // probe-only alias `nexora-shield-probe-v1` and are deleted
+    // right after generation. It never changes the rewrap path,
+    // the fail-closed decision, or the corrected padding /
+    // descriptor. Best-effort throughout: every probe method
+    // catches `Throwable` and returns its failure as a string,
+    // so the probe can never crash the app.
+    out.push_str(
+        r#"
+.method public static runKeystoreProbe(Landroid/content/Context;)V
+    .registers 6
+    sget-boolean v0, Ldev/nexora/shield/PackedDexLoader;->probeRan:Z
+    if-nez v0, :already_ran
+    const/4 v0, 0x1
+    sput-boolean v0, Ldev/nexora/shield/PackedDexLoader;->probeRan:Z
+    const-string v0, "NEXORA_PROBE:start"
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    :try_probe
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v1, "\n--- PROBE (post-boot, MainActivity.onCreate) ---\n"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "date: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    new-instance v1, Ljava/util/Date;
+    invoke-direct {v1}, Ljava/util/Date;-><init>()V
+    invoke-virtual {v1}, Ljava/util/Date;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nprovider: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeProviderInfo()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nkeygenerator-aes: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeKeyGeneratorAes()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nkeystore: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeKeyStoreAliases()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nkeypairgenerator-ec: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeKeyPairGeneratorEc()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nprobe-key-tee: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const/4 v1, 0x0
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->probeGenerateKey(Landroid/content/Context;Z)Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\nprobe-key-strongbox: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const/4 v1, 0x1
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->probeGenerateKey(Landroid/content/Context;Z)Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    const-string v1, "\n--- END PROBE ---\n"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V
+    const-string v0, "NEXORA_PROBE:done"
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    return-void
+    :try_probe_end
+    .catch Ljava/lang/Throwable; {:try_probe .. :try_probe_end} :probe_failed
+    :probe_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "NEXORA_PROBE:failed:"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    return-void
+    :already_ran
+    return-void
+.end method
+
+.method private static probeProviderInfo()Ljava/lang/String;
+    .registers 5
+    :try_provider
+    const-string v0, "AndroidKeyStore"
+    invoke-static {v0}, Ljava/security/Security;->getProvider(Ljava/lang/String;)Ljava/security/Provider;
+    move-result-object v0
+    if-nez v0, :have_provider
+    const-string v0, "provider: null"
+    return-object v0
+    :have_provider
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "provider: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/security/Provider;->toString()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n  "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "KeyGenerator"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->probeAlgorithms(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n  "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "KeyStore"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->probeAlgorithms(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n  "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "Cipher"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->probeAlgorithms(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n  "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "KeyPairGenerator"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->probeAlgorithms(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+    :try_provider_end
+    .catch Ljava/lang/Throwable; {:try_provider .. :try_provider_end} :provider_failed
+    :provider_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeAlgorithms(Ljava/lang/String;)Ljava/lang/String;
+    .registers 4
+    :try_algos
+    invoke-static {p0}, Ljava/security/Security;->getAlgorithms(Ljava/lang/String;)Ljava/util/Set;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Object;->toString()Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v1, p0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "="
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+    :try_algos_end
+    .catch Ljava/lang/Throwable; {:try_algos .. :try_algos_end} :algos_failed
+    :algos_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    invoke-virtual {v1, p0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ": FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeKeyGeneratorAes()Ljava/lang/String;
+    .registers 4
+    :try_kg
+    const-string v0, "AES"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljavax/crypto/KeyGenerator;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;
+    move-result-object v0
+    invoke-virtual {v0}, Ljavax/crypto/KeyGenerator;->getAlgorithm()Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "OK ("
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ")"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+    :try_kg_end
+    .catch Ljava/lang/Throwable; {:try_kg .. :try_kg_end} :kg_failed
+    :kg_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeKeyStoreAliases()Ljava/lang/String;
+    .registers 6
+    :try_ks
+    const-string v0, "AndroidKeyStore"
+    invoke-static {v0}, Ljava/security/KeyStore;->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;
+    move-result-object v0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1, v1}, Ljava/security/KeyStore;->load(Ljava/io/InputStream;[C)V
+    invoke-virtual {v0}, Ljava/security/KeyStore;->aliases()Ljava/util/Enumeration;
+    move-result-object v1
+    invoke-static {v1}, Ljava/util/Collections;->list(Ljava/util/Enumeration;)Ljava/util/ArrayList;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/Object;->toString()Ljava/lang/String;
+    move-result-object v1
+    new-instance v2, Ljava/lang/StringBuilder;
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v3, "OK aliases="
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v2
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v2
+    return-object v2
+    :try_ks_end
+    .catch Ljava/lang/Throwable; {:try_ks .. :try_ks_end} :ks_failed
+    :ks_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeKeyPairGeneratorEc()Ljava/lang/String;
+    .registers 4
+    :try_kpg
+    const-string v0, "EC"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljava/security/KeyPairGenerator;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyPairGenerator;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/security/KeyPairGenerator;->getAlgorithm()Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "OK ("
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ")"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+    :try_kpg_end
+    .catch Ljava/lang/Throwable; {:try_kpg .. :try_kpg_end} :kpg_failed
+    :kpg_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeGenerateKey(Landroid/content/Context;Z)Ljava/lang/String;
+    .registers 8
+    :try_pkey
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeDeleteKey()V
+    const-string v0, "AES"
+    const-string v1, "AndroidKeyStore"
+    invoke-static {v0, v1}, Ljavax/crypto/KeyGenerator;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;
+    move-result-object v0
+    new-instance v1, Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    const-string v2, "nexora-shield-probe-v1"
+    const/4 v3, 0x3
+    invoke-direct {v1, v2, v3}, Landroid/security/keystore/KeyGenParameterSpec$Builder;-><init>(Ljava/lang/String;I)V
+    const/16 v2, 0x100
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setKeySize(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/lang/String;
+    const/4 v3, 0x0
+    const-string v4, "GCM"
+    aput-object v4, v2, v3
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setBlockModes([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    new-array v2, v2, [Ljava/lang/String;
+    const/4 v3, 0x0
+    const-string v4, "NoPadding"
+    aput-object v4, v2, v3
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setEncryptionPaddings([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    const/4 v2, 0x1
+    invoke-virtual {v1, v2}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setRandomizedEncryptionRequired(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    if-eqz p1, :no_strongbox
+    invoke-virtual {v1, p1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->setIsStrongBoxBacked(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;
+    move-result-object v1
+    :no_strongbox
+    invoke-virtual {v1}, Landroid/security/keystore/KeyGenParameterSpec$Builder;->build()Landroid/security/keystore/KeyGenParameterSpec;
+    move-result-object v1
+    invoke-virtual {v0, v1}, Ljavax/crypto/KeyGenerator;->init(Ljava/security/spec/AlgorithmParameterSpec;)V
+    invoke-virtual {v0}, Ljavax/crypto/KeyGenerator;->generateKey()Ljavax/crypto/SecretKey;
+    move-result-object v0
+    invoke-static {v0}, Ldev/nexora/shield/PackedDexLoader;->probeBackingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
+    move-result-object v2
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeDeleteKey()V
+    new-instance v3, Ljava/lang/StringBuilder;
+    invoke-direct {v3}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v4, "OK backing="
+    invoke-virtual {v3, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {v3}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v3
+    return-object v3
+    :try_pkey_end
+    .catch Ljava/lang/Throwable; {:try_pkey .. :try_pkey_end} :pkey_failed
+    :pkey_failed
+    move-exception v0
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->probeDeleteKey()V
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "FAIL: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+
+.method private static probeDeleteKey()V
+    .registers 3
+    :try_del
+    const-string v0, "AndroidKeyStore"
+    invoke-static {v0}, Ljava/security/KeyStore;->getInstance(Ljava/lang/String;)Ljava/security/KeyStore;
+    move-result-object v0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1, v1}, Ljava/security/KeyStore;->load(Ljava/io/InputStream;[C)V
+    const-string v1, "nexora-shield-probe-v1"
+    invoke-virtual {v0, v1}, Ljava/security/KeyStore;->deleteEntry(Ljava/lang/String;)V
+    return-void
+    :try_del_end
+    .catch Ljava/lang/Throwable; {:try_del .. :try_del_end} :del_failed
+    :del_failed
+    return-void
+.end method
+
+.method private static probeBackingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
+    .registers 4
+    :try_backing
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->backingOfKey(Ljavax/crypto/SecretKey;)Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+    :try_backing_end
+    .catch Ljava/lang/Throwable; {:try_backing .. :try_backing_end} :backing_failed
+    :backing_failed
+    move-exception v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "unknown("
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v0}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v0
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ")"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    return-object v1
+.end method
+"#,
     );
     out
 }
@@ -5937,19 +6547,29 @@ mod tests {
         }
         // Round 11 keystore diagnostic (Pedro's Redmi 14C,
         // 2026-12-10): the ONLY external-storage use is the
-        // best-effort diagnostic file written by
-        // `writeKeystoreDiagnosticFile` when the Keystore fails,
-        // so Pedro can read it without root. It must appear
-        // exactly once in the whole loader, and only there.
+        // best-effort diagnostic file, so Pedro can read it
+        // without root. It must appear exactly once in the
+        // whole loader, and only in `diagnosticFile` — the
+        // single resolver both writers call (the boot-failure
+        // writer `writeKeystoreDiagnosticFile` and the probe
+        // appender `appendKeystoreDiagnosticSection`).
         assert_eq!(
             loader.matches("getExternalFilesDir").count(),
             1,
-            "getExternalFilesDir must appear only in writeKeystoreDiagnosticFile"
+            "getExternalFilesDir must appear only in diagnosticFile"
         );
+        let resolver = generated_method_body(&loader, "diagnosticFile")
+            .expect("loader must define diagnosticFile");
+        assert!(resolver.contains("getExternalFilesDir"));
+        assert!(resolver.contains("\"nexora-shield-keystore-diagnostic.txt\""));
         let diagnostic = generated_method_body(&loader, "writeKeystoreDiagnosticFile")
             .expect("loader must define writeKeystoreDiagnosticFile");
-        assert!(diagnostic.contains("getExternalFilesDir"));
-        assert!(diagnostic.contains("\"nexora-shield-keystore-diagnostic.txt\""));
+        assert!(diagnostic.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+        assert!(!diagnostic.contains("getExternalFilesDir"));
+        let appender = generated_method_body(&loader, "appendKeystoreDiagnosticSection")
+            .expect("loader must define appendKeystoreDiagnosticSection");
+        assert!(appender.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+        assert!(!appender.contains("getExternalFilesDir"));
         // The only directories the loader asks the Context for are
         // the private code cache dir (temporary DEX, phase E) and
         // the private files dir (rewrapped copies, phase B).
@@ -6234,8 +6854,16 @@ mod tests {
             assert!(record.contains("writeKeystoreDiagnosticFile"));
             let write = generated_method_body(&loader, "writeKeystoreDiagnosticFile")
                 .expect("loader must define writeKeystoreDiagnosticFile");
-            assert!(write.contains("getExternalFilesDir"));
-            assert!(write.contains("\"nexora-shield-keystore-diagnostic.txt\""));
+            // The file itself is resolved by `diagnosticFile`
+            // (the single `getExternalFilesDir` site in the
+            // loader, shared with the probe appender); the
+            // writer only builds the boot-failure header.
+            assert!(write.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+            assert!(!write.contains("getExternalFilesDir"));
+            let resolver = generated_method_body(&loader, "diagnosticFile")
+                .expect("loader must define diagnosticFile");
+            assert!(resolver.contains("getExternalFilesDir"));
+            assert!(resolver.contains("\"nexora-shield-keystore-diagnostic.txt\""));
             assert!(write.contains(&format!("\"profile: {profile}\\n\"")));
             assert!(write.contains("backing: none\\n"));
             // The StrongBox probe logs its own miss to logcat
@@ -6332,5 +6960,162 @@ mod tests {
         assert!(first_boot.contains(":degrade_no_keystore"));
         assert_generated_smali_registers_fit(&loader, "loader-rewrap-throwable");
         assert_generated_smali_invoke_arity(&loader, "loader-rewrap-throwable");
+    }
+
+    /// Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
+    /// Maximum dies in `NexoraProvider.onCreate` with
+    /// `NoSuchAlgorithmException: no such algorithm: AES for
+    /// provider AndroidKeyStore`, so the probe must run LATE —
+    /// in the fixture's `MainActivity.onCreate`, after the app
+    /// has fully booted — and append a PROBE section to the
+    /// same diagnostic file, without touching the rewrap path
+    /// or the real alias. The probe is diagnostic only: it
+    /// answers timing vs phone keystore, it never changes a
+    /// decision.
+    #[test]
+    fn loader_keystore_probe_appends_probe_section_without_touching_rewrap() {
+        for profile in ["standard", "maximum"] {
+            let loader = packed_dex_loader_smali_for_profile(1, true, profile);
+            // The probe runs once per process.
+            assert!(
+                loader.contains(".field private static probeRan:Z"),
+                "loader must declare the probeRan guard"
+            );
+            let probe = generated_method_body(&loader, "runKeystoreProbe")
+                .expect("loader must define runKeystoreProbe");
+            assert!(probe
+                .contains(".method public static runKeystoreProbe(Landroid/content/Context;)V"));
+            assert!(probe.contains("probeRan"));
+            assert!(probe.contains("\"NEXORA_PROBE:start\""));
+            assert!(probe.contains("\"\\n--- PROBE (post-boot, MainActivity.onCreate) ---\\n\""));
+            assert!(probe.contains("\"\\n--- END PROBE ---\\n\""));
+            assert!(probe.contains("probeProviderInfo()Ljava/lang/String;"));
+            assert!(probe.contains("probeKeyGeneratorAes()Ljava/lang/String;"));
+            assert!(probe.contains("probeKeyStoreAliases()Ljava/lang/String;"));
+            assert!(probe.contains("probeKeyPairGeneratorEc()Ljava/lang/String;"));
+            assert!(
+                probe.contains("probeGenerateKey(Landroid/content/Context;Z)Ljava/lang/String;")
+            );
+            // Both generations run: TEE (false) and StrongBox
+            // (true), each with the same call site.
+            assert!(probe.contains("const/4 v1, 0x0"));
+            assert!(probe.contains("const/4 v1, 0x1"));
+            assert!(probe.contains(
+                "appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V"
+            ));
+            assert!(probe.contains(".catch Ljava/lang/Throwable;"));
+            // The appender appends (FileWriter(file, true)) and
+            // never overwrites: the boot-failure record is the
+            // control and must survive. A fresh file gets the
+            // same header as the boot writer (minus `failure:`).
+            let appender = generated_method_body(&loader, "appendKeystoreDiagnosticSection")
+                .expect("loader must define appendKeystoreDiagnosticSection");
+            assert!(appender.contains(
+                ".method private static appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V"
+            ));
+            assert!(appender.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+            assert!(appender.contains("exists()Z"));
+            assert!(appender.contains("FileWriter;-><init>(Ljava/io/File;Z)V"));
+            assert!(appender.contains(&format!("\"profile: {profile}\\n\"")));
+            assert!(appender.contains(".catch Ljava/lang/Throwable;"));
+            // The probe key uses the probe-only alias and the
+            // same spec as the real generation (AES/GCM/
+            // NoPadding, 256 bits, correct SecretKey
+            // descriptor); the key is deleted right after.
+            let generate = generated_method_body(&loader, "probeGenerateKey")
+                .expect("loader must define probeGenerateKey");
+            assert!(generate.contains("\"nexora-shield-probe-v1\""));
+            assert!(generate.contains("\"NoPadding\""));
+            assert!(!generate.contains("\"NONE\""));
+            assert!(generate.contains("generateKey()Ljavax/crypto/SecretKey;"));
+            assert!(generate.contains("0x100"), "256-bit key");
+            assert!(generate.contains("\"GCM\""));
+            assert!(generate.contains("setIsStrongBoxBacked"));
+            assert!(generate.contains("probeDeleteKey()V"));
+            assert!(generate.contains("probeBackingOfKey"));
+            assert!(generate.contains(".catch Ljava/lang/Throwable;"));
+            let delete = generated_method_body(&loader, "probeDeleteKey")
+                .expect("loader must define probeDeleteKey");
+            assert!(delete.contains("\"nexora-shield-probe-v1\""));
+            assert!(delete.contains("deleteEntry"));
+            assert_generated_smali_registers_fit(&loader, "loader-keystore-probe");
+            assert_generated_smali_invoke_arity(&loader, "loader-keystore-probe");
+        }
+    }
+
+    /// Round 11 keystore probe, part 2: every probe method is
+    /// best-effort (catches `Throwable`, so the probe can never
+    /// crash the app) and none of them may name, call, or touch
+    /// the real alias or the rewrap path. The per-attempt probes
+    /// repeat the exact boot-time calls, and the trampoline is
+    /// the app-facing entry point the fixture activity calls
+    /// (the packed DEX cannot reference `PackedDexLoader`
+    /// directly: `inspect_access` refuses the `ClassLoader;`
+    /// substring).
+    #[test]
+    fn loader_keystore_probe_methods_are_best_effort_and_never_touch_rewrap() {
+        for profile in ["standard", "maximum"] {
+            let loader = packed_dex_loader_smali_for_profile(1, true, profile);
+            for method in [
+                "runKeystoreProbe",
+                "probeProviderInfo",
+                "probeAlgorithms",
+                "probeKeyGeneratorAes",
+                "probeKeyStoreAliases",
+                "probeKeyPairGeneratorEc",
+                "probeGenerateKey",
+                "probeDeleteKey",
+                "probeBackingOfKey",
+                "appendKeystoreDiagnosticSection",
+            ] {
+                let body = generated_method_body(&loader, method)
+                    .unwrap_or_else(|| panic!("loader must define {method}"));
+                assert!(
+                    body.contains(".catch Ljava/lang/Throwable;"),
+                    "{method} must catch Throwable: the probe can never crash the app"
+                );
+                assert!(
+                    !body.contains("nexora-shield-rewrap-v1"),
+                    "{method} must never name the real rewrap alias"
+                );
+                assert!(
+                    !body.contains("ensureRewrapKey")
+                        && !body.contains("generateRewrapKey")
+                        && !body.contains("recordKeystoreFailure"),
+                    "{method} must never touch the rewrap path"
+                );
+            }
+            // The provider probe asks for the four service
+            // families; the AES probe repeats the exact call
+            // that fails at boot.
+            let provider = generated_method_body(&loader, "probeProviderInfo")
+                .expect("loader must define probeProviderInfo");
+            assert!(provider.contains("Security;->getProvider"));
+            assert!(provider.contains("\"AndroidKeyStore\""));
+            for family in ["KeyGenerator", "KeyStore", "Cipher", "KeyPairGenerator"] {
+                assert!(
+                    provider.contains(&format!("\"{family}\"")),
+                    "provider probe must list {family}"
+                );
+            }
+            let keygen = generated_method_body(&loader, "probeKeyGeneratorAes")
+                .expect("loader must define probeKeyGeneratorAes");
+            assert!(keygen.contains("KeyGenerator;->getInstance"));
+            assert!(keygen.contains("\"AES\""));
+            assert!(keygen.contains("\"AndroidKeyStore\""));
+            let keystore = generated_method_body(&loader, "probeKeyStoreAliases")
+                .expect("loader must define probeKeyStoreAliases");
+            assert!(keystore.contains("KeyStore;->getInstance"));
+            assert!(keystore.contains("aliases()"));
+            let keypair = generated_method_body(&loader, "probeKeyPairGeneratorEc")
+                .expect("loader must define probeKeyPairGeneratorEc");
+            assert!(keypair.contains("KeyPairGenerator;->getInstance"));
+            assert!(keypair.contains("\"EC\""));
+            let stub = stub_application_smali(None);
+            assert!(
+                stub.contains(".method public static runKeystoreProbe(Landroid/content/Context;)V")
+            );
+            assert!(stub.contains("PackedDexLoader;->runKeystoreProbe"));
+        }
     }
 }

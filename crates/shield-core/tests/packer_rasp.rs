@@ -188,19 +188,29 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     }
     // Round 11 keystore diagnostic (Pedro's Redmi 14C,
     // 2026-12-10): the second, deliberate exception is the
-    // best-effort diagnostic file written by
-    // `writeKeystoreDiagnosticFile` when the Keystore fails, so
-    // Pedro can read it without root. It must appear exactly
-    // once in the whole loader, and only there.
+    // best-effort diagnostic file, so Pedro can read it
+    // without root. It must appear exactly once in the whole
+    // loader, and only in `diagnosticFile` — the single
+    // resolver both writers call (the boot-failure writer
+    // `writeKeystoreDiagnosticFile` and the probe appender
+    // `appendKeystoreDiagnosticSection`).
     assert_eq!(
         loader.matches("getExternalFilesDir").count(),
         1,
-        "getExternalFilesDir must appear only in writeKeystoreDiagnosticFile"
+        "getExternalFilesDir must appear only in diagnosticFile"
     );
+    let resolver =
+        method_body(&loader, "diagnosticFile").expect("loader must define diagnosticFile");
+    assert!(resolver.contains("getExternalFilesDir"));
+    assert!(resolver.contains("\"nexora-shield-keystore-diagnostic.txt\""));
     let diagnostic = method_body(&loader, "writeKeystoreDiagnosticFile")
         .expect("loader must define writeKeystoreDiagnosticFile");
-    assert!(diagnostic.contains("getExternalFilesDir"));
-    assert!(diagnostic.contains("\"nexora-shield-keystore-diagnostic.txt\""));
+    assert!(diagnostic.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+    assert!(!diagnostic.contains("getExternalFilesDir"));
+    let appender = method_body(&loader, "appendKeystoreDiagnosticSection")
+        .expect("loader must define appendKeystoreDiagnosticSection");
+    assert!(appender.contains("diagnosticFile(Landroid/content/Context;)Ljava/io/File;"));
+    assert!(!appender.contains("getExternalFilesDir"));
     assert!(loader.contains("getFilesDir"));
     for method in ["installDex", "installDexOnDisk", "writeTempDex"] {
         let body =
