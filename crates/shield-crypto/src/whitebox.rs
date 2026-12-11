@@ -9,7 +9,7 @@
 //!
 //! Intended use (wiring is worker A2's job, not this module's): wrap
 //! and unwrap the per-DEX content key (32 bytes = two blocks) with
-//! [`WhiteBoxTables::wrap_content_key`]/[`WhiteBoxTables::unwrap_content_key`].
+//! [`WhiteBoxTables::wrap_content_key_into`]/[`WhiteBoxTables::unwrap_content_key_into`].
 //! The white-box never encrypts content: the AEAD stays
 //! XChaCha20-Poly1305 and the `.dat` v2 format does not change.
 //!
@@ -104,6 +104,7 @@
 use crate::key::BuildIdentity;
 use sha2::{Digest, Sha256};
 use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
 
 /// AES-256 round count (also the number of T-box rounds).
 const N_ROUNDS: usize = 14;
@@ -207,20 +208,39 @@ impl WhiteBoxTables {
     /// tables were generated from.
     #[must_use]
     pub fn encrypt_block(&self, plaintext: &[u8; BLOCK_LEN]) -> [u8; BLOCK_LEN] {
+        let mut output = [0_u8; BLOCK_LEN];
+        self.encrypt_block_into(plaintext, &mut output);
+        output
+    }
+
+    /// AES-256 encryption of one block, writing straight into `out`
+    /// (H2). The working state is the only copy of the block, held
+    /// in a zeroizing buffer; the round outputs ping-pong between
+    /// two zeroizing buffers, so no by-value copy of key-dependent
+    /// state exists on this path, and the final T-box lookup writes
+    /// straight into `out`.
+    pub fn encrypt_block_into(&self, plaintext: &[u8; BLOCK_LEN], out: &mut [u8]) {
         // No external input encoding: the round-1 T-boxes take the
         // raw plaintext bytes, so the result is plain AES-256.
-        let mut state = *plaintext;
+        let mut state = Zeroizing::new(*plaintext);
+        let mut next = Zeroizing::new([0_u8; BLOCK_LEN]);
         for round in 0..N_MIX_ROUNDS {
-            state = Self::mix_round(&state, round, &self.enc_tboxes, &self.enc_ty, shift_src);
+            Self::mix_round_into(
+                &state,
+                round,
+                &self.enc_tboxes,
+                &self.enc_ty,
+                shift_src,
+                &mut next,
+            );
+            std::mem::swap(&mut *state, &mut *next);
         }
-        let mut output = [0_u8; BLOCK_LEN];
         for position in 0..BLOCK_LEN {
             // No external output encoding: the final T-box output
             // (with the last round key folded in) is the ciphertext.
-            output[position] = self.enc_tboxes[(13 * BLOCK_LEN + shift_src(position)) * 256
+            out[position] = self.enc_tboxes[(13 * BLOCK_LEN + shift_src(position)) * 256
                 + usize::from(state[shift_src(position)])];
         }
-        output
     }
 
     /// AES-256 decryption of one block through the white-box tables.
@@ -228,44 +248,67 @@ impl WhiteBoxTables {
     /// tables were generated from.
     #[must_use]
     pub fn decrypt_block(&self, ciphertext: &[u8; BLOCK_LEN]) -> [u8; BLOCK_LEN] {
-        let mut state = *ciphertext;
-        for round in 0..N_MIX_ROUNDS {
-            state = Self::mix_round(&state, round, &self.dec_tboxes, &self.dec_ty, inv_shift_src);
-        }
         let mut output = [0_u8; BLOCK_LEN];
-        for position in 0..BLOCK_LEN {
-            // No external output encoding on the decrypt side either.
-            output[position] = self.dec_tboxes[(13 * BLOCK_LEN + inv_shift_src(position)) * 256
-                + usize::from(state[inv_shift_src(position)])];
-        }
+        self.decrypt_block_into(ciphertext, &mut output);
         output
     }
 
-    /// Wrap a 32-byte content key (two blocks) for storage. The
-    /// caller owns the wrapped bytes and the lifetime of the
-    /// unwrapped key; see [`WhiteBoxTables::unwrap_content_key`].
-    #[must_use]
-    pub fn wrap_content_key(&self, content_key: &[u8; 32]) -> [u8; 32] {
-        let mut wrapped = [0_u8; 32];
-        for (half, target) in [(0, 0), (16, 16)] {
-            let mut block = [0_u8; BLOCK_LEN];
-            block.copy_from_slice(&content_key[half..half + BLOCK_LEN]);
-            wrapped[target..target + BLOCK_LEN].copy_from_slice(&self.encrypt_block(&block));
+    /// AES-256 decryption of one block, writing straight into `out`
+    /// (H2): same zeroizing working state as
+    /// [`WhiteBoxTables::encrypt_block_into`]. The plaintext block
+    /// — on the unwrap path, half of the unwrapped content key —
+    /// is never returned by value; it lands only in `out`.
+    pub fn decrypt_block_into(&self, ciphertext: &[u8; BLOCK_LEN], out: &mut [u8]) {
+        let mut state = Zeroizing::new(*ciphertext);
+        let mut next = Zeroizing::new([0_u8; BLOCK_LEN]);
+        for round in 0..N_MIX_ROUNDS {
+            Self::mix_round_into(
+                &state,
+                round,
+                &self.dec_tboxes,
+                &self.dec_ty,
+                inv_shift_src,
+                &mut next,
+            );
+            std::mem::swap(&mut *state, &mut *next);
         }
-        wrapped
+        for position in 0..BLOCK_LEN {
+            // No external output encoding on the decrypt side either.
+            out[position] = self.dec_tboxes[(13 * BLOCK_LEN + inv_shift_src(position)) * 256
+                + usize::from(state[inv_shift_src(position)])];
+        }
+    }
+
+    /// Wrap a 32-byte content key (two blocks) for storage, writing
+    /// straight into `wrapped` (H2). The plaintext halves live
+    /// only in a zeroizing working buffer, wiped between halves
+    /// and on drop; the caller owns the wrapped bytes and the
+    /// lifetime of the unwrapped key; see
+    /// [`WhiteBoxTables::unwrap_content_key_into`].
+    pub fn wrap_content_key_into(&self, content_key: &[u8; 32], wrapped: &mut [u8; 32]) {
+        let mut block = Zeroizing::new([0_u8; BLOCK_LEN]);
+        block.copy_from_slice(&content_key[..BLOCK_LEN]);
+        self.encrypt_block_into(&block, &mut wrapped[..BLOCK_LEN]);
+        block.zeroize();
+        block.copy_from_slice(&content_key[BLOCK_LEN..]);
+        self.encrypt_block_into(&block, &mut wrapped[BLOCK_LEN..]);
     }
 
     /// Unwrap a 32-byte content key wrapped by
-    /// [`WhiteBoxTables::wrap_content_key`].
-    #[must_use]
-    pub fn unwrap_content_key(&self, wrapped: &[u8; 32]) -> [u8; 32] {
-        let mut content_key = [0_u8; 32];
-        for (half, target) in [(0, 0), (16, 16)] {
-            let mut block = [0_u8; BLOCK_LEN];
-            block.copy_from_slice(&wrapped[half..half + BLOCK_LEN]);
-            content_key[target..target + BLOCK_LEN].copy_from_slice(&self.decrypt_block(&block));
-        }
-        content_key
+    /// [`WhiteBoxTables::wrap_content_key_into`], writing straight
+    /// into the caller's zeroizing buffer (H2). There is no
+    /// by-value copy of the unwrapped key anywhere on this path:
+    /// it exists only in `out`, which the caller drops (wiped)
+    /// right after the one AEAD open it feeds. Never cache it,
+    /// never log it, never hand it to Java, and never keep it
+    /// alive past the unit it opens.
+    pub fn unwrap_content_key_into(&self, wrapped: &[u8; 32], out: &mut Zeroizing<[u8; 32]>) {
+        let mut block = Zeroizing::new([0_u8; BLOCK_LEN]);
+        block.copy_from_slice(&wrapped[..BLOCK_LEN]);
+        self.decrypt_block_into(&block, &mut out[..BLOCK_LEN]);
+        block.zeroize();
+        block.copy_from_slice(&wrapped[BLOCK_LEN..]);
+        self.decrypt_block_into(&block, &mut out[BLOCK_LEN..]);
     }
 
     /// Total size of the tables, in bytes. Fixed for every key and
@@ -301,15 +344,17 @@ impl WhiteBoxTables {
     /// One MixColumns round (encrypt or decrypt) through the given
     /// tables: T-box lookup, ShiftRows (via `shift`), Ty lookup and
     /// XOR per column. `shift` maps a post-ShiftRows position to the
-    /// pre-ShiftRows position it reads.
-    fn mix_round(
+    /// pre-ShiftRows position it reads. Writes straight into `out`
+    /// (H2): no by-value copy of the round state exists on the
+    /// wrap/unwrap path.
+    fn mix_round_into(
         state: &[u8; BLOCK_LEN],
         round: usize,
         tboxes: &[u8],
         ty: &[u32],
         shift: fn(usize) -> usize,
-    ) -> [u8; BLOCK_LEN] {
-        let mut next = [0_u8; BLOCK_LEN];
+        out: &mut [u8; BLOCK_LEN],
+    ) {
         for column in 0..4 {
             let mut word = 0_u32;
             for slot in 0..4 {
@@ -318,9 +363,8 @@ impl WhiteBoxTables {
                     + usize::from(state[shift(position)])];
                 word ^= ty[(round * 4 + slot) * 256 + usize::from(t_out)];
             }
-            next[4 * column..4 * column + 4].copy_from_slice(&word.to_le_bytes());
+            out[4 * column..4 * column + 4].copy_from_slice(&word.to_le_bytes());
         }
-        next
     }
 
     fn generate_with_rng(key: &[u8; 32], rng: &mut Prng) -> Self {
@@ -328,6 +372,14 @@ impl WhiteBoxTables {
     }
 
     fn generate_with_encodings(key: &[u8; 32], enc: &TableEncodings) -> Self {
+        // H1: the round keys, the equivalent round keys and the
+        // decrypt round keys are key material that used to live as
+        // plain stack locals for the whole generation — a window
+        // that repeats on every table build. They are
+        // `Zeroizing`-owned from creation, so the bytes are wiped
+        // the moment this scope ends; no plain local ever holds
+        // them. The tables themselves are the only thing that
+        // survives (they contain no flat key material).
         let round_keys = key_expansion(key);
         let sbox = sbox_table();
         let inv_sbox = inv_sbox_table(&sbox);
@@ -335,7 +387,7 @@ impl WhiteBoxTables {
         // round key as-is; the rest fold the *equivalent* round
         // keys (see `equivalent_round_keys`).
         let equiv_keys = equivalent_round_keys(&round_keys);
-        let mut dec_keys = [[0_u8; BLOCK_LEN]; N_MIX_ROUNDS];
+        let mut dec_keys = Zeroizing::new([[0_u8; BLOCK_LEN]; N_MIX_ROUNDS]);
         dec_keys[0] = round_keys[N_ROUNDS];
         for round in 1..N_MIX_ROUNDS {
             dec_keys[round] = equiv_keys[N_ROUNDS - round];
@@ -551,7 +603,13 @@ fn inv_sbox_table(sbox: &[u8; 256]) -> [u8; 256] {
 /// AES-256 key expansion: 15 round keys of 16 bytes, in AES state
 /// order (`round_keys[r][row + 4*col]` is byte `row` of word
 /// `w[4*r + col]`, big-endian).
-fn key_expansion(key: &[u8; 32]) -> [[u8; BLOCK_LEN]; N_ROUNDS + 1] {
+///
+/// H1: the expanded schedule is returned in a `Zeroizing` buffer —
+/// the words array and the round keys are zeroized from the moment
+/// they are built, so the expansion never leaves a plain copy of
+/// the schedule behind in the caller's frame. Callers must keep
+/// the wrapper alive only while the tables are being built.
+fn key_expansion(key: &[u8; 32]) -> Zeroizing<[[u8; BLOCK_LEN]; N_ROUNDS + 1]> {
     const RCON: [u32; 7] = [
         0x0100_0000,
         0x0200_0000,
@@ -562,7 +620,7 @@ fn key_expansion(key: &[u8; 32]) -> [[u8; BLOCK_LEN]; N_ROUNDS + 1] {
         0x4000_0000,
     ];
     let sbox = sbox_table();
-    let mut words = [0_u32; 60];
+    let mut words = Zeroizing::new([0_u32; 60]);
     for i in 0..8 {
         words[i] = u32::from_be_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
     }
@@ -575,7 +633,7 @@ fn key_expansion(key: &[u8; 32]) -> [[u8; BLOCK_LEN]; N_ROUNDS + 1] {
         }
         words[i] = words[i - 8] ^ temp;
     }
-    let mut round_keys = [[0_u8; BLOCK_LEN]; N_ROUNDS + 1];
+    let mut round_keys = Zeroizing::new([[0_u8; BLOCK_LEN]; N_ROUNDS + 1]);
     for round in 0..=N_ROUNDS {
         for column in 0..4 {
             let bytes = words[4 * round + column].to_be_bytes();
@@ -596,10 +654,14 @@ fn key_expansion(key: &[u8; 32]) -> [[u8; BLOCK_LEN]; N_ROUNDS + 1] {
 /// the initial and final AddRoundKey steps have no InvMixColumns
 /// next to them (the first decrypt T-box folds `round_keys[14]`
 /// as-is, the final round folds `equiv[1]`).
+///
+/// H1: the equivalent schedule is built straight into a
+/// `Zeroizing` buffer (one copy, from the already-zeroized round
+/// keys) and wiped on drop, like the round keys themselves.
 fn equivalent_round_keys(
-    round_keys: &[[u8; BLOCK_LEN]; N_ROUNDS + 1],
-) -> [[u8; BLOCK_LEN]; N_ROUNDS + 1] {
-    let mut equiv = *round_keys;
+    round_keys: &Zeroizing<[[u8; BLOCK_LEN]; N_ROUNDS + 1]>,
+) -> Zeroizing<[[u8; BLOCK_LEN]; N_ROUNDS + 1]> {
+    let mut equiv = Zeroizing::new(**round_keys);
     for round in 1..N_ROUNDS {
         for column in 0..4 {
             for row in 0..4 {
@@ -1175,9 +1237,15 @@ mod tests {
         let mut rng = TestRng(0xdead_beef_cafe_f00d);
         for _ in 0..16 {
             let content_key = rng.key();
-            let wrapped = tables.wrap_content_key(&content_key);
+            let mut wrapped = [0_u8; 32];
+            tables.wrap_content_key_into(&content_key, &mut wrapped);
             assert_ne!(wrapped, content_key);
-            assert_eq!(tables.unwrap_content_key(&wrapped), content_key);
+            // H2: the unwrap writes only into the caller's
+            // zeroizing buffer — there is no by-value copy of the
+            // unwrapped key to compare against.
+            let mut unwrapped = Zeroizing::new([0_u8; 32]);
+            tables.unwrap_content_key_into(&wrapped, &mut unwrapped);
+            assert_eq!(*unwrapped, content_key);
             // Wrapping is plain AES-256-ECB over the two halves
             // under the white-box key (the wrap is the white-box
             // cipher itself, not a second construction).
@@ -1188,6 +1256,56 @@ mod tests {
                 .copy_from_slice(&ref_encrypt(&key, &content_key[16..].try_into().unwrap()));
             assert_eq!(wrapped, expected);
         }
+    }
+
+    #[test]
+    fn tables_digest_pinned_for_known_key_and_seed() {
+        // H1 regression pin: the zeroization refactor must not
+        // change the tables. The digest below was recorded from
+        // the pre-change code (2026-12-10, before H1–H3) for this
+        // fixed key and seed; if generation changes by even one
+        // table byte, this fails. The encrypt pin ties the same
+        // tables to the AES vectors.
+        let tables = WhiteBoxTables::generate(&[0x42_u8; 32], b"h1h2h3-pin");
+        assert_eq!(
+            hex_lower(&tables.tables_digest()),
+            "4ab6e24564e3ba203e54723b31e767b7e74a2b13ca73d133e00cb37abda44633"
+        );
+        let plaintext = block("00112233445566778899aabbccddeeff");
+        assert_eq!(
+            hex_lower(&tables.encrypt_block(&plaintext)),
+            "8883c7cc754bd321faf5fa78ea4da7e3"
+        );
+    }
+
+    #[test]
+    fn key_material_arrays_zeroize() {
+        // H1: the round-key and equivalent-key arrays are
+        // `Zeroizing`-owned from creation. This pins the
+        // mechanism on the exact types the generation path uses:
+        // dropping (or explicitly zeroizing) the wrapper wipes
+        // every byte. The ownership itself is structural —
+        // `key_expansion` returns `Zeroizing`, and
+        // `generate_with_encodings` keeps the three arrays in
+        // `Zeroizing` locals that drop at the end of the scope —
+        // so no plain local ever holds the material. (What a test
+        // cannot observe from safe Rust is the bytes of a dead
+        // stack slot after the drop; the guarantee is the
+        // `Zeroizing` ownership, which the type system enforces:
+        // the arrays have no other owner to leak through.)
+        let mut round_keys = key_expansion(&[0x42_u8; 32]);
+        assert!(round_keys.iter().flatten().any(|b| *b != 0));
+        let mut equiv_keys = equivalent_round_keys(&round_keys);
+        assert!(equiv_keys.iter().flatten().any(|b| *b != 0));
+        round_keys.zeroize();
+        assert!(round_keys.iter().flatten().all(|b| *b == 0));
+        equiv_keys.zeroize();
+        assert!(equiv_keys.iter().flatten().all(|b| *b == 0));
+        // The working block type used on the wrap/unwrap path
+        // wipes the same way.
+        let mut block = Zeroizing::new([0x99_u8; BLOCK_LEN]);
+        block.zeroize();
+        assert!(block.iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -1406,47 +1524,55 @@ mod tests {
     #[test]
     fn a3_redteam_tamper_fails_closed_with_no_oracle() {
         use crate::open_aead;
-        use zeroize::Zeroizing;
         let key = key256("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
         let tables = WhiteBoxTables::generate(&key, b"a3-tamper");
         let content_key = [0x99_u8; 32];
-        let wrapped = tables.wrap_content_key(&content_key);
+        let mut wrapped = [0_u8; 32];
+        tables.wrap_content_key_into(&content_key, &mut wrapped);
         let nonce = [0x11_u8; 24];
         let aad = b"a3-tamper-aad";
         let plaintext = b"dex unit bytes for tamper-oracle test";
         let sealed = crate::aead::seal_aead(&Zeroizing::new(content_key), &nonce, aad, plaintext)
             .expect("seal");
+        // H2: the unwrap writes only into a caller-owned zeroizing
+        // buffer; the closure takes that buffer, never a by-value
+        // copy of the key.
         let open_with =
-            |unwrapped: [u8; 32]| open_aead(&Zeroizing::new(unwrapped), &nonce, aad, &sealed);
+            |unwrapped: &Zeroizing<[u8; 32]>| open_aead(unwrapped, &nonce, aad, &sealed);
+        let mut unwrapped = Zeroizing::new([0_u8; 32]);
 
         // Baseline: genuine tables open.
-        assert_eq!(
-            open_with(tables.unwrap_content_key(&wrapped)).expect("genuine open"),
-            plaintext
-        );
+        tables.unwrap_content_key_into(&wrapped, &mut unwrapped);
+        assert_eq!(open_with(&unwrapped).expect("genuine open"), plaintext);
 
         // One T-box entry, the one this wrapped key hits in decrypt
         // round 1, position 0 (input is the raw wrapped byte).
         let mut tampered_tbox = tables.clone();
         tampered_tbox.dec_tboxes[usize::from(wrapped[0])] ^= 0xff;
-        let wrong = tampered_tbox.unwrap_content_key(&wrapped);
-        assert_ne!(wrong, content_key, "tampered T-box must change the unwrap");
-        let err_tbox = open_with(wrong).expect_err("tampered T-box must fail closed");
+        tampered_tbox.unwrap_content_key_into(&wrapped, &mut unwrapped);
+        assert_ne!(
+            *unwrapped, content_key,
+            "tampered T-box must change the unwrap"
+        );
+        let err_tbox = open_with(&unwrapped).expect_err("tampered T-box must fail closed");
 
         // One Ty entry, the one this wrapped key hits in decrypt
         // round 1, slot 0 (index is the genuine T-box output).
         let d_out = tables.dec_tboxes[usize::from(wrapped[0])];
         let mut tampered_ty = tables.clone();
         tampered_ty.dec_ty[usize::from(d_out)] ^= 0xffff_ffff;
-        let wrong = tampered_ty.unwrap_content_key(&wrapped);
-        assert_ne!(wrong, content_key, "tampered Ty must change the unwrap");
-        let err_ty = open_with(wrong).expect_err("tampered Ty must fail closed");
+        tampered_ty.unwrap_content_key_into(&wrapped, &mut unwrapped);
+        assert_ne!(
+            *unwrapped, content_key,
+            "tampered Ty must change the unwrap"
+        );
+        let err_ty = open_with(&unwrapped).expect_err("tampered Ty must fail closed");
 
         // One byte in the wrapped key itself.
         let mut wrapped_bad = wrapped;
         wrapped_bad[0] ^= 0xff;
-        let err_wrapped =
-            open_with(tables.unwrap_content_key(&wrapped_bad)).expect_err("bad wrapped must fail");
+        tables.unwrap_content_key_into(&wrapped_bad, &mut unwrapped);
+        let err_wrapped = open_with(&unwrapped).expect_err("bad wrapped must fail");
 
         // No oracle: all three failures are the identical error.
         assert_eq!(format!("{err_tbox:?}"), format!("{err_ty:?}"));

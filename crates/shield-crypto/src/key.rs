@@ -269,7 +269,9 @@ impl KeySchedule {
         tables: &WhiteBoxTables,
     ) -> Result<[u8; 32]> {
         let key = self.content_key_for(domain, logical_id)?;
-        Ok(tables.wrap_content_key(&key))
+        let mut wrapped = [0_u8; 32];
+        tables.wrap_content_key_into(&key, &mut wrapped);
+        Ok(wrapped)
     }
 
     pub(crate) fn nonce(
@@ -417,7 +419,18 @@ pub fn derive_content_root_gated(
         ));
     }
 
-    let mut input_key_material = Vec::with_capacity(ROOT_SECRET_LEN + build_constants.len());
+    // H3: the input key material (certificate hash + per-build
+    // constants) lives in a `Zeroizing` buffer, wiped the moment
+    // this returns. The HKDF instance itself is dropped here too,
+    // but its HMAC pads live inside the vendored `hkdf`/`hmac`
+    // 0.12 crates, which offer no zeroize hook in this version —
+    // the pads cannot be wiped from this code, only bounded to
+    // the lifetime of this call. Wiping them needs an `hmac`
+    // version with `ZeroizeOnDrop` support (or a custom extract);
+    // that is follow-up work, recorded in TEST_LOG, not part of
+    // H1–H3.
+    let mut input_key_material =
+        Zeroizing::new(Vec::with_capacity(ROOT_SECRET_LEN + build_constants.len()));
     input_key_material.extend_from_slice(certificate_sha256);
     input_key_material.extend_from_slice(build_constants);
 
@@ -455,12 +468,18 @@ pub fn derive_content_root_gated(
 /// never keep it alive past the unit it opens. There is no master key
 /// unwrapped for the whole process lifetime: one unwrap per unit,
 /// zeroed right after that unit's open.
+///
+/// H2: the unwrap writes straight into the returned buffer
+/// ([`WhiteBoxTables::unwrap_content_key_into`]) — there is no
+/// by-value copy of the unwrapped key anywhere on this path.
 #[must_use]
 pub fn unwrap_wrapped_content_key(
     wrapped: &[u8; 32],
     tables: &WhiteBoxTables,
 ) -> Zeroizing<[u8; 32]> {
-    Zeroizing::new(tables.unwrap_content_key(wrapped))
+    let mut key = Zeroizing::new([0_u8; 32]);
+    tables.unwrap_content_key_into(wrapped, &mut key);
+    key
 }
 
 fn context_hash(identity: &BuildIdentity) -> [u8; 32] {
@@ -607,6 +626,28 @@ mod tests {
         let other_app = BuildIdentity::new("com.example.other", "build-1").expect("identity");
         let changed_app = derive_content_root(&cert, constants, &other_app).expect("root");
         assert_ne!(root.as_ref(), changed_app.as_ref());
+    }
+
+    #[test]
+    fn content_root_pinned_for_known_inputs() {
+        // H3 regression pin: zeroizing the input key material must
+        // not change the derivation. The root below was recorded
+        // from the pre-change code (2026-12-10, before H1–H3) for
+        // these fixed inputs; if the derivation changes by even
+        // one byte, this fails — and every sealed `.dat` v2 would
+        // stop opening.
+        let identity = test_identity();
+        let cert = [0x11_u8; 32];
+        let constants = b"per-build constants, build 1";
+        let root = derive_content_root(&cert, constants, &identity).expect("root");
+        assert_eq!(
+            hex_lower(root.as_ref()),
+            "880dc0e86508506b5079f89b1fd4787a223cdf35a57ed75c93f55da33b03528d"
+        );
+        let gated =
+            derive_content_root_gated(&cert, constants, &identity, ContentKeyGate::StrongGate)
+                .expect("gated root");
+        assert_ne!(gated.as_ref(), root.as_ref());
     }
 
     #[test]
