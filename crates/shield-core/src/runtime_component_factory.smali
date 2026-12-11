@@ -16,19 +16,45 @@
 # onCreate after every provider is created and before the first
 # Activity launches).
 #
-# Known limitation (Round 11 Fase E, fix del rewrap, 2026-12-10):
-# the load used to live in attachBaseContext, which runs before
-# any component is instantiated — but the rewrap needs the
-# AndroidKeyStore provider, which is not ready that early (the
-# probe proved it on Pedro's Redmi 14C), so the load moved to
-# onCreate. A ContentProvider of the protected app itself is
-# instantiated by the framework between makeApplication and
-# Application.onCreate, so the factory still sees a null loader
-# for it: it logs `provider-null-loader` and falls back to the
-# base loader, which cannot see the packed class. An app with
-# its own ContentProvider therefore needs a load point before
-# onCreate; that point cannot run the rewrap, so it is a design
-# decision for later, not part of this fix.
+# That last parenthetical turned out to be FALSE on Pedro's
+# Redmi 14C / Android 16 (fixed4, 2026-12-10): BOTH profiles
+# died with ClassNotFoundException of the launcher Activity and
+# the crash file's stage was still "provider-install" — the
+# loader was never installed because PackedApplication.onCreate
+# did not run before the launch. So since fixed5 the factory
+# itself guarantees the load (option A): when
+# packedClassLoader() is null, instantiateActivity /
+# instantiateReceiver / instantiateService call
+# PackedDexLoader.loadPackedDex(CrashCatcher.retainedContext())
+# and retry loadClass, with setStage("factory-load") for
+# observability. The onCreate load stays the primary path — the
+# factory load is an idempotent safety net (the loader's
+# if-nez guard makes a second load a no-op). It runs at launch
+# time, when the keystore is already ready (the probe proved it
+# OK in MainActivity.onCreate), so it does not reintroduce the
+# keystore timing bug that moved the load out of the provider.
+#
+# instantiateProvider does NOT lazy-ensure, on purpose:
+# providers are instantiated BEFORE Application.onCreate, when
+# the keystore is provably NOT ready yet (the same probe fails
+# in NexoraProvider.onCreate). A load attempted there would
+# fail-closed Maximum with SecurityException before onCreate
+# ever runs — and on Standard it would install the loader with
+# the boot key, so the rewrap would never seal the copies for
+# later boots. The provider keeps the old null-loader fallback
+# (log + super); an app's own ContentProvider still needs a
+# load point before onCreate, which is a design decision for
+# later, not part of this fix.
+#
+# Fail-closed in the factory: PackedDexLoader.FAIL_CLOSED is
+# baked per profile (0x1 Maximum, 0x0 Standard — the same
+# require_hardware_keystore that feeds rewrap_loader_smali).
+# When the lazy load throws and FAIL_CLOSED is true, the
+# factory RETHROWS instead of falling back to the base loader
+# (better not to start than to start unprotected); when it is
+# false, the factory falls back to invoke-super (degraded
+# start, as the Standard contract mandates). The same rule
+# applies when there is no retained Context to load with.
 #
 # No reflection over hidden APIs: the delegation is exactly what
 # AppComponentFactory's own default implementation does —
@@ -85,7 +111,7 @@
 .end method
 
 .method public instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
-    .registers 6
+    .registers 7
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -105,6 +131,60 @@
     :cond
     const-string v1, "NEXORA_FACTORY:activity-null-loader"
     invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    # Round 11 Fase E, fixed5 (Pedro's Redmi 14C, 2026-12-10):
+    # onCreate did not install the loader before the launch
+    # (fixed4: stage stuck at "provider-install", launcher
+    # Activity CNFE'd), so the factory guarantees the load
+    # itself, with the retained Context, and retries. This runs
+    # at launch time, when the keystore is ready — never before
+    # onCreate. A load failure fails closed on Maximum
+    # (FAIL_CLOSED: rethrow, no base-loader fallback) and
+    # degrades to the fallback on Standard.
+    const-string v1, "factory-load"
+    invoke-static {v1}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->retainedContext()Landroid/content/Context;
+    move-result-object v1
+    if-eqz v1, :cannot_load
+    :try_lazy
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+    :try_lazy_end
+    .catch Ljava/lang/Throwable; {:try_lazy .. :try_lazy_end} :lazy_failed
+    goto :retry
+    :lazy_failed
+    move-exception v1
+    sget-boolean v2, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v2, :fallback_cond
+    throw v1
+    :retry
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cannot_load
+    :try_retry
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/app/Activity;
+    return-object v0
+    :try_retry_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_retry .. :try_retry_end} :catch_retry
+    :catch_retry
+    const-string v1, "NEXORA_FACTORY:activity-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
+    :cannot_load
+    sget-boolean v1, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v1, :fallback_cond
+    new-instance v1, Ljava/lang/RuntimeException;
+    const-string v2, "packed DEX not installed: factory lazy load unavailable"
+    invoke-direct {v1, v2}, Ljava/lang/RuntimeException;-><init>(Ljava/lang/String;)V
+    throw v1
+    # One label must never be the target of two branch kinds:
+    # baksmali emits one label per (offset, branch kind), so the
+    # shared fallback offset carries two labels — :fallback for
+    # the gotos, :fallback_cond for the conditional branches —
+    # defined cond-first, the order baksmali emits them.
+    :fallback_cond
     :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateActivity(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Activity;
     move-result-object v0
@@ -140,6 +220,15 @@
     return-object v0
 .end method
 
+# instantiateProvider does NOT lazy-ensure the load (fixed5):
+# providers are instantiated BEFORE Application.onCreate, when
+# the keystore is provably not ready yet (the probe fails in
+# NexoraProvider.onCreate). A load attempted here would
+# fail-closed Maximum before onCreate ever runs, and on
+# Standard it would install the loader with the boot key so the
+# rewrap would never seal the copies. It keeps the old
+# null-loader fallback (log + super); NexoraProvider itself
+# lives in the stub DEX and is unaffected.
 .method public instantiateProvider(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/content/ContentProvider;
     .registers 5
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
@@ -168,7 +257,7 @@
 .end method
 
 .method public instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
-    .registers 6
+    .registers 7
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -188,6 +277,53 @@
     :cond
     const-string v1, "NEXORA_FACTORY:receiver-null-loader"
     invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    # Fixed5 lazy-ensure (same as instantiateActivity): the
+    # factory guarantees the load with the retained Context and
+    # retries; a load failure rethrows on Maximum (FAIL_CLOSED)
+    # and falls back on Standard.
+    const-string v1, "factory-load"
+    invoke-static {v1}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->retainedContext()Landroid/content/Context;
+    move-result-object v1
+    if-eqz v1, :cannot_load
+    :try_lazy
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+    :try_lazy_end
+    .catch Ljava/lang/Throwable; {:try_lazy .. :try_lazy_end} :lazy_failed
+    goto :retry
+    :lazy_failed
+    move-exception v1
+    sget-boolean v2, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v2, :fallback_cond
+    throw v1
+    :retry
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cannot_load
+    :try_retry
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/content/BroadcastReceiver;
+    return-object v0
+    :try_retry_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_retry .. :try_retry_end} :catch_retry
+    :catch_retry
+    const-string v1, "NEXORA_FACTORY:receiver-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
+    :cannot_load
+    sget-boolean v1, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v1, :fallback_cond
+    new-instance v1, Ljava/lang/RuntimeException;
+    const-string v2, "packed DEX not installed: factory lazy load unavailable"
+    invoke-direct {v1, v2}, Ljava/lang/RuntimeException;-><init>(Ljava/lang/String;)V
+    throw v1
+    # Shared fallback offset: two labels, one per branch kind
+    # (see instantiateActivity) — :fallback_cond first, the
+    # order baksmali emits them.
+    :fallback_cond
     :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateReceiver(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/content/BroadcastReceiver;
     move-result-object v0
@@ -195,7 +331,7 @@
 .end method
 
 .method public instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
-    .registers 6
+    .registers 7
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     if-eqz v0, :cond
@@ -215,6 +351,53 @@
     :cond
     const-string v1, "NEXORA_FACTORY:service-null-loader"
     invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    # Fixed5 lazy-ensure (same as instantiateActivity): the
+    # factory guarantees the load with the retained Context and
+    # retries; a load failure rethrows on Maximum (FAIL_CLOSED)
+    # and falls back on Standard.
+    const-string v1, "factory-load"
+    invoke-static {v1}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->retainedContext()Landroid/content/Context;
+    move-result-object v1
+    if-eqz v1, :cannot_load
+    :try_lazy
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+    :try_lazy_end
+    .catch Ljava/lang/Throwable; {:try_lazy .. :try_lazy_end} :lazy_failed
+    goto :retry
+    :lazy_failed
+    move-exception v1
+    sget-boolean v2, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v2, :fallback_cond
+    throw v1
+    :retry
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
+    move-result-object v0
+    if-eqz v0, :cannot_load
+    :try_retry
+    invoke-virtual {v0, p2}, Ljava/lang/ClassLoader;->loadClass(Ljava/lang/String;)Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0}, Ljava/lang/Class;->newInstance()Ljava/lang/Object;
+    move-result-object v0
+    check-cast v0, Landroid/app/Service;
+    return-object v0
+    :try_retry_end
+    .catch Ljava/lang/ClassNotFoundException; {:try_retry .. :try_retry_end} :catch_retry
+    :catch_retry
+    const-string v1, "NEXORA_FACTORY:service-cnfe"
+    invoke-static {v1}, Ldev/nexora/shield/PackedComponentFactory;->logFactory(Ljava/lang/String;)V
+    goto :fallback
+    :cannot_load
+    sget-boolean v1, Ldev/nexora/shield/PackedDexLoader;->FAIL_CLOSED:Z
+    if-eqz v1, :fallback_cond
+    new-instance v1, Ljava/lang/RuntimeException;
+    const-string v2, "packed DEX not installed: factory lazy load unavailable"
+    invoke-direct {v1, v2}, Ljava/lang/RuntimeException;-><init>(Ljava/lang/String;)V
+    throw v1
+    # Shared fallback offset: two labels, one per branch kind
+    # (see instantiateActivity) — :fallback_cond first, the
+    # order baksmali emits them.
+    :fallback_cond
     :fallback
     invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->instantiateService(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)Landroid/app/Service;
     move-result-object v0

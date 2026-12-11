@@ -64,6 +64,22 @@
     return-void
 .end method
 
+# Round 11 Fase E, fixed5 (Pedro's Redmi 14C, 2026-12-10):
+# the component factory needs the retained Context to
+# lazy-ensure the packed load when onCreate did not install
+# it in time (fixed4: the launcher Activity CNFE'd because
+# PackedApplication.onCreate never ran before the launch).
+# install() already retains getApplicationContext() in the
+# `context` static (set by attachBaseContext and by the
+# provider; the factory's install(null) does not clear it),
+# so this getter only exposes what is already retained. It
+# never touches the keystore or the rewrap.
+.method public static retainedContext()Landroid/content/Context;
+    .registers 1
+    sget-object v0, Ldev/nexora/shield/CrashCatcher;->context:Landroid/content/Context;
+    return-object v0
+.end method
+
 .method public static install(Landroid/content/Context;)V
     .registers 4
     :try_install

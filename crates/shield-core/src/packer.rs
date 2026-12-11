@@ -1103,8 +1103,29 @@ pub struct PackedDexDelivery {
 /// `PackedComponentFactory`, which reads the retained loader —
 /// a first-use load would run after the factory already fell
 /// back to the base loader (and logged `activity-null-loader`),
-/// so the launch itself would fail. `onCreate` is the last
-/// hook that still runs before any component is instantiated.
+/// so the launch itself would fail. `onCreate` was believed to
+/// be the last hook that still runs before any component is
+/// instantiated — fixed4 FALSIFIED that on Pedro's Redmi 14C /
+/// Android 16 (2026-12-10): both profiles died with
+/// `ClassNotFoundException` of the launcher Activity and the
+/// crash file's stage was still `"provider-install"`, i.e.
+/// `onCreate` did not install the loader before the launch.
+/// Since fixed5 the factory itself guarantees the load (option
+/// A): when `packedClassLoader()` is null, `instantiateActivity`
+/// / `instantiateReceiver` / `instantiateService` call
+/// `loadPackedDex(CrashCatcher.retainedContext())` and retry
+/// `loadClass`, with `setStage("factory-load")` for
+/// observability, and rethrow instead of falling back when the
+/// baked `FAIL_CLOSED` is true (Maximum). The `onCreate` load
+/// stays the primary path; the factory load is an idempotent
+/// safety net (the loader's `if-nez` guard makes a second load
+/// a no-op) that runs at launch time, when the keystore is
+/// ready. `instantiateProvider` does NOT lazy-ensure: providers
+/// are instantiated before `onCreate`, when the keystore is
+/// provably not ready yet, so a load there would fail-closed
+/// Maximum before `onCreate` ever runs (and on Standard it
+/// would install the loader with the boot key, so the rewrap
+/// would never seal the copies).
 ///
 /// Known limitation: a `ContentProvider` of the protected app
 /// itself is instantiated by the framework (through the
@@ -1616,8 +1637,29 @@ pub fn packed_dex_loader_smali_for_profile(
     // and the Smali round-trip check fails. `:done` is reached only
     // by the `if-nez` fast path; the rewrapped path falls through to
     // its own `return-void`.
+    // Round 11 Fase E, fixed5 (Pedro's Redmi 14C, 2026-12-10):
+    // the component factory lazy-ensures the load when onCreate
+    // did not install it in time (fixed4: launcher Activity
+    // CNFE'd, stage stuck at "provider-install"). The factory
+    // needs the profile's fail-closed decision, so it is baked
+    // here from the same `require_hardware_keystore` that feeds
+    // `rewrap_loader_smali`: true on Maximum (a lazy-load
+    // failure rethrows, never falls back to the base loader),
+    // false on Standard (degraded fallback, as the contract
+    // mandates). A `static final` field, so the value is a
+    // compile-time constant in the generated stub. Spelled
+    // `true`/`false` (not `0x1`/`0x0`): baksmali renders a
+    // boolean static field that way, and the assembler drops a
+    // trailing default-valued (`false`) initializer — the
+    // round-trip normalizer strips `= false` on both sides, so
+    // only the boolean spelling round-trips.
+    let fail_closed = if require_hardware_keystore {
+        "true"
+    } else {
+        "false"
+    };
     let mut out = String::from(
-        r#".class public final Ldev/nexora/shield/PackedDexLoader;
+        r".class public final Ldev/nexora/shield/PackedDexLoader;
 .super Ljava/lang/Object;
 
 .field private static loader:Ljava/lang/ClassLoader;
@@ -1630,7 +1672,14 @@ pub fn packed_dex_loader_smali_for_profile(
 # so an activity recreation does not append a second PROBE
 # section in the same process.
 .field private static probeRan:Z
-
+",
+    );
+    let _ = write!(
+        out,
+        "\n# Round 11 Fase E, fixed5: the factory's fail-closed\n# decision, baked from require_hardware_keystore (see above).\n.field public static final FAIL_CLOSED:Z = {fail_closed}\n"
+    );
+    out.push_str(
+        r#"
 .method public static loadPackedDex(Landroid/content/Context;)V
     .registers 12
     const-string v2, "NEXORA_LOAD:enter"
@@ -7592,6 +7641,172 @@ mod tests {
         assert!(catcher.contains("\"nexora-shield-crash.txt\""));
         assert!(!catcher.contains("keystore-diagnostic"));
         assert_generated_smali_registers_fit(&catcher, "crash-catcher-no-keystore");
+    }
+
+    /// Round 11 Fase E, fixed5 (Pedro's Redmi 14C, 2026-12-10):
+    /// fixed4 died on BOTH profiles with `ClassNotFoundException`
+    /// of the launcher Activity and the crash stage stuck at
+    /// "provider-install" — `PackedApplication.onCreate` did not
+    /// install the loader before the launch. The factory must
+    /// therefore guarantee the load itself (option A): when the
+    /// retained loader is null, the activity/receiver/service
+    /// instantiators call `loadPackedDex` with the retained
+    /// Context, note the "factory-load" stage, and retry
+    /// `loadClass`; a load failure rethrows when `FAIL_CLOSED` is
+    /// true (Maximum) instead of falling back to the base
+    /// loader. The provider instantiator must NOT lazy-ensure:
+    /// providers run before `onCreate`, when the keystore is
+    /// provably not ready yet.
+    #[test]
+    fn factory_lazy_ensures_packed_load_before_fallback() {
+        let factory = crate::runtime_smali::component_factory();
+        for method in [
+            "instantiateActivity",
+            "instantiateReceiver",
+            "instantiateService",
+        ] {
+            let body = generated_method_body(&factory, method)
+                .expect("the factory must define the instantiator");
+            assert!(
+                body.contains("CrashCatcher;->retainedContext()Landroid/content/Context;"),
+                "{method} must read the retained Context for the lazy load"
+            );
+            assert!(
+                body.contains("\"factory-load\""),
+                "{method} must note the factory-load stage"
+            );
+            assert!(
+                body.contains("PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V"),
+                "{method} must call loadPackedDex when the loader is null"
+            );
+            assert!(
+                body.contains("PackedDexLoader;->FAIL_CLOSED:Z"),
+                "{method} must check FAIL_CLOSED before the fallback"
+            );
+            let stage = body.find("\"factory-load\"").expect("stage marker");
+            let load = body
+                .find("PackedDexLoader;->loadPackedDex")
+                .expect("lazy load call");
+            assert!(
+                stage < load,
+                "{method} must note the factory-load stage BEFORE the lazy load"
+            );
+            let check = body.find("FAIL_CLOSED").expect("FAIL_CLOSED check");
+            let fallback = body.find("invoke-super").expect("base fallback");
+            assert!(
+                check < fallback,
+                "{method} must check FAIL_CLOSED BEFORE falling back to the base loader"
+            );
+            assert!(
+                body.contains("throw v1"),
+                "{method} must rethrow the lazy-load failure on Maximum"
+            );
+            assert!(
+                body.contains("\"packed DEX not installed: factory lazy load unavailable\""),
+                "{method} must fail closed with a clear reason when no load is possible"
+            );
+            // The lazy load is followed by a retry: loadPackedDex
+            // runs before the second packedClassLoader() read.
+            let first_loader = body.find("packedClassLoader").expect("first loader read");
+            let last_loader = body.rfind("packedClassLoader").expect("retry loader read");
+            assert!(
+                first_loader < load && load < last_loader,
+                "{method} must retry the loader read AFTER the lazy load"
+            );
+            // Round-trip rule (one label must never be the target
+            // of two branch kinds: baksmali emits one label per
+            // (offset, branch kind), so a shared offset needs one
+            // label per kind): the conditional branches target
+            // :fallback_cond, the gotos target :fallback, and both
+            // labels are defined at the fallback block,
+            // :fallback_cond first — the order baksmali emits
+            // them. A single shared name fails the staging
+            // round-trip check.
+            assert!(
+                body.contains("if-eqz v2, :fallback_cond")
+                    && body.contains("if-eqz v1, :fallback_cond"),
+                "{method} conditional branches must target :fallback_cond"
+            );
+            assert!(
+                !body.contains("if-eqz v2, :fallback\n")
+                    && !body.contains("if-eqz v1, :fallback\n"),
+                "{method} must not branch conditionally to :fallback"
+            );
+            let cond_def = body
+                .find("\n    :fallback_cond\n")
+                .expect(":fallback_cond must be defined");
+            let fallback_def = body
+                .find("\n    :fallback\n")
+                .expect(":fallback must be defined");
+            assert!(
+                cond_def < fallback_def,
+                "{method} must define :fallback_cond BEFORE :fallback"
+            );
+        }
+        // The provider keeps the old null-loader fallback: a load
+        // attempted at provider-install time would run before the
+        // keystore is ready (the probe fails in
+        // NexoraProvider.onCreate), fail-closed Maximum before
+        // onCreate ever runs, and on Standard install the loader
+        // with the boot key so the rewrap never seals.
+        let provider = generated_method_body(&factory, "instantiateProvider")
+            .expect("the factory must define instantiateProvider");
+        assert!(
+            !provider.contains("loadPackedDex"),
+            "instantiateProvider must NOT lazy-ensure the load"
+        );
+        assert!(
+            !provider.contains("retainedContext"),
+            "instantiateProvider must NOT read the retained Context"
+        );
+        assert!(
+            provider.contains("provider-null-loader"),
+            "instantiateProvider keeps the null-loader fallback"
+        );
+        // The catcher exposes the retained Context the factory
+        // reads, and nothing else about it changed.
+        let catcher = crate::runtime_smali::crash_catcher();
+        assert!(
+            catcher.contains(".method public static retainedContext()Landroid/content/Context;")
+        );
+        assert_generated_smali_registers_fit(&factory, "factory-lazy-load");
+        assert_generated_smali_invoke_arity(&factory, "factory-lazy-load");
+        assert_generated_smali_registers_fit(&catcher, "catcher-retained-context");
+        assert_generated_smali_invoke_arity(&catcher, "catcher-retained-context");
+    }
+
+    /// Round 11 Fase E, fixed5: `FAIL_CLOSED` is baked into the
+    /// generated loader from the same `require_hardware_keystore`
+    /// that feeds `rewrap_loader_smali` — true when the profile
+    /// requires the hardware keystore (Maximum, and Hardened),
+    /// false when it degrades (Standard).
+    #[test]
+    fn fail_closed_baked_per_profile() {
+        for (require, expected) in [(true, "true"), (false, "false")] {
+            let loader = packed_dex_loader_smali(1, require);
+            assert!(
+                loader.contains(&format!(
+                    ".field public static final FAIL_CLOSED:Z = {expected}"
+                )),
+                "FAIL_CLOSED must be {expected} for require_hardware_keystore={require}"
+            );
+            let field = loader
+                .find("FAIL_CLOSED")
+                .expect("the loader must bake FAIL_CLOSED");
+            let first_method = loader.find(".method ").expect("the loader has methods");
+            assert!(
+                field < first_method,
+                "FAIL_CLOSED must be declared with the fields, before the methods"
+            );
+            assert_generated_smali_registers_fit(&loader, "loader-fail-closed");
+            assert_generated_smali_invoke_arity(&loader, "loader-fail-closed");
+        }
+        // The same value, reached through the profile-labelled
+        // entry point the executor uses.
+        let maximum = packed_dex_loader_smali_for_profile(1, true, "maximum");
+        assert!(maximum.contains(".field public static final FAIL_CLOSED:Z = true"));
+        let standard = packed_dex_loader_smali_for_profile(1, false, "standard");
+        assert!(standard.contains(".field public static final FAIL_CLOSED:Z = false"));
     }
 
     /// Round 11 Fase E, crash-catcher: `loadPackedDex` had no
