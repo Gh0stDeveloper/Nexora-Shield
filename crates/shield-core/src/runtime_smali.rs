@@ -1367,98 +1367,70 @@ mod tests {
     }
 
     #[test]
-    fn provider_loads_packed_dex_before_the_guard() {
-        // Round 11 Paso 0, attempt 4: the guard provider is the
-        // guaranteed second hook for installing the packed DEX —
-        // the framework creates every provider after
-        // makeApplication and before any Activity, in every
-        // protected APK — and the Application hook was observed
-        // not to fire in the CI boot (run 47604372723: the
-        // factory fell back with a null loader while logcat had
-        // zero NEXORA_LOAD lines). onCreate loads the packed DEX
-        // before running the guard; loadPackedDex is idempotent,
-        // so when the Application hook does run this call is a
-        // no-op at the guard. A load failure is caught by the
-        // existing handler (NEXORA_GUARD_REJECTED / UNEXPECTED
-        // FAILURE) and rethrown: fail-closed, never silent.
-        // Attempt 5: the load is gated on hasPackedDex — a
-        // guard-only APK (the JNI runtime qualification APK) has
-        // NexoraProvider but no packed asset, and the
-        // unconditional load threw FileNotFoundException there
-        // (run 47609242049). After the load the provider logs
-        // NEXORA_PROVIDER:loader-null if the retained loader is
-        // still null (that run: loadPackedDex returned via the
-        // rewrapped path while the factory still saw a null
-        // loader at the Activity).
-        // Attempt 8: the gate alone was not enough. A guard-only
-        // APK lacks the PackedDexLoader CLASS entirely (the stage
-        // writes it only on the packed lane), so the very first
-        // reference — the hasPackedDex call itself — throws
-        // NoClassDefFoundError at resolution, and the JNI runtime
-        // case kept failing (runs 47609242049, 47614712432,
-        // 47619627413). The load lives in its own helper,
-        // loadPackedDexIfPresent, whose single flat try region
-        // catches exactly NoClassDefFoundError and logs
-        // NEXORA_PROVIDER:no-packed-loader; in a packed APK the
-        // class always exists, so the catch can never trigger
-        // there, and every other load failure still reaches the
-        // outer catch and fails closed. (A nested try region
-        // inside onCreate was tried first and does not
-        // round-trip: baksmali splits nested regions.)
+    fn provider_installs_the_guard_without_loading_the_packed_dex() {
+        // Round 11 Fase E, fix del rewrap (2026-12-10): the
+        // provider used to load the packed DEX before the guard
+        // (Paso 0, attempts 4/5/8: loadPackedDexIfPresent, gated
+        // on hasPackedDex, with its own NoClassDefFoundError
+        // catch for guard-only APKs) — but the rewrap runs inside
+        // loadPackedDex, and the AndroidKeyStore provider is not
+        // ready inside a ContentProvider: the probe proved the
+        // same KeyGenerator.getInstance("AES", "AndroidKeyStore")
+        // fails in NexoraProvider.onCreate and succeeds one
+        // second later in MainActivity.onCreate on Pedro's Redmi
+        // 14C, so Maximum died closed inside this provider on
+        // every boot. The load moved to PackedApplication.onCreate
+        // (after every provider, before any Activity). The
+        // provider now only installs the guard, which needs no
+        // keystore and no packed DEX — and it must not reference
+        // PackedDexLoader at all, which also removes the
+        // attempt-8 case (a guard-only APK has no packed loader
+        // class, so any reference to it threw
+        // NoClassDefFoundError here). A guard failure is still
+        // caught below, logged (NEXORA_GUARD_REJECTED /
+        // UNEXPECTED_FAILURE) and rethrown: fail-closed, never
+        // silent.
         let source = provider();
         assert_generated_smali_registers_fit(&source, "provider");
+        // Code references, not comment words: the smali comments
+        // above still narrate the removed load (attempts 4/5/8),
+        // so the assertions must target invoke references and
+        // the helper definition, not bare substrings.
         assert!(
-            source.contains(".method private loadPackedDexIfPresent(Landroid/content/Context;)V"),
-            "the provider must load the packed DEX from its own helper method"
+            !source.contains("Ldev/nexora/shield/PackedDexLoader;->"),
+            "the provider must not call into the packed loader anymore"
         );
         assert!(
-            source.contains("loadPackedDexIfPresent(Landroid/content/Context;)V"),
-            "onCreate must call the packed-DEX load helper"
+            !source.contains(".method private loadPackedDexIfPresent"),
+            "the load helper is gone with the load"
         );
         assert!(
-            source.contains(".catch Ljava/lang/NoClassDefFoundError;"),
-            "the provider must catch NoClassDefFoundError around the packed-DEX load"
+            !source.contains("NexoraProvider;->loadPackedDexIfPresent"),
+            "onCreate must not call the load helper anymore"
         );
-        assert!(
-            source.contains("NEXORA_PROVIDER:no-packed-loader"),
-            "the provider must log when the APK has no packed loader class"
-        );
-        let helper = source
-            .split(".method private loadPackedDexIfPresent")
-            .nth(1)
-            .expect("the provider must define the packed-DEX load helper");
-        let gate = helper
-            .find("PackedDexLoader;->hasPackedDex")
-            .expect("the helper must gate the load on hasPackedDex");
-        let load = helper
-            .find("PackedDexLoader;->loadPackedDex")
-            .expect("the helper must install the packed DEX");
-        assert!(gate < load, "hasPackedDex must run before the load");
         let on_create = source
             .split(".method public onCreate()Z")
             .nth(1)
             .expect("the provider must define onCreate");
-        let helper_call = on_create
-            .find("loadPackedDexIfPresent(Landroid/content/Context;)V")
-            .expect("onCreate must call the packed-DEX load helper");
         let install = on_create
             .find("NativeShield;->install(Landroid/content/Context;)V")
-            .expect("the provider must run the guard");
+            .expect("onCreate must install the guard");
+        let ret = on_create.find("return v0").expect("onCreate must return");
         assert!(
-            helper_call < install,
-            "the packed DEX must load before the guard runs"
+            install < ret,
+            "the guard install must run before the return"
         );
         assert!(
-            source.contains("PackedDexLoader;->packedClassLoader()"),
-            "the provider must read the retained loader after the load"
+            source.contains("NEXORA_GUARD_REJECTED"),
+            "the provider must still log guard rejections"
         );
         assert!(
-            source.contains("NEXORA_PROVIDER:no-packed-dex"),
-            "the provider must log when the APK has no packed DEX"
+            source.contains("NEXORA_GUARD_UNEXPECTED_FAILURE"),
+            "the provider must still log unexpected guard failures"
         );
         assert!(
-            source.contains("NEXORA_PROVIDER:loader-null"),
-            "the provider must log when the loader is still null after the load"
+            source.contains(".catch Ljava/lang/Throwable;"),
+            "the provider must still catch guard failures"
         );
     }
 

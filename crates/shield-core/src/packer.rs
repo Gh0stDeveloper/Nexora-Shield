@@ -1035,60 +1035,111 @@ pub struct PackedDexDelivery {
 
 /// Generate the minimal stub `Application` (Smali) that Shield injects.
 ///
-/// The stub extends `android.app.Application`. In `attachBaseContext` it
-/// calls `PackedDexLoader.loadPackedDex(context)` — which reads the `.dat`
-/// assets, decodes them in memory, and installs them through the
-/// runtime-chosen loader (`InMemoryDexClassLoader` on API 26+,
-/// `DexClassLoader` over a deleted-after-install temporary file on
-/// API 24–25) — and then delegates to the app's original
-/// `Application` class (if any) by loading it from the packed DEX.
-/// The stub never touches the original DEX files:
-/// the manifest's `android:name` is rewritten to this class by the rebuild
-/// stage (not here), and the original application class name is passed
-/// through so the delegation target survives.
+/// The stub extends `android.app.Application`. Its
+/// `attachBaseContext` does nothing but attach (plus the
+/// `NEXORA_APP:attach` log line): it must NOT load the packed
+/// DEX there, and neither may the guard provider — the rewrap
+/// runs inside `loadPackedDex`, and the `AndroidKeyStore`
+/// provider is not ready that early in the process (proven on
+/// Pedro's Redmi 14C, 2026-12-10: the same
+/// `KeyGenerator.getInstance("AES", "AndroidKeyStore")` fails
+/// inside `NexoraProvider.onCreate` and succeeds one second
+/// later in `MainActivity.onCreate`). The load lives in the
+/// stub's `onCreate`, which the framework calls after every
+/// provider is created and before any Activity launches — the
+/// earliest point that is still past the providers and where
+/// the keystore is ready. `onCreate` calls
+/// `PackedDexLoader.loadPackedDex(context)` — which reads the
+/// `.dat` assets, decodes them in memory, and installs them
+/// through the runtime-chosen loader
+/// (`InMemoryDexClassLoader` on API 26+, `DexClassLoader` over
+/// a deleted-after-install temporary file on API 24–25) — and
+/// then delegates to the app's original `Application` class
+/// (if any) by loading it from the packed DEX. The stub never
+/// touches the original DEX files: the manifest's
+/// `android:name` is rewritten to this class by the rebuild
+/// stage (not here), and the original application class name
+/// is passed through so the delegation target survives.
 ///
 /// # Delegation order (the hard part)
 ///
-/// The framework calls the stub's `attachBaseContext` before anything
-/// else, while the packed DEX is **not yet loaded**. The stub therefore
+/// The framework calls the stub's `attachBaseContext` before
+/// anything else, while the packed DEX is **not yet loaded**
+/// and the keystore is **not yet ready**. The stub therefore
 /// runs, in this exact order:
 ///
-/// 1. `super.attachBaseContext(base)` — the stub's own base context.
-/// 2. `PackedDexLoader.loadPackedDex(base)` — installs the packed DEX
-///    units and **retains** the resulting `ClassLoader` chain (see
-///    [`packed_dex_loader_smali`]); without this step no packed class
-///    is loadable at all.
-/// 3. Instantiate the delegate: `Class.forName(binaryName, true,
+/// 1. `attachBaseContext`: `super.attachBaseContext(base)` —
+///    the stub's own base context — and nothing else. The
+///    `NEXORA_APP:attach` log line says the stub ran at all.
+/// 2. `onCreate` (after all providers, before any Activity):
+///    `super.onCreate()`.
+/// 3. `PackedDexLoader.loadPackedDex(this)` — installs the
+///    packed DEX units and **retains** the resulting
+///    `ClassLoader` chain (see [`packed_dex_loader_smali`]);
+///    without this step no packed class is loadable at all.
+///    The rewrap runs here, with the keystore ready: on
+///    Maximum a keystore failure still throws
+///    `SecurityException` (fail-closed, the app does not
+///    start); on Standard the load degrades to the boot key.
+/// 4. Instantiate the delegate: `Class.forName(binaryName, true,
 ///    packedClassLoader()).newInstance()`, stored in the static
 ///    `delegate` field. The three-argument `forName` is load-bearing:
 ///    the two-argument form uses the stub's own loader, which only sees
 ///    the stub DEX, so the delegate class would never resolve.
-/// 4. `delegate.attachBaseContext(base)` — via reflection
+/// 5. `delegate.attachBaseContext(getBaseContext())` — via reflection
 ///    (`Application.getDeclaredMethod("attachBaseContext")` +
 ///    `setAccessible`), because `attachBaseContext` is `protected` and
 ///    the stub may not invoke it virtually on a foreign `Application`
 ///    instance (the verifier requires the receiver to be an instance
 ///    of the calling class). Every other forwarded method is `public`,
 ///    so those go through plain `invoke-virtual` on the delegate.
+///    The base context here is the one `super.attachBaseContext`
+///    stored at step 1, read back with `getBaseContext()`.
+/// 6. `delegate.onCreate()` — after its attach, as the
+///    framework would call it.
+///
+/// Why `onCreate` and not the first real use of the runtime:
+/// the launcher Activity is instantiated through the
+/// `PackedComponentFactory`, which reads the retained loader —
+/// a first-use load would run after the factory already fell
+/// back to the base loader (and logged `activity-null-loader`),
+/// so the launch itself would fail. `onCreate` is the last
+/// hook that still runs before any component is instantiated.
+///
+/// Known limitation: a `ContentProvider` of the protected app
+/// itself is instantiated by the framework (through the
+/// factory) between `makeApplication` and `Application.onCreate`,
+/// so its class is not yet loadable when the factory tries it —
+/// the factory logs `provider-null-loader` and falls back to
+/// the base loader, which cannot see the packed class. An app
+/// with its own `ContentProvider` therefore needs a load point
+/// before `onCreate`; that point cannot run the rewrap (the
+/// keystore is not ready there), so it is a design decision
+/// for later, not part of this fix. The fixtures have no
+/// custom provider; `NexoraProvider` itself lives in the stub
+/// DEX and is unaffected.
 ///
 /// Consequences the caller must know:
 ///
-/// * **Constructor work:** the delegate's constructor runs at step 3 —
+/// * **Constructor work:** the delegate's constructor runs at step 4 —
 ///   after the packed DEX is loaded (its code and its references to
 ///   other packed classes resolve) but **before** `attachBaseContext`
-///   (step 4). Constructor code that touches `getBaseContext()`,
+///   (step 5). Constructor code that touches `getBaseContext()`,
 ///   `getApplicationContext()`, resources or system services on itself
 ///   sees an unattached base — exactly as in the unprotected app, where
 ///   the framework also constructs the `Application` before attaching
 ///   its base. The only difference from the unprotected order is the
-///   class loader (packed chain instead of the APK loader).
-/// * **`attachBaseContext` work:** runs at step 4, with the packed DEX
+///   class loader (packed chain instead of the APK loader) — plus the
+///   stub's own `super.onCreate()`, which runs before the delegate
+///   is even constructed (the stub's `onCreate` is what loads the
+///   DEX the delegate needs).
+/// * **`attachBaseContext` work:** runs at step 5, with the packed DEX
 ///   loaded and the delegate's base attached, so it can use the
 ///   `Context` normally. It runs *after* the stub's own
 ///   `loadPackedDex`, never before it.
 /// * **Failure is fail-closed:** if the packed DEX fails its integrity
 ///   check, if the delegate class is not in the packed DEX, or if the
-///   delegate has no accessible no-arg constructor, `attachBaseContext`
+///   delegate has no accessible no-arg constructor, `onCreate`
 ///   throws and the app does not start. There is no fallback to a
 ///   default `Application`: a silently un-delegated app would run with
 ///   the wrong `Application` identity.
@@ -1172,15 +1223,37 @@ fn delegate_forward_method(
 #[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
 pub fn stub_application_smali(original_application: Option<&str>) -> String {
     let binary_name = original_application.map(delegate_binary_name);
-    let attach = match &binary_name {
-        Some(class) => format!(
-            r#".method protected attachBaseContext(Landroid/content/Context;)V
-    .registers 8
+    // `attachBaseContext` is the same with or without a delegate:
+    // it only attaches (plus the log line). The load and the
+    // delegation live in `onCreate` below.
+    let attach = r#".method protected attachBaseContext(Landroid/content/Context;)V
+    .registers 4
     const-string v0, "NexoraGuard"
     const-string v1, "NEXORA_APP:attach"
-    invoke-static {{v0, v1}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    invoke-super {{p0, p1}}, Landroid/app/Application;->attachBaseContext(Landroid/content/Context;)V
-    invoke-static {{p1}}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    invoke-super {p0, p1}, Landroid/app/Application;->attachBaseContext(Landroid/content/Context;)V
+    return-void
+.end method
+"#
+    .to_owned();
+    // Round 11 Fase E, fix del rewrap (2026-12-10): `onCreate` is
+    // where the packed DEX loads — after every provider is
+    // created (so the keystore is ready for the rewrap) and
+    // before any Activity is instantiated (so the factory still
+    // finds the retained loader). The delegate is instantiated
+    // here too, and its `attachBaseContext` runs via reflection
+    // with the base context `super.attachBaseContext` stored,
+    // read back through `getBaseContext()` — the same context
+    // the framework passed to `attachBaseContext`. `super`
+    // first, then the load, then the delegate's attach, then
+    // the delegate's `onCreate`: the delegate sees the
+    // framework order (constructor → attach → onCreate).
+    let on_create = match &binary_name {
+        Some(class) => format!(
+            r#".method public onCreate()V
+    .registers 8
+    invoke-super {{p0}}, Landroid/app/Application;->onCreate()V
+    invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     invoke-static {{}}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     const-string v1, "{class}"
@@ -1191,37 +1264,40 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
     move-result-object v0
     check-cast v0, Landroid/app/Application;
     sput-object v0, Ldev/nexora/shield/PackedApplication;->delegate:Landroid/app/Application;
-    const-class v1, Landroid/app/Application;
-    const-string v2, "attachBaseContext"
+    invoke-virtual {{p0}}, Landroid/app/Application;->getBaseContext()Landroid/content/Context;
+    move-result-object v1
+    const-class v2, Landroid/app/Application;
+    const-string v3, "attachBaseContext"
+    const/4 v4, 0x1
+    new-array v4, v4, [Ljava/lang/Class;
+    const/4 v5, 0x0
+    const-class v6, Landroid/content/Context;
+    aput-object v6, v4, v5
+    invoke-virtual {{v2, v3, v4}}, Ljava/lang/Class;->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+    move-result-object v2
     const/4 v3, 0x1
-    new-array v3, v3, [Ljava/lang/Class;
+    invoke-virtual {{v2, v3}}, Ljava/lang/reflect/Method;->setAccessible(Z)V
+    const/4 v3, 0x1
+    new-array v3, v3, [Ljava/lang/Object;
     const/4 v4, 0x0
-    const-class v5, Landroid/content/Context;
-    aput-object v5, v3, v4
-    invoke-virtual {{v1, v2, v3}}, Ljava/lang/Class;->getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;
+    aput-object v1, v3, v4
+    invoke-virtual {{v2, v0, v3}}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
     move-result-object v1
-    const/4 v2, 0x1
-    invoke-virtual {{v1, v2}}, Ljava/lang/reflect/Method;->setAccessible(Z)V
-    const/4 v2, 0x1
-    new-array v2, v2, [Ljava/lang/Object;
-    const/4 v3, 0x0
-    aput-object p1, v2, v3
-    invoke-virtual {{v1, v0, v2}}, Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
-    move-result-object v1
+    sget-object v0, Ldev/nexora/shield/PackedApplication;->delegate:Landroid/app/Application;
+    if-eqz v0, :done
+    invoke-virtual {{v0}}, Landroid/app/Application;->onCreate()V
+    :done
     return-void
 .end method
 "#
         ),
-        None => r#".method protected attachBaseContext(Landroid/content/Context;)V
-    .registers 4
-    const-string v0, "NexoraGuard"
-    const-string v1, "NEXORA_APP:attach"
-    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
-    invoke-super {p0, p1}, Landroid/app/Application;->attachBaseContext(Landroid/content/Context;)V
-    invoke-static {p1}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
+        None => r".method public onCreate()V
+    .registers 2
+    invoke-super {p0}, Landroid/app/Application;->onCreate()V
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     return-void
 .end method
-"#
+"
         .to_owned(),
     };
     // `getApplicationContext` returns the delegate when one exists, so
@@ -1239,8 +1315,9 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 .end method
 ";
     let mut lifecycle = String::new();
+    // `onCreate` is generated above (it loads the packed DEX and
+    // instantiates the delegate), so it is NOT forwarded here.
     for (signature, registers, super_args, delegate_args) in [
-        ("onCreate()V", 2, "{p0}", "{v0}"),
         ("onTerminate()V", 2, "{p0}", "{v0}"),
         (
             "onConfigurationChanged(Landroid/content/res/Configuration;)V",
@@ -1307,7 +1384,7 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 .end method
 ";
     format!(
-        ".class public Ldev/nexora/shield/PackedApplication;\n.super Landroid/app/Application;\n\n.field private static delegate:Landroid/app/Application;\n\n{attach}\n{lifecycle}{context}\n{probe}"
+        ".class public Ldev/nexora/shield/PackedApplication;\n.super Landroid/app/Application;\n\n.field private static delegate:Landroid/app/Application;\n\n{attach}\n{on_create}\n{lifecycle}{context}\n{probe}"
     )
 }
 
@@ -3460,12 +3537,26 @@ fn rewrap_loader_smali(
 
 .method private static keyInfo(Ljavax/crypto/SecretKey;)Landroid/security/keystore/KeyInfo;
     .registers 4
+    # Round 11 Fase E, fix del rewrap (2026-12-10): la llave es
+    # AES, y el KeyFactory del proveedor AndroidKeyStore solo
+    # soporta RSA/EC — `KeyFactory.getInstance("AES",
+    # "AndroidKeyStore")` muere con NoSuchAlgorithmException
+    # incluso con el keystore ya listo. Lo probó la sonda en el
+    # Redmi 14C de Pedro (2026-12-10 17:05:13, ya arrancado):
+    # `probe-key-tee: OK backing=unknown(
+    # java.security.NoSuchAlgorithmException: no such algorithm:
+    # AES for provider AndroidKeyStore)` — la generación de la
+    # llave TEE dio OK, pero `backingOfKey` falló en esta misma
+    # línea, así que `ensureRewrapKey` devolvía null en la etapa
+    # "backing" y Maximum fallaba cerrado en CADA arranque,
+    # aunque el keystore ya estuviera listo. Un SecretKey se
+    # inspecciona con SecretKeyFactory, no con KeyFactory.
     const-string v0, "AES"
     const-string v1, "AndroidKeyStore"
-    invoke-static {v0, v1}, Ljava/security/KeyFactory;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;
+    invoke-static {v0, v1}, Ljavax/crypto/SecretKeyFactory;->getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;
     move-result-object v0
     const-class v1, Landroid/security/keystore/KeyInfo;
-    invoke-virtual {v0, p0, v1}, Ljava/security/KeyFactory;->getKeySpec(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
+    invoke-virtual {v0, p0, v1}, Ljavax/crypto/SecretKeyFactory;->getKeySpec(Ljavax/crypto/SecretKey;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
     move-result-object v0
     check-cast v0, Landroid/security/keystore/KeyInfo;
     return-object v0
@@ -5177,29 +5268,100 @@ mod tests {
     }
 
     #[test]
-    fn stub_application_logs_attach_before_loading_the_packed_dex() {
-        // Round 11 Paso 0, attempt 4: Phase O run 47604372723
-        // showed loadPackedDex never ran (zero NEXORA_LOAD lines)
-        // while the factory fell back with a null loader — the
-        // Application hook is silent in the CI boot and the reason
-        // is still unknown. attachBaseContext logs NEXORA_APP:attach
-        // first, so the next boot says whether the stub Application
-        // ran at all.
+    fn stub_application_loads_packed_dex_in_on_create_not_attach() {
+        // Round 11 Fase E, fix del rewrap (2026-12-10): the
+        // rewrap runs inside `loadPackedDex`, and the
+        // AndroidKeyStore provider is not ready inside a
+        // ContentProvider or inside `attachBaseContext` — the
+        // probe proved the same `KeyGenerator.getInstance("AES",
+        // "AndroidKeyStore")` fails in `NexoraProvider.onCreate`
+        // and succeeds one second later in `MainActivity.onCreate`
+        // on Pedro's Redmi 14C. The load therefore lives in the
+        // stub's `onCreate` (after every provider, before any
+        // Activity), and `attachBaseContext` only attaches (plus
+        // the `NEXORA_APP:attach` log line, which says the stub
+        // ran at all). The delegate is instantiated in `onCreate`
+        // too, after the load, and its `attachBaseContext` runs
+        // via reflection with the base context read back through
+        // `getBaseContext()`.
         for stub in [
             stub_application_smali(None),
             stub_application_smali(Some("Lcom/example/App;")),
         ] {
             let attach = stub
-                .find("NEXORA_APP:attach")
-                .expect("the stub must log attachBaseContext");
-            let load = stub
-                .find("PackedDexLoader;->loadPackedDex")
-                .expect("the stub must load the packed DEX");
+                .split(".method protected attachBaseContext")
+                .nth(1)
+                .expect("the stub must define attachBaseContext");
+            let attach = attach
+                .split(".end method")
+                .next()
+                .expect("attachBaseContext must end");
             assert!(
-                attach < load,
-                "the attach marker must come before the load call"
+                attach.contains("NEXORA_APP:attach"),
+                "attachBaseContext must still log that the stub ran"
+            );
+            assert!(
+                !attach.contains("PackedDexLoader;->loadPackedDex"),
+                "attachBaseContext must NOT load the packed DEX anymore"
+            );
+            assert!(
+                !attach.contains("forName"),
+                "attachBaseContext must NOT instantiate the delegate anymore"
+            );
+            let on_create = stub
+                .split(".method public onCreate()V")
+                .nth(1)
+                .expect("the stub must define onCreate");
+            let on_create = on_create
+                .split(".end method")
+                .next()
+                .expect("onCreate must end");
+            assert!(
+                on_create.contains("PackedDexLoader;->loadPackedDex"),
+                "onCreate must load the packed DEX"
+            );
+            assert!(
+                on_create.contains("invoke-super {p0}, Landroid/app/Application;->onCreate()V"),
+                "onCreate must call super first"
             );
         }
+        // Delegate variant: inside onCreate the load runs before
+        // the delegate is resolved, and the delegate's
+        // attachBaseContext (reflective, with getBaseContext)
+        // runs before the delegate's onCreate.
+        let stub = stub_application_smali(Some("Lcom/example/App;"));
+        let on_create = stub
+            .split(".method public onCreate()V")
+            .nth(1)
+            .expect("the delegating stub must define onCreate");
+        let on_create = on_create
+            .split(".end method")
+            .next()
+            .expect("onCreate must end");
+        let load = on_create
+            .find("PackedDexLoader;->loadPackedDex")
+            .expect("onCreate must load the packed DEX");
+        let for_name = on_create
+            .find("forName")
+            .expect("onCreate must resolve the delegate");
+        let get_base = on_create
+            .find("getBaseContext()Landroid/content/Context;")
+            .expect("onCreate must read the base context back for the delegate attach");
+        let delegate_create = on_create
+            .rfind("Landroid/app/Application;->onCreate()V")
+            .expect("onCreate must forward to the delegate");
+        assert!(
+            load < for_name,
+            "the load must come before the delegate resolution"
+        );
+        assert!(
+            for_name < get_base,
+            "the delegate must be resolved before its attach"
+        );
+        assert!(
+            get_base < delegate_create,
+            "the delegate attach must come before the delegate onCreate"
+        );
     }
 
     #[test]
@@ -6777,6 +6939,38 @@ mod tests {
         assert!(backing.contains("getSecurityLevel"));
         assert!(backing.contains("isInsideSecureHardware"));
         assert!(backing.contains("0x1f"), "getSecurityLevel is API 31+ only");
+        // Round 11 Fase E, fix del rewrap (2026-12-10): `keyInfo`
+        // inspects an AES SecretKey, so it must use
+        // SecretKeyFactory — the AndroidKeyStore KeyFactory only
+        // supports RSA/EC, and `KeyFactory.getInstance("AES",
+        // "AndroidKeyStore")` throws NoSuchAlgorithmException
+        // even with the keystore ready. The probe proved it on
+        // Pedro's Redmi 14C (2026-12-10 17:05:13, already
+        // booted): the TEE key generated OK, but the backing came
+        // back `unknown(NoSuchAlgorithmException: no such
+        // algorithm: AES for provider AndroidKeyStore)` — so
+        // `ensureRewrapKey` failed at the "backing" stage on
+        // every boot and Maximum could never start, whatever the
+        // timing. The descriptors are verified against the
+        // platform API 35 android.jar (javap:
+        // `SecretKeyFactory.getInstance(String, String)` and
+        // `getKeySpec(SecretKey, Class)`).
+        let key_info =
+            generated_method_body(&loader, "keyInfo").expect("loader must define keyInfo");
+        assert!(
+            key_info.contains("Ljavax/crypto/SecretKeyFactory;->getInstance"),
+            "keyInfo must use SecretKeyFactory for the AES secret key"
+        );
+        assert!(
+            key_info.contains(
+                "Ljavax/crypto/SecretKeyFactory;->getKeySpec(Ljavax/crypto/SecretKey;Ljava/lang/Class;)Ljava/security/spec/KeySpec;"
+            ),
+            "keyInfo must read the KeyInfo through SecretKeyFactory.getKeySpec"
+        );
+        assert!(
+            !key_info.contains("Ljava/security/KeyFactory;->getInstance"),
+            "KeyFactory cannot resolve AES for AndroidKeyStore"
+        );
         assert_generated_smali_registers_fit(&loader, "loader-rewrap-key");
     }
 

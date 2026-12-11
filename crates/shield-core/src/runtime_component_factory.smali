@@ -11,9 +11,24 @@
 # (android:appComponentFactory) and lives in the stub DEX, so the
 # system CAN load it; its instantiate* methods then load the
 # component class from PackedDexLoader.packedClassLoader() — the
-# loader the stub Application installed in attachBaseContext,
-# before any component is instantiated (the framework creates the
-# Application first, then launches components).
+# loader the stub Application installed in onCreate, before any
+# Activity is instantiated (the framework calls Application
+# onCreate after every provider is created and before the first
+# Activity launches).
+#
+# Known limitation (Round 11 Fase E, fix del rewrap, 2026-12-10):
+# the load used to live in attachBaseContext, which runs before
+# any component is instantiated — but the rewrap needs the
+# AndroidKeyStore provider, which is not ready that early (the
+# probe proved it on Pedro's Redmi 14C), so the load moved to
+# onCreate. A ContentProvider of the protected app itself is
+# instantiated by the framework between makeApplication and
+# Application.onCreate, so the factory still sees a null loader
+# for it: it logs `provider-null-loader` and falls back to the
+# base loader, which cannot see the packed class. An app with
+# its own ContentProvider therefore needs a load point before
+# onCreate; that point cannot run the rewrap, so it is a design
+# decision for later, not part of this fix.
 #
 # No reflection over hidden APIs: the delegation is exactly what
 # AppComponentFactory's own default implementation does —
@@ -32,9 +47,9 @@
 # instantiateApplication is NOT delegated: the manifest's
 # android:name is the stub PackedApplication itself (base DEX),
 # and the framework calls instantiateApplication BEFORE
-# attachBaseContext — the packed loader does not exist yet at
-# that point — so the default implementation (load from the base
-# loader) is the correct one.
+# Application.onCreate — the packed loader does not exist yet
+# at that point — so the default implementation (load from the
+# base loader) is the correct one.
 #
 # Each delegating method spells the shared fallback offset with
 # TWO labels — `:cond` for the null-loader branch and `:catch`
