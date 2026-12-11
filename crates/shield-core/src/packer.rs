@@ -1225,9 +1225,24 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
     let binary_name = original_application.map(delegate_binary_name);
     // `attachBaseContext` is the same with or without a delegate:
     // it only attaches (plus the log line). The load and the
-    // delegation live in `onCreate` below.
+    // delegation live in `onCreate` below. Round 11 Fase E,
+    // crash-catcher (Pedro's Redmi 14C, 2026-12-10): attach is
+    // also the earliest point with a Context — the framework
+    // calls it before any provider and before onCreate — so the
+    // catcher is (re-)installed here with the real Context and
+    // the stage recorded. Best-effort (own swallow try/catch):
+    // a catcher failure must never break the attach.
     let attach = r#".method protected attachBaseContext(Landroid/content/Context;)V
     .registers 4
+    :try_catcher
+    invoke-static {p1}, Ldev/nexora/shield/CrashCatcher;->install(Landroid/content/Context;)V
+    const-string v0, "attach"
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_catcher_end
+    .catch Ljava/lang/Throwable; {:try_catcher .. :try_catcher_end} :catcher_failed
+    goto :catcher_done
+    :catcher_failed
+    :catcher_done
     const-string v0, "NexoraGuard"
     const-string v1, "NEXORA_APP:attach"
     invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
@@ -1253,6 +1268,15 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
             r#".method public onCreate()V
     .registers 8
     invoke-super {{p0}}, Landroid/app/Application;->onCreate()V
+    :try_catcher
+    invoke-static {{p0}}, Ldev/nexora/shield/CrashCatcher;->install(Landroid/content/Context;)V
+    const-string v0, "app-onCreate"
+    invoke-static {{v0}}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_catcher_end
+    .catch Ljava/lang/Throwable; {{:try_catcher .. :try_catcher_end}} :catcher_failed
+    goto :catcher_done
+    :catcher_failed
+    :catcher_done
     invoke-static {{p0}}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     invoke-static {{}}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
@@ -1291,13 +1315,22 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
 .end method
 "#
         ),
-        None => r".method public onCreate()V
+        None => r#".method public onCreate()V
     .registers 2
     invoke-super {p0}, Landroid/app/Application;->onCreate()V
+    :try_catcher
+    invoke-static {p0}, Ldev/nexora/shield/CrashCatcher;->install(Landroid/content/Context;)V
+    const-string v0, "app-onCreate"
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_catcher_end
+    .catch Ljava/lang/Throwable; {:try_catcher .. :try_catcher_end} :catcher_failed
+    goto :catcher_done
+    :catcher_failed
+    :catcher_done
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadPackedDex(Landroid/content/Context;)V
     return-void
 .end method
-"
+"#
         .to_owned(),
     };
     // `getApplicationContext` returns the delegate when one exists, so
@@ -1604,6 +1637,18 @@ pub fn packed_dex_loader_smali_for_profile(
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     sget-object v7, Ldev/nexora/shield/PackedDexLoader;->loader:Ljava/lang/ClassLoader;
     if-nez v7, :done
+    # Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+    # 2026-12-10): the whole load below used to run with no
+    # outer try/catch, so an unguarded throw (certificate
+    # hashes, native preload, asset open, install) killed BOTH
+    # profiles with no diagnostic file — exactly the fixed3
+    # symptom. The :try_load region records the failure and
+    # rethrows it (see :load_failed below): Maximum still fails
+    # closed, Standard still dies exactly as before, but the
+    # evidence now exists.
+    :try_load
+    const-string v2, "load"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V
     const-string v2, "NEXORA_LOAD:loading"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->sweepStaleDexFiles(Landroid/content/Context;)V
@@ -1679,6 +1724,8 @@ pub fn packed_dex_loader_smali_for_profile(
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     return-void
     :first_boot
+    const-string v2, "first-boot"
+    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V
     const-string v2, "NEXORA_LOAD:first-boot"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
 "#,
@@ -1698,10 +1745,16 @@ pub fn packed_dex_loader_smali_for_profile(
     // returning) or throw, so reaching this line means the packed
     // loader is installed and the factory will see it.
     out.push_str(
-        "    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosePlaceholderLibs(Landroid/content/Context;)V\n    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n",
+        "    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosePlaceholderLibs(Landroid/content/Context;)V\n    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    const-string v2, \"installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V\n",
     );
-    out.push_str(r#"    :done
+    out.push_str(r#"    :try_load_end
+    .catch Ljava/lang/Throwable; {:try_load .. :try_load_end} :load_failed
+    :done
     return-void
+    :load_failed
+    move-exception v0
+    invoke-static {p0, v0}, Ldev/nexora/shield/PackedDexLoader;->recordLoadFailure(Landroid/content/Context;Ljava/lang/Throwable;)V
+    throw v0
 .end method
 
 .method public static packedClassLoader()Ljava/lang/ClassLoader;
@@ -3333,6 +3386,86 @@ fn rewrap_loader_smali(
     return-void
 .end method
 
+# Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+# 2026-12-10): `noteStage` updates the catcher's stage
+# without ever breaking the caller — the whole call is one
+# try/catch that swallows everything, so a catcher that fails
+# to load (or a stage write that throws) cannot break the
+# boot. The stage is what the crash file reports as "where
+# the boot had got to" when the process dies.
+.method private static noteStage(Ljava/lang/String;)V
+    .registers 2
+    :try_note
+    invoke-static {p0}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_note_end
+    .catch Ljava/lang/Throwable; {:try_note .. :try_note_end} :note_failed
+    goto :note_done
+    :note_failed
+    :note_done
+    return-void
+.end method
+
+# Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+# 2026-12-10): `loadPackedDex` used to have no outer
+# try/catch, so an unguarded throw out of it (the certificate
+# hashes, the native preload, an asset open, an install)
+# killed BOTH profiles with no diagnostic file — exactly the
+# fixed3 symptom. The new outer catch records the failure
+# (stage + exception + full stack trace, appended to the same
+# diagnostic file Pedro already knows how to retrieve) and
+# then RETHROWS the identical exception: Maximum still fails
+# closed, Standard still dies exactly as before — the only
+# difference is that the evidence now exists. Best-effort
+# throughout: the whole body is one try/catch that swallows
+# everything, so a diagnostic failure can never mask the
+# original throw.
+.method private static recordLoadFailure(Landroid/content/Context;Ljava/lang/Throwable;)V
+    .registers 8
+    :try_record
+    invoke-static {p1}, Landroid/util/Log;->getStackTraceString(Ljava/lang/Throwable;)Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "\n--- LOAD FAILED (loadPackedDex) ---\n"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "date: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    new-instance v2, Ljava/util/Date;
+    invoke-direct {v2}, Ljava/util/Date;-><init>()V
+    invoke-virtual {v2}, Ljava/util/Date;->toString()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\nstage: loadPackedDex\nexception: "
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {p1}, Ljava/lang/Throwable;->toString()Ljava/lang/String;
+    move-result-object v2
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "\n"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, "--- END LOAD FAILED ---\n"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-static {v1}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    invoke-static {p0, v1}, Ldev/nexora/shield/PackedDexLoader;->appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V
+    return-void
+    :try_record_end
+    .catch Ljava/lang/Throwable; {:try_record .. :try_record_end} :record_failed
+    goto :record_done
+    :record_failed
+    :record_done
+    return-void
+.end method
+
 # Round 11 keystore probe (Pedro's Redmi 14C, 2026-12-10):
 # the diagnostic file has TWO writers now — the boot-failure
 # writer below (overwrite) and the post-boot probe appender
@@ -4040,6 +4173,8 @@ fn rewrap_loader_smali(
         r#"
 .method public static rewrapFirstBoot(Landroid/content/Context;[[B)V
     .registers 10
+    const-string v0, "rewrap"
+    invoke-static {{v0}}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V
     :try_export
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->exportRevealedImage()[B
     move-result-object v0
@@ -7310,6 +7445,204 @@ mod tests {
                 stub.contains(".method public static runKeystoreProbe(Landroid/content/Context;)V")
             );
             assert!(stub.contains("PackedDexLoader;->runKeystoreProbe"));
+        }
+    }
+
+    /// Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+    /// 2026-12-10): fixed3 dies on BOTH profiles with no
+    /// diagnostic file, so the crash is outside the rewrap path
+    /// the diagnostic covers. The catcher must be installed at
+    /// the earliest point of the stub — the component factory
+    /// (before the Application class loads), attachBaseContext
+    /// (before any provider), the provider's onCreate (before
+    /// the guard install), and the stub's onCreate (before the
+    /// load) — and it must write the full stack trace to a file
+    /// before the process dies, without depending on the
+    /// keystore or the rewrap.
+    #[test]
+    fn crash_catcher_installed_before_load_and_guard() {
+        let catcher = crate::runtime_smali::crash_catcher();
+        // The catcher class: an UncaughtExceptionHandler that
+        // installs itself as the default handler.
+        assert!(catcher.contains(".class public Ldev/nexora/shield/CrashCatcher;"));
+        assert!(catcher.contains("Ljava/lang/Thread$UncaughtExceptionHandler;"));
+        assert!(catcher.contains("setDefaultUncaughtExceptionHandler"));
+        assert!(catcher.contains("getDefaultUncaughtExceptionHandler"));
+        // It writes the thread, the exception and the FULL stack
+        // trace, synchronously, to nexora-shield-crash.txt in
+        // the external files dir (the same dir Pedro reads
+        // without root), then chains to the previous handler.
+        assert!(catcher.contains("getStackTraceString"));
+        assert!(catcher.contains("\"nexora-shield-crash.txt\""));
+        assert!(catcher.contains("getExternalFilesDir"));
+        assert!(catcher.contains("FileOutputStream"));
+        assert!(catcher.contains("sync()V"));
+        assert!(catcher.contains("uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V"));
+        // Registers and invoke arity of the new class.
+        assert_generated_smali_registers_fit(&catcher, "crash-catcher");
+        assert_generated_smali_invoke_arity(&catcher, "crash-catcher");
+
+        // Install order: the stub Application installs in
+        // attachBaseContext (earliest point with a Context) and
+        // again in onCreate before the load.
+        for stub in [
+            stub_application_smali(None),
+            stub_application_smali(Some("Lcom/example/App;")),
+        ] {
+            let attach = stub
+                .split(".method protected attachBaseContext")
+                .nth(1)
+                .expect("the stub must define attachBaseContext");
+            let attach = attach
+                .split(".end method")
+                .next()
+                .expect("attachBaseContext must end");
+            assert!(
+                attach.contains("CrashCatcher;->install"),
+                "attachBaseContext must install the crash-catcher"
+            );
+            let on_create = stub
+                .split(".method public onCreate()V")
+                .nth(1)
+                .expect("the stub must define onCreate");
+            let on_create = on_create
+                .split(".end method")
+                .next()
+                .expect("onCreate must end");
+            let install = on_create
+                .find("CrashCatcher;->install")
+                .expect("onCreate must install the crash-catcher");
+            let load = on_create
+                .find("PackedDexLoader;->loadPackedDex")
+                .expect("onCreate must load the packed DEX");
+            assert!(
+                install < load,
+                "onCreate must install the crash-catcher BEFORE the load"
+            );
+        }
+        // The provider installs before the guard install, so a
+        // failed nStart is still recorded.
+        let provider = crate::runtime_smali::provider();
+        let on_create = provider
+            .split(".method public onCreate()Z")
+            .nth(1)
+            .expect("the provider must define onCreate");
+        let on_create = on_create
+            .split(".end method")
+            .next()
+            .expect("provider onCreate must end");
+        let install = on_create
+            .find("CrashCatcher;->install")
+            .expect("provider onCreate must install the crash-catcher");
+        let guard = on_create
+            .find("NativeShield;->install")
+            .expect("provider onCreate must install the guard");
+        assert!(
+            install < guard,
+            "provider onCreate must install the crash-catcher BEFORE the guard"
+        );
+        // The factory installs before super loads the
+        // Application class.
+        let factory = crate::runtime_smali::component_factory();
+        let instantiate = factory
+            .split(".method public instantiateApplication")
+            .nth(1)
+            .expect("the factory must define instantiateApplication");
+        let instantiate = instantiate
+            .split(".end method")
+            .next()
+            .expect("instantiateApplication must end");
+        assert!(
+            instantiate.contains("CrashCatcher;->install"),
+            "instantiateApplication must install the crash-catcher"
+        );
+        assert_generated_smali_registers_fit(&provider, "provider-crash-catcher");
+        assert_generated_smali_invoke_arity(&provider, "provider-crash-catcher");
+        assert_generated_smali_registers_fit(&factory, "factory-crash-catcher");
+        assert_generated_smali_invoke_arity(&factory, "factory-crash-catcher");
+    }
+
+    /// The catcher never depends on the keystore or the rewrap:
+    /// it must record a crash even when the keystore is not
+    /// ready (the probe proved it is not, at provider time) and
+    /// even when the rewrap never runs. It names no keystore
+    /// API, no rewrap alias, and neither the loader nor the
+    /// native shield — only platform classes and itself.
+    #[test]
+    fn crash_catcher_never_depends_on_keystore_or_rewrap() {
+        let catcher = crate::runtime_smali::crash_catcher();
+        for forbidden in [
+            "AndroidKeyStore",
+            "KeyGenerator",
+            "SecretKey",
+            "KeyStore;->",
+            "KeyFactory",
+            "PackedDexLoader;->",
+            "NativeShield;->",
+            "nexora-shield-rewrap-v1",
+        ] {
+            assert!(
+                !catcher.contains(forbidden),
+                "{forbidden} must not appear in the crash-catcher"
+            );
+        }
+        // The only file it writes is the crash file, in the
+        // external files dir (or the public path derived from
+        // /proc/self/cmdline when no Context exists yet).
+        assert!(catcher.contains("\"nexora-shield-crash.txt\""));
+        assert!(!catcher.contains("keystore-diagnostic"));
+        assert_generated_smali_registers_fit(&catcher, "crash-catcher-no-keystore");
+    }
+
+    /// Round 11 Fase E, crash-catcher: `loadPackedDex` had no
+    /// outer try/catch, so an unguarded throw killed both
+    /// profiles with no diagnostic file. The new outer catch
+    /// records the failure (stage + exception + full stack
+    /// trace, appended to the diagnostic file) and rethrows
+    /// the identical exception — Maximum still fails closed,
+    /// Standard still dies exactly as before.
+    #[test]
+    fn load_packed_dex_records_failure_and_rethrows() {
+        for profile in ["standard", "maximum"] {
+            let loader = packed_dex_loader_smali_for_profile(1, true, profile);
+            let load = generated_method_body(&loader, "loadPackedDex")
+                .expect("loader must define loadPackedDex");
+            assert!(
+                load.contains(".catch Ljava/lang/Throwable;"),
+                "loadPackedDex must catch Throwable around the load"
+            );
+            assert!(
+                load.contains("recordLoadFailure(Landroid/content/Context;Ljava/lang/Throwable;)V"),
+                "loadPackedDex must record the load failure"
+            );
+            assert!(
+                load.contains("throw v0"),
+                "loadPackedDex must rethrow the recorded failure"
+            );
+            let record = generated_method_body(&loader, "recordLoadFailure")
+                .expect("loader must define recordLoadFailure");
+            assert!(record.contains(".catch Ljava/lang/Throwable;"));
+            assert!(record.contains("getStackTraceString"));
+            assert!(record.contains(
+                "appendKeystoreDiagnosticSection(Landroid/content/Context;Ljava/lang/String;)V"
+            ));
+            let note =
+                generated_method_body(&loader, "noteStage").expect("loader must define noteStage");
+            assert!(note.contains(".catch Ljava/lang/Throwable;"));
+            assert!(note.contains("CrashCatcher;->setStage"));
+            // The profile decision itself is untouched: Maximum
+            // still throws SecurityException with the recorded
+            // detail when no keystore key exists, Standard still
+            // degrades.
+            let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
+                .expect("loader must define rewrapFirstBoot");
+            assert!(first_boot.contains(":no_keystore"));
+            assert!(first_boot.contains(":degrade_no_keystore"));
+            // The stage is tracked through the load.
+            assert!(load.contains("noteStage"));
+            assert!(first_boot.contains("noteStage"));
+            assert_generated_smali_registers_fit(&loader, "loader-load-failed");
+            assert_generated_smali_invoke_arity(&loader, "loader-load-failed");
         }
     }
 }

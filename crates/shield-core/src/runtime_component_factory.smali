@@ -113,6 +113,28 @@
 
 .method public instantiateApplication(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;
     .registers 4
+    # Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+    # 2026-12-10): install the catcher BEFORE super loads the
+    # Application class — this is the earliest framework entry
+    # into stub code (the framework calls it before
+    # attachBaseContext and before any provider), so a
+    # verification or load failure of PackedApplication itself
+    # is still recorded. No Context exists yet, so install runs
+    # with null: the handler is set and the file path falls back
+    # to /proc/self/cmdline + external storage until
+    # attachBaseContext supplies a Context. Best-effort (its own
+    # swallow try/catch): a catcher failure must never break the
+    # instantiation.
+    :try_catcher
+    const/4 v0, 0x0
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->install(Landroid/content/Context;)V
+    const-string v0, "factory"
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_catcher_end
+    .catch Ljava/lang/Throwable; {:try_catcher .. :try_catcher_end} :catcher_failed
+    goto :catcher_done
+    :catcher_failed
+    :catcher_done
     invoke-super {p0, p1, p2}, Landroid/app/AppComponentFactory;->instantiateApplication(Ljava/lang/ClassLoader;Ljava/lang/String;)Landroid/app/Application;
     move-result-object v0
     return-object v0

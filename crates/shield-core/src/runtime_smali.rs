@@ -12,6 +12,18 @@ pub(crate) fn provider() -> String {
 pub(crate) fn component_factory() -> String {
     include_str!("runtime_component_factory.smali").to_owned()
 }
+
+/// Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+/// 2026-12-10): the `CrashCatcher` Smali (see
+/// `runtime_crash_catcher.smali` for why it exists). It is
+/// assembled into the stub DEX next to the provider and the
+/// factory, and installed at the earliest point of the stub
+/// (factory, attachBaseContext, provider onCreate, stub
+/// onCreate) so an uncaught exception anywhere in the boot
+/// writes `nexora-shield-crash.txt` before the process dies.
+pub(crate) fn crash_catcher() -> String {
+    include_str!("runtime_crash_catcher.smali").to_owned()
+}
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,

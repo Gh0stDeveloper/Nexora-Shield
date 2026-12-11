@@ -1335,6 +1335,15 @@ impl AndroidRuntimePlan {
                 helper.join("dev/nexora/shield/PackedComponentFactory.smali"),
                 runtime_smali::ordered_methods(&runtime_smali::component_factory()),
             )?;
+            // Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+            // 2026-12-10): the catcher lives in the stub DEX next
+            // to the factory, so it can be installed before the
+            // load runs and record an uncaught boot exception
+            // that no diagnostic file would otherwise capture.
+            fs::write(
+                helper.join("dev/nexora/shield/CrashCatcher.smali"),
+                runtime_smali::ordered_methods(&runtime_smali::crash_catcher()),
+            )?;
             // Mechanism D: the exempted classes assemble into the
             // stub DEX with the helper, in the clear — their code is
             // not protected on 24–27, and the evidence says so.

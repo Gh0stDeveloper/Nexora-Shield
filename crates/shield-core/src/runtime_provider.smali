@@ -46,6 +46,24 @@
 .method public onCreate()Z
     .registers 4
 
+    # Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
+    # 2026-12-10): install the catcher BEFORE the guard install
+    # below — a failed nStart is rethrown by the catch below and
+    # kills the app at provider install with no diagnostic file,
+    # so the catcher must already be in place to record it. The
+    # install is best-effort (its own swallow try/catch): a
+    # catcher failure must never break the provider itself.
+    :try_catcher
+    invoke-virtual {p0}, Landroid/content/ContentProvider;->getContext()Landroid/content/Context;
+    move-result-object v0
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->install(Landroid/content/Context;)V
+    const-string v0, "provider-install"
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->setStage(Ljava/lang/String;)V
+    :try_catcher_end
+    .catch Ljava/lang/Throwable; {:try_catcher .. :try_catcher_end} :catcher_failed
+    goto :catcher_done
+    :catcher_failed
+    :catcher_done
     :try_start_0
     invoke-virtual {p0}, Landroid/content/ContentProvider;->getContext()Landroid/content/Context;
 
