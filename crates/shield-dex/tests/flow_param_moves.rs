@@ -282,8 +282,14 @@ fn flattened_method_with_parameters_keeps_its_arguments() {
 #[test]
 fn flattened_method_with_reference_parameter_uses_move_object() {
     // Static id(Ljava/lang/String;)Ljava/lang/String;, registers 2,
-    // param at v1. Two blocks so the method is flattenable:
-    //   if-eqz v1, :null
+    // param at v1. Three blocks so the method is flattenable. The
+    // branch reads a const int local, not the reference parameter:
+    // `if-eqz` on a reference would not verify in the original
+    // (the flow type check refuses such methods, since ART would
+    // reject the original too), and the test is about the parameter
+    // move, not the branch condition.
+    //   const/4 v0, 0
+    //   if-eqz v0, :null
     //   return-object v1
     // :null
     //   return-object v1
@@ -293,19 +299,20 @@ fn flattened_method_with_reference_parameter_uses_move_object() {
         true,
         2,
         1,
-        vec![0x0138, 0x0003, 0x0111, 0x0111],
+        vec![0x0012, 0x0038, 0x0003, 0x0111, 0x0111],
         vec![
+            test_insn(0, 0x12, 1),
             Instruction {
-                offset: 0,
+                offset: 1,
                 opcode: 0x38,
                 width: 2,
                 pseudo: None,
-                branch_targets: vec![3],
+                branch_targets: vec![4],
                 reference: None,
                 secondary_reference: None,
             },
-            test_insn(2, 0x11, 1),
             test_insn(3, 0x11, 1),
+            test_insn(4, 0x11, 1),
         ],
     );
     let config = FlowConfig {
@@ -331,9 +338,14 @@ fn flattened_method_with_reference_parameter_uses_move_object() {
 /// moved with `move-wide/from16`.
 #[test]
 fn flattened_method_with_wide_parameter_uses_move_wide() {
-    // Static id(J)J, registers 3, long param at v1/v2. Two blocks
-    // so the method is flattenable:
-    //   if-eqz v1, :done
+    // Static id(J)J, registers 3, long param at v1/v2. Three blocks
+    // so the method is flattenable. The branch reads a const int
+    // local, not the long parameter: `if-eqz` on a wide low half
+    // would not verify in the original (the flow type check refuses
+    // such methods, since ART would reject the original too), and
+    // the test is about the parameter move, not the branch condition.
+    //   const/4 v0, 0
+    //   if-eqz v0, :done
     //   return-wide v1
     // :done
     //   return-wide v1
@@ -343,19 +355,20 @@ fn flattened_method_with_wide_parameter_uses_move_wide() {
         true,
         3,
         2,
-        vec![0x0138, 0x0003, 0x0110, 0x0110],
+        vec![0x0012, 0x0038, 0x0003, 0x0110, 0x0110],
         vec![
+            test_insn(0, 0x12, 1),
             Instruction {
-                offset: 0,
+                offset: 1,
                 opcode: 0x38,
                 width: 2,
                 pseudo: None,
-                branch_targets: vec![3],
+                branch_targets: vec![4],
                 reference: None,
                 secondary_reference: None,
             },
-            test_insn(2, 0x10, 1),
             test_insn(3, 0x10, 1),
+            test_insn(4, 0x10, 1),
         ],
     );
     let config = FlowConfig {

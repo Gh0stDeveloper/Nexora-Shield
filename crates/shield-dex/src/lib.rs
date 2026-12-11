@@ -41,6 +41,7 @@ mod selector;
 mod serialization;
 mod strings;
 mod transform;
+mod typecheck;
 mod validator;
 
 pub use analysis::{BlockTypeState, RegisterType, TypeAnalysis, TypeAnalyzer};
@@ -88,4 +89,5 @@ pub use transform::{
     is_contract_name, DexRewriteAudit, DexRewriteVerifier, DexWriter, MetadataReducer,
     MetadataReductionReport, RenameConfig, RenamePass, RenameRecord, RenameReport, RenameResult,
 };
+pub use typecheck::flatten_preserves_register_types;
 pub use validator::{DexValidator, ValidationReport};

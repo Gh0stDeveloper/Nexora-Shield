@@ -213,6 +213,28 @@ pub fn assess_method(
             decode_sites,
         );
     }
+    // Control-flow flattening funnels every block through one
+    // packed-switch dispatcher, so ART must merge register types
+    // from every block end plus the method entry into a single
+    // dispatcher state, and every block starts from that merged
+    // state. A register whose type changes across blocks (d8
+    // routinely reuses a dead parameter register as scratch of a
+    // different type) merges to Conflict and ART rejects the
+    // flattened method with VerifyError at load time — the class
+    // itself fails verification before any code runs. Refuse such
+    // methods here, before the string plan is rebuilt against the
+    // rewrite set, so a refused method keeps its original body and
+    // its literals are never encoded without a decoder.
+    match crate::typecheck::flatten_preserves_register_types(dex, method_idx) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            return skipped(
+                "flattening would break register types (a register changes type across blocks; ART would reject the flattened method)",
+                cfg.blocks.len(),
+                decode_sites,
+            );
+        }
+    }
     no_reason(cfg.blocks.len(), decode_sites)
 }
 
