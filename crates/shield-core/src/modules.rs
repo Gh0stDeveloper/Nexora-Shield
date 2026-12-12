@@ -1989,111 +1989,229 @@ pub fn resolve_modules(
         region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
         warnings: Vec::new(),
     };
-    validate_selection(&mut resolved)?;
-    // Fase 2 Grupo 1: a response configured for a module whose
-    // response no runtime code reads (obfuscation, V1, A1/A2,
-    // M3) is recorded in guard.v1 but inert. Warn with the
-    // exact consequence instead of letting the profile look
-    // effective — the same honesty rule as the R4/R5
-    // signal-only warning.
-    for (id, choice) in &selection.choices {
-        if choice.response.is_some()
-            && resolved.enabled.contains(id)
-            && !module_card(*id).response_configurable
-        {
-            resolved.warnings.push(format!(
-                "a response is configured for module {} but its response has no runtime effect ({}): it is recorded in guard.v1 only; remove the response or accept that it changes nothing",
-                id.as_str(),
-                if *id == ModuleId::M3 {
-                    "zeroization is unconditional"
-                } else {
-                    "the module detects nothing at runtime"
-                }
-            ));
-        }
+    let (errors, warnings) =
+        validate_selection_collect(&resolved, selection, &SelectionValidationContext::default());
+    if let Some(first) = errors.into_iter().next() {
+        return Err(CoreError::InvalidRequest(first.message));
     }
+    resolved.warnings = warnings.into_iter().map(|issue| issue.message).collect();
     Ok(resolved)
 }
 
-/// Compatibility validation (plan §2.3). Rejects with an exact
-/// error; records the rest as warnings on the selection.
+/// Resolve with an explicit validation context (Fase 2 Grupo 2):
+/// the reusable validation API (`crate::selection_validation`)
+/// calls this so the Fase 3 server rejects invalid combinations
+/// before protecting, with every error and warning collected
+/// instead of only the first error. `resolve_modules` is this
+/// same path with the default (unknown) context, so the two can
+/// never disagree about what a selection means.
+pub(crate) fn resolve_modules_with_context(
+    base: ProfileBase,
+    selection: &ModuleSelection,
+    validation_mode: ValidationMode,
+    context: &SelectionValidationContext,
+) -> (
+    ResolvedModuleSelection,
+    Vec<SelectionIssue>,
+    Vec<SelectionIssue>,
+) {
+    // Rebuild the resolved selection exactly as resolve_modules
+    // does, then collect instead of failing on the first error.
+    let mut enabled = preset_modules(base);
+    for (id, choice) in &selection.choices {
+        if choice.enabled {
+            enabled.insert(*id);
+        } else {
+            enabled.remove(id);
+        }
+    }
+    let mut responses = BTreeMap::new();
+    for id in &enabled {
+        let explicit = selection.choices.get(id).and_then(|choice| choice.response);
+        let response = if base == ProfileBase::Maximum && id.is_runtime_response_module() {
+            ModuleResponse::Close
+        } else {
+            explicit.unwrap_or_else(|| default_response_for(*id, base))
+        };
+        responses.insert(*id, response);
+    }
+    let mut resolved = ResolvedModuleSelection {
+        base,
+        enabled,
+        responses,
+        o3_functions: sorted_unique(&selection.o3_functions),
+        v1_functions: sorted_unique(&selection.v1_functions),
+        o4_assets: sorted_unique(&selection.o4_assets),
+        o4_exclude: sorted_unique(&selection.o4_exclude),
+        validation_mode,
+        watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
+        region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
+        warnings: Vec::new(),
+    };
+    let (errors, warnings) = validate_selection_collect(&resolved, selection, context);
+    resolved.warnings = warnings.iter().map(|issue| issue.message.clone()).collect();
+    (resolved, errors, warnings)
+}
+
+/// One validation finding (Fase 2 Grupo 2): a stable machine
+/// code the native C++ client can switch on, the module it
+/// names (`None` for a whole-selection finding), and the exact
+/// human message. Codes are contract: they never change
+/// spelling within a catalog schema version, and every code
+/// has a declarative rule in
+/// `crate::selection_validation::COMPATIBILITY_RULES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionIssue {
+    pub code: &'static str,
+    pub module: Option<ModuleId>,
+    pub message: String,
+}
+
+impl SelectionIssue {
+    fn new(code: &'static str, module: Option<ModuleId>, message: String) -> Self {
+        Self {
+            code,
+            module,
+            message,
+        }
+    }
+}
+
+/// Facts outside the selection itself that decide whether a
+/// selected module can apply (Fase 2 Grupo 2). Every field is
+/// optional: `None` means "not known yet" and the validator
+/// says so where the unknown matters (O4's contract), instead
+/// of guessing. The Fase 3 server fills these from the uploaded
+/// APK's preflight before protecting; `resolve_modules` (the
+/// profile path) passes the default unknown context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionValidationContext {
+    /// Legacy `control-flow` toggle, when known. `None` uses
+    /// the base profile's default (Maximum/Custom on,
+    /// Standard/Hardened off) — the same default the profile
+    /// resolver applies.
+    pub control_flow: Option<bool>,
+    /// Rule D4 cached-verdict opt-in. Explicit opt-in only,
+    /// default off; a complement, never a substitute for a
+    /// fresh verdict.
+    pub cached_verdict_opt_in: bool,
+    /// The APK's declared minSdk, when known.
+    pub apk_min_sdk: Option<u32>,
+    /// Whether the APK ships its own `lib/` libraries.
+    pub has_native_libraries: Option<bool>,
+    /// Assets eligible for O4 sealing, when counted.
+    pub eligible_asset_count: Option<usize>,
+    /// Whether the signed `guard.v1` will be bound.
+    pub guard_bound: Option<bool>,
+    /// Whether the data-protection stage is on (O4's key).
+    pub data_protection: Option<bool>,
+    /// Whether the protector user's own Google Cloud project
+    /// number is configured (A1). The number itself never
+    /// travels here; only whether it exists.
+    pub cloud_project_configured: Option<bool>,
+}
+
+/// Compatibility validation (plan §2.3), Fase 2 Grupo 2 matrix:
+/// collects every error and warning instead of stopping at the
+/// first, each with a stable code (see [`SelectionIssue`]).
 ///
-/// Rejected:
-/// * O3 and V1 covering the same function (the overlap is named).
+/// Rejected (exact error, module/function named):
+/// * interval outside its range, including an explicit 0
+///   (0 used to read as "omitted" and silently default);
+/// * malformed/reserved/contradictory O4 asset lists;
+/// * malformed `o3-functions`/`v1-functions` names (they could
+///   never match a method and used to pass silently to a
+///   not-found record at transform time);
+/// * O3 and V1 covering the same function;
+/// * O4 with a named asset list when known APK facts already
+///   prove a named asset cannot seal (protect would refuse
+///   closed later; the server rejects before protecting).
 ///
-/// Warned, not rejected (the run cannot know what the validator
-/// cannot see):
-/// * A1 attestation needs internet — whether the user's app works
-///   offline is unknowable here, so this is a recorded warning,
-///   not a rejection.
-/// * M4 close + A2 report: if the app closes on capture, the
-///   report is sent before closing or not sent at all.
-/// * V1 enabled without marked critical functions: V1 applies to
-///   no function until functions are marked.
-/// * O3 and V1 both enabled with an empty function list on either
-///   side: the overlap check cannot run until functions are marked.
+/// Warned, not rejected (legitimate but inert or misleading —
+/// nothing passes in silence):
+/// * everything Fase 1/2 Grupo 1 already warned about;
+/// * O3 without a list outside Maximum (inert, or all-eligible
+///   under Custom's default control-flow), O3 list without O3;
+/// * O4 selected while its contract is unverified or known to
+///   fail (minSdk, `lib/`, data-protection, no eligible asset);
+/// * a preset module explicitly disabled (allowed — each
+///   method is the user's option — but the build no longer
+///   matches the preset it is named after, Maximum above all);
+/// * a softer response configured under Maximum (overridden
+///   to `close` by the preset definition);
+/// * a response on a disabled module, duplicate list entries;
+/// * `mixed`/`online` without A1 (the mode then changes
+///   nothing), A2's local in-process queue (delivery is
+///   Fase 3), cached-verdict opt-in without A1 or in local
+///   mode, and its complement-only meaning with A1;
+/// * R7's prevention applying whatever response was set, M3
+///   explicitly disabled (zeroization is unconditional);
+/// * an empty selection, and guard-bound modules when the
+///   guard is known not to bind.
 #[allow(clippy::too_many_lines)] // one validation block per module family, kept in selection order
-fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
-    // Grupo 3 (M1): the watchdog interval is bounded — below
-    // 1 s the wakeup cost stops being negligible, beyond
-    // 300 s the watchdog is decoration. Rejected with the
-    // exact range, never silently clamped at protect time
-    // (the runtime clamps only a hand-written manifest).
-    if resolved.watchdog_interval_seconds != 0
-        && !(1..=300).contains(&resolved.watchdog_interval_seconds)
-    {
-        return Err(CoreError::InvalidRequest(format!(
-            "m1-interval-seconds must be between 1 and 300 (got {}): omit it for the 5 second default",
-            resolved.watchdog_interval_seconds
-        )));
+pub(crate) fn validate_selection_collect(
+    resolved: &ResolvedModuleSelection,
+    selection: &ModuleSelection,
+    context: &SelectionValidationContext,
+) -> (Vec<SelectionIssue>, Vec<SelectionIssue>) {
+    let mut errors: Vec<SelectionIssue> = Vec::new();
+    let mut warnings: Vec<SelectionIssue> = Vec::new();
+    let enabled = |id: ModuleId| resolved.enabled.contains(&id);
+    // Grupo 3 (M1/M2): intervals are bounded; an explicit 0 is
+    // outside the range, not a silent default.
+    for (id, key, value, max, default) in [
+        (
+            ModuleId::M1,
+            "m1-interval-seconds",
+            selection.watchdog_interval_seconds,
+            300_u64,
+            5_u64,
+        ),
+        (
+            ModuleId::M2,
+            "m2-interval-seconds",
+            selection.region_interval_seconds,
+            3600_u64,
+            15_u64,
+        ),
+    ] {
+        if let Some(seconds) = value {
+            if !(1..=max).contains(&seconds) {
+                errors.push(SelectionIssue::new(
+                    "interval_out_of_range",
+                    Some(id),
+                    format!(
+                        "{key} must be between 1 and {max} (got {seconds}): omit it for the {default} second default"
+                    ),
+                ));
+            } else if !enabled(id) {
+                warnings.push(SelectionIssue::new(
+                    "interval_without_module",
+                    Some(id),
+                    format!(
+                        "{key} is set but {} is not enabled: the interval has no effect",
+                        id.as_str()
+                    ),
+                ));
+            }
+        }
     }
-    if resolved.watchdog_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M1) {
-        resolved.warnings.push(
-            "m1-interval-seconds is set but m1 is not enabled: no watchdog runs, so the interval has no effect"
-                .to_owned(),
-        );
+    if enabled(ModuleId::M2) && !enabled(ModuleId::M1) {
+        warnings.push(SelectionIssue::new(
+            "m2_without_m1",
+            Some(ModuleId::M2),
+            "m2 is enabled without m1: code-region re-hash runs at protected-use points throttled by m2-interval-seconds, not in the background (no watchdog thread runs)".to_owned(),
+        ));
     }
-    // Grupo 3 (M2): the region interval is bounded the same
-    // way (1-3600 s; re-hashing signed code pages more
-    // often than every second is pure CPU burn).
-    if resolved.region_interval_seconds != 0
-        && !(1..=3600).contains(&resolved.region_interval_seconds)
-    {
-        return Err(CoreError::InvalidRequest(format!(
-            "m2-interval-seconds must be between 1 and 3600 (got {}): omit it for the 15 second default",
-            resolved.region_interval_seconds
-        )));
+    if enabled(ModuleId::M4) && !enabled(ModuleId::M1) {
+        warnings.push(SelectionIssue::new(
+            "m4_without_m1",
+            Some(ModuleId::M4),
+            "m4 is enabled without m1: capture response only fires at protected-use points, not in the background (no watchdog thread runs)".to_owned(),
+        ));
     }
-    if resolved.region_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M2) {
-        resolved.warnings.push(
-            "m2-interval-seconds is set but m2 is not enabled: no region re-hash runs, so the interval has no effect"
-                .to_owned(),
-        );
-    }
-    // Grupo 3 (M2 without M1): defined behaviour — the
-    // region check runs at protected-use points throttled
-    // by the region interval (like R6), baseline at first
-    // use. Warned, not rejected.
-    if resolved.enabled.contains(&ModuleId::M2) && !resolved.enabled.contains(&ModuleId::M1) {
-        resolved.warnings.push(
-            "m2 is enabled without m1: code-region re-hash runs at protected-use points throttled by m2-interval-seconds, not in the background (no watchdog thread runs)"
-                .to_owned(),
-        );
-    }
-    // Grupo 3 (M4): without the M1 watchdog, capture only
-    // fires at protected-use points, never in the
-    // background. Warned, not rejected — use-point capture
-    // is a legitimate cheaper configuration.
-    if resolved.enabled.contains(&ModuleId::M4) && !resolved.enabled.contains(&ModuleId::M1) {
-        resolved.warnings.push(
-            "m4 is enabled without m1: capture response only fires at protected-use points, not in the background (no watchdog thread runs)"
-                .to_owned(),
-        );
-    }
-    // Grupo 4 (O4): asset lists name APK entries the packer
-    // will seal; a malformed, reserved or self-contradictory
-    // list is rejected here with the exact path, never
-    // silently reinterpreted at protect time.
+    // Grupo 4 (O4): malformed, reserved or contradictory lists
+    // are rejected here with the exact path.
     for (key, paths) in [
         ("o4-assets", &resolved.o4_assets),
         ("o4-exclude", &resolved.o4_exclude),
@@ -2106,9 +2224,13 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
                     .split('/')
                     .any(|segment| segment.is_empty() || segment == "." || segment == "..")
             {
-                return Err(CoreError::InvalidRequest(format!(
-                    "{key} entry '{path}' is not an encryptable assets/ path: o4 encrypts only the app's own assets/ files, never assets/nexora-shield/ and never Android-read resources (AndroidManifest.xml, resources.arsc, res/)"
-                )));
+                errors.push(SelectionIssue::new(
+                    "o4_asset_path_invalid",
+                    Some(ModuleId::O4),
+                    format!(
+                        "{key} entry '{path}' is not an encryptable assets/ path: o4 encrypts only the app's own assets/ files, never assets/nexora-shield/ and never Android-read resources (AndroidManifest.xml, resources.arsc, res/)"
+                    ),
+                ));
             }
         }
     }
@@ -2117,24 +2239,127 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
         .iter()
         .find(|path| resolved.o4_exclude.contains(path))
     {
-        return Err(CoreError::InvalidRequest(format!(
-            "asset '{path}' is in both o4-assets and o4-exclude: choose one"
-        )));
+        errors.push(SelectionIssue::new(
+            "o4_asset_in_both_lists",
+            Some(ModuleId::O4),
+            format!("asset '{path}' is in both o4-assets and o4-exclude: choose one"),
+        ));
     }
-    if (!resolved.o4_assets.is_empty() || !resolved.o4_exclude.is_empty())
-        && !resolved.enabled.contains(&ModuleId::O4)
+    if (!resolved.o4_assets.is_empty() || !resolved.o4_exclude.is_empty()) && !enabled(ModuleId::O4)
     {
-        resolved.warnings.push(
-            "o4-assets/o4-exclude are set but o4 is not enabled: no asset is encrypted, so the lists have no effect"
-                .to_owned(),
-        );
+        warnings.push(SelectionIssue::new(
+            "o4_lists_without_o4",
+            Some(ModuleId::O4),
+            "o4-assets/o4-exclude are set but o4 is not enabled: no asset is encrypted, so the lists have no effect".to_owned(),
+        ));
     }
-    if resolved.enabled.contains(&ModuleId::O3) && resolved.enabled.contains(&ModuleId::V1) {
-        // Grupo 5: compare normalized names, so the
-        // descriptor form (`Lcom/example/C;.m`) cannot
-        // smuggle an overlap past the canonical form
-        // (`com.example.C.m`) — the transform-time checks
-        // on both sides normalize the same way.
+    // Fase 2 Grupo 2 (O4 contract): selection alone cannot know
+    // minSdk / lib/ / eligible assets / data-protection. Unknown
+    // is warned as unverified; known-bad is warned as will-not-
+    // apply, and with a named list it is rejected, mirroring
+    // the protect-time refusal for a named asset.
+    if enabled(ModuleId::O4) {
+        let mut blockers: Vec<String> = Vec::new();
+        if let Some(sdk) = context.apk_min_sdk {
+            if sdk < 28 {
+                blockers.push(format!(
+                    "the APK declares minSdk {sdk} and o4 requires minSdk 28"
+                ));
+            }
+        }
+        if context.has_native_libraries == Some(true) {
+            blockers.push(
+                "the APK ships lib/ libraries and o4 cannot prove their asset access stays on AssetManager.open".to_owned(),
+            );
+        }
+        if context.data_protection == Some(false) {
+            blockers.push(
+                "data-protection is off and o4's per-asset key comes from its schedule".to_owned(),
+            );
+        }
+        if context.eligible_asset_count == Some(0) {
+            blockers.push("the APK has no eligible assets/ files to encrypt".to_owned());
+        }
+        if !blockers.is_empty() {
+            let joined = blockers.join("; ");
+            if resolved.o4_assets.is_empty() {
+                warnings.push(SelectionIssue::new(
+                    "o4_will_not_apply",
+                    Some(ModuleId::O4),
+                    format!(
+                        "o4 is enabled but will encrypt nothing and record as not applied: {joined}"
+                    ),
+                ));
+            } else {
+                errors.push(SelectionIssue::new(
+                    "o4_named_asset_cannot_seal",
+                    Some(ModuleId::O4),
+                    format!(
+                        "o4-assets names assets that cannot be sealed: {joined}; refusing to ship them unencrypted"
+                    ),
+                ));
+            }
+        } else if context.apk_min_sdk.is_none()
+            || context.has_native_libraries.is_none()
+            || context.data_protection.is_none()
+            || context.eligible_asset_count.is_none()
+        {
+            warnings.push(SelectionIssue::new(
+                "o4_contract_unverified",
+                Some(ModuleId::O4),
+                "o4 is enabled but its contract is not verified yet (minSdk 28, no lib/ libraries, data-protection on, at least one eligible assets/ file read only with AssetManager.open): whether it applies is decided against the APK at protect time and recorded in the evidence".to_owned(),
+            ));
+        }
+    }
+    // Function lists: malformed names can never match a method;
+    // duplicates (including descriptor/canonical twins) are
+    // de-duplicated but no longer silently.
+    for (id, key, names) in [
+        (ModuleId::O3, "o3-functions", &selection.o3_functions),
+        (ModuleId::V1, "v1-functions", &selection.v1_functions),
+    ] {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for name in names {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !valid_function_name(trimmed) {
+                errors.push(SelectionIssue::new(
+                    "function_name_malformed",
+                    Some(id),
+                    format!(
+                        "{key} entry '{trimmed}' is not a function name: expected com.example.Class.method or Lcom/example/Class;.method (no wildcards, signatures or spaces); it could never match a method"
+                    ),
+                ));
+                continue;
+            }
+            if !seen.insert(normalize_function_name(trimmed)) {
+                warnings.push(SelectionIssue::new(
+                    "duplicate_list_entry",
+                    Some(id),
+                    format!("{key} entry '{trimmed}' is duplicated: it is counted once"),
+                ));
+            }
+        }
+    }
+    for (key, paths) in [
+        ("o4-assets", &selection.o4_assets),
+        ("o4-exclude", &selection.o4_exclude),
+    ] {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for path in paths {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && !seen.insert(trimmed) {
+                warnings.push(SelectionIssue::new(
+                    "duplicate_list_entry",
+                    Some(ModuleId::O4),
+                    format!("{key} entry '{trimmed}' is duplicated: it is counted once"),
+                ));
+            }
+        }
+    }
+    if enabled(ModuleId::O3) && enabled(ModuleId::V1) {
         let v1_normalized: BTreeSet<String> = resolved
             .v1_functions
             .iter()
@@ -2151,90 +2376,325 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
                 .map(|name| format!("'{name}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(CoreError::InvalidRequest(format!(
-                "modules o3 and v1 must not cover the same function: {names} is in both o3-functions and v1-functions; apply o3 or v1 to each function, never both"
-            )));
+            errors.push(SelectionIssue::new(
+                "o3_v1_same_function",
+                Some(ModuleId::O3),
+                format!(
+                    "modules o3 and v1 must not cover the same function: {names} is in both o3-functions and v1-functions; apply o3 or v1 to each function, never both"
+                ),
+            ));
         }
         if resolved.o3_functions.is_empty() && !resolved.v1_functions.is_empty() {
-            // Grupo 4: no O3 list under a flattening preset
-            // means all-eligible; V1-marked functions are
-            // excluded at transform time and recorded, so the
-            // overlap rule still holds per function.
-            resolved.warnings.push(
-                "o3 has no marked functions and v1 does: if the profile flattens eligible methods (Maximum), v1-marked functions are excluded from o3 at transform time and recorded in the evidence"
-                    .to_owned(),
-            );
+            warnings.push(SelectionIssue::new(
+                "o3_no_list_v1_marked_exclusion",
+                Some(ModuleId::O3),
+                "o3 has no marked functions and v1 does: if the profile flattens eligible methods (Maximum), v1-marked functions are excluded from o3 at transform time and recorded in the evidence".to_owned(),
+            ));
         }
     }
-    if resolved.enabled.contains(&ModuleId::V1) && resolved.v1_functions.is_empty() {
-        resolved.warnings.push(
-            "v1 is enabled without marked critical functions: v1 applies to no function until critical functions are marked in v1-functions"
-                .to_owned(),
-        );
+    // Fase 2 Grupo 2 (O3 scope): without a list O3 flattens
+    // all eligible methods only where the profile flattens
+    // (Maximum, or Custom's default control-flow); elsewhere
+    // it applies to nothing. Neither passes in silence now.
+    if enabled(ModuleId::O3) && resolved.o3_functions.is_empty() {
+        let control_flow = context
+            .control_flow
+            .unwrap_or_else(|| crate::default_dex_layers_for_base(resolved.base).1);
+        if resolved.base != ProfileBase::Maximum {
+            if control_flow {
+                warnings.push(SelectionIssue::new(
+                    "o3_without_functions_all_eligible",
+                    Some(ModuleId::O3),
+                    "o3 is enabled without o3-functions and the profile flattens eligible methods: o3 applies to every eligible method (v1-marked excluded), with its size and performance cost; mark functions in o3-functions to restrict it".to_owned(),
+                ));
+            } else {
+                warnings.push(SelectionIssue::new(
+                    "o3_without_functions_inert",
+                    Some(ModuleId::O3),
+                    "o3 is enabled without o3-functions and this profile does not flatten eligible methods: o3 applies to nothing and records as not applied; mark functions in o3-functions or use Maximum".to_owned(),
+                ));
+            }
+        }
     }
-    // Grupo 5 (V1): marked functions without the module
-    // virtualize nothing by V1 — warned, like the O4 lists,
-    // so the list is never silently inert. (The legacy
-    // auto-eligible VM path is a separate control; it does
-    // not read this list.)
-    if !resolved.v1_functions.is_empty() && !resolved.enabled.contains(&ModuleId::V1) {
-        resolved.warnings.push(
-            "v1-functions are set but v1 is not enabled: no function is virtualized by module v1, so the list has no effect"
-                .to_owned(),
-        );
+    if !resolved.o3_functions.is_empty() && !enabled(ModuleId::O3) {
+        warnings.push(SelectionIssue::new(
+            "o3_functions_without_o3",
+            Some(ModuleId::O3),
+            "o3-functions are set but o3 is not enabled: no function is flattened by module o3, so the list has no effect".to_owned(),
+        ));
     }
-    // Grupo 2 (R4/R5): root and emulator are signal-only —
-    // a configured close/degrade response never blocks on
-    // their signals alone, so the user is warned at selection
-    // time instead of discovering it at runtime.
+    if enabled(ModuleId::V1) && resolved.v1_functions.is_empty() {
+        warnings.push(SelectionIssue::new(
+            "v1_without_functions",
+            Some(ModuleId::V1),
+            "v1 is enabled without marked critical functions: v1 applies to no function until critical functions are marked in v1-functions".to_owned(),
+        ));
+    }
+    if !resolved.v1_functions.is_empty() && !enabled(ModuleId::V1) {
+        warnings.push(SelectionIssue::new(
+            "v1_functions_without_v1",
+            Some(ModuleId::V1),
+            "v1-functions are set but v1 is not enabled: no function is virtualized by module v1, so the list has no effect".to_owned(),
+        ));
+    }
+    // Grupo 2 (R4/R5): signal-only cap.
     for id in [ModuleId::R4, ModuleId::R5] {
-        if resolved.enabled.contains(&id)
+        if enabled(id)
             && matches!(
                 resolved.response_for(id),
                 ModuleResponse::Close | ModuleResponse::Degrade
             )
         {
-            resolved.warnings.push(format!(
-                "{} is signal-only: root/emulator signals alone never block, so its {} response only takes part in a blocking response combined with a grave signal from another module",
-                id.as_str(),
-                resolved.response_for(id).as_str()
+            warnings.push(SelectionIssue::new(
+                "signal_only_response_capped",
+                Some(id),
+                format!(
+                    "{} is signal-only: root/emulator signals alone never block, so its {} response only takes part in a blocking response combined with a grave signal from another module",
+                    id.as_str(),
+                    resolved.response_for(id).as_str()
+                ),
             ));
         }
     }
-    if resolved.enabled.contains(&ModuleId::A1) {
-        resolved.warnings.push(
-            "a1 attestation needs internet: if the protected app is meant to work offline, a1 cannot verify anything while offline"
-                .to_owned(),
-        );
-        // Grupo 6 (A1): the mode decides whether A1 can act at
-        // all, and online mode is fail-closed against a server
-        // that does not exist yet (Fase 3). Warned with the
-        // exact consequence, never silently reinterpreted.
-        match resolved.validation_mode {
-            ValidationMode::Local => resolved.warnings.push(
-                "a1 is enabled with validation mode local: online attestation has no transport in local mode, so a1 records as not applied and only on-device checks run; choose validation mixed or online for a1 to act"
-                    .to_owned(),
+    // Fase 2 Grupo 2 (R7): prevention is unconditional once
+    // applied; the response only governs the overlay signal,
+    // which no production collector fills today.
+    if enabled(ModuleId::R7) {
+        warnings.push(SelectionIssue::new(
+            "r7_prevention_regardless_of_response",
+            Some(ModuleId::R7),
+            format!(
+                "r7 prevention (FLAG_SECURE and obscured-touch filtering) applies whatever response is configured ({}): the response only governs the overlay.window_present signal, and no production collector fills that observation today, so close/degrade do not make r7 detect overlays",
+                resolved.response_for(ModuleId::R7).as_str()
             ),
-            ValidationMode::Online => resolved.warnings.push(
-                "a1 with validation mode online does not boot without a server verdict (fail-closed), and the attestation server is Fase 3: until that transport exists an online build will not start"
-                    .to_owned(),
-            ),
-            ValidationMode::Mixed => resolved.warnings.push(
-                "a1 with validation mode mixed runs offline on local checks with server verification pending until the Fase 3 transport exists; a manipulation verdict then blocks the app"
-                    .to_owned(),
-            ),
+        ));
+    }
+    // Fase 2 Grupo 2 (preset deviation): disabling a preset
+    // module is allowed (each method is the user's option,
+    // Maximum+STRONG fixes responses, not membership) but the
+    // build no longer matches the preset it is named after.
+    if resolved.base != ProfileBase::Custom {
+        for id in preset_modules(resolved.base) {
+            if selection
+                .choices
+                .get(&id)
+                .is_some_and(|choice| !choice.enabled)
+            {
+                warnings.push(SelectionIssue::new(
+                    "preset_module_disabled",
+                    Some(id),
+                    format!(
+                        "module {} is disabled although the {} preset includes it: the build keeps the {} name and its other defaults but no longer matches the preset{}",
+                        id.as_str(),
+                        resolved.base.as_str(),
+                        resolved.base.as_str(),
+                        if resolved.base == ProfileBase::Maximum {
+                            "; Maximum's close responses and STRONG gating still apply to what remains"
+                        } else {
+                            ""
+                        }
+                    ),
+                ));
+            }
         }
     }
-    if resolved.enabled.contains(&ModuleId::M4)
-        && resolved.response_for(ModuleId::M4) == ModuleResponse::Close
-        && resolved.enabled.contains(&ModuleId::A2)
-    {
-        resolved.warnings.push(
-            "m4 closes the app on capture and a2 is enabled: the a2 report is attempted before the wipe and close, bounded to 2 seconds, or not sent at all (queued events do not survive the close)"
-                .to_owned(),
-        );
+    // Fase 2 Grupo 2 (Maximum override + response placement).
+    for (id, choice) in &selection.choices {
+        if let Some(response) = choice.response {
+            if !choice.enabled || !enabled(*id) {
+                warnings.push(SelectionIssue::new(
+                    "response_on_disabled_module",
+                    Some(*id),
+                    format!(
+                        "a {} response is configured for module {} but the module is disabled: the response has no effect",
+                        response.as_str(),
+                        id.as_str()
+                    ),
+                ));
+            } else if resolved.base == ProfileBase::Maximum
+                && id.is_runtime_response_module()
+                && response != ModuleResponse::Close
+            {
+                warnings.push(SelectionIssue::new(
+                    "maximum_response_overridden",
+                    Some(*id),
+                    format!(
+                        "module {} is configured with response {} but Maximum fixes every defence response to close: the configured response is overridden, not applied",
+                        id.as_str(),
+                        response.as_str()
+                    ),
+                ));
+            } else if !module_card(*id).response_configurable {
+                warnings.push(SelectionIssue::new(
+                    "response_not_configurable_inert",
+                    Some(*id),
+                    format!(
+                        "a response is configured for module {} but its response has no runtime effect ({}): it is recorded in guard.v1 only; remove the response or accept that it changes nothing",
+                        id.as_str(),
+                        if *id == ModuleId::M3 {
+                            "zeroization is unconditional"
+                        } else {
+                            "the module detects nothing at runtime"
+                        }
+                    ),
+                ));
+            }
+        }
     }
-    Ok(())
+    // Fase 2 Grupo 2 (M3 off): zeroization is compiled in.
+    if selection
+        .choices
+        .get(&ModuleId::M3)
+        .is_some_and(|choice| !choice.enabled)
+    {
+        warnings.push(SelectionIssue::new(
+            "m3_disabled_zeroization_unconditional",
+            Some(ModuleId::M3),
+            "m3 is disabled but key/plaintext zeroization is unconditional in the runtime: disabling m3 only stops recording it, it does not reintroduce plain buffers".to_owned(),
+        ));
+    }
+    // A1 + validation mode (Grupo 6), plus the mode without A1.
+    if enabled(ModuleId::A1) {
+        warnings.push(SelectionIssue::new(
+            "a1_needs_internet",
+            Some(ModuleId::A1),
+            "a1 attestation needs internet: if the protected app is meant to work offline, a1 cannot verify anything while offline".to_owned(),
+        ));
+        match resolved.validation_mode {
+            ValidationMode::Local => warnings.push(SelectionIssue::new(
+                "a1_local_not_applied",
+                Some(ModuleId::A1),
+                "a1 is enabled with validation mode local: online attestation has no transport in local mode, so a1 records as not applied and only on-device checks run; choose validation mixed or online for a1 to act".to_owned(),
+            )),
+            ValidationMode::Online => warnings.push(SelectionIssue::new(
+                "a1_online_fail_closed_no_server",
+                Some(ModuleId::A1),
+                "a1 with validation mode online does not boot without a server verdict (fail-closed), and the attestation server is Fase 3: until that transport exists an online build will not start".to_owned(),
+            )),
+            ValidationMode::Mixed => warnings.push(SelectionIssue::new(
+                "a1_mixed_pending_no_server",
+                Some(ModuleId::A1),
+                "a1 with validation mode mixed runs offline on local checks with server verification pending until the Fase 3 transport exists; a manipulation verdict then blocks the app".to_owned(),
+            )),
+        }
+        if context.cloud_project_configured == Some(false)
+            && resolved.validation_mode != ValidationMode::Local
+        {
+            warnings.push(SelectionIssue::new(
+                "a1_will_not_apply_no_cloud_project",
+                Some(ModuleId::A1),
+                "a1 is enabled but no Google Cloud project number is configured: a1 records as not applied with that exact reason (the number is the protector user's and is never invented)".to_owned(),
+            ));
+        }
+    } else if resolved.validation_mode != ValidationMode::Local {
+        warnings.push(SelectionIssue::new(
+            "validation_mode_without_a1",
+            None,
+            format!(
+                "validation mode {} is chosen but a1 is not enabled: the mode only governs a1 online attestation, so it changes nothing{}",
+                resolved.validation_mode.as_str(),
+                if enabled(ModuleId::A2) {
+                    " (a2 queues locally in every mode until the Fase 3 transport exists)"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+    // Cached verdict (rule D4): explicit opt-in, complement only.
+    if context.cached_verdict_opt_in {
+        if !enabled(ModuleId::A1) {
+            warnings.push(SelectionIssue::new(
+                "cached_verdict_without_a1",
+                Some(ModuleId::A1),
+                "cached-verdict opt-in is set but a1 is not enabled: no verdict is ever requested or cached, so the opt-in has no effect".to_owned(),
+            ));
+        } else if resolved.validation_mode == ValidationMode::Local {
+            warnings.push(SelectionIssue::new(
+                "cached_verdict_local_mode",
+                Some(ModuleId::A1),
+                "cached-verdict opt-in is set with validation mode local: a1 does not verify in local mode, so no cached verdict can cover anything".to_owned(),
+            ));
+        } else {
+            warnings.push(SelectionIssue::new(
+                "cached_verdict_complement_only",
+                Some(ModuleId::A1),
+                "cached-verdict opt-in is set: a fresh signed verdict may cover an offline boot only within its TTL (24 h cap) and fresh verification stays pending; it is a complement, never a substitute, and needs the Fase 3 server to issue verdicts".to_owned(),
+            ));
+        }
+    }
+    // A2 delivery is Fase 3 in every mode; the queue is local
+    // and in-process.
+    if enabled(ModuleId::A2) {
+        warnings.push(SelectionIssue::new(
+            "a2_queue_local_no_delivery",
+            Some(ModuleId::A2),
+            format!(
+                "a2 events queue locally in-process (validation mode {}): nothing is delivered until the Fase 3 server transport exists, and queued events do not survive the process closing",
+                resolved.validation_mode.as_str()
+            ),
+        ));
+    }
+    if enabled(ModuleId::M4)
+        && resolved.response_for(ModuleId::M4) == ModuleResponse::Close
+        && enabled(ModuleId::A2)
+    {
+        warnings.push(SelectionIssue::new(
+            "m4_close_a2_report_order",
+            Some(ModuleId::M4),
+            "m4 closes the app on capture and a2 is enabled: the a2 report is attempted before the wipe and close, bounded to 2 seconds, or not sent at all (queued events do not survive the close)".to_owned(),
+        ));
+    }
+    // Guard-bound modules with a known-unbound guard (R6 is
+    // the named candidate; the rule is the registry's).
+    if context.guard_bound == Some(false) {
+        for id in &resolved.enabled {
+            if module_card(*id).requirements.requires_guard_bound {
+                warnings.push(SelectionIssue::new(
+                    "module_will_not_apply_without_guard",
+                    Some(*id),
+                    format!(
+                        "module {} requires the signed guard.v1 manifest bound and this build does not bind it: {} records as not applied with that reason",
+                        id.as_str(),
+                        id.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    if resolved.enabled.is_empty() {
+        warnings.push(SelectionIssue::new(
+            "empty_selection",
+            None,
+            "no module is selected: the build applies no Fase 1 module protection (the base policy's own stages are separate); select modules or choose a preset".to_owned(),
+        ));
+    }
+    (errors, warnings)
+}
+
+/// Whether a marked function name can ever match a method:
+/// canonical `com.example.Class.method` or descriptor
+/// `Lcom/example/Class;.method`, identifier segments only.
+/// Wildcards, signatures, spaces and empty segments are
+/// malformed and rejected at selection time instead of
+/// surfacing as a silent not-found at transform time.
+fn valid_function_name(name: &str) -> bool {
+    let normalized = normalize_function_name(name);
+    if normalized != name && !name.starts_with('L') {
+        return false;
+    }
+    let segments: Vec<&str> = normalized.split('.').collect();
+    segments.len() >= 2
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_alphabetic() || first == '_' || first == '$')
+                && segment
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+        })
 }
 
 /// Normalize a marked function name: accept both the
@@ -2561,15 +3021,25 @@ mod tests {
             .all(|m| m.response == ModuleResponse::LogOnly));
         assert_eq!(resolved.validation_mode, ValidationMode::Mixed);
         // O3/V1 function sets are what the groups read.
+        // Fase 2 Grupo 2: names must be real function names
+        // (single-segment placeholders are malformed and
+        // rejected); sorting/de-duplication is unchanged.
         let selection = ModuleSelection {
-            o3_functions: vec!["b".to_owned(), "a".to_owned(), "a".to_owned()],
-            v1_functions: vec!["c".to_owned()],
+            o3_functions: vec![
+                "com.example.B.b".to_owned(),
+                "com.example.A.a".to_owned(),
+                "com.example.A.a".to_owned(),
+            ],
+            v1_functions: vec!["com.example.C.c".to_owned()],
             ..Default::default()
         };
         let resolved = resolve_modules(ProfileBase::Maximum, &selection, ValidationMode::Online)
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(resolved.functions_for(ModuleId::O3), ["a", "b"]);
-        assert_eq!(resolved.functions_for(ModuleId::V1), ["c"]);
+        assert_eq!(
+            resolved.functions_for(ModuleId::O3),
+            ["com.example.A.a", "com.example.B.b"]
+        );
+        assert_eq!(resolved.functions_for(ModuleId::V1), ["com.example.C.c"]);
         assert_eq!(resolved.functions_for(ModuleId::R1).len(), 0);
         assert!(resolved
             .functions_for(ModuleId::O3)

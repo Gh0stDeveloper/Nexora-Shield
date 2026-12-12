@@ -39,7 +39,7 @@ Dos reglas que el catálogo nunca rompe:
 
 ## 2. Versionado
 
-`schema_version` (hoy `1`) identifica la forma exacta del
+`schema_version` (hoy `2`; la 2 añade `compatibility_rules`, la matriz de compatibilidad como datos, sección 10) identifica la forma exacta del
 documento. Sube ante cualquier cambio incompatible (campo retirado
 o renombrado, string de enum cambiado, semántica cambiada) y
 también ante campos aditivos, para que el cliente nativo fije la
@@ -51,11 +51,12 @@ ortografía dentro de una versión.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "modules": [ … 18 tarjetas, en orden de registro … ],
   "presets": [ … standard, hardened, maximum, custom … ],
   "responses": [ … close, degrade, notify, log-only … ],
-  "validation_modes": [ … local, mixed, online … ]
+  "validation_modes": [ … local, mixed, online … ],
+  "compatibility_rules": [ … la matriz de compatibilidad como datos … ]
 }
 ```
 
@@ -161,7 +162,7 @@ detección, pero en M4 degrada.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "modules": [
     {
       "id": "o1",
@@ -207,7 +208,144 @@ detección, pero en M4 degrada.
 }
 ```
 
-## 10. Límites del contrato
+## 10. Matriz de compatibilidad (`compatibility_rules[]`)
+
+La matriz completa — 18 módulos × 4 presets × respuestas
+configurables × 3 modos de validación — viaja como datos
+declarativos para que la app muestre incompatibilidades sin
+reimplementar reglas. Cada regla:
+
+| Campo | Tipo | Semántica |
+|---|---|---|
+| `id` | string | Código estable de la regla. Los hallazgos de la API de validación (sección 11) lo llevan como `code`. |
+| `severity` | string | `error`: la combinación se rechaza antes de proteger. `warning`: se permite y queda registrada con su consecuencia exacta; nada inerte o engañoso pasa en silencio. |
+| `module_ids` | string[] | Módulos que la regla involucra (`[]` = selección entera). |
+| `condition` | string | Condición estable que nombra cuándo salta la regla. Es ayuda de presentación/pre-aviso, no un lenguaje de evaluación. |
+| `description` | string | Qué significa, en palabras simples, para mostrar al usuario. |
+
+Criterio de severidad: `error` solo para lo que no se puede
+honrar tal como está escrito (O3 y V1 sobre la misma función,
+nombres de función o rutas de asset mal formados, intervalos
+fuera de rango incluido un 0 explícito, un asset nombrado que
+ya se sabe que no puede sellarse). Todo lo demás legítimo pero
+inerte o engañoso es `warning`: O3 sin lista fuera de Maximum,
+O4 sin verificar su contrato o con un bloqueo conocido,
+respuesta en módulo no configurable o apagado, respuesta suave
+bajo Maximum (se sobrescribe a `close`), modo mixed/online sin
+A1, A2 encolando en local hasta la Fase 3, opt-in de veredicto
+en caché sin A1 o en local, R7 previniendo con cualquier
+respuesta, M3 desactivado con el borrado incondicional,
+selección vacía, módulos que exigen guard vinculado sin él.
+
+Desactivar un módulo del preset — también bajo Maximum — es
+`warning`, no `error`: cada método es opción del usuario y
+Maximum+STRONG fija las respuestas, no la membresía. El build
+conserva el nombre del preset pero ya no coincide con él, y
+eso queda registrado nombrando el módulo.
+
+La evaluación exacta **no** vive en estos datos: varias reglas
+dependen de los defectos del preset, del contenido de las
+listas o de hechos del APK (minSdk, `lib/`, assets elegibles,
+guard vinculado, número de proyecto Cloud configurado). La
+única fuente de verdad de la evaluación es la API de
+validación de la sección 11, en el servidor; la app muestra
+reglas y hallazgos, nunca su propio veredicto.
+
+## 11. API de validación de selección (JSON)
+
+La misma validación que el servidor de la Fase 3 usará para
+rechazar combinaciones inválidas **antes** de proteger, y que
+la app nativa consume como JSON versionado propio
+(`schema_version: 1`, independiente del catálogo). En Rust:
+`shield-core::validate_selection_request` /
+`validate_selection_json`.
+
+Petición (forma fija; campo desconocido = rechazo, nada se
+adivina):
+
+```json
+{
+  "schema_version": 1,
+  "preset": "custom",
+  "validation_mode": "mixed",
+  "cached_verdict_opt_in": false,
+  "modules": [
+    { "id": "a1", "enabled": true, "response": null },
+    { "id": "r2", "enabled": true, "response": "degrade" }
+  ],
+  "o3_functions": [],
+  "v1_functions": [],
+  "o4_assets": [],
+  "o4_exclude": [],
+  "m1_interval_seconds": null,
+  "m2_interval_seconds": null,
+  "context": {
+    "control_flow": null,
+    "apk_min_sdk": null,
+    "has_native_libraries": null,
+    "eligible_asset_count": null,
+    "guard_bound": null,
+    "data_protection": null,
+    "cloud_project_configured": null
+  }
+}
+```
+
+- `preset`: `standard`/`hardened`/`maximum`/`custom` (omitido:
+  `standard`, como el perfil). `validation_mode`:
+  `local`/`mixed`/`online` (omitido: `local`).
+- `modules[]`: toggles explícitos sobre el preset; `response`
+  es `close`/`degrade`/`notify`/`log-only` o `null` (defecto
+  del preset). Módulo repetido o desconocido: rechazo.
+- `cached_verdict_opt_in`: opt-in explícito del veredicto en
+  caché (regla D4), apagado por defecto. Es complemento con
+  caducidad, nunca sustituto; sin A1 o en modo local avisa que
+  no tiene efecto.
+- `context`: hechos del APK/build cuando se conocen; `null` =
+  aún no se sabe y la validación lo dice donde importa (p. ej.
+  el contrato de O4 queda "sin verificar"), nunca lo adivina.
+  `cloud_project_configured` dice si el número existe; el
+  número en sí nunca viaja.
+
+Respuesta (forma fija):
+
+```json
+{
+  "schema_version": 1,
+  "valid": true,
+  "errors": [],
+  "warnings": [
+    { "code": "a1_mixed_pending_no_server", "module": "a1", "message": "…" }
+  ],
+  "resolved": {
+    "preset": "custom",
+    "validation_mode": "mixed",
+    "cached_verdict_opt_in": false,
+    "modules": [ { "id": "a1", "response": "log-only" } ],
+    "o3_functions": [],
+    "v1_functions": [],
+    "o4_assets": [],
+    "o4_exclude": [],
+    "m1_interval_seconds": 5,
+    "m2_interval_seconds": 15
+  }
+}
+```
+
+- `valid: false` ⇒ `resolved: null` y `errors[]` con **todos**
+  los errores (no solo el primero), cada uno con `code`
+  estable (el `id` de su regla en la sección 10), `module`
+  nombrado o `null`, y `message` exacto.
+- `warnings[]` igual, con todo lo inerte o engañoso permitido.
+- `resolved` es la selección efectiva: módulos con su
+  respuesta efectiva (Maximum ya aplicado), listas ordenadas y
+  sin duplicados, modo e intervalos efectivos.
+- Petición mal formada: `valid: false` con código estable
+  (`malformed_request`, `unsupported_schema_version`,
+  `unknown_preset`, `unknown_validation_mode`,
+  `unknown_module`, `unknown_response`, `duplicate_module`).
+
+## 12. Límites del contrato
 
 - El catálogo describe qué se puede elegir y con qué contrato; no
   garantiza que un módulo se aplique a un APK concreto. Eso lo dice

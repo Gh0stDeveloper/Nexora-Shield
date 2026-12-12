@@ -40,7 +40,9 @@ use serde::Serialize;
 /// change (field removed/renamed, enum string changed,
 /// semantics changed); additive fields still bump it so the
 /// native client can pin the exact shape it was built against.
-pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 1;
+/// Schema 2 (Fase 2 Grupo 2) adds `compatibility_rules`: the
+/// selection matrix as declarative data.
+pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 2;
 
 /// The whole catalog document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,6 +52,41 @@ pub struct ClientCatalog {
     pub presets: Vec<CatalogPreset>,
     pub responses: Vec<CatalogResponse>,
     pub validation_modes: Vec<CatalogValidationMode>,
+    /// Fase 2 Grupo 2: the compatibility matrix as data, so
+    /// the client can show incompatibilities without
+    /// reimplementing rules. Exact evaluation stays in the
+    /// selection-validation API (several rules depend on
+    /// preset defaults, list contents or APK facts).
+    pub compatibility_rules: Vec<CatalogCompatibilityRule>,
+}
+
+/// One compatibility rule in the catalog: stable id (the code
+/// validation findings carry), severity, modules involved,
+/// stable condition string and plain-words description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CatalogCompatibilityRule {
+    pub id: &'static str,
+    pub severity: &'static str,
+    pub module_ids: Vec<&'static str>,
+    pub condition: &'static str,
+    pub description: &'static str,
+}
+
+/// The compatibility matrix as catalog data, derived from
+/// [`crate::selection_validation::COMPATIBILITY_RULES`] so the
+/// catalog and the validator cannot diverge.
+#[must_use]
+pub fn catalog_compatibility_rules() -> Vec<CatalogCompatibilityRule> {
+    crate::selection_validation::COMPATIBILITY_RULES
+        .iter()
+        .map(|rule| CatalogCompatibilityRule {
+            id: rule.id,
+            severity: rule.severity,
+            module_ids: rule.module_ids.to_vec(),
+            condition: rule.condition,
+            description: rule.description,
+        })
+        .collect()
 }
 
 /// One module card in the catalog: the registry card plus the
@@ -342,6 +379,7 @@ pub fn client_catalog() -> ClientCatalog {
         presets: PRESET_CARDS.iter().map(catalog_preset).collect(),
         responses: catalog_responses(),
         validation_modes: catalog_validation_modes(),
+        compatibility_rules: catalog_compatibility_rules(),
     }
 }
 
@@ -389,6 +427,18 @@ mod tests {
         assert_eq!(value["presets"].as_array().map(Vec::len), Some(4));
         assert_eq!(value["responses"].as_array().map(Vec::len), Some(4));
         assert_eq!(value["validation_modes"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            value["compatibility_rules"].as_array().map(Vec::len),
+            Some(crate::selection_validation::COMPATIBILITY_RULES.len())
+        );
+        for rule in value["compatibility_rules"]
+            .as_array()
+            .unwrap_or_else(|| unreachable!())
+        {
+            for field in ["id", "severity", "module_ids", "condition", "description"] {
+                assert!(rule.get(field).is_some(), "rule missing {field}");
+            }
+        }
         // Fixed shape: every module carries every field, with
         // null/false/[] instead of absence (native C++ client).
         for module in value["modules"]
