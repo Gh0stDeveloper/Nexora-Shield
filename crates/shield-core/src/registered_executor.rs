@@ -840,7 +840,13 @@ impl OrdinaryProductionExecutor {
             } else {
                 Some(rename_off_reason(context.selectors()))
             };
-            return Ok((base.clone(), reason));
+            // Grupo 4 (O4): even without a diversity seed the
+            // asset renamer must not rename assets O4 will seal
+            // by original path.
+            let mut base = base.clone();
+            base.protected_asset_paths
+                .extend(o4_protected_asset_paths(context)?);
+            return Ok((base, reason));
         };
         // Derive per-build seeds. The build id binds the derivation
         // to this input (its hash), so the same private seed still
@@ -982,16 +988,49 @@ impl OrdinaryProductionExecutor {
                 // the base config's protected-asset set through
                 // provisioning so the staging asset renamer excludes
                 // exactly the assets this run selected for
-                // encryption. The executor lane selects none today
-                // (`protect_data_and_runtime` never calls
-                // `with_protected_assets_for_executor`), so this is
-                // empty in practice and propagates verbatim if a
-                // future lane populates the base config.
-                protected_asset_paths: base.protected_asset_paths.clone(),
+                // encryption. Grupo 4 (O4) adds its selection:
+                // the assets it will seal by original path after
+                // staging are excluded from renaming here.
+                protected_asset_paths: base
+                    .protected_asset_paths
+                    .iter()
+                    .cloned()
+                    .chain(o4_protected_asset_paths(context)?)
+                    .collect(),
             },
             rename_disabled_reason,
         ))
     }
+}
+
+/// Grupo 4 (O4): the asset paths the transform must exclude
+/// from filename renaming because O4 will seal them by their
+/// original path after staging. Explicit `o4-assets` names
+/// itself; the all-assets mode names every eligible `assets/`
+/// entry of the input except `o4-exclude`. Empty when O4 is
+/// not selected.
+fn o4_protected_asset_paths(
+    context: &ProductionBuildContext,
+) -> Result<std::collections::BTreeSet<String>> {
+    let modules = context.selectors().modules();
+    if !modules.is_enabled(crate::ModuleId::O4) {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    if !modules.o4_assets.is_empty() {
+        return Ok(modules.o4_assets.iter().cloned().collect());
+    }
+    let directory = read_zip_directory(context.input())?;
+    Ok(directory
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.name.starts_with("assets/")
+                && !entry.name.starts_with("assets/nexora-shield/")
+                && !entry.name.ends_with('/')
+                && !modules.o4_exclude.contains(&entry.name)
+        })
+        .map(|entry| entry.name.clone())
+        .collect())
 }
 
 /// Round 11 Fase 1, Grupo 1 (O1): the exact reason the string
@@ -1200,6 +1239,19 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
                 packing.require_hardware_keystore,
             )?;
             plan = plan.with_packed_dex_for_executor(delivery)?;
+            // Grupo 4 (O4): seal the selected app assets under
+            // the same content schedule that seals the DEX
+            // units (per-asset key, domain-separated), before
+            // the schedule moves into the plan. The outcome —
+            // encrypted paths, skipped paths with exact
+            // reasons — rides the plan into the evidence.
+            if context
+                .selectors()
+                .modules()
+                .is_enabled(crate::ModuleId::O4)
+            {
+                plan = plan.with_o4_assets(context.selectors().modules(), &packing.schedule)?;
+            }
             plan = plan.with_content_packing_for_executor(packing)?;
             // Round 11 Fase B, tarea 1 (PLAN §4.2 points 1–3, 8;
             // §12.2): resolve the per-library native encryption
@@ -1225,6 +1277,23 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
                 &package,
             )?;
             plan = plan.with_native_encryption_for_executor(native_plan)?;
+        } else if context
+            .selectors()
+            .modules()
+            .is_enabled(crate::ModuleId::O4)
+        {
+            // Grupo 4 (O4) without data-protection: there is
+            // no content schedule to derive asset keys from,
+            // so nothing is sealed and the record says exactly
+            // that instead of presenting O4 as applied.
+            plan = plan.with_o4_outcome(crate::O4Outcome {
+                encrypted: Vec::new(),
+                skipped: Vec::new(),
+                not_applied_reason: Some(
+                    "module o4 is selected but data-protection is off: asset keys derive from the data-protection content schedule, so no asset was encrypted"
+                        .into(),
+                ),
+            });
         }
         Ok(plan)
     }

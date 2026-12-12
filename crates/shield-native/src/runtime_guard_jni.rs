@@ -121,6 +121,29 @@ fn failed() -> RuntimeError {
     RuntimeError::obfuscated(MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED)
 }
 
+/// Grupo 4 (O4): the startup certificate lineage (current
+/// signers plus rotation lineage) as raw SHA-256 hashes, for
+/// the content derivation that opens sealed assets. `None`
+/// when the guard was never installed — a sealed asset then
+/// fails closed instead of deriving from an unobserved
+/// signer. The observation is the startup one, for the same
+/// reason R6 reuses it: the OS kills the process on
+/// reinstall, so the signer cannot change under a live
+/// process.
+pub(super) fn certificate_hashes() -> Option<Vec<[u8; 32]>> {
+    let guard = GUARD.get()?;
+    let mut hashes: Vec<[u8; 32]> = guard
+        .certificate
+        .current
+        .iter()
+        .chain(guard.certificate.lineage.iter())
+        .map(|digest| *digest.as_bytes())
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    Some(hashes)
+}
+
 pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
     if image()?.guard_key.is_none() {
         return Ok(());

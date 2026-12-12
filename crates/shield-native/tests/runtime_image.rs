@@ -313,3 +313,69 @@ fn explicit_runtime_vm_map_rejects_foreign_build_and_broken_decode_without_parti
     assert!(image.int_vm_evidence(99).is_err());
     Ok(())
 }
+
+/// Grupo 4 (O4): a sealed asset round-trips through the
+/// per-asset content key, the sealed bytes are not the
+/// plaintext, tampering and a foreign schedule fail closed,
+/// the clear path refuses a sealed slot, and the lineage
+/// open (`open_encrypted_asset`, the runtime `AssetManager`
+/// path) opens it with the signing certificate only.
+#[test]
+fn o4_encrypted_asset_round_trips_and_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+    use nexora_shield_crypto::{derive_content_root, KeySchedule};
+    use nexora_shield_native::{build_constants, open_encrypted_asset};
+    let identity = BuildIdentity::new("dev.nexora.assets", "build-o4")?;
+    let mut image = RuntimeImage::new(identity.clone())?;
+    // One bound entry so the image validates for build_constants
+    // (a real build always carries bindings/constants).
+    image.protect_constant(0, &nexora_shield_crypto::ConstantValue::I32(7))?;
+    let certificate = [0x42_u8; 32];
+    let constants = build_constants(&image)?;
+    let root = derive_content_root(&certificate, &constants, &identity)?;
+    let schedule = KeySchedule::new(root.as_ref(), identity.clone())?;
+    let data = b"o4-secret-asset-payload".to_vec();
+    let sealed = image.protect_resource_encrypted(256, "assets/data.bin", &data, &schedule)?;
+    assert_ne!(sealed, data, "sealed asset must not be the plaintext");
+    assert!(
+        !sealed.windows(data.len()).any(|window| window == data),
+        "plaintext must not appear inside the sealed container"
+    );
+    assert!(image.resource_is_encrypted(256)?);
+    assert_eq!(
+        image
+            .decrypt_resource_encrypted(256, &sealed, &schedule)?
+            .as_slice(),
+        data
+    );
+    // The clear-but-bound path must never serve a sealed asset.
+    assert!(image.decrypt_resource(256, &sealed).is_err());
+    // Tamper fails closed.
+    let mut corrupt = sealed.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 1;
+    assert!(image
+        .decrypt_resource_encrypted(256, &corrupt, &schedule)
+        .is_err());
+    // A foreign schedule (another build's root) fails closed.
+    let foreign_root = derive_content_root(&[0x24_u8; 32], &constants, &identity)?;
+    let foreign = KeySchedule::new(foreign_root.as_ref(), identity)?;
+    assert!(image
+        .decrypt_resource_encrypted(256, &sealed, &foreign)
+        .is_err());
+    // Runtime lineage open: the signing certificate opens,
+    // a foreign certificate does not.
+    assert_eq!(
+        open_encrypted_asset(&image, &[certificate], 256, &sealed)?.as_slice(),
+        data
+    );
+    assert!(open_encrypted_asset(&image, &[[0x24_u8; 32]], 256, &sealed).is_err());
+    assert!(open_encrypted_asset(&image, &[], 256, &sealed).is_err());
+    // Oversized and non-asset paths are refused at seal time.
+    assert!(image
+        .protect_resource_encrypted(257, "assets/big.bin", &vec![1; 1024 * 1024 + 1], &schedule)
+        .is_err());
+    assert!(image
+        .protect_resource_encrypted(257, "res/raw/data.bin", &data, &schedule)
+        .is_err());
+    Ok(())
+}

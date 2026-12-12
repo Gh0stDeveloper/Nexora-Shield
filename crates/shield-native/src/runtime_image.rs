@@ -104,8 +104,8 @@ use crate::obfuscated_messages::{
     MSG_VM_RESULT_IS_NOT_AN_INTEGER,
 };
 use nexora_shield_crypto::{
-    deobfuscate_seeded, hex_lower, open_aead, seal_aead, sha256, BuildIdentity, ConstantValue,
-    KeyDomain, KeySchedule, ObfuscatedStr, SensitiveBytes,
+    deobfuscate_seeded, hex_lower, open, open_aead, seal, seal_aead, sha256, BuildIdentity,
+    ConstantValue, ContainerKind, KeyDomain, KeySchedule, ObfuscatedStr, SensitiveBytes,
 };
 use nexora_shield_vm::{
     ConstantPool, ExecutionConfig, Interpreter, NullHost, OpcodeAllocation, OpcodeStream,
@@ -417,6 +417,7 @@ impl RuntimeImage {
             return Err(RuntimeError::obfuscated(MSG_DUPLICATE_PROTECTED_RESOURCE));
         }
         let metadata = ResourceMetadata {
+            encrypted: false,
             path: path.into(),
             // The digest binds path AND bytes: two assets with identical
             // content but different paths have different bindings, so a
@@ -433,6 +434,68 @@ impl RuntimeImage {
         // bundle anymore. The binding (path + digest + build identity)
         // lives in the image entry and is checked by `decrypt_resource`.
         Ok(bytes)
+    }
+
+    /// Grupo 4 (O4): seal one app asset with AEAD and bind it
+    /// in the image. The key is the per-asset content key
+    /// (`KeyDomain::Resource`, logical id `resource:<path>`)
+    /// derived from the build's content schedule — the same
+    /// family that seals the packed DEX units, domain-separated
+    /// so a DEX key never opens an asset and one asset's key
+    /// never opens another. The returned bytes are the sealed
+    /// container that ships in place of the asset; the metadata
+    /// entry keeps only the path and the plaintext digest.
+    /// # Errors
+    /// Rejects a non-`assets/` path, an asset over 1 MiB, a
+    /// duplicate path, and any sealing failure.
+    pub fn protect_resource_encrypted(
+        &mut self,
+        slot: u32,
+        path: &str,
+        bytes: &[u8],
+        schedule: &KeySchedule,
+    ) -> Result<Vec<u8>> {
+        if !path.starts_with("assets/")
+            || bytes.len() > 1024 * 1024
+            || path
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
+            return Err(RuntimeError::obfuscated(
+                MSG_RESOURCE_IS_OUTSIDE_THE_BOUNDED_ASSET_CONTRACT,
+            ));
+        }
+        if self.resource_slot(path)?.is_some() {
+            return Err(RuntimeError::obfuscated(MSG_DUPLICATE_PROTECTED_RESOURCE));
+        }
+        let sealed = seal(
+            schedule,
+            ContainerKind::Resource,
+            &format!("resource:{path}"),
+            bytes,
+        )
+        .map_err(|_| RuntimeError::obfuscated(MSG_RESOURCE_BINDING_ENCODING_FAILED))?;
+        let metadata = ResourceMetadata {
+            encrypted: true,
+            path: path.into(),
+            digest: resource_digest(path, bytes),
+            application_id: self.application_id.clone(),
+            build_id: self.build_id.clone(),
+        };
+        let encoded = serde_json::to_vec(&metadata)
+            .map_err(|_| RuntimeError::obfuscated(MSG_RESOURCE_BINDING_ENCODING_FAILED))?;
+        self.insert(slot, RuntimeEntryKind::Resource, &encoded)?;
+        Ok(sealed)
+    }
+
+    /// Whether the resource at `slot` is AEAD-sealed (Grupo 4
+    /// O4) rather than clear-but-bound (the legacy option-B
+    /// binding). The runtime open dispatches on this: a sealed
+    /// asset is never served through the clear path.
+    /// # Errors
+    /// Rejects an unknown or malformed slot.
+    pub fn resource_is_encrypted(&self, slot: u32) -> Result<bool> {
+        Ok(self.resource_metadata(slot)?.encrypted)
     }
 
     fn resource_metadata(&self, slot: u32) -> Result<ResourceMetadata> {
@@ -463,7 +526,8 @@ impl RuntimeImage {
     /// another build is refused.
     pub fn decrypt_resource(&self, slot: u32, bytes: &[u8]) -> Result<SensitiveBytes> {
         let metadata = self.resource_metadata(slot)?;
-        if metadata.application_id != self.application_id
+        if metadata.encrypted
+            || metadata.application_id != self.application_id
             || metadata.build_id != self.build_id
             || bytes.len() > 1024 * 1024 + 4096
             || resource_digest(&metadata.path, bytes) != metadata.digest
@@ -473,6 +537,48 @@ impl RuntimeImage {
             ));
         }
         Ok(SensitiveBytes::new(bytes.to_vec()))
+    }
+
+    /// Grupo 4 (O4): open one AEAD-sealed asset under the
+    /// schedule derived for this call. The container tag, the
+    /// path-bound logical id and the stored plaintext digest
+    /// must all verify; any mismatch fails closed and yields
+    /// no plaintext. The plaintext crosses to Java only as the
+    /// stream the app asked for; the key that opened it lives
+    /// in the caller's `Zeroizing` derivation and is dropped
+    /// with the schedule.
+    /// # Errors
+    /// Rejects a clear (unencrypted) slot, a foreign build, an
+    /// oversized container, and any authentication failure.
+    pub fn decrypt_resource_encrypted(
+        &self,
+        slot: u32,
+        bytes: &[u8],
+        schedule: &KeySchedule,
+    ) -> Result<SensitiveBytes> {
+        let metadata = self.resource_metadata(slot)?;
+        if !metadata.encrypted
+            || metadata.application_id != self.application_id
+            || metadata.build_id != self.build_id
+            || bytes.len() > 1024 * 1024 + 4096
+        {
+            return Err(RuntimeError::obfuscated(
+                MSG_RESOURCE_ARTIFACT_BINDING_FAILED,
+            ));
+        }
+        let plaintext = open(
+            schedule,
+            ContainerKind::Resource,
+            &format!("resource:{}", metadata.path),
+            bytes,
+        )
+        .map_err(|_| RuntimeError::obfuscated(MSG_RESOURCE_ARTIFACT_BINDING_FAILED))?;
+        if resource_digest(&metadata.path, &plaintext) != metadata.digest {
+            return Err(RuntimeError::obfuscated(
+                MSG_RESOURCE_ARTIFACT_BINDING_FAILED,
+            ));
+        }
+        Ok(SensitiveBytes::new(plaintext))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1056,6 +1162,11 @@ fn decode_constant(bytes: &[u8]) -> Result<ConstantValue> {
 
 #[derive(Serialize, Deserialize)]
 struct ResourceMetadata {
+    /// Grupo 4 (O4): the asset bytes are an AEAD container,
+    /// not clear-but-bound. Absent in pre-Grupo-4 metadata,
+    /// which parses as clear (`false`).
+    #[serde(default)]
+    encrypted: bool,
     path: String,
     digest: [u8; 32],
     application_id: String,

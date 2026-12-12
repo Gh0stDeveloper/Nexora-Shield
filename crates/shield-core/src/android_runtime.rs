@@ -258,6 +258,11 @@ pub struct AndroidRuntimePlan {
     /// modules at all (honest default: nothing was verified as
     /// applied there).
     module_application: crate::ModuleApplication,
+    /// Grupo 4 (O4): per-asset encryption outcome recorded
+    /// when the executor ran (or refused) asset encryption on
+    /// this plan. Default empty: O4 not selected, or a lane
+    /// that never ran it.
+    o4_outcome: crate::O4Outcome,
 }
 
 /// Cached-verdict wiring attached to a runtime plan (round 11
@@ -638,6 +643,7 @@ impl ProductionBuildContext {
             cached_verdict_wiring: None,
             modules: crate::ResolvedModuleSelection::default(),
             module_application: crate::ModuleApplication::default(),
+            o4_outcome: crate::O4Outcome::default(),
         })
     }
 }
@@ -776,6 +782,25 @@ impl AndroidRuntimePlan {
     #[must_use]
     pub fn protected_asset_paths(&self) -> Vec<String> {
         self.assets.keys().cloned().collect()
+    }
+
+    /// Grupo 4 (O4): the per-asset encryption outcome this
+    /// plan recorded (encrypted paths, skipped paths with
+    /// exact reasons). The orchestrator folds it into the
+    /// module-application derivation and the evidence.
+    #[must_use]
+    pub const fn o4_outcome(&self) -> &crate::O4Outcome {
+        &self.o4_outcome
+    }
+
+    /// Grupo 4 (O4): record an outcome without encrypting
+    /// anything (the executor's no-content-schedule path:
+    /// O4 selected but data-protection off, so there is no
+    /// key family to seal with — recorded, never faked).
+    #[must_use]
+    pub fn with_o4_outcome(mut self, outcome: crate::O4Outcome) -> Self {
+        self.o4_outcome = outcome;
+        self
     }
 
     /// Attach a packed-DEX delivery to the plan (round 4, data-protection).

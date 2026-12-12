@@ -1221,13 +1221,16 @@ pub fn execute_production_apk(
     // at staging, and the same record goes into the production
     // evidence below. Derived here, after the guard is bound, so
     // the record describes the build that ships.
-    let module_application = crate::ModuleApplication::from_selection_and_transform(
+    let module_application = crate::ModuleApplication::from_selection_transform_and_assets(
         context.selectors().modules(),
         &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
         // R6 applies only when the signed guard is bound (it is,
         // here, after bind_integrity_and_rasp; other lanes that
         // never bind record R6 as not applied).
         plan.guard_certificate().is_some(),
+        // Grupo 4 (O4): the per-asset outcome the plan
+        // recorded while sealing (or refusing to seal).
+        plan.o4_outcome().clone(),
     );
     let plan = plan.with_module_application(module_application.clone());
 

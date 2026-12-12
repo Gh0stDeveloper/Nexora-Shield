@@ -103,7 +103,18 @@ fn open_asset(
     }
     let encoded = result?;
     close.map_err(|_| RuntimeError::obfuscated(MSG_ANDROID_ASSET_CLOSE_FAILED))?;
-    let plaintext = image()?.decrypt_resource(slot, &encoded)?;
+    // Grupo 4 (O4): a sealed asset opens through the content
+    // derivation (certificate lineage from the installed
+    // guard); a clear-but-bound asset keeps the legacy digest
+    // check. A sealed asset with no installed guard fails
+    // closed — it is never served as clear bytes.
+    let plaintext = if image()?.resource_is_encrypted(slot)? {
+        let hashes =
+            guard::certificate_hashes().ok_or(RuntimeError::obfuscated(MSG_INVALID_ASSET_NAME))?;
+        crate::open_encrypted_asset(image()?, &hashes, slot, &encoded)?
+    } else {
+        image()?.decrypt_resource(slot, &encoded)?
+    };
     let array = env
         .byte_array_from_slice(plaintext.as_slice())
         .map_err(|_| RuntimeError::obfuscated(MSG_ASSET_RESULT_ALLOCATION_FAILED))?;

@@ -11,6 +11,12 @@ use nexora_shield_dex::{DexParser, DexValidator};
 use nexora_shield_package::{read_decoded_entry, read_zip_directory};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Grupo 4 (O4) per-asset size bound: the runtime asset
+/// stream reads at most this many plaintext bytes (the
+/// existing protected-asset contract), so a larger asset
+/// cannot be sealed without breaking its reader.
+pub const O4_MAX_ASSET_BYTES: u64 = 1024 * 1024;
+
 /// Pack one DEX unit for Option B delivery: the packed bytes go to
 /// `assets/nexora-shield/packed/<stem>.dat` and are loaded by the
 /// generated stub Application through the runtime-chosen loader
@@ -212,6 +218,199 @@ impl AndroidRuntimePlan {
             self.assets.insert(path.clone(), encrypted);
         }
         self.asset_calls = opens;
+        self.context.verify_input_unchanged()?;
+        Ok(self)
+    }
+}
+
+impl AndroidRuntimePlan {
+    /// Grupo 4 (O4): AEAD-seal the app's own assets selected
+    /// by the resolved module selection, under the build's
+    /// content schedule (per-asset key, `KeyDomain::Resource`;
+    /// see `RuntimeImage::protect_resource_encrypted`).
+    ///
+    /// Selection semantics (the user chooses):
+    /// * `o4-assets` non-empty: exactly those paths. A named
+    ///   asset that is missing, oversized or blocked by a
+    ///   global contract (minSdk, native libraries, dynamic
+    ///   access) fails the run closed with the exact reason —
+    ///   the user named a sensitive file, so shipping it in
+    ///   clear silently would be the dishonest outcome.
+    /// * `o4-assets` empty: every eligible `assets/` file
+    ///   except `o4-exclude`. Ineligible assets (oversized,
+    ///   excluded, globally blocked) stay in clear and are
+    ///   recorded in the outcome with the exact reason; the
+    ///   Android-read resources present in the APK
+    ///   (`AndroidManifest.xml`, `resources.arsc`, `res/**`)
+    ///   are recorded the same way — Android reads them
+    ///   directly, so sealing them would break the app.
+    ///
+    /// Either way the outcome lands on the plan
+    /// (`o4_outcome`) for the module-application derivation:
+    /// O4 records applied only when at least one asset was
+    /// actually sealed.
+    /// # Errors
+    /// Rejects sealing after guard binding, a second asset
+    /// selection, and (explicit list only) any named asset
+    /// that cannot be sealed, with the exact reason.
+    #[allow(clippy::too_many_lines)]
+    pub fn with_o4_assets(
+        mut self,
+        selection: &crate::ResolvedModuleSelection,
+        schedule: &nexora_shield_crypto::KeySchedule,
+    ) -> Result<Self> {
+        if !self.assets.is_empty() || self.guard.is_some() {
+            return Err(refuse(
+                "o4 asset encryption requires one selection before guard binding",
+            ));
+        }
+        let explicit = !selection.o4_assets.is_empty();
+        let directory = read_zip_directory(&self.snapshot.path())?;
+        let manifest = directory
+            .entries
+            .iter()
+            .find(|e| e.name == "AndroidManifest.xml")
+            .ok_or_else(|| refuse("missing asset manifest"))?;
+        let manifest_bytes = read_decoded_entry(&self.snapshot.path(), manifest, 16 * 1024 * 1024)?;
+        let (_, sdk) = crate::android_binary_xml::runtime_manifest_contract(&manifest_bytes)?;
+        // Global blockers of the existing asset-stream
+        // contract, kept exact: below minSdk 28 the stream
+        // contract is unverified, a native library could read
+        // assets outside the rewritten AssetManager.open sites,
+        // and dynamic/reflective access cannot be bound.
+        let mut blocker: Option<String> = None;
+        if sdk < 28 {
+            blocker = Some(format!(
+                "asset stream compatibility requires minSdk 28; this APK declares minSdk {sdk}, so its assets stay in clear"
+            ));
+        } else if directory.entries.iter().any(|e| e.name.starts_with("lib/")) {
+            blocker = Some(
+                "asset encryption cannot prove existing native access contracts (the APK ships lib/ libraries that could read assets outside AssetManager.open)"
+                    .into(),
+            );
+        }
+        let opens = match inspect_access(&self.units) {
+            Ok(opens) => opens,
+            Err(error) => {
+                if blocker.is_none() {
+                    blocker = Some(error.to_string());
+                }
+                0
+            }
+        };
+        let mut outcome = crate::O4Outcome::default();
+        if !explicit {
+            // Record what Android reads directly and O4 must
+            // never seal, present in this APK, with the reason.
+            for entry in &directory.entries {
+                let reason = if entry.name == "AndroidManifest.xml" {
+                    Some("Android reads the manifest directly at install and launch; sealing it would break the app")
+                } else if entry.name == "resources.arsc" {
+                    Some("Android reads resources.arsc directly to resolve every resource id; sealing it would break the app")
+                } else if entry.name.starts_with("res/") && !entry.name.ends_with('/') {
+                    Some("Android reads res/ resources (layouts, drawables, values) directly through the resource table; sealing them would break the app")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    outcome.skipped.push(crate::AssetSkipped {
+                        path: entry.name.clone(),
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
+        let candidates: Vec<String> = if explicit {
+            selection.o4_assets.clone()
+        } else {
+            let mut all: Vec<String> = directory
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.name.starts_with("assets/")
+                        && !entry.name.starts_with("assets/nexora-shield/")
+                        && !entry.name.ends_with('/')
+                })
+                .map(|entry| entry.name.clone())
+                .collect();
+            all.sort();
+            all
+        };
+        for path in &candidates {
+            if selection.o4_exclude.contains(path) {
+                outcome.skipped.push(crate::AssetSkipped {
+                    path: path.clone(),
+                    reason: "excluded by the user in o4-exclude; ships in clear".into(),
+                });
+                continue;
+            }
+            let entry = directory.entries.iter().find(|e| &e.name == path);
+            let Some(entry) = entry else {
+                // Explicit list only: the all-assets candidate
+                // set comes from the directory itself.
+                return Err(refuse(&format!(
+                    "o4-assets names '{path}' but the APK has no such entry; refusing to ship it unencrypted"
+                )));
+            };
+            if u64::from(entry.uncompressed_size) > O4_MAX_ASSET_BYTES {
+                let reason = format!(
+                    "asset is {} bytes, over the {O4_MAX_ASSET_BYTES}-byte bound of the runtime asset stream; it stays in clear",
+                    entry.uncompressed_size
+                );
+                if explicit {
+                    return Err(refuse(&format!(
+                        "o4-assets names '{path}' but {reason}; refusing to ship it unencrypted"
+                    )));
+                }
+                outcome.skipped.push(crate::AssetSkipped {
+                    path: path.clone(),
+                    reason,
+                });
+                continue;
+            }
+            if let Some(reason) = &blocker {
+                if explicit {
+                    return Err(refuse(&format!(
+                        "o4-assets names '{path}' but it cannot be sealed: {reason}; refusing to ship it unencrypted"
+                    )));
+                }
+                outcome.skipped.push(crate::AssetSkipped {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                });
+                continue;
+            }
+            let bytes = read_decoded_entry(
+                &self.snapshot.path(),
+                entry,
+                usize::try_from(O4_MAX_ASSET_BYTES).unwrap_or(usize::MAX),
+            )?;
+            let slot =
+                u32::try_from(256 + self.assets.len()).map_err(|_| refuse("too many assets"))?;
+            let slot = self
+                .diversity
+                .as_ref()
+                .map_or(Ok(slot), |d| d.slot(slot - 256, true))?;
+            let sealed = self
+                .image
+                .protect_resource_encrypted(slot, path, &bytes, schedule)
+                .map_err(|_| refuse("o4 asset encryption failed"))?;
+            self.assets.insert(path.clone(), sealed);
+            outcome.encrypted.push(path.clone());
+        }
+        if outcome.encrypted.is_empty() {
+            outcome.not_applied_reason = Some(if candidates.is_empty() {
+                "module o4 is selected but the APK has no assets/ files to encrypt".into()
+            } else if let Some(reason) = &blocker {
+                format!("module o4 encrypted no asset: {reason}")
+            } else {
+                "module o4 encrypted no asset: every candidate was excluded or ineligible (see the per-asset record)"
+                    .into()
+            });
+        } else {
+            self.asset_calls = opens;
+        }
+        self.o4_outcome = outcome;
         self.context.verify_input_unchanged()?;
         Ok(self)
     }

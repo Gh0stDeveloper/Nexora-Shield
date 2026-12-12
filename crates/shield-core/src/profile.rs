@@ -400,6 +400,39 @@ impl UserProfile {
     /// Grupo 3 (M2): record `m2-interval-seconds`, same
     /// duplicate/shape discipline as the watchdog interval;
     /// the 1-3600 range is validated at resolve time.
+    /// Grupo 4 (O4): record the comma-separated asset list
+    /// for `o4-assets` / `o4-exclude`. A second list for the
+    /// same key is an error; path shape is validated at
+    /// resolve time (`validate_selection`).
+    fn set_module_asset_paths(&mut self, key: &str, value: &str) -> Result<()> {
+        let slot = match key {
+            "o4-assets" => &mut self.modules.o4_assets,
+            "o4-exclude" => &mut self.modules.o4_exclude,
+            _ => {
+                return Err(CoreError::InvalidRequest(format!(
+                    "unknown module key '{key}'"
+                )))
+            }
+        };
+        if !slot.is_empty() {
+            return Err(CoreError::InvalidRequest(format!(
+                "duplicate module key '{key}'"
+            )));
+        }
+        let paths: Vec<String> = value
+            .split(',')
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err(CoreError::InvalidRequest(format!(
+                "invalid value for module key '{key}': expected a comma-separated assets/ path list"
+            )));
+        }
+        *slot = paths;
+        Ok(())
+    }
+
     fn set_region_interval(&mut self, value: &str) -> Result<()> {
         if self.modules.region_interval_seconds.is_some() {
             return Err(CoreError::InvalidRequest(
@@ -590,6 +623,8 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                 // response word.
                 if key == "o3-functions" || key == "v1-functions" {
                     parsed.set_module_functions(key, value)?;
+                } else if key == "o4-assets" || key == "o4-exclude" {
+                    parsed.set_module_asset_paths(key, value)?;
                 } else if key == "m1-interval-seconds" {
                     parsed.set_watchdog_interval(value)?;
                 } else if key == "m2-interval-seconds" {
@@ -833,6 +868,19 @@ mod tests {
             custom.modules.functions_for(ModuleId::V1),
             ["com.example.Other.run"]
         );
+        // Grupo 4 (O4): asset lists parse like function lists.
+        let o4 = parse_user_profile(
+            "profile: custom\nmodules:\n  o4: true\n  o4-assets: assets/a.bin, assets/b.bin\n  o4-exclude: assets/keep.bin\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(o4.modules.o4_assets, ["assets/a.bin", "assets/b.bin"]);
+        assert_eq!(o4.modules.o4_exclude, ["assets/keep.bin"]);
+        assert!(parse_user_profile(
+            "modules:\n  o4-assets: assets/a.bin\n  o4-assets: assets/b.bin\n"
+        )
+        .is_err());
     }
 
     /// Round 11 Fase 1: the parser rejects unknown modules,

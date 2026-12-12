@@ -97,6 +97,10 @@ pub const MODULE_VERSION: u32 = 1;
 ///   code-region integrity (signed executable mappings
 ///   re-hashed in the watchdog tick, baseline on first
 ///   sight, hot patch is a grave signal).
+/// * O4 is at version 2: Grupo 4 implemented asset
+///   encryption (AEAD container under the per-asset content
+///   key, `KeyDomain::Resource`, decrypted on
+///   `AssetManager.open` in the native runtime).
 /// * M3 is at version 2: Grupo 3 audited every site where
 ///   key/plaintext material outlived its use and shortened
 ///   the window (volatile table wipe, zeroizing library
@@ -116,6 +120,7 @@ pub const fn module_version(id: ModuleId) -> u32 {
     match id {
         ModuleId::O1
         | ModuleId::O2
+        | ModuleId::O4
         | ModuleId::R1
         | ModuleId::R2
         | ModuleId::R3
@@ -331,9 +336,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::O4,
         kind: ModuleKind::Obfuscation,
         name: "Cifrado de assets y recursos",
-        description: "Cifra archivos y recursos sensibles dentro del APK; se descifran cuando se usan.",
-        cost: "Tamaño algo mayor; pequeño coste al abrir cada recurso cifrado.",
-        requires: "Nada especial. Los recursos que Android lee directamente (manifiesto, layouts) no se cifran.",
+        description: "Cifra los assets propios de la app (assets/) con AEAD bajo una llave por asset derivada de la llave de contenido del build; se descifran en uso al abrirlos con AssetManager.open. Con o4-assets se eligen archivos concretos; sin lista se cifran todos los assets elegibles salvo o4-exclude. Lo que no se puede cifrar queda en claro y registrado con su motivo, nunca fingido como cifrado.",
+        cost: "Tamaño algo mayor por asset (cabecera y tag AEAD); pequeño coste al abrir cada asset cifrado.",
+        requires: "minSdk 28, sin librerías nativas propias sin probar, assets de hasta 1 MiB leídos solo con AssetManager.open directo y data-protection activado (la llave sale de su schedule). El manifiesto, resources.arsc y res/ (layouts incluidos) los lee Android directamente: no se cifran y quedan registrados como no cifrados con su motivo.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
@@ -494,6 +499,13 @@ pub struct ModuleSelection {
     /// Functions V1 applies to, as written in
     /// `v1-functions: a.b.C.m, ...`. Empty means "none marked".
     pub v1_functions: Vec<String>,
+    /// Grupo 4 (O4): explicit asset paths to encrypt, as
+    /// written in `o4-assets: assets/a.bin, ...`. Empty with
+    /// O4 enabled means every eligible `assets/` file.
+    pub o4_assets: Vec<String>,
+    /// Grupo 4 (O4): asset paths never encrypted, as written
+    /// in `o4-exclude: assets/keep.bin, ...`.
+    pub o4_exclude: Vec<String>,
     /// Watchdog interval as written in
     /// `m1-interval-seconds: 5`. `None` means the runtime
     /// default (5 s).
@@ -600,6 +612,12 @@ pub struct ResolvedModuleSelection {
     pub o3_functions: Vec<String>,
     /// Functions V1 applies to (sorted, de-duplicated).
     pub v1_functions: Vec<String>,
+    /// Grupo 4 (O4): explicit assets to encrypt (sorted,
+    /// de-duplicated); empty means all eligible assets.
+    pub o4_assets: Vec<String>,
+    /// Grupo 4 (O4): assets excluded from encryption
+    /// (sorted, de-duplicated).
+    pub o4_exclude: Vec<String>,
     /// Validation mode chosen for this build (plan addendum §8).
     pub validation_mode: ValidationMode,
     /// Grupo 3 (M1): watchdog interval in seconds as
@@ -730,6 +748,27 @@ impl TransformModuleOutcome {
     }
 }
 
+/// Grupo 4 (O4): one asset that was NOT encrypted, with the
+/// exact reason. The asset ships in clear; the evidence says
+/// so instead of presenting it as protected.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AssetSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Grupo 4 (O4): what asset encryption actually did in a
+/// build — which assets were AEAD-sealed and which were not,
+/// with the exact reason each one was not. `not_applied_reason`
+/// is set when no asset was encrypted at all (the module then
+/// records as not applied with that reason).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct O4Outcome {
+    pub encrypted: Vec<String>,
+    pub skipped: Vec<AssetSkipped>,
+    pub not_applied_reason: Option<String>,
+}
+
 /// One selected module that did NOT apply, with the exact reason
 /// the run itself recorded. This is the evidence that a selected
 /// module is never silently presented as applied: a selected
@@ -758,6 +797,11 @@ pub struct ModuleApplication {
     /// Selected modules that did not apply, with the exact
     /// reason each one did not.
     pub not_applied: Vec<ModuleNotApplied>,
+    /// Grupo 4 (O4): per-asset encryption record for this
+    /// build (empty when O4 was not selected or the lane never
+    /// ran it). Carried into the production evidence; guard.v1
+    /// records only the applied list above.
+    pub o4: O4Outcome,
 }
 
 impl ModuleApplication {
@@ -793,7 +837,29 @@ impl ModuleApplication {
         transform: &TransformModuleOutcome,
         guard_bound: bool,
     ) -> Self {
-        let mut application = Self::default();
+        Self::from_selection_transform_and_assets(
+            selection,
+            transform,
+            guard_bound,
+            O4Outcome::default(),
+        )
+    }
+
+    /// [`Self::from_selection_and_transform`] plus the Grupo 4
+    /// O4 per-asset outcome: O4 applies only when at least one
+    /// asset was actually AEAD-sealed; otherwise it records
+    /// not applied with the outcome's exact reason.
+    #[must_use]
+    pub fn from_selection_transform_and_assets(
+        selection: &ResolvedModuleSelection,
+        transform: &TransformModuleOutcome,
+        guard_bound: bool,
+        o4: O4Outcome,
+    ) -> Self {
+        let mut application = Self {
+            o4,
+            ..Self::default()
+        };
         for id in &selection.enabled {
             match id {
                 ModuleId::O1 => {
@@ -857,6 +923,30 @@ impl ModuleApplication {
                             reason: "integrity guard was not bound for this build; the runtime has no signed manifest to read the applied modules from"
                                 .into(),
                         });
+                    }
+                }
+                // Grupo 4 (O4): applied only when an asset was
+                // actually sealed; a selection that encrypted
+                // nothing records the exact reason.
+                ModuleId::O4 => {
+                    if application.o4.encrypted.is_empty() {
+                        let reason =
+                            application
+                                .o4
+                                .not_applied_reason
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    "no asset was encrypted although module o4 was selected".into()
+                                });
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    } else {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
                     }
                 }
                 // Grupo 3 (M3): zeroization is compiled into
@@ -930,6 +1020,8 @@ pub fn resolve_modules(
         responses,
         o3_functions: sorted_unique(&selection.o3_functions),
         v1_functions: sorted_unique(&selection.v1_functions),
+        o4_assets: sorted_unique(&selection.o4_assets),
+        o4_exclude: sorted_unique(&selection.o4_exclude),
         validation_mode,
         watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
         region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
@@ -1013,6 +1105,45 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
                 .to_owned(),
         );
     }
+    // Grupo 4 (O4): asset lists name APK entries the packer
+    // will seal; a malformed, reserved or self-contradictory
+    // list is rejected here with the exact path, never
+    // silently reinterpreted at protect time.
+    for (key, paths) in [
+        ("o4-assets", &resolved.o4_assets),
+        ("o4-exclude", &resolved.o4_exclude),
+    ] {
+        for path in paths {
+            if !path.starts_with("assets/")
+                || path.starts_with("assets/nexora-shield/")
+                || path.ends_with('/')
+                || path
+                    .split('/')
+                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+            {
+                return Err(CoreError::InvalidRequest(format!(
+                    "{key} entry '{path}' is not an encryptable assets/ path: o4 encrypts only the app's own assets/ files, never assets/nexora-shield/ and never Android-read resources (AndroidManifest.xml, resources.arsc, res/)"
+                )));
+            }
+        }
+    }
+    if let Some(path) = resolved
+        .o4_assets
+        .iter()
+        .find(|path| resolved.o4_exclude.contains(path))
+    {
+        return Err(CoreError::InvalidRequest(format!(
+            "asset '{path}' is in both o4-assets and o4-exclude: choose one"
+        )));
+    }
+    if (!resolved.o4_assets.is_empty() || !resolved.o4_exclude.is_empty())
+        && !resolved.enabled.contains(&ModuleId::O4)
+    {
+        resolved.warnings.push(
+            "o4-assets/o4-exclude are set but o4 is not enabled: no asset is encrypted, so the lists have no effect"
+                .to_owned(),
+        );
+    }
     if resolved.enabled.contains(&ModuleId::O3) && resolved.enabled.contains(&ModuleId::V1) {
         let overlap: Vec<&String> = resolved
             .o3_functions
@@ -1093,8 +1224,8 @@ fn sorted_unique(names: &[String]) -> Vec<String> {
 mod tests {
     use super::{
         default_response_for, module_card, module_version, preset_modules, resolve_modules,
-        ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection, ProfileBase,
-        TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
+        AssetSkipped, ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection,
+        O4Outcome, ProfileBase, TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -1713,5 +1844,118 @@ mod tests {
         assert_eq!(application.applied[0].version, 2);
         assert_eq!(application.not_applied.len(), 0);
         assert_eq!(module_version(ModuleId::R7), 2);
+    }
+
+    /// Grupo 4 (O4): applied only when an asset was actually
+    /// sealed; the per-asset record (encrypted + skipped with
+    /// reasons) rides the application, and a selection that
+    /// sealed nothing records not applied with its reason.
+    #[test]
+    fn o4_records_applied_only_when_an_asset_was_sealed() {
+        let resolved = resolve_modules(
+            ProfileBase::Custom,
+            &selection_with(ModuleId::O4, true),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(module_version(ModuleId::O4), 2);
+        let outcome = O4Outcome {
+            encrypted: vec!["assets/data.bin".into()],
+            skipped: vec![AssetSkipped {
+                path: "resources.arsc".into(),
+                reason: "Android reads resources.arsc directly".into(),
+            }],
+            not_applied_reason: None,
+        };
+        let application = ModuleApplication::from_selection_transform_and_assets(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+            outcome,
+        );
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o4");
+        assert_eq!(application.applied[0].version, 2);
+        assert_eq!(application.o4.encrypted, ["assets/data.bin"]);
+        assert_eq!(application.o4.skipped[0].path, "resources.arsc");
+        // Nothing sealed: not applied, exact reason, never faked.
+        let empty = O4Outcome {
+            encrypted: Vec::new(),
+            skipped: Vec::new(),
+            not_applied_reason: Some(
+                "module o4 is selected but the APK has no assets/ files to encrypt".into(),
+            ),
+        };
+        let application = ModuleApplication::from_selection_transform_and_assets(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+            empty,
+        );
+        assert!(application.applied.is_empty());
+        assert_eq!(application.not_applied.len(), 1);
+        assert_eq!(application.not_applied[0].id, ModuleId::O4);
+        assert!(application.not_applied[0]
+            .reason
+            .contains("no assets/ files"));
+        // No preset enables O4: it is opt-in only.
+        for base in [
+            ProfileBase::Standard,
+            ProfileBase::Hardened,
+            ProfileBase::Maximum,
+        ] {
+            assert!(!preset_modules(base).contains(&ModuleId::O4));
+        }
+    }
+
+    /// Grupo 4 (O4): asset-list validation — reserved and
+    /// Android-read paths rejected with the path named, a
+    /// path in both lists rejected, lists without O4 warned.
+    #[test]
+    fn o4_asset_lists_are_validated_with_exact_reasons() {
+        let bad = ModuleSelection {
+            o4_assets: vec!["resources.arsc".into()],
+            ..selection_with(ModuleId::O4, true)
+        };
+        let error = resolve_modules(ProfileBase::Custom, &bad, ValidationMode::Local)
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert!(error.to_string().contains("resources.arsc"), "{error}");
+        let reserved = ModuleSelection {
+            o4_assets: vec!["assets/nexora-shield/packed/classes.dat".into()],
+            ..selection_with(ModuleId::O4, true)
+        };
+        assert!(resolve_modules(ProfileBase::Custom, &reserved, ValidationMode::Local).is_err());
+        let both = ModuleSelection {
+            o4_assets: vec!["assets/a.bin".into()],
+            o4_exclude: vec!["assets/a.bin".into()],
+            ..selection_with(ModuleId::O4, true)
+        };
+        let error = resolve_modules(ProfileBase::Custom, &both, ValidationMode::Local)
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert!(error.to_string().contains("both o4-assets and o4-exclude"));
+        let orphan = ModuleSelection {
+            o4_assets: vec!["assets/a.bin".into()],
+            ..Default::default()
+        };
+        let resolved = resolve_modules(ProfileBase::Custom, &orphan, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(resolved
+            .warnings
+            .iter()
+            .any(|w| w.contains("o4 is not enabled")));
+        // Sorted + de-duplicated like the function lists.
+        let listed = ModuleSelection {
+            o4_assets: vec![
+                "assets/b.bin".into(),
+                "assets/a.bin".into(),
+                "assets/a.bin".into(),
+            ],
+            ..selection_with(ModuleId::O4, true)
+        };
+        let resolved = resolve_modules(ProfileBase::Custom, &listed, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.o4_assets, ["assets/a.bin", "assets/b.bin"]);
     }
 }

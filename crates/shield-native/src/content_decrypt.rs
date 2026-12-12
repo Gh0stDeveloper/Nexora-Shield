@@ -98,7 +98,8 @@
 //! callers that hold material across the corruption point.
 
 use crate::obfuscated_messages::{
-    MSG_PACKED_DEX_FAILED_TO_OPEN, MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
+    MSG_PACKED_DEX_FAILED_TO_OPEN, MSG_RESOURCE_ARTIFACT_BINDING_FAILED,
+    MSG_SEALED_RUNTIME_IMAGE_FAILED_TO_OPEN,
 };
 use crate::runtime_image::{RuntimeEntry, RuntimeError, RuntimeImage};
 use nexora_shield_crypto::{
@@ -730,6 +731,57 @@ fn try_reveal_once(
     let mut revealed = image.clone();
     revealed.reveal_sealed_entries(&schedule)?;
     Ok(revealed)
+}
+
+/// Grupo 4 (O4): open one AEAD-sealed app asset in memory.
+/// Same derivation family as the packed DEX open — content
+/// root from the signing-certificate lineage, the per-build
+/// constants and the build identity, STRONG gate included —
+/// with the per-asset key domain-separated in the container
+/// (`KeyDomain::Resource`). The root and the per-asset key
+/// live only in `Zeroizing` buffers dropped on return; a
+/// poisoned derivation (M4 capture / RASP close) refuses
+/// before deriving anything, so a captured process cannot
+/// open assets either. Every failure is the one generic
+/// resource-binding error.
+/// # Errors
+/// Fails closed on poison, an empty/oversized lineage, a
+/// gate-sealed image without STRONG evidence, or any
+/// authentication mismatch.
+pub fn open_encrypted_asset(
+    image: &RuntimeImage,
+    certificate_sha256s: &[[u8; 32]],
+    slot: u32,
+    sealed: &[u8],
+) -> Result<nexora_shield_crypto::SensitiveBytes, RuntimeError> {
+    let generic = || RuntimeError::obfuscated(MSG_RESOURCE_ARTIFACT_BINDING_FAILED);
+    if content_derivation_poisoned()
+        || certificate_sha256s.is_empty()
+        || certificate_sha256s.len() > MAX_LINEAGE_CERTIFICATES
+    {
+        return Err(generic());
+    }
+    let gate = gate_for_open(image).ok_or_else(generic)?;
+    let constants = build_constants(image).map_err(|_| generic())?;
+    let identity =
+        BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| generic())?;
+    for certificate_sha256 in certificate_sha256s {
+        let Ok(root) = derive_content_root_gated(certificate_sha256, &constants, &identity, gate)
+        else {
+            continue;
+        };
+        let Ok(mut schedule) = KeySchedule::new(root.as_ref(), identity.clone()) else {
+            continue;
+        };
+        let opened = image.decrypt_resource_encrypted(slot, sealed, &schedule);
+        // M3: the schedule root does not outlive the open it
+        // served, success or failure.
+        schedule.wipe();
+        if let Ok(plaintext) = opened {
+            return Ok(plaintext);
+        }
+    }
+    Err(generic())
 }
 
 #[cfg(test)]

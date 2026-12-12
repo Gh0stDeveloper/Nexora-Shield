@@ -85,9 +85,9 @@ pub use keystore_rewrap::{
 };
 pub use modules::{
     default_response_for, module_card, module_version, preset_modules, resolve_modules,
-    ModuleApplication, ModuleCard, ModuleChoice, ModuleId, ModuleKind, ModuleNotApplied,
-    ModuleSelection, ResolvedModuleSelection, TransformModuleOutcome, MODULE_REGISTRY,
-    MODULE_VERSION,
+    AssetSkipped, ModuleApplication, ModuleCard, ModuleChoice, ModuleId, ModuleKind,
+    ModuleNotApplied, ModuleSelection, O4Outcome, ResolvedModuleSelection, TransformModuleOutcome,
+    MODULE_REGISTRY, MODULE_VERSION,
 };
 pub use native_container::{
     elf_dynamic_info, is_native_container_asset, is_system_library, native_container_asset_name,
