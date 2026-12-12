@@ -87,7 +87,7 @@ pub const MODULE_VERSION: u32 = 1;
 #[must_use]
 pub const fn module_version(id: ModuleId) -> u32 {
     match id {
-        ModuleId::O1 => 2,
+        ModuleId::O1 | ModuleId::O2 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -576,16 +576,24 @@ impl ResolvedModuleSelection {
     /// flattening, string encoding), as the executor's selector
     /// policy consumes them.
     ///
-    /// Round 11 Fase 1, Grupo 1: the string layer follows O1
-    /// exactly — O1 on means the string layer applies, O1 off
-    /// means it does not. The legacy `control-flow` toggle no
-    /// longer bundles the strings layer; it controls flattening
-    /// only (O3's layer, wired by its group later). Renaming
-    /// still follows the legacy toggle in this commit; O2 gates
-    /// it in its own Grupo 1 commit.
+    /// Round 11 Fase 1, Grupo 1: each layer follows its module.
+    /// * `rename` runs only when the profile asked for it AND O2
+    ///   is selected — an explicit legacy `rename: true` under a
+    ///   profile without O2 (e.g. Custom with no modules) leaves
+    ///   renaming off; the Fase 1 way to enable it is
+    ///   `modules: { o2: true }`.
+    /// * `strings` follows O1 exactly — O1 on means the string
+    ///   layer applies, O1 off means it does not. The legacy
+    ///   `control-flow` toggle no longer bundles the strings
+    ///   layer; it controls flattening only (O3's layer, wired
+    ///   by its group later).
     #[must_use]
     pub fn dex_layers(&self, rename: bool, control_flow: bool) -> (bool, bool, bool) {
-        (rename, control_flow, self.is_enabled(ModuleId::O1))
+        (
+            rename && self.is_enabled(ModuleId::O2),
+            control_flow,
+            self.is_enabled(ModuleId::O1),
+        )
     }
 
     /// The configured response for a module. `LogOnly` when the
@@ -740,6 +748,24 @@ impl ModuleApplication {
                             .push(ModuleNotApplied { id: *id, reason });
                     }
                 }
+                ModuleId::O2 => {
+                    if transform.rename_ran {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
+                    } else {
+                        let reason =
+                            transform.rename_disabled_reason.clone().unwrap_or_else(|| {
+                                "rename layer did not run (no diversity seed was provisioned)"
+                                    .into()
+                            });
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    }
+                }
                 _ => {
                     application.not_applied.push(ModuleNotApplied {
                         id: *id,
@@ -887,7 +913,7 @@ mod tests {
     use super::{
         default_response_for, module_card, module_version, preset_modules, resolve_modules,
         ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection, ProfileBase,
-        TransformModuleOutcome, ValidationMode, MODULE_REGISTRY, MODULE_VERSION,
+        TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -1142,11 +1168,11 @@ mod tests {
         assert_eq!(applied.len(), 2);
         assert_eq!(applied[0].id, "o1");
         assert_eq!(applied[1].id, "o2");
-        // O1 behaviour landed in Grupo 1 (version 2); O2 is still
-        // the scaffold (version 1) until its own Grupo 1 commit.
+        // O1 and O2 behaviour both landed in Grupo 1 (version 2).
         assert_eq!(applied[0].version, module_version(ModuleId::O1));
         assert_eq!(applied[0].version, 2);
-        assert_eq!(applied[1].version, MODULE_VERSION);
+        assert_eq!(applied[1].version, module_version(ModuleId::O2));
+        assert_eq!(applied[1].version, 2);
         assert!(applied
             .iter()
             .all(|m| m.response == ModuleResponse::LogOnly));
@@ -1173,14 +1199,15 @@ mod tests {
     /// else selected is recorded as not applied with its reason,
     /// never as applied.
     #[test]
-    fn module_application_records_o1_only_when_its_layer_ran() {
+    #[allow(clippy::too_many_lines)]
+    fn module_application_records_o1_and_o2_when_their_layers_ran() {
         let standard = resolve_modules(
             ProfileBase::Standard,
             &ModuleSelection::default(),
             ValidationMode::Local,
         )
         .unwrap_or_else(|_| unreachable!());
-        // O1 selected, layer ran, plan available: applied at v2.
+        // O1 + O2 selected, both layers ran: both applied at v2.
         let ran = TransformModuleOutcome {
             rename_ran: true,
             rename_disabled_reason: None,
@@ -1188,24 +1215,17 @@ mod tests {
             strings_disabled_reason: None,
         };
         let application = ModuleApplication::from_selection_and_transform(&standard, &ran);
-        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied.len(), 2);
         assert_eq!(application.applied[0].id, "o1");
         assert_eq!(application.applied[0].version, 2);
         assert_eq!(application.applied[0].response, ModuleResponse::LogOnly);
-        // O2 selected but its group has not landed: not applied,
-        // with the pending-group reason — never recorded as applied.
-        assert_eq!(application.not_applied.len(), 1);
-        assert_eq!(application.not_applied[0].id, ModuleId::O2);
-        assert!(
-            application.not_applied[0]
-                .reason
-                .contains("not implemented yet"),
-            "reason: {}",
-            application.not_applied[0].reason
-        );
+        assert_eq!(application.applied[1].id, "o2");
+        assert_eq!(application.applied[1].version, 2);
+        assert_eq!(application.applied[1].response, ModuleResponse::LogOnly);
+        assert_eq!(application.not_applied.len(), 0);
         // O1 selected, layer ran, but the plan was unavailable
-        // (DEX without the decoder prerequisites): not applied,
-        // with the run's own reason.
+        // (DEX without the decoder prerequisites): O1 not applied,
+        // with the run's own reason; O2 still applied.
         let plan_missing = TransformModuleOutcome {
             strings_disabled_reason: Some(
                 "DEX does not reference [C / String.<init>([C)V; no inline decoder is available"
@@ -1214,7 +1234,8 @@ mod tests {
             ..ran.clone()
         };
         let application = ModuleApplication::from_selection_and_transform(&standard, &plan_missing);
-        assert_eq!(application.applied.len(), 0);
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o2");
         assert!(
             application
                 .not_applied
@@ -1233,7 +1254,8 @@ mod tests {
             ..ran
         };
         let application = ModuleApplication::from_selection_and_transform(&standard, &never_ran);
-        assert_eq!(application.applied.len(), 0);
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o2");
         assert!(
             application
                 .not_applied
@@ -1242,8 +1264,50 @@ mod tests {
             "not applied: {:?}",
             application.not_applied
         );
-        // Hardened selects R1/R2/R3/M1/M4 too: all land in
-        // not_applied (their groups are pending), none in applied.
+        // O2 selected, rename never ran with a reason: not
+        // applied with the run's reason verbatim.
+        let rename_off = TransformModuleOutcome {
+            rename_ran: false,
+            rename_disabled_reason: Some(
+                "DEX renaming disabled: module o2 is not selected for this profile".to_owned(),
+            ),
+            strings_ran: true,
+            strings_disabled_reason: None,
+        };
+        let application = ModuleApplication::from_selection_and_transform(&standard, &rename_off);
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o1");
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|entry| entry.id == ModuleId::O2
+                    && entry.reason.contains("module o2 is not selected")),
+            "not applied: {:?}",
+            application.not_applied
+        );
+        // O2 selected, rename never ran with no reason (no seed
+        // provisioned): not applied with the fallback reason.
+        let rename_no_reason = TransformModuleOutcome {
+            rename_ran: false,
+            rename_disabled_reason: None,
+            strings_ran: true,
+            strings_disabled_reason: None,
+        };
+        let application =
+            ModuleApplication::from_selection_and_transform(&standard, &rename_no_reason);
+        assert_eq!(application.applied.len(), 1);
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|entry| entry.id == ModuleId::O2
+                    && entry.reason.contains("no diversity seed was provisioned")),
+            "not applied: {:?}",
+            application.not_applied
+        );
+        // Hardened selects R1/R2/R3/R6/M1/M4 too: all land in
+        // not_applied (their groups are pending); only O1+O2 apply.
         let hardened = resolve_modules(
             ProfileBase::Hardened,
             &ModuleSelection::default(),
@@ -1259,10 +1323,10 @@ mod tests {
                 strings_disabled_reason: None,
             },
         );
-        assert_eq!(application.applied.len(), 1, "only o1: {application:?}");
+        assert_eq!(application.applied.len(), 2, "only o1+o2: {application:?}");
         assert_eq!(
             application.not_applied.len(),
-            hardened.enabled.len() - 1,
+            hardened.enabled.len() - 2,
             "every other selected module is not applied: {application:?}"
         );
         assert!(

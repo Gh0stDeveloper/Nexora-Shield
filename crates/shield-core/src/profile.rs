@@ -822,7 +822,7 @@ mod tests {
     /// rename and control-flow still follow the legacy toggles
     /// (O2 gates rename in its own commit).
     #[test]
-    fn dex_layers_follow_o1_for_strings() {
+    fn dex_layers_follow_o1_and_o2() {
         // Standard: rename on, flatten off, strings ON (O1 is in
         // the Standard preset — this is the behaviour change O1
         // lands: Standard used to run no string layer at all).
@@ -841,13 +841,14 @@ mod tests {
             .resolve()
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(maximum.dex_layers(), (true, true, true));
-        // Custom: legacy layers keep their always-on default, but
-        // no module is selected — strings stay off.
+        // Custom: the legacy layers keep their always-on default,
+        // but no module is selected — rename (O2) and strings
+        // (O1) both stay off.
         let custom = parse_user_profile("profile: custom\n")
             .unwrap_or_else(|_| unreachable!())
             .resolve()
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(custom.dex_layers(), (true, true, false));
+        assert_eq!(custom.dex_layers(), (false, true, false));
         // An explicit `o1: false` turns the string layer off
         // under Standard; the other layers are untouched.
         let no_strings = parse_user_profile("profile: standard\nmodules:\n  o1: false\n")
@@ -855,12 +856,27 @@ mod tests {
             .resolve()
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(no_strings.dex_layers(), (true, false, false));
-        // An explicit `o1: true` turns it on under Custom.
+        // An explicit `o1: true` turns it on under Custom; rename
+        // stays off — O2 is not selected there.
         let with_strings = parse_user_profile("profile: custom\nmodules:\n  o1: true\n")
             .unwrap_or_else(|_| unreachable!())
             .resolve()
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(with_strings.dex_layers(), (true, true, true));
+        assert_eq!(with_strings.dex_layers(), (false, true, true));
+        // An explicit `o2: false` turns renaming off under
+        // Standard; the string layer is untouched.
+        let no_rename = parse_user_profile("profile: standard\nmodules:\n  o2: false\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(no_rename.dex_layers(), (false, false, true));
+        // An explicit `o2: true` turns renaming on under Custom;
+        // strings stay off — O1 is not selected there.
+        let with_rename = parse_user_profile("profile: custom\nmodules:\n  o2: true\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(with_rename.dex_layers(), (true, true, false));
         // `control-flow: true` under Standard turns flattening on
         // without touching the string layer (no longer bundled).
         let full_standard =

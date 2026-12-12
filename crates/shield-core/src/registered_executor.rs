@@ -838,7 +838,7 @@ impl OrdinaryProductionExecutor {
             let reason = if rename_enabled {
                 None
             } else {
-                Some("DEX renaming disabled by the requested user profile".to_owned())
+                Some(rename_off_reason(context.selectors()))
             };
             return Ok((base.clone(), reason));
         };
@@ -910,10 +910,7 @@ impl OrdinaryProductionExecutor {
         // but only the rename itself is skipped, with the profile
         // reason recorded instead of the decision's.
         let (rename, rename_disabled_reason) = if !rename_enabled {
-            (
-                None,
-                Some("DEX renaming disabled by the requested user profile".to_owned()),
-            )
+            (None, Some(rename_off_reason(context.selectors())))
         } else if decision.enabled {
             let mut candidate = rename_candidate;
             candidate
@@ -1008,6 +1005,20 @@ fn strings_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
         "string encoding disabled by the requested user profile".to_owned()
     } else {
         "string encoding disabled: module o1 is not selected for this profile".to_owned()
+    }
+}
+
+/// Round 11 Fase 1, Grupo 1 (O2): the exact reason renaming
+/// did not run because the profile turned it off. When the
+/// attached module selection says O2 is not selected, the
+/// reason names the module; when O2 is selected but renaming
+/// is off anyway (a direct policy caller contradicting its own
+/// selection), the generic profile reason is the honest one.
+fn rename_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
+    if selectors.modules().is_enabled(crate::ModuleId::O2) {
+        "DEX renaming disabled by the requested user profile".to_owned()
+    } else {
+        "DEX renaming disabled: module o2 is not selected for this profile".to_owned()
     }
 }
 
