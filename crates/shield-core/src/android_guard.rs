@@ -357,6 +357,7 @@ impl AndroidRuntimePlan {
             // the production evidence, with its reason.
             applied_modules: self.module_application.applied.clone(),
             validation_mode: self.modules.validation_mode,
+            signed_libraries: Vec::new(),
         })
         .map_err(|_| refuse("APK graph generation failed"))?;
         if let Some(diversity) = &self.diversity {

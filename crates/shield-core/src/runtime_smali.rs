@@ -425,6 +425,29 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method public static native nPreloadNativeLibraries([[B[BLjava/lang/String;ILjava/lang/String;)V
 .end method
 
+.method private static native nGetR6Evidence()[B
+.end method
+
+.method private static native nGetRaspEvidence()[B
+.end method
+
+.method private static native nSecureWindowEnabled()Z
+.end method
+
+.method public static getR6Evidence()[B
+    .registers 1
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetR6Evidence()[B
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public static getRaspEvidence()[B
+    .registers 1
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetRaspEvidence()[B
+    move-result-object v0
+    return-object v0
+.end method
+
 .method public static constant(I)Ljava/lang/Object;
     .registers 1
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nConstant(I)Ljava/lang/Object;

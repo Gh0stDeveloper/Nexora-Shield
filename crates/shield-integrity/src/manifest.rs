@@ -152,6 +152,15 @@ pub struct IntegrityManifestInput {
     pub applied_modules: Vec<AppliedModule>,
     /// Fase 1 validation mode chosen for this build.
     pub validation_mode: ValidationMode,
+    /// Fase 1 Grupo 2 (R3): basenames of the app's own native
+    /// libraries — plaintext `lib/<abi>/*.so` entries plus the
+    /// SONAMEs sealed in the native container. The runtime
+    /// compares loaded `.so` mappings against this signed list;
+    /// a loaded library outside it (and outside the system
+    /// locations) is an injection. Empty for a pre-Grupo-2
+    /// build, where the runtime falls back to the native
+    /// artifacts' basenames.
+    pub signed_libraries: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +191,13 @@ pub struct IntegrityManifest {
     /// pre-Fase-1 manifest parses unchanged.
     #[serde(default, skip_serializing_if = "validation_mode_is_local")]
     pub validation_mode: ValidationMode,
+    /// Fase 1 Grupo 2 (R3): the signed native-library basenames
+    /// (see `IntegrityManifestInput::signed_libraries`), sorted,
+    /// without duplicates. Empty serializes away, so a
+    /// pre-Grupo-2 manifest parses unchanged and a build that
+    /// records no libraries keeps the old shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_libraries: Vec<String>,
 }
 
 impl IntegrityManifest {
@@ -203,6 +219,9 @@ impl IntegrityManifest {
             .applied_modules
             .sort_by(|left, right| left.id.cmp(&right.id));
         validate_applied_modules(&input.applied_modules)?;
+        input.signed_libraries.sort();
+        input.signed_libraries.dedup();
+        validate_signed_libraries(&input.signed_libraries)?;
 
         let graph = IntegrityGraph::build(
             &input.certificate,
@@ -230,6 +249,7 @@ impl IntegrityManifest {
             response_policy: input.response_policy,
             applied_modules: input.applied_modules,
             validation_mode: input.validation_mode,
+            signed_libraries: input.signed_libraries,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -249,6 +269,7 @@ impl IntegrityManifest {
         }
         validate_unique_inputs(&self.dex_files, &self.artifacts)?;
         validate_applied_modules(&self.applied_modules)?;
+        validate_signed_libraries(&self.signed_libraries)?;
 
         let rebuilt = IntegrityGraph::build(
             &self.certificate,
@@ -351,6 +372,27 @@ fn validate_applied_modules(modules: &[AppliedModule]) -> Result<()> {
             return Err(IntegrityError::InvalidManifest(format!(
                 "duplicate applied module '{}'",
                 module.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_signed_libraries(libraries: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for library in libraries {
+        if library.trim().is_empty()
+            || library.contains('/')
+            || library.contains('\\')
+            || library.as_bytes().contains(&0)
+        {
+            return Err(IntegrityError::InvalidManifest(format!(
+                "signed library '{library}' is not a plain basename"
+            )));
+        }
+        if !seen.insert(library.as_str()) {
+            return Err(IntegrityError::InvalidManifest(format!(
+                "duplicate signed library '{library}'"
             )));
         }
     }

@@ -141,7 +141,9 @@ fn family_of(code: &str) -> Option<&'static str> {
         "hook.frida_default_port_listening" => Some("frida-port"),
         "debug.tracer_present" | "debug.self_ptrace_blocked" => Some("tracer"),
         "hook.writable_executable_mapping" => Some("rwx-mapping"),
-        "hook.xposed_framework_present" => Some("xposed"),
+        "hook.frida_server_present" => Some("frida-server"),
+        "hook.xposed_framework_present" | "hook.xposed_artifact_present" => Some("xposed"),
+        "hook.injected_library_present" => Some("injected-library"),
         "hook.substrate_present" => Some("substrate"),
         "hook.virtual_container_present" => Some("virtual-container"),
         "debug.jdwp_agent_present" | "debug.debugger_connected" | "debug.jdwp_transport_active" => {

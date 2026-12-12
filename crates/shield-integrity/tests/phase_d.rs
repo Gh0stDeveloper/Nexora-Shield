@@ -52,6 +52,7 @@ fn manifest_and_evidence() -> (IntegrityManifest, IntegrityEvidence) {
         response_policy: ResponsePolicy::default(),
         applied_modules: Vec::new(),
         validation_mode: ValidationMode::Local,
+        signed_libraries: Vec::new(),
     })
     .expect("integrity manifest");
 

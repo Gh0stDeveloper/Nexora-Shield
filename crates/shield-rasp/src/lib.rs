@@ -25,6 +25,7 @@ mod instrumentation;
 mod integrity_fusion;
 mod lab;
 mod modified_system;
+mod modules;
 mod policy;
 mod ptrace;
 mod response;
@@ -50,7 +51,16 @@ pub use integrity_fusion::IntegritySignalFusion;
 pub use lab::{
     FalsePositiveCase, FalsePositiveCaseResult, FalsePositiveLab, FalsePositiveLabReport,
 };
-pub use modified_system::{ModifiedSystemEvaluator, ModifiedSystemObservation};
+pub use modified_system::{
+    classify_root_observation, ModifiedSystemEvaluator, ModifiedSystemObservation,
+    ROOT_ARTIFACT_PATHS,
+};
+pub use modules::{
+    detect_injected_libraries, evaluate_modules, ModuleEvidence, ModuleObservation, ModuleOutcome,
+    ModuleSignalEvidence, OverlayObservation, RaspModule, RaspModuleConfig,
+    DEBUGGER_TOOL_MAP_MARKERS, EXTERNAL_PROVIDER_MARKERS, FRIDA_SERVER_PATHS,
+    SYSTEM_LIBRARY_PATH_PREFIXES, XPOSED_ARTIFACT_PATHS,
+};
 pub use policy::{CompiledPolicy, CorruptionPolicy, PolicyError, PolicyMode, PolicySpec};
 pub use ptrace::{SelfPtraceEvaluator, SelfPtraceObservation};
 pub use response::{RaspResponse, ResponseDecision, ResponseEngine};

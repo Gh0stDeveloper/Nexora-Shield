@@ -16,8 +16,9 @@ use nexora_shield_integrity::{
     CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest,
 };
 use nexora_shield_rasp::{
-    DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation, PolicyMode,
-    RaspResponse, ResponseDecision, RiskLevel,
+    DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation,
+    ModuleEvidence, ModuleObservation, PolicyMode, ResponseDecision, RiskLevel, FRIDA_SERVER_PATHS,
+    XPOSED_ARTIFACT_PATHS,
 };
 use std::{
     io::Read,
@@ -50,6 +51,18 @@ struct ActiveGuard {
     /// Latest R6 evidence (startup check, then each live
     /// re-verification). Read back through `nGetR6Evidence`.
     r6_evidence: Mutex<Option<R6Evidence>>,
+    /// Fase 1 Grupo 2: latest RASP module evidence (startup
+    /// decision, then each protected-use decision). A
+    /// `Notify`/`LogOnly` event lives here and nowhere else —
+    /// no reporting channel is invented (A2 is another group).
+    /// Read back through `nGetRaspEvidence`.
+    rasp_evidence: Mutex<Option<ModuleEvidence>>,
+    /// Fase 1 Grupo 2 (R4): root observation collected at
+    /// startup (artifact probes, mounts, cmdline, SELinux).
+    /// Collected once: root state does not appear mid-process
+    /// without the process being recreated, and re-probing the
+    /// filesystem on every protected call would tax it.
+    modified_system: nexora_shield_rasp::ModifiedSystemObservation,
 }
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -65,19 +78,17 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
         .get()
         .ok_or(RuntimeError::obfuscated(MSG_APK_GUARD_WAS_NOT_INITIALIZED))?;
     let decision = decision(env, guard)?;
-    // Silent corruption (round 10 phase D): a fused CorruptKey
-    // decision arms the poison and lets the protected call
-    // proceed — it then fails at the content decrypt with the
-    // generic error, as if the data were corrupt. No log, no
-    // toast, no error naming the check.
-    if decision.effective_response == RaspResponse::CorruptKey {
-        RuntimeApkGuard::apply_response(&decision);
-        return Ok(());
-    }
-    if matches!(
-        decision.effective_response,
-        RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
-    ) {
+    // Fase 1 Grupo 2 response semantics: a module `Close`
+    // poisons the derivation AND denies the operation; a
+    // `Degrade` denies without poisoning; `Notify`/`LogOnly`
+    // were recorded in the evidence and allow the call. The
+    // legacy fused-corruption decision poisons without
+    // denying (the call proceeds and fails at the content
+    // decrypt, as if the data were corrupt). No log, no toast,
+    // no error naming the check; the process is never killed
+    // here (that is M4).
+    RuntimeApkGuard::apply_response(&decision);
+    if decision.deny_operation {
         return Err(RuntimeError::obfuscated(
             MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
         ));
@@ -199,6 +210,71 @@ pub(crate) extern "system" fn nx_get_r6_evidence(
     }
 }
 
+/// JNI entry: `NativeShield.nGetRaspEvidence()[B` (Fase 1
+/// Grupo 2). Returns the latest RASP module evidence record as
+/// JSON bytes, or `null` when no decision has run yet. Local
+/// in-process state — module ids, signal codes and responses,
+/// no paths and no secrets.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_get_rasp_evidence(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = GUARD.get()?;
+        let evidence = guard
+            .rasp_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = evidence.as_ref()?;
+        serde_json::to_vec(evidence).ok()
+    }));
+    match result {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// JNI entry: `NativeShield.nSecureWindowEnabled()Z` (Fase 1
+/// Grupo 2, R7). True when R7 is recorded as applied in the
+/// signed manifest; the stub registers the `FLAG_SECURE`
+/// lifecycle callbacks only then. False before `nStart` — the
+/// manifest has not been verified yet, so nothing is claimed.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_secure_window_enabled(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jni::sys::jboolean {
+    let enabled = std::panic::catch_unwind(|| {
+        GUARD
+            .get()
+            .is_some_and(|guard| guard.guard.secure_window_enabled())
+    })
+    .unwrap_or(false);
+    jni::sys::jboolean::from(enabled)
+}
+
+/// Fase 1 Grupo 2 (R4): collect the root observation once at
+/// startup. Every probe is fail-open at collection — an
+/// unreadable file or a path the app cannot stat is no
+/// evidence, never clean proof and never a boot failure: root
+/// is a signal, not a block.
+fn collect_modified_system() -> nexora_shield_rasp::ModifiedSystemObservation {
+    let existing: Vec<&str> = nexora_shield_rasp::ROOT_ARTIFACT_PATHS
+        .iter()
+        .copied()
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    nexora_shield_rasp::classify_root_observation(
+        &existing,
+        &std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+        &std::fs::read_to_string("/sys/fs/selinux/enforce").unwrap_or_default(),
+    )
+}
+
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_start(
     mut env: JNIEnv<'_>,
@@ -218,15 +294,14 @@ pub(crate) extern "system" fn nx_start(
 fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     let active = collect_and_verify(env, context)?;
     let result = decision(env, &active)?;
-    // Silent corruption (round 10 phase D): arm the poison and
-    // start normally — the first content open then fails closed
-    // with the generic error, as if the data were corrupt.
-    if result.effective_response == RaspResponse::CorruptKey {
-        RuntimeApkGuard::apply_response(&result);
-    } else if matches!(
-        result.effective_response,
-        RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
-    ) {
+    // Fase 1 Grupo 2: poison when the decision says so (module
+    // `Close`, or legacy fused corruption), and refuse the
+    // start when it denies (module `Close`/`Degrade`). A
+    // poison-only decision starts normally — the first content
+    // open then fails closed with the generic error, as if the
+    // data were corrupt.
+    RuntimeApkGuard::apply_response(&result);
+    if result.deny_operation {
         return Err(RuntimeError::obfuscated(
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
         ));
@@ -376,6 +451,8 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         r6,
         r6_throttle: Mutex::new(R6Throttle::new(R6_REVERIFY_MIN_INTERVAL)),
         r6_evidence: Mutex::new(r6_evidence),
+        rasp_evidence: Mutex::new(None),
+        modified_system: collect_modified_system(),
     })
 }
 
@@ -418,19 +495,11 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
     if let Some(load) = crate::load_guard::get() {
         maps = load.merged_maps(maps);
     }
-    let count = [
-        "frida-agent",
-        "libfrida-gadget",
-        "libxposed_art",
-        "libsubstrate",
-    ]
-    .iter()
-    .filter(|name| maps.contains(**name))
-    .count();
-    let hooks = HookInjectionObservation {
-        injected_library_count: u16::try_from(count).map_err(|_| failed())?,
-        ..HookInjectionObservation::default()
-    };
+    // The injected-library count is derived by the R2
+    // evaluator from the Frida maps hits themselves; the
+    // collector no longer recounts the same names here (that
+    // double-counted one mapping into two signals).
+    let hooks = HookInjectionObservation::default();
     // Round 10 phase D: the procfs observation feeds the fused
     // corruption gate (Frida maps/port, rwx mappings, Xposed /
     // Substrate, virtual containers, JDWP agent). The TCP tables
@@ -446,11 +515,30 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
         tcp6_text: std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
         application_id: active.application_id.clone(),
         self_ptrace_failed: false,
+        // Grupo 2 (R2) collector probes: known Frida-server /
+        // Xposed-artifact paths. A failed probe (permission,
+        // hidden path) is no evidence, never clean proof.
+        frida_server_present: FRIDA_SERVER_PATHS
+            .iter()
+            .any(|path| Path::new(path).exists()),
+        xposed_artifact_present: XPOSED_ARTIFACT_PATHS
+            .iter()
+            .any(|path| Path::new(path).exists()),
     };
-    let (_, _, decision) = active
-        .guard
-        .evaluate_procfs(&debug, &active.emulator, &hooks, &procfs);
-    Ok(decision)
+    let outcome = active.guard.evaluate_modules(&ModuleObservation {
+        debug,
+        emulator: active.emulator,
+        hooks,
+        procfs,
+        modified_system: active.modified_system,
+        signed_libraries: active.guard.signed_libraries.clone(),
+        ..ModuleObservation::default()
+    });
+    *active
+        .rasp_evidence
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.evidence);
+    Ok(outcome.decision)
 }
 fn proc_text(path: &str, limit: u64) -> Result<String> {
     let file = std::fs::File::open(path).map_err(|_| failed())?;

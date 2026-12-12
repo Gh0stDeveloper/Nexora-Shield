@@ -174,6 +174,7 @@ pub(crate) fn run_integrity_create(args: &[String]) -> Result<(), String> {
         // no Fase 1 modules selected, validation local.
         applied_modules: Vec::new(),
         validation_mode: ValidationMode::Local,
+        signed_libraries: Vec::new(),
     })
     .map_err(|error| error.to_string())?;
     let json = manifest

@@ -1,8 +1,10 @@
 //! Internal APK guard verifier for host regressions; Android supplies its own observations.
+use nexora_shield_integrity::ModuleResponse;
 use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
 use nexora_shield_native::{RuntimeApkGuard, RuntimeImage};
 use nexora_shield_rasp::{
-    DebugObservation, EmulatorObservation, HookInjectionObservation, PolicyMode, RaspResponse,
+    DebugObservation, EmulatorObservation, HookInjectionObservation, PolicyMode, RaspModule,
+    RaspResponse,
 };
 use std::{fs, path::PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,10 +37,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &EmulatorObservation::default(),
         &HookInjectionObservation::default(),
     );
-    let expected = if traced.policy_mode == PolicyMode::ReportOnly {
-        RaspResponse::Report
-    } else {
-        RaspResponse::DenySensitiveOperation
+    // Fase 1 Grupo 2: the traced answer follows the R1
+    // selection recorded in the signed manifest, capped by the
+    // policy mode (see integrated_verify::final_guard_for_abis).
+    let expected = match guard.rasp_module_response(RaspModule::R1) {
+        None => RaspResponse::Continue,
+        Some(ModuleResponse::Close | ModuleResponse::Degrade)
+            if traced.policy_mode == PolicyMode::Enforce =>
+        {
+            RaspResponse::DenySensitiveOperation
+        }
+        Some(_) => RaspResponse::Report,
     };
     if traced.effective_response != expected {
         return Err("RASP response contract failed".into());

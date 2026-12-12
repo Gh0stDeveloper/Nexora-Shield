@@ -4,15 +4,16 @@ use crate::obfuscated_messages::{
     MSG_APK_GUARD_IS_NOT_CONFIGURED, MSG_APK_INTEGRITY_VERIFICATION_FAILED,
 };
 use crate::{RuntimeError, RuntimeImage};
+use nexora_shield_integrity::ArtifactKind;
 use nexora_shield_integrity::{
     apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier, ModuleResponse,
     PackageObservation, Sha256Digest, SignedApkGuard, MAX_APK_GUARD_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
-    CompiledPolicy, DebugEvaluator, DebugObservation, EmulatorEvaluator, EmulatorObservation,
-    FridaObservation, HookInjectionEvaluator, HookInjectionObservation, PolicySpec, RaspResponse,
-    ResponseDecision, ResponseEngine, RiskAssessment, RiskEngine, SignalSet,
+    evaluate_modules, CompiledPolicy, DebugObservation, EmulatorObservation, FridaObservation,
+    HookInjectionObservation, ModuleObservation, ModuleOutcome, PolicySpec, RaspModule,
+    RaspModuleConfig, ResponseDecision, RiskAssessment, SignalSet,
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -25,6 +26,16 @@ pub struct RuntimeApkGuard {
     /// adapter reads it once at startup and applies it to every
     /// live re-verification; a guard without R6 never re-verifies.
     pub r6_response: Option<ModuleResponse>,
+    /// Fase 1 Grupo 2: the RASP module selection recorded as
+    /// applied in the signed manifest (R1–R5, R7 with their
+    /// configured responses). Only these modules' checks run;
+    /// a module absent here produces no signal.
+    pub rasp_modules: RaspModuleConfig,
+    /// Fase 1 Grupo 2 (R3): library basenames signed in the
+    /// manifest — the explicit `signed_libraries` list when the
+    /// packer wrote one, otherwise the native artifacts'
+    /// basenames (pre-Grupo-2 manifests).
+    pub signed_libraries: Vec<String>,
     policy: CompiledPolicy,
 }
 
@@ -111,38 +122,40 @@ impl RuntimeApkGuard {
             // recorded as applied here means the build selected
             // it; anything else means it did not.
             r6_response: crate::r6::r6_response(&manifest.applied_modules),
+            rasp_modules: RaspModuleConfig::from_applied(&manifest.applied_modules),
+            signed_libraries: signed_library_names(manifest),
             policy,
         })
     }
 
+    /// Host/lab evaluation without procfs text: the module
+    /// selection still gates every check (a traced observation
+    /// on a build without R1 is clean, by selection), and the
+    /// response follows `response_for` capped by the policy
+    /// mode. The production path is `evaluate_procfs`.
     pub fn evaluate(
         &self,
         debug: &DebugObservation,
         emulator: &EmulatorObservation,
         hooks: &HookInjectionObservation,
     ) -> ResponseDecision {
-        let mut signals = DebugEvaluator::evaluate(debug);
-        signals.extend(
-            EmulatorEvaluator::evaluate(emulator)
-                .signals()
-                .iter()
-                .cloned(),
-        );
-        signals.extend(
-            HookInjectionEvaluator::evaluate(hooks)
-                .signals()
-                .iter()
-                .cloned(),
-        );
-        let assessment = RiskEngine::new(self.policy.thresholds()).evaluate(&signals);
-        ResponseEngine::decide_with_signals(&self.policy, &assessment, &signals)
+        self.evaluate_modules(&ModuleObservation {
+            debug: *debug,
+            emulator: *emulator,
+            hooks: *hooks,
+            signed_libraries: self.signed_libraries.clone(),
+            ..ModuleObservation::default()
+        })
+        .decision
     }
 
-    /// Full procfs evaluation: Frida/port/maps observations plus
-    /// the debug, emulator and hook observations, decided with the
-    /// fused corruption gate. This is the production runtime path
-    /// (the JNI adapter feeds it `/proc/self/*` text); the
-    /// `evaluate` above is the host/lab path without procfs text.
+    /// Full procfs evaluation under the module selection
+    /// (Fase 1 Grupo 2): only the applied modules' checks run,
+    /// the response follows each fired module's configured
+    /// response, and the evidence record names every signal
+    /// with its module. This is the production runtime path
+    /// (the JNI adapter feeds it `/proc/self/*` text plus the
+    /// collector probes).
     #[must_use]
     pub fn evaluate_procfs(
         &self,
@@ -151,39 +164,90 @@ impl RuntimeApkGuard {
         hooks: &HookInjectionObservation,
         procfs: &FridaObservation,
     ) -> (SignalSet, RiskAssessment, ResponseDecision) {
-        let mut signals = nexora_shield_rasp::evaluate_frida(procfs);
-        signals.extend(DebugEvaluator::evaluate(debug).signals().iter().cloned());
-        signals.extend(
-            EmulatorEvaluator::evaluate(emulator)
-                .signals()
-                .iter()
-                .cloned(),
-        );
-        signals.extend(
-            HookInjectionEvaluator::evaluate(hooks)
-                .signals()
-                .iter()
-                .cloned(),
-        );
-        let assessment = RiskEngine::new(self.policy.thresholds()).evaluate(&signals);
-        let decision = ResponseEngine::decide_with_signals(&self.policy, &assessment, &signals);
-        (signals, assessment, decision)
+        let outcome = self.evaluate_observation(debug, emulator, hooks, procfs);
+        (outcome.signals, outcome.assessment, outcome.decision)
     }
 
-    /// Apply a RASP decision to the native runtime state. The only
-    /// destructive response is `CorruptKey`: it arms the
-    /// process-lifetime poison, so every later content open fails
-    /// closed with the generic error and the key can never be
-    /// re-derived in this process. Every other response changes
-    /// nothing here — the caller enforces denials and
-    /// re-verifications itself. This function never logs, toasts,
-    /// or names the check: from outside, a poisoned process looks
-    /// exactly like an app whose data is corrupt.
+    /// The production evaluation with its evidence record: the
+    /// JNI adapter stores `outcome.evidence` as the local RASP
+    /// event record (`nGetRaspEvidence`).
+    #[must_use]
+    pub fn evaluate_observation(
+        &self,
+        debug: &DebugObservation,
+        emulator: &EmulatorObservation,
+        hooks: &HookInjectionObservation,
+        procfs: &FridaObservation,
+    ) -> ModuleOutcome {
+        self.evaluate_modules(&ModuleObservation {
+            debug: *debug,
+            emulator: *emulator,
+            hooks: *hooks,
+            procfs: procfs.clone(),
+            signed_libraries: self.signed_libraries.clone(),
+            ..ModuleObservation::default()
+        })
+    }
+
+    /// Evaluate a fully collected observation (root and
+    /// overlay included) under this guard's module selection
+    /// and policy.
+    #[must_use]
+    pub fn evaluate_modules(&self, observation: &ModuleObservation) -> ModuleOutcome {
+        evaluate_modules(&self.rasp_modules, &self.policy, observation)
+    }
+
+    /// The configured response of one Grupo 2 module on this
+    /// build (`None` when the module was not applied). The
+    /// host final-verification contract reads this to compute
+    /// the expected traced-observation answer.
+    #[must_use]
+    pub fn rasp_module_response(&self, module: RaspModule) -> Option<ModuleResponse> {
+        self.rasp_modules.response_for(module)
+    }
+
+    /// Whether the R7 secure-window prevention applies to this
+    /// build (R7 recorded as applied in the manifest). The
+    /// stub queries this through `nSecureWindowEnabled` after
+    /// `nStart` and registers the `FLAG_SECURE` lifecycle
+    /// callbacks only then.
+    #[must_use]
+    pub fn secure_window_enabled(&self) -> bool {
+        self.rasp_modules.is_enabled(RaspModule::R7)
+    }
+
+    /// Apply a RASP decision to the native runtime state:
+    /// poison the content derivation when the decision says so
+    /// (legacy fused corruption, or a module `Close` response).
+    /// Denials are the caller's to enforce
+    /// (`decision.deny_operation`); this function never logs,
+    /// toasts, or names the check — from outside, a poisoned
+    /// process looks exactly like an app whose data is corrupt.
+    /// It never terminates the process: that is M4.
     pub fn apply_response(decision: &ResponseDecision) {
-        if decision.effective_response == RaspResponse::CorruptKey {
+        if decision.poison_key {
             poison_content_derivation();
         }
     }
+}
+
+/// The R3 signed-library list for one manifest: the explicit
+/// `signed_libraries` the packer recorded (plaintext libraries
+/// plus the sealed container's SONAMEs), or — for a manifest
+/// written before Grupo 2 — the native artifacts' basenames.
+fn signed_library_names(manifest: &nexora_shield_integrity::IntegrityManifest) -> Vec<String> {
+    if !manifest.signed_libraries.is_empty() {
+        return manifest.signed_libraries.clone();
+    }
+    let mut names: Vec<String> = manifest
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == ArtifactKind::Native)
+        .filter_map(|artifact| artifact.path.rsplit('/').next().map(str::to_owned))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn failed() -> RuntimeError {

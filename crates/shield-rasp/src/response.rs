@@ -44,6 +44,18 @@ pub struct ResponseDecision {
     /// and/or `confirmed-injection`). Empty unless corruption fired.
     #[serde(default)]
     pub corruption_evidence: Vec<String>,
+    /// Whether the caller must poison the content derivation
+    /// (Fase 1 Grupo 2). Legacy fused corruption sets this with
+    /// `deny_operation == false` (the operation proceeds and
+    /// fails at the content decrypt); a module `Close` response
+    /// sets both. Defaults false for old serialized decisions.
+    #[serde(default)]
+    pub poison_key: bool,
+    /// Whether the caller must deny the protected operation
+    /// outright (Fase 1 Grupo 2 module `Close`/`Degrade`, and
+    /// the legacy deny/reverify responses).
+    #[serde(default)]
+    pub deny_operation: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -67,6 +79,11 @@ impl ResponseEngine {
             signals_evaluated: assessment.signals_evaluated,
             corruption_triggered: false,
             corruption_evidence: Vec::new(),
+            poison_key: false,
+            deny_operation: matches!(
+                effective_response,
+                RaspResponse::RequireReverification | RaspResponse::DenySensitiveOperation
+            ),
         }
     }
 
@@ -98,6 +115,12 @@ impl ResponseEngine {
                 PolicyMode::Enforce => RaspResponse::CorruptKey,
                 PolicyMode::ReportOnly => RaspResponse::Report,
             };
+            // Legacy fused corruption poisons and lets the
+            // operation proceed to fail at the decrypt; it does
+            // not deny outright (that is the module Close
+            // semantics in `crate::modules`).
+            decision.poison_key = policy.mode() == PolicyMode::Enforce;
+            decision.deny_operation = false;
         }
         decision
     }

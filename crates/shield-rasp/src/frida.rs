@@ -88,6 +88,14 @@ pub struct FridaObservation {
     /// failed (the process is already traced). Procfs cannot
     /// provide this; `false` means not attempted or succeeded.
     pub self_ptrace_failed: bool,
+    /// Whether a Frida server file exists at a known path
+    /// (collector probe, Fase 1 Grupo 2 R2). `false` means not
+    /// probed or not found — never clean proof.
+    pub frida_server_present: bool,
+    /// Whether an Xposed/LSPosed artifact exists at a known
+    /// path (collector probe, Fase 1 Grupo 2 R2). Same
+    /// no-evidence semantics as `frida_server_present`.
+    pub xposed_artifact_present: bool,
 }
 
 /// Read the current process's procfs observations on a Linux host. Returns
@@ -265,6 +273,29 @@ pub fn evaluate_frida(observation: &FridaObservation) -> SignalSet {
             )
             .with_detail("mapping", hit),
         );
+    }
+
+    // Grupo 2 (R2) coverage: Frida server file / Xposed
+    // artifacts probed by the collector.
+    if observation.frida_server_present {
+        signals.push(RaspSignal::new(
+            "hook.frida_server_present",
+            SignalCategory::HookInjection,
+            SignalSeverity::High,
+            EvidenceStrength::Strong,
+            SignalSource::LinuxProcfs,
+            "a Frida server file is present on the device",
+        ));
+    }
+    if observation.xposed_artifact_present {
+        signals.push(RaspSignal::new(
+            "hook.xposed_artifact_present",
+            SignalCategory::HookInjection,
+            SignalSeverity::High,
+            EvidenceStrength::Strong,
+            SignalSource::LinuxProcfs,
+            "an Xposed/LSPosed artifact is present on the device",
+        ));
     }
 
     // Phase-D coverage: self-ptrace failed (collector-supplied).

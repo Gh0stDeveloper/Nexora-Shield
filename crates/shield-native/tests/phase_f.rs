@@ -134,9 +134,12 @@ fn export_policy_contains_only_registered_jni_surface() {
     // getter (`nGetStrongGateEvidence`) and the sixteenth the
     // cached-verdict verifier (`nVerifyCachedVerdict`).
     // Round 11 Fase 1 Grupo 1 (R6): the seventeenth is the R6
-    // evidence getter (`nGetR6Evidence`).
+    // evidence getter (`nGetR6Evidence`). Grupo 2: the
+    // eighteenth is the RASP module evidence getter
+    // (`nGetRaspEvidence`) and the nineteenth the R7
+    // secure-window query (`nSecureWindowEnabled`).
     let policy = ExportPolicy::default();
-    assert_eq!(policy.registered.len(), 17);
+    assert_eq!(policy.registered.len(), 19);
     assert!(policy.is_satisfied_by(&[], true));
     assert!(!policy.is_satisfied_by(
         &["Java_dev_nexora_shield_NativeShield_nBind".to_string()],

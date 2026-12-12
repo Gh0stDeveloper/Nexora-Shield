@@ -172,10 +172,20 @@ pub fn final_guard_for_abis(
         &EmulatorObservation::default(),
         &HookInjectionObservation::default(),
     );
-    let expected = if mode == PolicyMode::ReportOnly {
-        RaspResponse::Report
-    } else {
-        RaspResponse::DenySensitiveOperation
+    // Fase 1 Grupo 2: the traced answer follows the module
+    // selection recorded in the signed manifest, capped by the
+    // policy mode. R1 not applied (Standard) means the tracer
+    // observation produces no signal at all; R1 notify
+    // (Hardened) records and allows; R1 close/degrade under
+    // Enforce (Maximum) denies. ReportOnly caps any blocking
+    // response at record-only.
+    let expected = match guard.rasp_module_response(nexora_shield_rasp::RaspModule::R1) {
+        None => RaspResponse::Continue,
+        Some(
+            nexora_shield_integrity::ModuleResponse::Close
+            | nexora_shield_integrity::ModuleResponse::Degrade,
+        ) if mode == PolicyMode::Enforce => RaspResponse::DenySensitiveOperation,
+        Some(_) => RaspResponse::Report,
     };
     if traced.effective_response != expected {
         return Err(refuse("final RASP response differs from selected mode"));
