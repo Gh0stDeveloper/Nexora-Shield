@@ -78,7 +78,7 @@ pub const MODULE_VERSION: u32 = 1;
 ///   implemented their behaviour — the honest string-encoding
 ///   layer, the rename layer, and live integrity re-verification,
 ///   all selection-gated.
-/// * R1–R5 are at version 2: Grupo 2 implemented the RASP
+/// * R1–R7 are at version 2: Grupo 2 implemented the RASP
 ///   selection wiring (only applied modules' checks run, the
 ///   response follows `response_for`, evidence recorded
 ///   locally) with the anti-debugging, anti-hooking,
@@ -101,7 +101,8 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::R3
         | ModuleId::R4
         | ModuleId::R5
-        | ModuleId::R6 => 2,
+        | ModuleId::R6
+        | ModuleId::R7 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -799,7 +800,8 @@ impl ModuleApplication {
                 | ModuleId::R3
                 | ModuleId::R4
                 | ModuleId::R5
-                | ModuleId::R6 => {
+                | ModuleId::R6
+                | ModuleId::R7 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
                             id.as_str().to_owned(),
@@ -1474,5 +1476,29 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(r6.version, 2);
         assert_eq!(r6.response, ModuleResponse::Close);
+    }
+
+    /// Grupo 3 drive-by fix: R7 (Grupo 2) was missing from
+    /// `module_version` and from the application derivation, so
+    /// a build selecting R7 recorded it as not applied at
+    /// version 1 — and since the runtime reads the applied
+    /// list from guard.v1, the secure-window callbacks never
+    /// registered. R7 selected + guard bound must record
+    /// applied at version 2, like R1–R6.
+    #[test]
+    fn r7_selected_with_guard_bound_records_applied_v2() {
+        let selection = selection_with(ModuleId::R7, true);
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        let application = ModuleApplication::from_selection_and_transform(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+        );
+        assert_eq!(application.applied.len(), 1, "{application:?}");
+        assert_eq!(application.applied[0].id, "r7");
+        assert_eq!(application.applied[0].version, 2);
+        assert_eq!(application.not_applied.len(), 0);
+        assert_eq!(module_version(ModuleId::R7), 2);
     }
 }
