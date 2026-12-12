@@ -54,6 +54,7 @@ fn manifest_and_evidence() -> (IntegrityManifest, IntegrityEvidence) {
         validation_mode: ValidationMode::Local,
         signed_libraries: Vec::new(),
         watchdog_interval_seconds: 0,
+        region_interval_seconds: 0,
     })
     .expect("integrity manifest");
 
@@ -694,14 +695,19 @@ fn grupo2_signed_libraries_round_trip_and_backward_compat() {
 fn grupo3_watchdog_interval_round_trip_and_backward_compat() {
     let (mut manifest, _) = manifest_and_evidence();
     manifest.watchdog_interval_seconds = 10;
+    manifest.region_interval_seconds = 30;
     let json = manifest.to_json_pretty().expect("manifest JSON");
     assert!(json.contains("watchdog_interval_seconds"));
     let round_trip = IntegrityManifest::from_json(&json).expect("manifest parse");
     assert_eq!(round_trip.watchdog_interval_seconds, 10);
+    assert!(json.contains("region_interval_seconds"));
+    assert_eq!(round_trip.region_interval_seconds, 30);
 
     let (plain, _) = manifest_and_evidence();
     let plain_json = plain.to_json_pretty().expect("plain manifest JSON");
     assert!(!plain_json.contains("watchdog_interval_seconds"));
     let parsed = IntegrityManifest::from_json(&plain_json).expect("plain manifest parse");
     assert_eq!(parsed.watchdog_interval_seconds, 0);
+    assert!(!plain_json.contains("region_interval_seconds"));
+    assert_eq!(parsed.region_interval_seconds, 0);
 }

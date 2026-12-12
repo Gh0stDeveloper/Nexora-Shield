@@ -396,6 +396,24 @@ impl UserProfile {
         self.modules.watchdog_interval_seconds = Some(seconds);
         Ok(())
     }
+
+    /// Grupo 3 (M2): record `m2-interval-seconds`, same
+    /// duplicate/shape discipline as the watchdog interval;
+    /// the 1-3600 range is validated at resolve time.
+    fn set_region_interval(&mut self, value: &str) -> Result<()> {
+        if self.modules.region_interval_seconds.is_some() {
+            return Err(CoreError::InvalidRequest(
+                "duplicate module key 'm2-interval-seconds'".into(),
+            ));
+        }
+        let seconds: u64 = value.parse().map_err(|_| {
+            CoreError::InvalidRequest(format!(
+                "invalid value for module key 'm2-interval-seconds': expected an integer number of seconds, got '{value}'"
+            ))
+        })?;
+        self.modules.region_interval_seconds = Some(seconds);
+        Ok(())
+    }
 }
 
 impl ResolvedUserProfile {
@@ -574,6 +592,8 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                     parsed.set_module_functions(key, value)?;
                 } else if key == "m1-interval-seconds" {
                     parsed.set_watchdog_interval(value)?;
+                } else if key == "m2-interval-seconds" {
+                    parsed.set_region_interval(value)?;
                 } else {
                     parsed.set_module(key, value)?;
                 }
@@ -767,7 +787,7 @@ mod tests {
         // Hardened + M4 with an explicit `notify` response (its
         // preset default) and A1 on: A1 warns, it does not fail.
         let parsed = parse_user_profile(
-            "profile: hardened\nvalidation: mixed\nmodules:\n  m4: notify\n  a1: true\n  m1-interval-seconds: 10\n",
+            "profile: hardened\nvalidation: mixed\nmodules:\n  m4: notify\n  a1: true\n  m1-interval-seconds: 10\n  m2-interval-seconds: 30\n",
         )
         .unwrap_or_else(|_| unreachable!());
         let resolved = parsed.resolve().unwrap_or_else(|_| unreachable!());
@@ -782,6 +802,7 @@ mod tests {
         assert!(resolved.modules.is_enabled(ModuleId::R1), "preset kept");
         // Grupo 3 (M1): the watchdog interval parses and resolves.
         assert_eq!(resolved.modules.watchdog_interval_seconds, 10);
+        assert_eq!(resolved.modules.region_interval_seconds, 30);
         assert!(
             resolved.modules.warnings.iter().any(|w| w.contains("a1")),
             "warnings: {:?}",

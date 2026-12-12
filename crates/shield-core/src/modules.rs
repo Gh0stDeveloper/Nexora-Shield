@@ -93,6 +93,10 @@ pub const MODULE_VERSION: u32 = 1;
 ///   response (grave signal by the existing fusion; `close`
 ///   wipes live key material and terminates the process,
 ///   `notify` records and degrades).
+/// * M2 is at version 2: Grupo 3 implemented continuous
+///   code-region integrity (signed executable mappings
+///   re-hashed in the watchdog tick, baseline on first
+///   sight, hot patch is a grave signal).
 /// * M3 is at version 2: Grupo 3 audited every site where
 ///   key/plaintext material outlived its use and shortened
 ///   the window (volatile table wipe, zeroizing library
@@ -120,6 +124,7 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::R6
         | ModuleId::R7
         | ModuleId::M1
+        | ModuleId::M2
         | ModuleId::M3
         | ModuleId::M4 => 2,
         _ => MODULE_VERSION,
@@ -416,9 +421,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::M2,
         kind: ModuleKind::Memory,
         name: "Integridad continua de memoria",
-        description: "Vuelve a verificar el hash de las regiones críticas cada cierto tiempo, no solo al arrancar, para notar si alguien parchea la memoria en caliente.",
-        cost: "Coste de CPU según el intervalo; el intervalo es configurable.",
-        requires: "Nada especial.",
+        description: "Vuelve a hashear las páginas ejecutables de las librerías firmadas cada 15 segundos por defecto (configurable con m2-interval-seconds), no solo al arrancar ni en puntos de uso: si alguien parchea el código en memoria en caliente, el hash cambia y salta como señal grave. La primera pasada fija la línea base; código ya parcheado antes de esa pasada no lo nota M2 (eso lo cubren R3/R6 al cargar). Las regiones anónimas del JIT no se hashean: cambian legítimamente.",
+        cost: "CPU proporcional a los bytes ejecutables firmados por intervalo: unos pocos MiB cada 15 s son milisegundos; librerías extranjeras selladas grandes suben el coste en proporción.",
+        requires: "M1 para correr en segundo plano. Sin M1, corre en los puntos de uso protegido con el mismo intervalo como throttle.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
@@ -493,6 +498,10 @@ pub struct ModuleSelection {
     /// `m1-interval-seconds: 5`. `None` means the runtime
     /// default (5 s).
     pub watchdog_interval_seconds: Option<u64>,
+    /// Region re-hash interval as written in
+    /// `m2-interval-seconds: 15`. `None` means the runtime
+    /// default (15 s).
+    pub region_interval_seconds: Option<u64>,
 }
 
 impl ModuleSelection {
@@ -597,6 +606,10 @@ pub struct ResolvedModuleSelection {
     /// configured (`m1-interval-seconds`); 0 means the
     /// runtime default (5 s). Recorded signed in guard.v1.
     pub watchdog_interval_seconds: u64,
+    /// Grupo 3 (M2): region re-hash interval in seconds as
+    /// configured (`m2-interval-seconds`); 0 means the
+    /// runtime default (15 s). Recorded signed in guard.v1.
+    pub region_interval_seconds: u64,
     /// Non-fatal notes from validation (see
     /// [`validate_selection`]): the user was warned, the run was
     /// not refused.
@@ -830,6 +843,7 @@ impl ModuleApplication {
                 | ModuleId::R6
                 | ModuleId::R7
                 | ModuleId::M1
+                | ModuleId::M2
                 | ModuleId::M4 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
@@ -918,6 +932,7 @@ pub fn resolve_modules(
         v1_functions: sorted_unique(&selection.v1_functions),
         validation_mode,
         watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
+        region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
         warnings: Vec::new(),
     };
     validate_selection(&mut resolved)?;
@@ -958,6 +973,33 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
     if resolved.watchdog_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M1) {
         resolved.warnings.push(
             "m1-interval-seconds is set but m1 is not enabled: no watchdog runs, so the interval has no effect"
+                .to_owned(),
+        );
+    }
+    // Grupo 3 (M2): the region interval is bounded the same
+    // way (1-3600 s; re-hashing signed code pages more
+    // often than every second is pure CPU burn).
+    if resolved.region_interval_seconds != 0
+        && !(1..=3600).contains(&resolved.region_interval_seconds)
+    {
+        return Err(CoreError::InvalidRequest(format!(
+            "m2-interval-seconds must be between 1 and 3600 (got {}): omit it for the 15 second default",
+            resolved.region_interval_seconds
+        )));
+    }
+    if resolved.region_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M2) {
+        resolved.warnings.push(
+            "m2-interval-seconds is set but m2 is not enabled: no region re-hash runs, so the interval has no effect"
+                .to_owned(),
+        );
+    }
+    // Grupo 3 (M2 without M1): defined behaviour — the
+    // region check runs at protected-use points throttled
+    // by the region interval (like R6), baseline at first
+    // use. Warned, not rejected.
+    if resolved.enabled.contains(&ModuleId::M2) && !resolved.enabled.contains(&ModuleId::M1) {
+        resolved.warnings.push(
+            "m2 is enabled without m1: code-region re-hash runs at protected-use points throttled by m2-interval-seconds, not in the background (no watchdog thread runs)"
                 .to_owned(),
         );
     }
@@ -1615,6 +1657,28 @@ mod tests {
     /// list from guard.v1, the secure-window callbacks never
     /// registered. R7 selected + guard bound must record
     /// applied at version 2, like R1–R6.
+    #[test]
+    fn region_interval_resolves_validates_and_warns() {
+        // Grupo 3 (M2): interval resolves, out-of-range
+        // rejected with the exact range, M2 without M1 warns
+        // (use-point fallback), interval without M2 warns.
+        let mut selection = selection_with(ModuleId::M2, true);
+        selection.region_interval_seconds = Some(30);
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.region_interval_seconds, 30);
+        assert!(resolved
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("m2 is enabled without m1")));
+        let mut selection = selection_with(ModuleId::M2, true);
+        selection.region_interval_seconds = Some(3601);
+        let error = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert!(format!("{error}").contains("m2-interval-seconds must be between 1 and 3600"));
+    }
+
     #[test]
     fn m3_selected_records_applied_v2_even_without_guard() {
         // Grupo 3 (M3): zeroization is unconditional in the

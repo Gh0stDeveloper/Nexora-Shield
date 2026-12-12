@@ -73,9 +73,11 @@ pub use local_attestation::{
     MAX_LOCAL_KEY_CHALLENGE_BYTES,
 };
 pub use memory_guard::{
-    decide_capture, execute_capture, grave_signal, heartbeat_degraded, terminate_process,
-    watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
-    MemoryModuleConfig, MemorySignalEvidence, MemoryTickOutcome, WATCHDOG_DEFAULT_INTERVAL,
+    decide_capture, execute_capture, grave_signal, heartbeat_degraded, parse_executable_regions,
+    region_digest, terminate_process, watchdog_collection_failed, watchdog_tick, CaptureAction,
+    CodeRegion, Heartbeat, MemoryEvidence, MemoryModuleConfig, MemorySignalEvidence,
+    MemoryTickOutcome, RegionBaseline, RegionCheck, REGION_DEFAULT_INTERVAL,
+    REGION_MAX_INTERVAL_SECONDS, REGION_MIN_INTERVAL_SECONDS, WATCHDOG_DEFAULT_INTERVAL,
     WATCHDOG_MAX_INTERVAL_SECONDS, WATCHDOG_MIN_INTERVAL_SECONDS,
 };
 pub use native_load::{

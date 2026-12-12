@@ -367,6 +367,7 @@ impl AndroidRuntimePlan {
             // interval, signed into the manifest (0 = runtime
             // default when the profile did not configure one).
             watchdog_interval_seconds: self.modules.watchdog_interval_seconds,
+            region_interval_seconds: self.modules.region_interval_seconds,
         })
         .map_err(|_| refuse("APK graph generation failed"))?;
         if let Some(diversity) = &self.diversity {

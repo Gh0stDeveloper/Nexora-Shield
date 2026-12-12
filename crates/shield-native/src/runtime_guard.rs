@@ -132,6 +132,7 @@ impl RuntimeApkGuard {
             memory_modules: crate::memory_guard::MemoryModuleConfig::from_applied(
                 &manifest.applied_modules,
                 manifest.watchdog_interval_seconds,
+                manifest.region_interval_seconds,
             ),
             policy,
         })

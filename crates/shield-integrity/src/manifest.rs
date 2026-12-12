@@ -167,6 +167,11 @@ pub struct IntegrityManifestInput {
     /// manifest, so the interval cannot be stretched by
     /// editing guard.v1.
     pub watchdog_interval_seconds: u64,
+    /// Fase 1 Grupo 3 (M2): code-region re-hash interval in
+    /// seconds (`m2-interval-seconds` in the profile). 0
+    /// means the runtime default (15 s). Signed like the
+    /// rest of the manifest.
+    pub region_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +215,12 @@ pub struct IntegrityManifest {
     /// manifest parses unchanged and means the runtime default.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub watchdog_interval_seconds: u64,
+    /// Fase 1 Grupo 3 (M2): code-region re-hash interval in
+    /// seconds (see
+    /// `IntegrityManifestInput::region_interval_seconds`).
+    /// 0 serializes away, so older manifests parse unchanged.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub region_interval_seconds: u64,
 }
 
 // serde's `skip_serializing_if` passes a reference.
@@ -269,6 +280,7 @@ impl IntegrityManifest {
             validation_mode: input.validation_mode,
             signed_libraries: input.signed_libraries,
             watchdog_interval_seconds: input.watchdog_interval_seconds,
+            region_interval_seconds: input.region_interval_seconds,
         };
         manifest.validate()?;
         Ok(manifest)

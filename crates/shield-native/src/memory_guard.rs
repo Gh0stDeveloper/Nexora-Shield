@@ -77,6 +77,23 @@ pub const WATCHDOG_MIN_INTERVAL_SECONDS: u64 = 1;
 /// 300 s the watchdog is decoration, not defence.
 pub const WATCHDOG_MAX_INTERVAL_SECONDS: u64 = 300;
 
+/// Default M2 region re-hash interval: every 15 s the
+/// executable pages of the signed libraries are re-hashed
+/// (every third watchdog tick at the default). CPU cost is
+/// the bytes hashed per interval — the signed libraries'
+/// executable mappings, typically the runtime `.so` text
+/// (a few MiB) plus any sealed foreign libraries (can be
+/// tens of MiB in aggregate); SHA-256 over a few MiB is a
+/// few milliseconds, spread over 15 s. It runs in the
+/// watchdog tick, throttled by this interval, never on a
+/// protected-use hot path unless M2 runs without M1 (then
+/// the same throttle applies at use points).
+pub const REGION_DEFAULT_INTERVAL: Duration = Duration::from_secs(15);
+/// Shortest region interval a profile may configure.
+pub const REGION_MIN_INTERVAL_SECONDS: u64 = 1;
+/// Longest region interval a profile may configure.
+pub const REGION_MAX_INTERVAL_SECONDS: u64 = 3600;
+
 /// Which Grupo 3 memory modules a build carries, and the
 /// response each was configured with. Built from the signed
 /// manifest's `applied_modules` plus the signed interval
@@ -93,6 +110,12 @@ pub struct MemoryModuleConfig {
     /// the process is never terminated — Grupo 1–2 semantics,
     /// unchanged).
     pub m4: Option<ModuleResponse>,
+    /// M2 continuous code-region integrity (`None` = M2 not
+    /// applied: no region is re-hashed).
+    pub m2: Option<ModuleResponse>,
+    /// How often the signed code regions are re-hashed
+    /// (M2). Default [`REGION_DEFAULT_INTERVAL`] (15 s).
+    pub region_interval: Duration,
     /// Watchdog tick interval (profile-configurable, clamped
     /// to the documented bounds; 0 in the manifest means the
     /// default).
@@ -104,7 +127,9 @@ impl Default for MemoryModuleConfig {
         Self {
             m1: None,
             m4: None,
+            m2: None,
             watchdog_interval: WATCHDOG_DEFAULT_INTERVAL,
+            region_interval: REGION_DEFAULT_INTERVAL,
         }
     }
 }
@@ -117,7 +142,11 @@ impl MemoryModuleConfig {
     /// means a hand-written manifest, and clamping is the
     /// fail-safe answer).
     #[must_use]
-    pub fn from_applied(applied: &[AppliedModule], watchdog_interval_seconds: u64) -> Self {
+    pub fn from_applied(
+        applied: &[AppliedModule],
+        watchdog_interval_seconds: u64,
+        region_interval_seconds: u64,
+    ) -> Self {
         let response = |id: &str| {
             applied
                 .iter()
@@ -127,7 +156,9 @@ impl MemoryModuleConfig {
         Self {
             m1: response("m1"),
             m4: response("m4"),
+            m2: response("m2"),
             watchdog_interval: clamp_interval(watchdog_interval_seconds),
+            region_interval: clamp_region_interval(region_interval_seconds),
         }
     }
 
@@ -164,6 +195,13 @@ fn clamp_interval(seconds: u64) -> Duration {
         return WATCHDOG_DEFAULT_INTERVAL;
     }
     Duration::from_secs(seconds.clamp(WATCHDOG_MIN_INTERVAL_SECONDS, WATCHDOG_MAX_INTERVAL_SECONDS))
+}
+
+fn clamp_region_interval(seconds: u64) -> Duration {
+    if seconds == 0 {
+        return REGION_DEFAULT_INTERVAL;
+    }
+    Duration::from_secs(seconds.clamp(REGION_MIN_INTERVAL_SECONDS, REGION_MAX_INTERVAL_SECONDS))
 }
 
 /// One watcher's heartbeat: a beat counter and when it last
@@ -446,20 +484,32 @@ fn strongest(a: ModuleResponse, b: ModuleResponse) -> ModuleResponse {
 /// `ReportOnly` policy records everything and enforces
 /// nothing. `Close` poisons and denies; `Degrade` denies;
 /// `Notify`/`LogOnly` record and allow.
+// One decision function on purpose: the caps order
+// (signal-only, report-only, capture) is the security
+// contract and reads as one sequence.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn watchdog_tick(
     config: &MemoryModuleConfig,
     outcome: &ModuleOutcome,
     peer_stale: bool,
+    region_mismatch: bool,
     tick: u64,
 ) -> MemoryTickOutcome {
-    let grave = grave_signal(outcome);
+    // M2: a patched signed code region is grave by itself
+    // (definitive, like the code-page mismatch in the risk
+    // engine) — but only when M2 is applied; the glue only
+    // computes it then, and this guard keeps a stray `true`
+    // from meaning anything on a build without M2.
+    let region_mismatch = region_mismatch && config.m2.is_some();
+    let grave = grave_signal(outcome) || region_mismatch;
     let fired = !outcome.evidence.signals.is_empty();
-    let fired_non_signal_only = outcome
-        .evidence
-        .signals
-        .iter()
-        .any(|signal| signal.module != "r4" && signal.module != "r5");
+    let fired_non_signal_only = region_mismatch
+        || outcome
+            .evidence
+            .signals
+            .iter()
+            .any(|signal| signal.module != "r4" && signal.module != "r5");
 
     let mut signals: Vec<MemorySignalEvidence> = outcome
         .evidence
@@ -472,6 +522,14 @@ pub fn watchdog_tick(
             response: signal.response,
         })
         .collect();
+    if region_mismatch {
+        signals.push(MemorySignalEvidence {
+            module: "m2".to_owned(),
+            code: "m2.code_region_mismatch".to_owned(),
+            severity: SignalSeverity::Critical,
+            response: config.m2.unwrap_or(ModuleResponse::Close),
+        });
+    }
     if peer_stale {
         signals.push(MemorySignalEvidence {
             module: "m1".to_owned(),
@@ -502,6 +560,12 @@ pub fn watchdog_tick(
     if peer_stale {
         configured = strongest(configured, ModuleResponse::Degrade);
         effective = strongest(effective, ModuleResponse::Degrade);
+    }
+    if region_mismatch {
+        if let Some(m2) = config.m2 {
+            configured = strongest(configured, m2);
+            effective = strongest(effective, m2);
+        }
     }
 
     let mut capped_reason = outcome.evidence.capped_reason.clone();
@@ -586,6 +650,143 @@ pub fn watchdog_collection_failed(tick: u64) -> MemoryTickOutcome {
     }
 }
 
+/// M2 — one executable file-backed mapping of a signed
+/// library, parsed from `/proc/self/maps`. Anonymous
+/// mappings (the ART JIT code cache, which changes
+/// legitimately) and system libraries are excluded by
+/// construction: only mappings whose path basename is in
+/// the signed library list (the same list R3 checks) are
+/// regions. A hot patch to a signed library's code pages —
+/// the classic in-memory hook — changes the region bytes
+/// and therefore its digest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CodeRegion {
+    /// Mapping start address.
+    pub start: u64,
+    /// Mapping end address (exclusive).
+    pub end: u64,
+    /// Mapped file path as written in maps (a trailing
+    /// ` (deleted)` is stripped: the placeholder file route
+    /// can leave deleted-but-mapped libraries, and they are
+    /// still the signed code).
+    pub path: String,
+}
+
+/// Parse the signed executable regions out of maps text.
+/// Pure and host-testable; malformed lines are skipped
+/// (maps is kernel-written, a line that does not parse is
+/// not evidence of anything).
+#[must_use]
+pub fn parse_executable_regions(maps_text: &str, signed_libraries: &[String]) -> Vec<CodeRegion> {
+    let mut regions = Vec::new();
+    for line in maps_text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !perms.contains('x') {
+            continue;
+        }
+        // fields: offset dev inode pathname...
+        let path = fields.nth(3).unwrap_or_default();
+        if path.is_empty() || !path.starts_with('/') {
+            continue;
+        }
+        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+        let basename = path.rsplit('/').next().unwrap_or(path);
+        if !signed_libraries.iter().any(|signed| signed == basename) {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+        else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        let region = CodeRegion {
+            start,
+            end,
+            path: path.to_owned(),
+        };
+        if !regions.contains(&region) {
+            regions.push(region);
+        }
+    }
+    regions.sort();
+    regions
+}
+
+/// SHA-256 of one region's bytes (the glue reads them
+/// through `/proc/self/mem`, chunked; host tests hash
+/// buffers directly).
+#[must_use]
+pub fn region_digest(bytes: &[u8]) -> [u8; 32] {
+    nexora_shield_crypto::sha256(bytes)
+}
+
+/// Outcome of one M2 region check against the baseline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionCheck {
+    /// Regions whose digest changed, or that vanished from
+    /// the map entirely. Any count above zero is a grave
+    /// signal (`m2.code_region_mismatch`).
+    pub mismatched: usize,
+    /// Regions baselined by this check (first sight).
+    pub baselined: usize,
+}
+
+/// M2 baseline: the digest of every signed executable
+/// region as first observed. Established on the first
+/// region check (watchdog start, or first protected use
+/// when M2 runs without M1) — code already patched before
+/// the baseline is taken is not caught by M2 (R3/R6 cover
+/// the load-time side; the honest limit is documented).
+/// A region that appears later (a library loaded after
+/// start) is baselined, not flagged: an unsigned injected
+/// library is R3's signal, not M2's. A region that cannot
+/// be read this round (`None` digest) is skipped, never a
+/// mismatch: unreadable is unavailable evidence, not proof
+/// of patching (fail-open on collection, like the TCP
+/// tables); a region that disappears from the map is a
+/// mismatch — signed code does not unmap itself.
+#[derive(Debug, Default)]
+pub struct RegionBaseline {
+    digests: std::collections::BTreeMap<CodeRegion, [u8; 32]>,
+}
+
+impl RegionBaseline {
+    /// Check the current regions (with their digests, `None`
+    /// when unreadable) against the baseline, baselining
+    /// first sightings.
+    pub fn check(&mut self, current: &[(CodeRegion, Option<[u8; 32]>)]) -> RegionCheck {
+        let mut result = RegionCheck::default();
+        for (region, digest) in current {
+            match (self.digests.get(region), digest) {
+                (None, Some(digest)) => {
+                    self.digests.insert(region.clone(), *digest);
+                    result.baselined += 1;
+                }
+                (Some(expected), Some(actual)) if expected != actual => {
+                    result.mismatched += 1;
+                }
+                _ => {}
+            }
+        }
+        // Baselined regions missing from the current map:
+        // signed executable code unmapped mid-process.
+        for region in self.digests.keys() {
+            if !current.iter().any(|(present, _)| present == region) {
+                result.mismatched += 1;
+            }
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -611,7 +812,9 @@ mod tests {
         MemoryModuleConfig {
             m1: Some(m1),
             m4: None,
+            m2: None,
             watchdog_interval: WATCHDOG_DEFAULT_INTERVAL,
+            region_interval: REGION_DEFAULT_INTERVAL,
         }
     }
 
@@ -640,21 +843,21 @@ mod tests {
             AppliedModule::new("o2".to_owned(), 2, ModuleResponse::LogOnly),
             AppliedModule::new("m1".to_owned(), 2, ModuleResponse::Notify),
         ];
-        let config = MemoryModuleConfig::from_applied(&applied, 0);
+        let config = MemoryModuleConfig::from_applied(&applied, 0, 0);
         assert_eq!(config.m1, Some(ModuleResponse::Notify));
         assert!(config.watchdog_enabled());
         assert_eq!(config.watchdog_interval, WATCHDOG_DEFAULT_INTERVAL);
         // Configured interval honoured; out-of-range clamps.
         assert_eq!(
-            MemoryModuleConfig::from_applied(&applied, 10).watchdog_interval,
+            MemoryModuleConfig::from_applied(&applied, 10, 0).watchdog_interval,
             Duration::from_secs(10)
         );
         assert_eq!(
-            MemoryModuleConfig::from_applied(&applied, 99_999).watchdog_interval,
+            MemoryModuleConfig::from_applied(&applied, 99_999, 0).watchdog_interval,
             Duration::from_secs(WATCHDOG_MAX_INTERVAL_SECONDS)
         );
         // M1 absent: no watchdog, whatever the interval says.
-        let absent = MemoryModuleConfig::from_applied(&[], 10);
+        let absent = MemoryModuleConfig::from_applied(&[], 10, 0);
         assert!(!absent.watchdog_enabled());
         assert_eq!(absent.m1, None);
     }
@@ -666,7 +869,7 @@ mod tests {
             &policy(),
             &ModuleObservation::default(),
         );
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, 1);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, false, 1);
         assert_eq!(tick.evidence.signals.len(), 0);
         assert!(!tick.poison_key);
         assert!(!tick.deny_operation);
@@ -680,7 +883,7 @@ mod tests {
         // between protected uses is caught by the tick, is
         // grave (critical/definitive), poisons and denies.
         let outcome = traced_outcome(ModuleResponse::Close);
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, 7);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, false, 7);
         assert!(tick.grave);
         assert!(tick.poison_key);
         assert!(tick.deny_operation);
@@ -696,7 +899,7 @@ mod tests {
         // recorded (and is grave as a signal), but nothing
         // poisons or denies — the configured response decides.
         let outcome = traced_outcome(ModuleResponse::Notify);
-        let tick = watchdog_tick(&config(ModuleResponse::Notify), &outcome, false, 3);
+        let tick = watchdog_tick(&config(ModuleResponse::Notify), &outcome, false, false, 3);
         assert!(tick.grave, "the signal is grave; the response is notify");
         assert!(!tick.poison_key);
         assert!(!tick.deny_operation);
@@ -708,7 +911,7 @@ mod tests {
         // R1 notify at use points, M1 close: the watchdog's own
         // answer governs what the watchdog finds.
         let outcome = traced_outcome(ModuleResponse::Notify);
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, 1);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, false, 1);
         assert!(tick.poison_key);
         assert!(tick.deny_operation);
         assert_eq!(tick.evidence.configured_response, ModuleResponse::Close);
@@ -729,7 +932,7 @@ mod tests {
             &policy(),
             &observation,
         );
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, 1);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, false, false, 1);
         assert!(!tick.grave, "root alone is never grave");
         assert!(!tick.poison_key);
         assert!(!tick.deny_operation);
@@ -743,7 +946,7 @@ mod tests {
             &policy(),
             &ModuleObservation::default(),
         );
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, true, 9);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, true, false, 9);
         assert!(!tick.grave);
         assert!(!tick.poison_key, "a stale peer never poisons");
         assert!(tick.deny_operation, "a stale peer degrades");
@@ -776,7 +979,7 @@ mod tests {
             &report_only_policy(),
             &observation,
         );
-        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, true, 1);
+        let tick = watchdog_tick(&config(ModuleResponse::Close), &outcome, true, false, 1);
         assert!(!tick.poison_key);
         assert!(!tick.deny_operation);
         assert_eq!(tick.evidence.effective_response, ModuleResponse::Notify);
@@ -862,7 +1065,13 @@ mod tests {
         // test process must survive its own capture test.
         let mut cfg = config(ModuleResponse::Close);
         cfg.m4 = Some(ModuleResponse::Close);
-        let tick = watchdog_tick(&cfg, &traced_outcome(ModuleResponse::Close), false, 1);
+        let tick = watchdog_tick(
+            &cfg,
+            &traced_outcome(ModuleResponse::Close),
+            false,
+            false,
+            1,
+        );
         assert_eq!(tick.capture_action, CaptureAction::WipeAndClose);
         assert_eq!(tick.evidence.capture_action, CaptureAction::WipeAndClose);
         assert!(tick.poison_key);
@@ -870,7 +1079,13 @@ mod tests {
         // Hardened: M4 notify degrades sticky, never closes.
         let mut cfg = config(ModuleResponse::Notify);
         cfg.m4 = Some(ModuleResponse::Notify);
-        let tick = watchdog_tick(&cfg, &traced_outcome(ModuleResponse::Notify), false, 2);
+        let tick = watchdog_tick(
+            &cfg,
+            &traced_outcome(ModuleResponse::Notify),
+            false,
+            false,
+            2,
+        );
         assert_eq!(tick.capture_action, CaptureAction::Degrade);
         assert!(tick.deny_operation, "notify degrades");
         assert!(!tick.poison_key);
@@ -889,9 +1104,97 @@ mod tests {
         );
         let mut cfg = config(ModuleResponse::Close);
         cfg.m4 = Some(ModuleResponse::Close);
-        let tick = watchdog_tick(&cfg, &outcome, false, 3);
+        let tick = watchdog_tick(&cfg, &outcome, false, false, 3);
         assert_eq!(tick.capture_action, CaptureAction::None);
         assert!(!tick.deny_operation);
+    }
+
+    #[test]
+    fn region_parse_keeps_only_signed_executable_mappings() {
+        let maps = "7a00000000-7a00010000 r-xp 00000000 fd:00 123 /data/app/lib/arm64/libnexora.so
+7a00010000-7a00020000 r--p 00010000 fd:00 123 /data/app/lib/arm64/libnexora.so
+7a00020000-7a00030000 r-xp 00000000 fd:00 124 /system/lib64/libc.so
+7a00030000-7a00040000 rwxp 00000000 00:00 0
+7a00040000-7a00050000 r-xp 00000000 fd:00 125 /data/code_cache/libforeign.so (deleted)
+garbage line
+";
+        let signed = vec!["libnexora.so".to_owned(), "libforeign.so".to_owned()];
+        let regions = parse_executable_regions(maps, &signed);
+        assert_eq!(regions.len(), 2, "{regions:?}");
+        assert_eq!(regions[0].start, 0x7a_0000_0000);
+        assert_eq!(regions[1].path, "/data/code_cache/libforeign.so");
+    }
+
+    #[test]
+    fn region_baseline_detects_a_hot_patched_region() {
+        // The M2 regression the task pins: one flipped byte
+        // in a signed code region must be detected.
+        let region = CodeRegion {
+            start: 0x1000,
+            end: 0x2000,
+            path: "/data/app/libnexora.so".to_owned(),
+        };
+        let clean = [0xAA_u8; 64];
+        let mut baseline = RegionBaseline::default();
+        let first = baseline.check(&[(region.clone(), Some(region_digest(&clean)))]);
+        assert_eq!(first.baselined, 1);
+        assert_eq!(first.mismatched, 0);
+        // Same bytes again: clean.
+        let again = baseline.check(&[(region.clone(), Some(region_digest(&clean)))]);
+        assert_eq!(again.mismatched, 0);
+        // One byte patched in memory: mismatch.
+        let mut patched = clean;
+        patched[17] ^= 0x01;
+        let hot = baseline.check(&[(region.clone(), Some(region_digest(&patched)))]);
+        assert_eq!(hot.mismatched, 1);
+        // Unreadable is unavailable evidence, not a mismatch.
+        let unreadable = baseline.check(&[(region.clone(), None)]);
+        assert_eq!(unreadable.mismatched, 0);
+        // Vanished from the map: mismatch.
+        let vanished = baseline.check(&[]);
+        assert_eq!(vanished.mismatched, 1);
+        // A later-loaded signed region baselines, not flags.
+        let late = CodeRegion {
+            start: 0x3000,
+            end: 0x4000,
+            path: "/data/app/liblate.so".to_owned(),
+        };
+        let loaded = baseline.check(&[
+            (region, Some(region_digest(&clean))),
+            (late, Some(region_digest(&clean))),
+        ]);
+        assert_eq!(loaded.mismatched, 0);
+        assert_eq!(loaded.baselined, 1);
+    }
+
+    #[test]
+    fn tick_region_mismatch_is_grave_only_with_m2_applied() {
+        let outcome = traced_outcome(ModuleResponse::Notify);
+        // Clean outcome shape: use an empty observation.
+        let clean = evaluate_modules(
+            &RaspModuleConfig::from_pairs([(RaspModule::R1, ModuleResponse::Close)]),
+            &policy(),
+            &ModuleObservation::default(),
+        );
+        let _ = outcome;
+        let mut cfg = config(ModuleResponse::Close);
+        cfg.m2 = Some(ModuleResponse::Close);
+        cfg.m4 = Some(ModuleResponse::Close);
+        let tick = watchdog_tick(&cfg, &clean, false, true, 1);
+        assert!(tick.grave);
+        assert_eq!(tick.capture_action, CaptureAction::WipeAndClose);
+        assert!(tick.poison_key && tick.deny_operation);
+        assert!(tick
+            .evidence
+            .signals
+            .iter()
+            .any(|signal| signal.code == "m2.code_region_mismatch"));
+        // Without M2 applied a stray mismatch means nothing.
+        let cfg = config(ModuleResponse::Close);
+        let tick = watchdog_tick(&cfg, &clean, false, true, 2);
+        assert!(!tick.grave);
+        assert!(!tick.deny_operation);
+        assert_eq!(tick.evidence.signals.len(), 0);
     }
 
     #[test]

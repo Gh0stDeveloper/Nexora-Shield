@@ -1,8 +1,8 @@
 use super::{image, reject};
 use crate::memory_guard::{
-    decide_capture, execute_capture, grave_signal, heartbeat_degraded, terminate_process,
-    watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
-    MemoryModuleConfig,
+    decide_capture, execute_capture, grave_signal, heartbeat_degraded, parse_executable_regions,
+    terminate_process, watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat,
+    MemoryEvidence, MemoryModuleConfig, RegionBaseline,
 };
 use crate::obfuscated_messages::{
     MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED, MSG_APK_GUARD_ALREADY_INITIALIZED,
@@ -94,6 +94,10 @@ struct MemoryState {
     deny_sticky: AtomicBool,
     tick_counter: AtomicU64,
     started: Instant,
+    /// Grupo 3 (M2): signed-region baseline + last re-hash,
+    /// shared by both watchers and the use-point fallback.
+    region_baseline: Mutex<RegionBaseline>,
+    last_region_check: Mutex<Option<Instant>>,
 }
 
 impl MemoryState {
@@ -106,6 +110,8 @@ impl MemoryState {
             deny_sticky: AtomicBool::new(false),
             tick_counter: AtomicU64::new(0),
             started: Instant::now(),
+            region_baseline: Mutex::new(RegionBaseline::default()),
+            last_region_check: Mutex::new(None),
         }
     }
 }
@@ -185,6 +191,25 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
     // failed re-verification applies the configured R6 response
     // (deny for Close/Degrade, record-and-allow for Notify/
     // LogOnly). When R6 was not selected this is a no-op.
+    // Grupo 3 (M2 without M1): no watchdog runs, so the
+    // region re-hash happens here, throttled by the region
+    // interval, with the same tick decision semantics
+    // (grave on mismatch, capture included). With M1 the
+    // tick already does this in the background.
+    if guard.memory.config.m2.is_some()
+        && !guard.memory.config.watchdog_enabled()
+        && region_mismatch(guard)
+    {
+        let tick = next_tick(guard);
+        let outcome = watchdog_tick(&guard.memory.config, &outcome, false, true, tick);
+        let deny = outcome.deny_operation;
+        apply_memory_tick(guard, outcome);
+        if deny {
+            return Err(RuntimeError::obfuscated(
+                MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+            ));
+        }
+    }
     r6_check(guard)?;
     Ok(())
 }
@@ -464,12 +489,91 @@ fn watchdog_tick_once(index: usize) {
     let outcome = match collect_observation(active, false, false) {
         Ok(observation) => {
             let evaluated = evaluate_and_store(active, &observation);
-            watchdog_tick(&active.memory.config, &evaluated, peer_stale, tick)
+            let region_mismatch = region_mismatch(active);
+            watchdog_tick(
+                &active.memory.config,
+                &evaluated,
+                peer_stale,
+                region_mismatch,
+                tick,
+            )
         }
         Err(_) => watchdog_collection_failed(tick),
     };
     apply_memory_tick(active, outcome);
     beat(active, index);
+}
+
+/// Grupo 3 (M2): re-hash the signed executable regions if
+/// the region interval has elapsed, and report whether any
+/// region mismatched its baseline. Throttled by
+/// `region_interval` whoever calls it (watchdog tick, or a
+/// protected use when M2 runs without M1). Collection is
+/// fail-open: an unreadable maps/mem is unavailable
+/// evidence, never a mismatch and never a boot failure.
+/// Region bytes are read through `/proc/self/mem` in 64 KiB
+/// chunks (safe Rust, no pointer dereference) and hashed
+/// incrementally, so a tens-of-MiB library never allocates
+/// its size. Cost per check: SHA-256 over the signed
+/// executable bytes (see `REGION_DEFAULT_INTERVAL`).
+fn region_mismatch(active: &ActiveGuard) -> bool {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Seek, SeekFrom};
+    if active.memory.config.m2.is_none() {
+        return false;
+    }
+    {
+        let mut last = active
+            .memory
+            .last_region_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if let Some(previous) = *last {
+            if now.duration_since(previous) < active.memory.config.region_interval {
+                return false;
+            }
+        }
+        *last = Some(now);
+    }
+    let Ok(maps) = proc_text("/proc/self/maps", 4 * 1024 * 1024) else {
+        return false;
+    };
+    let regions = parse_executable_regions(&maps, &active.guard.signed_libraries);
+    if regions.is_empty() {
+        return false;
+    }
+    let Ok(mut mem) = std::fs::File::open("/proc/self/mem") else {
+        return false;
+    };
+    let mut current = Vec::with_capacity(regions.len());
+    for region in regions {
+        let digest = (|| -> Option<[u8; 32]> {
+            mem.seek(SeekFrom::Start(region.start)).ok()?;
+            let mut hasher = sha2::Sha256::new();
+            let mut remaining = region.end.checked_sub(region.start)?;
+            let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+            while remaining > 0 {
+                let want = usize::try_from(remaining.min(buffer.len() as u64)).ok()?;
+                let read = mem.read(&mut buffer[..want]).ok()?;
+                if read == 0 {
+                    return None;
+                }
+                hasher.update(&buffer[..read]);
+                remaining -= read as u64;
+            }
+            Some(hasher.finalize().into())
+        })();
+        current.push((region, digest));
+    }
+    active
+        .memory
+        .region_baseline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .check(&current)
+        .mismatched
+        > 0
 }
 
 /// Apply one tick decision: poison the derivation and/or set
