@@ -24,6 +24,15 @@ pub(crate) fn component_factory() -> String {
 pub(crate) fn crash_catcher() -> String {
     include_str!("runtime_crash_catcher.smali").to_owned()
 }
+
+/// Fase 1 Grupo 2, R7: the `SecureWindowCallbacks` Smali (see
+/// `runtime_secure_window.smali`). Assembled into the stub DEX
+/// next to the provider (guard lane) and registered by
+/// `NativeShield.install` only when the native side reports
+/// R7 as applied for the build.
+pub(crate) fn secure_window() -> String {
+    include_str!("runtime_secure_window.smali").to_owned()
+}
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
@@ -353,6 +362,8 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 
 .field public static guardStatus:I
 
+.field private static secureWindowInstalled:Z
+
 .method static constructor <clinit>()V
     .registers 1
     const-string v0, "nexora_runtime"
@@ -473,7 +484,7 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 {GET_STRONG_GATE_EVIDENCE_WRAPPER}
 {VERIFY_CACHED_VERDICT_WRAPPER}
 .method public static install(Landroid/content/Context;)V
-    .registers 3
+    .registers 4
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
     move-result v0
     sput v0, Ldev/nexora/shield/NativeShield;->guardStatus:I
@@ -484,6 +495,31 @@ pub(crate) fn helper(fingerprint: &str) -> String {
     move-result-object v0
     const-string v1, "NexoraGuard"
     invoke-static {{v1, v0}}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+    # Fase 1 Grupo 2, R7: when the verified manifest records R7
+    # as applied, register the FLAG_SECURE lifecycle callbacks
+    # on the Application (once). Best-effort: a registration
+    # failure must never break the guard install.
+    :try_secure
+    sget-boolean v0, Ldev/nexora/shield/NativeShield;->secureWindowInstalled:Z
+    if-nez v0, :secure_done
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nSecureWindowEnabled()Z
+    move-result v0
+    if-eqz v0, :secure_done
+    instance-of v0, p0, Landroid/app/Application;
+    if-eqz v0, :secure_done
+    check-cast p0, Landroid/app/Application;
+    new-instance v0, Ldev/nexora/shield/SecureWindowCallbacks;
+    invoke-direct {{v0}}, Ldev/nexora/shield/SecureWindowCallbacks;-><init>()V
+    invoke-virtual {{p0, v0}}, Landroid/app/Application;->registerActivityLifecycleCallbacks(Landroid/app/Application$ActivityLifecycleCallbacks;)V
+    const/4 v0, 0x1
+    sput-boolean v0, Ldev/nexora/shield/NativeShield;->secureWindowInstalled:Z
+    :secure_done
+    return-void
+    :try_secure_end
+    .catch Ljava/lang/Throwable; {{:try_secure .. :try_secure_end}} :secure_failed
+    goto :secure_return
+    :secure_failed
+    :secure_return
     return-void
 .end method
 
@@ -1490,6 +1526,47 @@ mod tests {
         assert!(
             source.contains(".catch Ljava/lang/Throwable;"),
             "the provider must still catch guard failures"
+        );
+    }
+
+    #[test]
+    fn secure_window_callbacks_set_flag_secure_and_install_gates_on_r7() {
+        // Fase 1 Grupo 2, R7: the callbacks set FLAG_SECURE
+        // (0x2000) + filterTouchesWhenObscured on created and
+        // resumed activities, and NativeShield.install registers
+        // them only when the native side reports R7 applied.
+        let source = secure_window();
+        assert_generated_smali_registers_fit(&source, "secure-window");
+        assert_generated_smali_invoke_arity(&source, "secure-window");
+        assert!(source.contains("const/16 v1, 0x2000"), "FLAG_SECURE value");
+        assert!(
+            source.contains("Landroid/view/Window;->setFlags(II)V"),
+            "setFlags call"
+        );
+        assert!(
+            source.contains("setFilterTouchesWhenObscured(Z)V"),
+            "obscured-touch filtering"
+        );
+        assert!(
+            source.contains(".implements Landroid/app/Application$ActivityLifecycleCallbacks;"),
+            "lifecycle callbacks interface"
+        );
+        let helper_source = helper("deadbeef");
+        assert!(
+            helper_source.contains("nSecureWindowEnabled()Z"),
+            "install must query the native R7 state"
+        );
+        assert!(
+            helper_source.contains("registerActivityLifecycleCallbacks"),
+            "install must register the callbacks"
+        );
+        assert!(
+            helper_source.contains(".method private static native nGetRaspEvidence()[B"),
+            "the RASP evidence native must be declared or RegisterNatives skips it"
+        );
+        assert!(
+            helper_source.contains(".method private static native nGetR6Evidence()[B"),
+            "the R6 evidence native must be declared or RegisterNatives skips it"
         );
     }
 

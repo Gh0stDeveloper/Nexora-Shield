@@ -1381,6 +1381,14 @@ impl AndroidRuntimePlan {
                 helper.join("dev/nexora/shield/NexoraProvider.smali"),
                 runtime_smali::ordered_methods(&runtime_smali::provider()),
             )?;
+            // Fase 1 Grupo 2, R7: the secure-window callbacks
+            // live in the stub DEX next to the provider;
+            // NativeShield.install registers them only when the
+            // verified manifest records R7 as applied.
+            fs::write(
+                helper.join("dev/nexora/shield/SecureWindowCallbacks.smali"),
+                runtime_smali::ordered_methods(&runtime_smali::secure_window()),
+            )?;
         }
         if !self.assets.is_empty() {
             fs::write(

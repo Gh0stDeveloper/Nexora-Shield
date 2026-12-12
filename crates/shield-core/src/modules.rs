@@ -378,9 +378,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::R7,
         kind: ModuleKind::Rasp,
         name: "Anti-overlay / anti-captura",
-        description: "Bloquea capturas y grabación de pantalla y detecta ventanas superpuestas que tapan la app.",
+        description: "Bloquea capturas y grabación de pantalla (FLAG_SECURE en cada Activity de la app protegida) y descarta toques que llegan a través de una ventana superpuesta. No detecta overlays de otras apps: Android no ofrece API pública para enumerarlos, así que R7 previene en vez de detectar.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial. Puede molestar al usuario legítimo que graba su pantalla.",
+        requires: "Nada especial. Opción aparte y opt-in: puede molestar al usuario legítimo que graba su pantalla. Si la app quita FLAG_SECURE después de onResume, puede deshacerlo.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
