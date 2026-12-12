@@ -1,4 +1,4 @@
-use super::{image, reject};
+use super::{image, reject, reject_with_detail};
 use crate::memory_guard::{
     decide_capture, grave_signal, heartbeat_degraded, parse_executable_regions, terminate_process,
     watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
@@ -922,6 +922,26 @@ fn collect_modified_system() -> nexora_shield_rasp::ModifiedSystemObservation {
     )
 }
 
+/// Signal codes of the last startup RASP denial, for the
+/// diagnostic startup exception (see `reject_with_detail`).
+/// Codes only — never mapping lines or paths. Cleared when
+/// `nx_start` consumes it, so a later generic failure never
+/// inherits a stale denial's codes.
+static STARTUP_DENY_CODES: Mutex<Option<String>> = Mutex::new(None);
+
+fn record_startup_deny_codes(outcome: &nexora_shield_rasp::ModuleOutcome) {
+    let mut codes: Vec<&str> = Vec::new();
+    for signal in &outcome.evidence.signals {
+        if !codes.contains(&signal.code.as_str()) {
+            codes.push(signal.code.as_str());
+        }
+    }
+    let detail = codes.join(",");
+    *STARTUP_DENY_CODES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
+}
+
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_start(
     mut env: JNIEnv<'_>,
@@ -933,7 +953,14 @@ pub(crate) extern "system" fn nx_start(
     if let Ok(Ok(status)) = result {
         status
     } else {
-        reject(&mut env);
+        let detail = STARTUP_DENY_CODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match detail {
+            Some(detail) if !detail.is_empty() => reject_with_detail(&mut env, &detail),
+            _ => reject(&mut env),
+        }
         -1
     }
 }
@@ -960,6 +987,7 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     );
     let _ = capture;
     if result.deny_operation {
+        record_startup_deny_codes(&outcome);
         return Err(RuntimeError::obfuscated(
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
         ));

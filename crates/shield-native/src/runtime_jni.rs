@@ -295,6 +295,23 @@ fn reject(env: &mut JNIEnv<'_>) {
     );
 }
 
+/// Startup-deny variant (Fase 1 Maximum phone-test fix,
+/// 2026-12-12): the `nStart` RASP denial names the signal
+/// **codes** that fired — codes only, never mapping lines,
+/// paths or other evidence detail. The same codes are already
+/// readable in-process through `nGetRaspEvidence`; naming them
+/// in the startup exception is what lets a crash report (the
+/// stub's crash file) say which check refused the start
+/// instead of an undiagnosable generic rejection. Every other
+/// rejection stays fully generic.
+fn reject_with_detail(env: &mut JNIEnv<'_>, detail: &str) {
+    if env.exception_check().unwrap_or(true) {
+        return;
+    }
+    let message = format!("Nexora runtime rejected the operation [{detail}]");
+    let _ = env.throw_new("java/lang/SecurityException", message);
+}
+
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_bind(
     mut env: JNIEnv<'_>,

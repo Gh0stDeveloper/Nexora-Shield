@@ -170,9 +170,23 @@ pub fn detect_frida_port(tcp_text: &str, tcp6_text: &str) -> bool {
 
 /// True when any mapping in `maps` text has `rwx` (writable+executable)
 /// permissions — an inline-hook / injection smell.
+///
+/// Fase 1 Maximum phone-test fix (2026-12-12): ART's own JIT code
+/// cache is excluded by its exact mapping names
+/// (`[anon:dalvik-jit-code-cache]`, `memfd:jit-cache`). The JIT
+/// cache is a legitimate runtime mapping present in ordinary app
+/// processes; on devices where it surfaces as `rwx` it made
+/// Maximum (`close`) refuse to start on a clean retail phone.
+/// Every other `rwx` mapping still fires, and a Frida agent
+/// hiding under a JIT-cache name still trips the Frida-maps,
+/// injected-library and tracer checks.
 #[must_use]
 pub fn detect_writable_executable_mapping(maps_text: &str) -> bool {
     maps_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("dalvik-jit-code-cache") || lower.contains("memfd:jit-cache") {
+            return false;
+        }
         line.split_whitespace()
             .nth(1)
             .is_some_and(|perms| perms.starts_with("rwx"))
@@ -365,6 +379,24 @@ mod tests {
         assert!(signals.is_empty());
         assert_eq!(decision.effective_response, RaspResponse::Continue);
         assert!(may_continue_sensitive_work(&decision));
+    }
+
+    #[test]
+    fn art_jit_code_cache_rwx_is_not_an_injection_smell() {
+        // Fase 1 Maximum phone-test regression: ART's JIT code
+        // cache is a legitimate mapping in ordinary processes.
+        assert!(!detect_writable_executable_mapping(
+            "7f100000-7f200000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]\n"
+        ));
+        assert!(!detect_writable_executable_mapping(
+            "7f100000-7f200000 rwxp 00000000 00:00 0 /memfd:jit-cache (deleted)\n"
+        ));
+        // Any other writable+executable mapping still fires,
+        // including alongside a JIT cache.
+        assert!(detect_writable_executable_mapping(
+            "7f100000-7f200000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]\n\
+             7f200000-7f300000 rwxp 00000000 00:00 0 [anon]\n"
+        ));
     }
 
     #[test]

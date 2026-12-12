@@ -285,11 +285,18 @@ pub struct ModuleOutcome {
 }
 
 /// Known debugger-tool markers in `/proc/self/maps` (R1),
-/// lower-cased substrings. Deliberately narrow: the bare
-/// substring `ida` would match unrelated names, so the IDA
-/// entries are its actual server/library names. These
-/// footprints change with tool versions and must be updated —
-/// coverage is not complete, and the Grupo 2 report says so.
+/// matched against the mapping path's **basename** (equal, or a
+/// prefix followed by `.`/`-`/`_`/digit, so `liblldb.so` and
+/// `gdbserver64` match). Fase 1 Maximum phone-test fix
+/// (2026-12-12): these were substrings of the whole maps line,
+/// so `android_server` also matched unrelated system libraries
+/// and `ida64` could match an install-path hash — either one
+/// made Maximum (`close`) refuse to start on a clean phone.
+/// Deliberately narrow: the bare substring `ida` would match
+/// unrelated names, so the IDA entries are its actual
+/// server/library names. These footprints change with tool
+/// versions and must be updated — coverage is not complete,
+/// and the Grupo 2 report says so.
 pub const DEBUGGER_TOOL_MAP_MARKERS: &[&str] = &[
     "gdbserver",
     "lldb-server",
@@ -343,11 +350,25 @@ pub fn evaluate_modules(
     let assessment = RiskEngine::new(policy.thresholds()).evaluate(&signals);
     let gate = CorruptionGate::evaluate_with_policy(policy.corruption_policy(), &signals);
 
+    // Fase 1 Maximum phone-test fix (2026-12-12): only signals
+    // of Medium severity or above escalate to the module's
+    // configured Close/Degrade response. Info/Low signals (the
+    // debuggable flag is Info/Weak by design) are recorded in
+    // the evidence but never refuse startup or a protected
+    // operation on their own — before this, any fired signal,
+    // however weak, inherited the module's Close response, so a
+    // debuggable build could never boot in Maximum even though
+    // the legacy risk policy scored that signal zero.
     let configured = fired
         .iter()
+        .filter(|(_, signal)| signal.severity >= SignalSeverity::Medium)
         .filter_map(|(module, _)| config.response_for(*module))
         .max_by_key(|response| response_rank(*response))
-        .unwrap_or(ModuleResponse::LogOnly);
+        .unwrap_or(if fired.is_empty() {
+            ModuleResponse::LogOnly
+        } else {
+            ModuleResponse::Notify
+        });
 
     // Root/emulator alone never block: when every fired module
     // is signal-only, the response caps at record-only whatever
@@ -542,11 +563,7 @@ fn evaluate_r1(observation: &ModuleObservation) -> Vec<RaspSignal> {
             .cloned(),
     );
     for line in observation.procfs.maps_text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if DEBUGGER_TOOL_MAP_MARKERS
-            .iter()
-            .any(|marker| lower.contains(marker))
-        {
+        if mapping_basename_is_debugger_tool(line) {
             signals.push(
                 RaspSignal::new(
                     "debug.known_tool_present",
@@ -705,6 +722,7 @@ pub const EXTERNAL_PROVIDER_MARKERS: &[&str] = &[
     "com.google.android.webview",
     "com.android.chrome",
     "com.google.android.gms",
+    "com.android.angle",
     "app_chimera",
 ];
 
@@ -752,6 +770,24 @@ pub fn detect_injected_libraries(maps_text: &str, signed_libraries: &[String]) -
         injected.push(line.to_owned());
     }
     injected
+}
+
+/// True when a maps line's path basename is a known debugger
+/// tool (see [`DEBUGGER_TOOL_MAP_MARKERS`]). Basename-only, so
+/// a marker substring inside a directory component (an
+/// install-path hash, a system library name) never fires.
+fn mapping_basename_is_debugger_tool(line: &str) -> bool {
+    let Some((_, path)) = mapping_perms_and_path(line) else {
+        return false;
+    };
+    let clean = path.strip_suffix(" (deleted)").unwrap_or(path);
+    let basename = library_basename(clean).to_ascii_lowercase();
+    DEBUGGER_TOOL_MAP_MARKERS.iter().any(|marker| {
+        basename == *marker
+            || basename.strip_prefix(marker).is_some_and(|rest| {
+                rest.starts_with(['.', '-', '_']) || rest.starts_with(|c: char| c.is_ascii_digit())
+            })
+    })
 }
 
 /// Split one `/proc/self/maps` line into its permission field
@@ -941,6 +977,120 @@ mod tests {
             .signals
             .iter()
             .any(|signal| signal.code == "debug.known_tool_present"));
+    }
+
+    #[test]
+    fn r1_known_tool_marker_in_directory_or_system_lib_is_no_signal() {
+        // Fase 1 Maximum phone-test regression: the marker used
+        // to match anywhere in the maps line.
+        let mut observation = traced();
+        observation.debug.tracer_pid = Some(0);
+        observation.procfs.status_text = "TracerPid:\t0\n".to_owned();
+        observation.procfs.maps_text =
+            "7f100000-7f200000 r-xp 00000000 00:00 0 /system/lib64/libandroid_servers.so\n\
+             7f200000-7f300000 r-xp 00000000 00:00 0 /data/app/~~ida64hash==/dev.nexora.runtime-ida64==/lib/arm64/libnexora_runtime.so\n"
+                .to_owned();
+        let outcome = evaluate_modules(
+            &config(&[(RaspModule::R1, ModuleResponse::Close)]),
+            &policy(),
+            &observation,
+        );
+        assert!(outcome.signals.is_empty(), "signals: {:?}", outcome.signals);
+        assert!(!outcome.decision.deny_operation);
+        // The real tool basenames still fire.
+        for path in [
+            "/data/local/tmp/android_server64",
+            "/data/local/tmp/liblldb.so",
+            "/data/local/tmp/gdbserver64",
+        ] {
+            observation.procfs.maps_text =
+                format!("7f100000-7f200000 r-xp 00000000 00:00 0 {path}\n");
+            let outcome = evaluate_modules(
+                &config(&[(RaspModule::R1, ModuleResponse::Close)]),
+                &policy(),
+                &observation,
+            );
+            assert!(
+                outcome
+                    .evidence
+                    .signals
+                    .iter()
+                    .any(|signal| signal.code == "debug.known_tool_present"),
+                "{path}"
+            );
+            assert!(outcome.decision.deny_operation, "{path}");
+        }
+    }
+
+    #[test]
+    fn debuggable_info_signal_records_but_never_closes() {
+        // Fase 1 Maximum phone-test regression: the debuggable
+        // flag is Info/Weak; Close must not inherit it.
+        let observation = ModuleObservation {
+            debug: DebugObservation {
+                application_debuggable: true,
+                tracer_pid: Some(0),
+                ..DebugObservation::default()
+            },
+            procfs: FridaObservation {
+                maps_text: "7f000000-7f001000 r-xp 00000000 00:00 0 /system/lib64/libc.so\n"
+                    .to_owned(),
+                status_text: "TracerPid:\t0\n".to_owned(),
+                ..FridaObservation::default()
+            },
+            ..ModuleObservation::default()
+        };
+        let outcome = evaluate_modules(
+            &config(&[(RaspModule::R1, ModuleResponse::Close)]),
+            &policy(),
+            &observation,
+        );
+        assert_eq!(outcome.evidence.signals.len(), 1);
+        assert_eq!(
+            outcome.evidence.signals[0].code,
+            "debug.application_debuggable"
+        );
+        assert!(!outcome.decision.poison_key);
+        assert!(!outcome.decision.deny_operation);
+        assert_eq!(outcome.decision.effective_response, RaspResponse::Report);
+    }
+
+    #[test]
+    fn clean_hyperos_style_maps_boot_in_maximum() {
+        // Modelled clean-retail observation: system libraries, a
+        // Dynamite mapping, the ART JIT cache and the signed
+        // runtime library. Maximum (r1/r2/r3 close) must allow.
+        let observation = ModuleObservation {
+            debug: DebugObservation {
+                tracer_pid: Some(0),
+                ..DebugObservation::default()
+            },
+            procfs: FridaObservation {
+                maps_text:
+                    "7f000000-7f001000 r-xp 00000000 00:00 0 /apex/com.android.art/lib64/libart.so\n\
+                     7f100000-7f200000 r--p 00000000 00:00 0 /data/user/0/com.google.android.gms/app_chimera/m/base.apk\n\
+                     7f200000-7f300000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]\n\
+                     7f300000-7f400000 r-xp 00000000 00:00 0 /data/app/~~hash==/dev.nexora.runtime-hash==/lib/arm64/libnexora_runtime.so\n"
+                        .to_owned(),
+                status_text: "TracerPid:\t0\n".to_owned(),
+                application_id: "dev.nexora.runtime".to_owned(),
+                ..FridaObservation::default()
+            },
+            signed_libraries: vec!["libnexora_runtime.so".to_owned()],
+            ..ModuleObservation::default()
+        };
+        let outcome = evaluate_modules(
+            &config(&[
+                (RaspModule::R1, ModuleResponse::Close),
+                (RaspModule::R2, ModuleResponse::Close),
+                (RaspModule::R3, ModuleResponse::Close),
+            ]),
+            &policy(),
+            &observation,
+        );
+        assert!(outcome.signals.is_empty(), "signals: {:?}", outcome.signals);
+        assert!(!outcome.decision.deny_operation);
+        assert_eq!(outcome.decision.effective_response, RaspResponse::Continue);
     }
 
     #[test]

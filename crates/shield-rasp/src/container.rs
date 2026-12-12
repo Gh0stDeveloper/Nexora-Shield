@@ -21,6 +21,17 @@
 //! Honest limits: a container host that renames its libraries and
 //! keeps the guest's data directory out of the guest's maps evades
 //! both vectors. Detection is evidence, not a guarantee.
+//!
+//! Fase 1 Maximum phone-test fix (2026-12-12): the foreign-directory
+//! vector now excludes the same legitimate external providers R3
+//! already allowlists (Play services Dynamite, Chrome/WebView
+//! trichrome, ANGLE). Those providers legitimately map code and
+//! data out of their own private directories into app processes;
+//! counting that as a virtual container made Maximum (`close`)
+//! refuse to start on a clean retail phone. A container host
+//! cannot write into those packages' private directories without
+//! root or that package's uid, so the exclusion does not open a
+//! container hiding place an unprivileged host could use.
 
 use crate::signal::{
     EvidenceStrength, RaspSignal, SignalCategory, SignalSet, SignalSeverity, SignalSource,
@@ -35,6 +46,18 @@ pub const CONTAINER_MAP_MARKERS: &[&str] = &[
     "multiaccounts",
     "superclone",
     "cloneapp",
+];
+
+/// External-provider packages whose private data directories are
+/// legitimately mapped into app processes (Dynamite modules,
+/// trichrome WebView/Chrome, ANGLE graphics). Mirrors the R3
+/// allowlist in `modules::EXTERNAL_PROVIDER_MARKERS`; keep the
+/// two in step as providers move.
+pub const EXTERNAL_PROVIDER_PACKAGES: &[&str] = &[
+    "com.google.android.gms",
+    "com.android.chrome",
+    "com.google.android.webview",
+    "com.android.angle",
 ];
 
 /// Observation for one evaluation. `application_id` is this app's
@@ -103,7 +126,10 @@ fn foreign_data_dir_hit(observation: &VirtualContainerObservation) -> Option<Str
     observation.maps_text.lines().find_map(|line| {
         let lower = line.to_ascii_lowercase();
         let package = package_after_data_dir(&lower)?;
-        if package == own {
+        if package == own
+            || EXTERNAL_PROVIDER_PACKAGES.contains(&package.as_str())
+            || lower.contains("/app_chimera/")
+        {
             None
         } else {
             Some(line.to_owned())
@@ -194,6 +220,28 @@ mod tests {
             "com.example.app",
         );
         assert!(signals.is_empty());
+    }
+
+    #[test]
+    fn external_provider_data_directories_are_not_a_container() {
+        // Fase 1 Maximum phone-test regression: Dynamite /
+        // trichrome / ANGLE map out of their own private dirs
+        // into ordinary app processes on clean retail phones.
+        let signals = evaluate(
+            "7f100000-7f200000 r--p 00000000 00:00 0 /data/user/0/com.google.android.gms/app_chimera/m/base.apk\n\
+             7f200000-7f300000 r-xp 00000000 00:00 0 /data/user/0/com.android.chrome/app_chimera/trichrome.so\n\
+             7f300000-7f400000 r-xp 00000000 00:00 0 /data/data/com.google.android.webview/lib/libwebview.so\n\
+             7f400000-7f500000 r-xp 00000000 00:00 0 /data/user/0/com.android.angle/lib/libangle.so\n",
+            "com.example.app",
+        );
+        assert!(signals.is_empty(), "signals: {signals:?}");
+        // A genuinely foreign directory still fires alongside.
+        let signals = evaluate(
+            "7f100000-7f200000 r--p 00000000 00:00 0 /data/user/0/com.google.android.gms/app_chimera/m/base.apk\n\
+             7f200000-7f300000 r--p 00000000 00:00 0 /data/data/com.other.app/files/blob\n",
+            "com.example.app",
+        );
+        assert_eq!(signals.len(), 1);
     }
 
     #[test]
