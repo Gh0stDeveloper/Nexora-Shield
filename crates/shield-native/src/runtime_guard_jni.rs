@@ -1,6 +1,7 @@
 use super::{image, reject};
 use crate::memory_guard::{
-    heartbeat_degraded, watchdog_collection_failed, watchdog_tick, Heartbeat, MemoryEvidence,
+    decide_capture, execute_capture, grave_signal, heartbeat_degraded, terminate_process,
+    watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
     MemoryModuleConfig,
 };
 use crate::obfuscated_messages::{
@@ -21,7 +22,7 @@ use nexora_shield_integrity::{
 };
 use nexora_shield_rasp::{
     DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation,
-    ModuleEvidence, ModuleObservation, PolicyMode, ResponseDecision, RiskLevel, FRIDA_SERVER_PATHS,
+    ModuleEvidence, ModuleObservation, PolicyMode, RiskLevel, FRIDA_SERVER_PATHS,
     XPOSED_ARTIFACT_PATHS,
 };
 use std::{
@@ -152,7 +153,8 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
             ));
         }
     }
-    let decision = decision(env, guard)?;
+    let outcome = decision(env, guard)?;
+    let decision = &outcome.decision;
     // Fase 1 Grupo 2 response semantics: a module `Close`
     // poisons the derivation AND denies the operation; a
     // `Degrade` denies without poisoning; `Notify`/`LogOnly`
@@ -160,10 +162,20 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
     // legacy fused-corruption decision poisons without
     // denying (the call proceeds and fails at the content
     // decrypt, as if the data were corrupt). No log, no toast,
-    // no error naming the check; the process is never killed
-    // here (that is M4).
-    RuntimeApkGuard::apply_response(&decision);
-    if decision.deny_operation {
+    // no error naming the check.
+    RuntimeApkGuard::apply_response(decision);
+    // Fase 1 Grupo 3 (M4): a grave signal at a protected use
+    // captures exactly as one found by the watchdog — wipe
+    // and close under `close`, degrade under `notify`. This
+    // is also the whole M4 behaviour when M1 was not
+    // selected: capture then only fires at use points, never
+    // in the background (warned at protect time).
+    let capture = apply_capture(
+        guard,
+        grave_signal(&outcome),
+        outcome.evidence.policy_mode == PolicyMode::ReportOnly,
+    );
+    if capture == CaptureAction::Degrade || decision.deny_operation {
         return Err(RuntimeError::obfuscated(
             MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
         ));
@@ -238,6 +250,18 @@ fn r6_check(active: &ActiveGuard) -> Result<()> {
         match response {
             ModuleResponse::Close => {
                 crate::content_decrypt::poison_content_derivation();
+                // Grupo 3 (M4): a failed live-integrity
+                // re-verification under `close` is a grave
+                // integrity failure; with M4 `close` the
+                // capture response is wipe + terminate, not
+                // just poison + deny.
+                if active.memory.config.m4 == Some(ModuleResponse::Close) {
+                    execute_capture(
+                        CaptureAction::WipeAndClose,
+                        crate::content_decrypt::wipe_live_key_material,
+                        terminate_process,
+                    );
+                }
                 return Err(RuntimeError::obfuscated(
                     MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
                 ));
@@ -459,6 +483,19 @@ fn apply_memory_tick(active: &ActiveGuard, outcome: crate::memory_guard::MemoryT
     if outcome.deny_operation {
         active.memory.deny_sticky.store(true, Ordering::SeqCst);
     }
+    // Grupo 3 (M4): the tick's capture action executes after
+    // the evidence is stored below — except the close, which
+    // must not wait: wipe and terminate now. (The evidence
+    // record dies with the process either way; A2 reporting
+    // before close is another group's ordering problem,
+    // warned at protect time.)
+    if outcome.capture_action == CaptureAction::WipeAndClose {
+        execute_capture(
+            outcome.capture_action,
+            crate::content_decrypt::wipe_live_key_material,
+            terminate_process,
+        );
+    }
     *active
         .memory
         .evidence
@@ -503,14 +540,25 @@ pub(crate) extern "system" fn nx_start(
 
 fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     let active = collect_and_verify(env, context)?;
-    let result = decision(env, &active)?;
+    let outcome = decision(env, &active)?;
+    let result = &outcome.decision;
     // Fase 1 Grupo 2: poison when the decision says so (module
     // `Close`, or legacy fused corruption), and refuse the
     // start when it denies (module `Close`/`Degrade`). A
     // poison-only decision starts normally — the first content
     // open then fails closed with the generic error, as if the
     // data were corrupt.
-    RuntimeApkGuard::apply_response(&result);
+    RuntimeApkGuard::apply_response(result);
+    // Grupo 3 (M4) at startup: a grave signal already present
+    // at boot captures before the guard installs — wipe and
+    // close under `close`; degrade sticky under `notify`
+    // (the app starts, protected operations deny).
+    let capture = apply_capture(
+        &active,
+        grave_signal(&outcome),
+        outcome.evidence.policy_mode == PolicyMode::ReportOnly,
+    );
+    let _ = capture;
     if result.deny_operation {
         return Err(RuntimeError::obfuscated(
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
@@ -679,7 +727,10 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
     })
 }
 
-fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecision> {
+fn decision(
+    env: &mut JNIEnv<'_>,
+    active: &ActiveGuard,
+) -> Result<nexora_shield_rasp::ModuleOutcome> {
     let connected = env
         .call_static_method("android/os/Debug", "isDebuggerConnected", "()Z", &[])
         .and_then(jni::objects::JValueOwned::z)
@@ -689,7 +740,31 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
         .and_then(jni::objects::JValueOwned::z)
         .map_err(|_| failed())?;
     let observation = collect_observation(active, connected, waiting)?;
-    Ok(evaluate_and_store(active, &observation).decision)
+    Ok(evaluate_and_store(active, &observation))
+}
+
+/// Grupo 3 (M4): decide and execute the capture response for
+/// one evaluation. `WipeAndClose` wipes live key material
+/// and terminates the process (never returns); `Degrade`
+/// sets the sticky deny; `Record`/`None` do nothing beyond
+/// the evidence already stored. Returns the action so the
+/// caller can deny the current operation on `Degrade`.
+fn apply_capture(active: &ActiveGuard, grave: bool, report_only: bool) -> CaptureAction {
+    let action = decide_capture(&active.memory.config, grave, report_only);
+    match action {
+        CaptureAction::WipeAndClose => {
+            execute_capture(
+                action,
+                crate::content_decrypt::wipe_live_key_material,
+                terminate_process,
+            );
+        }
+        CaptureAction::Degrade => {
+            active.memory.deny_sticky.store(true, Ordering::SeqCst);
+        }
+        CaptureAction::None | CaptureAction::Record => {}
+    }
+    action
 }
 
 /// Collect one full module observation: procfs text

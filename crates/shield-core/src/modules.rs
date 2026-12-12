@@ -89,6 +89,10 @@ pub const MODULE_VERSION: u32 = 1;
 ///   (dual native threads re-running the RASP module
 ///   evaluation every few seconds, peer heartbeat, use-point
 ///   heartbeat degrade).
+/// * M4 is at version 2: Grupo 3 implemented the capture
+///   response (grave signal by the existing fusion; `close`
+///   wipes live key material and terminates the process,
+///   `notify` records and degrades).
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -107,7 +111,8 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::R5
         | ModuleId::R6
         | ModuleId::R7
-        | ModuleId::M1 => 2,
+        | ModuleId::M1
+        | ModuleId::M4 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -420,9 +425,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::M4,
         kind: ModuleKind::Memory,
         name: "Respuesta ante captura",
-        description: "Cuando salta una señal grave: cierre inmediato del proceso y borrado de llaves antes de cerrar. Opcional: aviso al usuario.",
+        description: "Cuando salta una señal grave (la fusión de señales existente lo decide: riesgo crítico o dos familias de evidencia; root o emulador solos nunca): con respuesta close, borra el material de llave vivo y cierra el proceso de inmediato y en silencio; con notify, registra el evento y degrada (las operaciones protegidas se deniegan y la app sigue viva). Maximum cierra y borra; Hardened avisa y degrada. Si el cierre debe avisar antes al usuario es una decisión pendiente: hoy cierra en silencio.",
         cost: "Sin coste hasta que salta.",
-        requires: "M1 (el hilo vigilante) para detectar la captura. Sin M1, M4 no se dispara.",
+        requires: "M1 (el hilo vigilante) para detectar la captura en segundo plano. Sin M1, M4 solo se dispara en los puntos de uso protegido.",
         incompatible_with: "Nada. Con A2 (reporte): el reporte se envía antes de cerrar o no se envía.",
     },
     ModuleCard {
@@ -815,7 +820,8 @@ impl ModuleApplication {
                 | ModuleId::R5
                 | ModuleId::R6
                 | ModuleId::R7
-                | ModuleId::M1 => {
+                | ModuleId::M1
+                | ModuleId::M4 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
                             id.as_str().to_owned(),
@@ -931,6 +937,16 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
     if resolved.watchdog_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M1) {
         resolved.warnings.push(
             "m1-interval-seconds is set but m1 is not enabled: no watchdog runs, so the interval has no effect"
+                .to_owned(),
+        );
+    }
+    // Grupo 3 (M4): without the M1 watchdog, capture only
+    // fires at protected-use points, never in the
+    // background. Warned, not rejected — use-point capture
+    // is a legitimate cheaper configuration.
+    if resolved.enabled.contains(&ModuleId::M4) && !resolved.enabled.contains(&ModuleId::M1) {
+        resolved.warnings.push(
+            "m4 is enabled without m1: capture response only fires at protected-use points, not in the background (no watchdog thread runs)"
                 .to_owned(),
         );
     }
@@ -1434,9 +1450,9 @@ mod tests {
             application.not_applied
         );
         // Hardened selects R1/R2/R3/R6/M1/M4 too: R1/R2/R3
-        // (Grupo 2), R6 (Grupo 1) and M1 (Grupo 3) apply when
-        // the guard is bound; the rest land in not_applied
-        // (their groups are pending).
+        // (Grupo 2), R6 (Grupo 1) and M1/M4 (Grupo 3) apply
+        // when the guard is bound — the whole Hardened preset
+        // applies, nothing lands in not_applied.
         let hardened = resolve_modules(
             ProfileBase::Hardened,
             &ModuleSelection::default(),
@@ -1453,8 +1469,8 @@ mod tests {
             ModuleApplication::from_selection_and_transform(&hardened, &both_ran, true);
         assert_eq!(
             application.applied.len(),
-            7,
-            "o1+o2+r1+r2+r3+r6+m1: {application:?}"
+            8,
+            "o1+o2+r1+r2+r3+r6+m1+m4: {application:?}"
         );
         assert_eq!(application.applied[2].id, "r1");
         assert_eq!(application.applied[2].version, 2);
@@ -1474,9 +1490,16 @@ mod tests {
             ModuleResponse::Notify,
             "Hardened defaults M1 to notify"
         );
+        assert_eq!(application.applied[7].id, "m4");
+        assert_eq!(application.applied[7].version, 2);
+        assert_eq!(
+            application.applied[7].response,
+            ModuleResponse::Notify,
+            "Hardened defaults M4 to notify (avisa y degrada)"
+        );
         assert_eq!(
             application.not_applied.len(),
-            hardened.enabled.len() - 7,
+            hardened.enabled.len() - 8,
             "every other selected module is not applied: {application:?}"
         );
         assert!(

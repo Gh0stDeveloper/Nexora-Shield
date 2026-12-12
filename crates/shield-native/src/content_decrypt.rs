@@ -326,11 +326,42 @@ pub fn strong_gate_evidence() -> Option<[u8; 32]> {
 
 /// Clear the registered evidence. The runtime never calls this
 /// within a boot once evidence is registered; it exists so tests
-/// can reset the process-global slot between cases.
+/// can reset the process-global slot between cases. The slot
+/// bytes are corrupted before the slot empties (Grupo 3, M3):
+/// dropping an `Option<[u8; 32]>` would leave the binding in
+/// the freed slot memory.
 pub fn clear_strong_gate_evidence() {
     if let Ok(mut slot) = STRONG_GATE_EVIDENCE.lock() {
+        if let Some(bytes) = slot.as_mut() {
+            corrupt_key_material(bytes);
+        }
         *slot = None;
     }
+}
+
+/// Grupo 3 (M4): wipe every piece of live key material this
+/// module knows about, immediately before the process is
+/// terminated on capture. What is wiped, exactly:
+///
+/// * the content derivation is poisoned, so no key can be
+///   re-derived in whatever life the process has left;
+/// * the registered STRONG-gate evidence binding is
+///   corrupted in place and the slot emptied.
+///
+/// What is NOT wiped, and why: there is no cached content
+/// key, root or white-box table to wipe — keys are derived
+/// per call into `Zeroizing` buffers and dropped (wiped) on
+/// return, and tables are rebuilt per open and wiped on
+/// drop (M3). The revealed runtime image's plaintext entries
+/// live in a `OnceLock` serving concurrent readers and
+/// cannot be wiped without a data race; they are not keys,
+/// and the process terminates immediately after this wipe,
+/// so the heap that holds them ceases to exist. A dump
+/// taken in the exact instant of termination is the honest
+/// residual risk (root-total limit, plan §1.4).
+pub fn wipe_live_key_material() {
+    poison_content_derivation();
+    clear_strong_gate_evidence();
 }
 
 /// Whether this runtime image requires verified STRONG evidence

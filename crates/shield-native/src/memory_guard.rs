@@ -88,6 +88,11 @@ pub struct MemoryModuleConfig {
     /// M1 watchdog response (`None` = M1 not applied: no
     /// watchdog threads run).
     pub m1: Option<ModuleResponse>,
+    /// M4 capture-response (`None` = M4 not applied: a grave
+    /// signal poisons/denies per the detecting module, but
+    /// the process is never terminated — Grupo 1–2 semantics,
+    /// unchanged).
+    pub m4: Option<ModuleResponse>,
     /// Watchdog tick interval (profile-configurable, clamped
     /// to the documented bounds; 0 in the manifest means the
     /// default).
@@ -98,6 +103,7 @@ impl Default for MemoryModuleConfig {
     fn default() -> Self {
         Self {
             m1: None,
+            m4: None,
             watchdog_interval: WATCHDOG_DEFAULT_INTERVAL,
         }
     }
@@ -120,6 +126,7 @@ impl MemoryModuleConfig {
         };
         Self {
             m1: response("m1"),
+            m4: response("m4"),
             watchdog_interval: clamp_interval(watchdog_interval_seconds),
         }
     }
@@ -259,6 +266,9 @@ pub struct MemoryEvidence {
     /// Whether a grave signal fired (see the module docs for
     /// the definition — the existing fusion decides).
     pub grave: bool,
+    /// The M4 capture action this tick decided (see
+    /// [`decide_capture`]).
+    pub capture_action: CaptureAction,
     /// Why a configured response did not enforce, when capped.
     pub capped_reason: Option<String>,
 }
@@ -275,6 +285,114 @@ pub struct MemoryTickOutcome {
     pub deny_operation: bool,
     /// A grave signal fired this tick.
     pub grave: bool,
+    /// The M4 capture action to execute after applying
+    /// poison/deny (wipe + close, degrade, record, or none).
+    pub capture_action: CaptureAction,
+}
+
+/// M4 — the capture response (plan §1.4): what happens when
+/// a grave signal fires. This is what Pedro asked for
+/// explicitly: on capture detection, wipe the keys and close.
+///
+/// The response is configurable through `response_for(M4)`
+/// with the plan's defaults: Maximum fixes `close`
+/// (wipe + immediate process termination); Hardened defaults
+/// `notify`, which here means record the event locally and
+/// degrade (protected operations denied, process alive);
+/// `degrade` degrades without the notify record distinction;
+/// `log-only` only records. Whether the close should warn
+/// the user first (silent vs with notice) is Pedro's open
+/// decision: this implementation closes silently — a native
+/// watchdog thread has no safe UI to warn with, and a warning
+/// delay is a window for the attacker — and the decision is
+/// listed as open in the Grupo 3 report, not blocked on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureAction {
+    /// No capture response: M4 not applied, no grave signal,
+    /// or report-only policy. Grupo 1–2 semantics stand.
+    #[default]
+    None,
+    /// Record the event locally and keep running (`log-only`).
+    Record,
+    /// Record and degrade: protected operations denied,
+    /// process alive (`notify` / `degrade`).
+    Degrade,
+    /// Wipe live key material, then terminate the process
+    /// immediately (`close`).
+    WipeAndClose,
+}
+
+/// Decide the M4 capture action for one evaluation. Pure, so
+/// host tests assert the whole matrix without terminating
+/// anything. `grave` must come from [`grave_signal`] (the
+/// existing fusion — no second criterion), and report-only
+/// policy never captures: module selection does not
+/// re-enable a control the profile left off.
+#[must_use]
+pub fn decide_capture(
+    config: &MemoryModuleConfig,
+    grave: bool,
+    report_only: bool,
+) -> CaptureAction {
+    if !grave || report_only {
+        return CaptureAction::None;
+    }
+    match config.m4 {
+        None => CaptureAction::None,
+        Some(ModuleResponse::Close) => CaptureAction::WipeAndClose,
+        Some(ModuleResponse::Degrade | ModuleResponse::Notify) => CaptureAction::Degrade,
+        Some(ModuleResponse::LogOnly) => CaptureAction::Record,
+    }
+}
+
+/// Execute a capture action's terminal half: for
+/// [`CaptureAction::WipeAndClose`], wipe first and close
+/// second — never the other way round, and never close
+/// without wiping. Returns whether the close ran. The wipe
+/// and close are callbacks so host tests assert the order
+/// with mocks and never terminate the test process;
+/// production passes `wipe_live_key_material` and
+/// [`terminate_process`].
+pub fn execute_capture<R>(
+    action: CaptureAction,
+    wipe: impl FnOnce(),
+    close: impl FnOnce() -> R,
+) -> bool {
+    if action != CaptureAction::WipeAndClose {
+        return false;
+    }
+    wipe();
+    close();
+    true
+}
+
+/// Terminate the process immediately, after the wipe.
+///
+/// Mechanism: libc `_exit(1)`. Why not the alternatives:
+/// `exit` runs atexit handlers and flushes stdio — handlers
+/// an attacker may have hooked, and time the wipe is meant
+/// to deny; `abort` raises `SIGABRT`, which Android turns
+/// into a crash dialog and a tombstone (a memory dump —
+/// exactly what the wipe exists to prevent); `kill(SIGKILL)`
+/// on self is equivalent in effect but goes through signal
+/// delivery an attacker with ptrace can intercept. `_exit`
+/// is the immediate, silent, no-cleanup termination: no
+/// Java shutdown hooks, no flushing, no dump. The status
+/// code is 1, indistinguishable from an ordinary failure.
+#[allow(unsafe_code)]
+pub fn terminate_process() -> ! {
+    // SAFETY: `_exit` is the POSIX immediate-termination
+    // call; it takes a status int and never returns. No
+    // pointers are passed and no Rust state is touched
+    // after it — the caller wipes before calling.
+    unsafe { libc_exit(1) }
+}
+
+#[allow(unsafe_code)]
+extern "C" {
+    #[link_name = "_exit"]
+    fn libc_exit(status: i32) -> !;
 }
 
 /// Whether an evaluated outcome carries a grave signal: the
@@ -397,10 +515,23 @@ pub fn watchdog_tick(
         );
     }
 
+    let capture_action = decide_capture(
+        config,
+        grave,
+        outcome.evidence.policy_mode == PolicyMode::ReportOnly,
+    );
+    if capture_action == CaptureAction::WipeAndClose {
+        effective = ModuleResponse::Close;
+    }
     let active = fired_non_signal_only || peer_stale;
-    let poison_key = active && effective == ModuleResponse::Close && fired_non_signal_only;
-    let deny_operation =
-        active && matches!(effective, ModuleResponse::Close | ModuleResponse::Degrade);
+    let poison_key = (active && effective == ModuleResponse::Close && fired_non_signal_only)
+        || capture_action == CaptureAction::WipeAndClose;
+    let deny_operation = (active
+        && matches!(effective, ModuleResponse::Close | ModuleResponse::Degrade))
+        || matches!(
+            capture_action,
+            CaptureAction::Degrade | CaptureAction::WipeAndClose
+        );
 
     MemoryTickOutcome {
         evidence: MemoryEvidence {
@@ -411,11 +542,13 @@ pub fn watchdog_tick(
             poison_key,
             deny_operation,
             grave,
+            capture_action,
             capped_reason,
         },
         poison_key,
         deny_operation,
         grave,
+        capture_action,
     }
 }
 
@@ -443,11 +576,13 @@ pub fn watchdog_collection_failed(tick: u64) -> MemoryTickOutcome {
             poison_key: false,
             deny_operation: true,
             grave: false,
+            capture_action: CaptureAction::None,
             capped_reason: None,
         },
         poison_key: false,
         deny_operation: true,
         grave: false,
+        capture_action: CaptureAction::None,
     }
 }
 
@@ -475,6 +610,7 @@ mod tests {
     fn config(m1: ModuleResponse) -> MemoryModuleConfig {
         MemoryModuleConfig {
             m1: Some(m1),
+            m4: None,
             watchdog_interval: WATCHDOG_DEFAULT_INTERVAL,
         }
     }
@@ -649,6 +785,113 @@ mod tests {
             .capped_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("report-only")));
+    }
+
+    #[test]
+    fn capture_decision_matrix_follows_response_for_m4() {
+        let with_m4 = |m4| MemoryModuleConfig {
+            m4: Some(m4),
+            ..config(ModuleResponse::Notify)
+        };
+        // Maximum shape: grave + close = wipe and close.
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::Close), true, false),
+            CaptureAction::WipeAndClose
+        );
+        // Hardened shape: grave + notify = record and degrade.
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::Notify), true, false),
+            CaptureAction::Degrade
+        );
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::Degrade), true, false),
+            CaptureAction::Degrade
+        );
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::LogOnly), true, false),
+            CaptureAction::Record
+        );
+        // No grave signal: never capture, whatever M4 says.
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::Close), false, false),
+            CaptureAction::None
+        );
+        // M4 not applied: Grupo 1-2 semantics, no termination.
+        assert_eq!(
+            decide_capture(&config(ModuleResponse::Close), true, false),
+            CaptureAction::None
+        );
+        // Report-only never captures.
+        assert_eq!(
+            decide_capture(&with_m4(ModuleResponse::Close), true, true),
+            CaptureAction::None
+        );
+    }
+
+    #[test]
+    fn capture_execution_wipes_before_closing_and_only_when_decided() {
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let closed = execute_capture(
+            CaptureAction::WipeAndClose,
+            || order.borrow_mut().push("wipe"),
+            || order.borrow_mut().push("close"),
+        );
+        assert!(closed);
+        assert_eq!(*order.borrow(), ["wipe", "close"], "wipe strictly first");
+        // Every other action executes neither half.
+        for action in [
+            CaptureAction::None,
+            CaptureAction::Record,
+            CaptureAction::Degrade,
+        ] {
+            let order = RefCell::new(Vec::new());
+            let closed = execute_capture(
+                action,
+                || order.borrow_mut().push("wipe"),
+                || order.borrow_mut().push("close"),
+            );
+            assert!(!closed);
+            assert_eq!(order.borrow().len(), 0);
+        }
+    }
+
+    #[test]
+    fn tick_grave_with_m4_close_decides_wipe_and_close() {
+        // The tick decision is asserted, not executed: the
+        // test process must survive its own capture test.
+        let mut cfg = config(ModuleResponse::Close);
+        cfg.m4 = Some(ModuleResponse::Close);
+        let tick = watchdog_tick(&cfg, &traced_outcome(ModuleResponse::Close), false, 1);
+        assert_eq!(tick.capture_action, CaptureAction::WipeAndClose);
+        assert_eq!(tick.evidence.capture_action, CaptureAction::WipeAndClose);
+        assert!(tick.poison_key);
+        assert!(tick.deny_operation);
+        // Hardened: M4 notify degrades sticky, never closes.
+        let mut cfg = config(ModuleResponse::Notify);
+        cfg.m4 = Some(ModuleResponse::Notify);
+        let tick = watchdog_tick(&cfg, &traced_outcome(ModuleResponse::Notify), false, 2);
+        assert_eq!(tick.capture_action, CaptureAction::Degrade);
+        assert!(tick.deny_operation, "notify degrades");
+        assert!(!tick.poison_key);
+        // Root alone with M4 close: never grave, never capture.
+        let observation = ModuleObservation {
+            modified_system: ModifiedSystemObservation {
+                root_management_artifact_count: 2,
+                ..ModifiedSystemObservation::default()
+            },
+            ..ModuleObservation::default()
+        };
+        let outcome = evaluate_modules(
+            &RaspModuleConfig::from_pairs([(RaspModule::R4, ModuleResponse::Close)]),
+            &policy(),
+            &observation,
+        );
+        let mut cfg = config(ModuleResponse::Close);
+        cfg.m4 = Some(ModuleResponse::Close);
+        let tick = watchdog_tick(&cfg, &outcome, false, 3);
+        assert_eq!(tick.capture_action, CaptureAction::None);
+        assert!(!tick.deny_operation);
     }
 
     #[test]
