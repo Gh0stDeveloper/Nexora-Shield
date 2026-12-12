@@ -326,6 +326,7 @@ impl AndroidRuntimePlan {
                 .iter()
                 .map(|(name, bytes)| (name.clone(), bytes.clone())),
         );
+        let signed_libraries = signed_library_names(&payloads)?;
         let (dex_files, artifacts) = guard_artifacts(payloads)?;
         let mut manifest = IntegrityManifest::build(IntegrityManifestInput {
             build_id: self.image.build_id.clone(),
@@ -357,7 +358,11 @@ impl AndroidRuntimePlan {
             // the production evidence, with its reason.
             applied_modules: self.module_application.applied.clone(),
             validation_mode: self.modules.validation_mode,
-            signed_libraries: Vec::new(),
+            // Fase 1 Grupo 2 (R3): the signed native-library
+            // list the runtime compares loaded `.so` mappings
+            // against — plaintext libraries plus the sealed
+            // container's SONAMEs (see `signed_library_names`).
+            signed_libraries,
         })
         .map_err(|_| refuse("APK graph generation failed"))?;
         if let Some(diversity) = &self.diversity {
@@ -376,6 +381,38 @@ impl AndroidRuntimePlan {
         additions.insert(apk_guard_path(), signed);
         Ok(())
     }
+}
+
+/// Fase 1 Grupo 2 (R3): the signed native-library basenames
+/// for the guard manifest, from the exact payloads the guard
+/// covers: every plaintext `lib/<abi>/*.so` entry (the runtime
+/// library included) plus, for each native container asset,
+/// every sealed entry's SONAME and entry basename — a sealed
+/// library loads under its SONAME (memfd registration / code
+/// cache file), so both names are signed. A container that
+/// does not parse refuses the guard: signing a library list
+/// that silently omits sealed libraries would make R3
+/// false-positive on the app's own code.
+fn signed_library_names(payloads: &[(String, Vec<u8>)]) -> Result<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for (name, bytes) in payloads {
+        if name.starts_with("lib/") && name.to_ascii_lowercase().ends_with(".so") {
+            if let Some(base) = name.rsplit('/').next() {
+                names.insert(base.to_owned());
+            }
+        }
+        if crate::native_container::is_native_container_asset(name) {
+            let directory = crate::native_container::parse_native_container(bytes)
+                .map_err(|_| refuse("native container directory does not parse for guard"))?;
+            for entry in directory.entries {
+                names.insert(entry.soname);
+                if let Some(base) = entry.entry.rsplit('/').next() {
+                    names.insert(base.to_owned());
+                }
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 fn guard_artifacts(

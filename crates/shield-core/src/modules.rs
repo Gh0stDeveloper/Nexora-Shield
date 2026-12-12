@@ -78,10 +78,11 @@ pub const MODULE_VERSION: u32 = 1;
 ///   implemented their behaviour — the honest string-encoding
 ///   layer, the rename layer, and live integrity re-verification,
 ///   all selection-gated.
-/// * R1 and R2 are at version 2: Grupo 2 implemented the RASP
-///   selection wiring (only applied modules' checks run, the
-///   response follows `response_for`, evidence recorded
-///   locally) with the anti-debugging and anti-hooking checks.
+/// * R1, R2 and R3 are at version 2: Grupo 2 implemented the
+///   RASP selection wiring (only applied modules' checks run,
+///   the response follows `response_for`, evidence recorded
+///   locally) with the anti-debugging, anti-hooking and
+///   anti-injection checks.
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -91,7 +92,9 @@ pub const MODULE_VERSION: u32 = 1;
 #[must_use]
 pub const fn module_version(id: ModuleId) -> u32 {
     match id {
-        ModuleId::O1 | ModuleId::O2 | ModuleId::R1 | ModuleId::R2 | ModuleId::R6 => 2,
+        ModuleId::O1 | ModuleId::O2 | ModuleId::R1 | ModuleId::R2 | ModuleId::R3 | ModuleId::R6 => {
+            2
+        }
         _ => MODULE_VERSION,
     }
 }
@@ -332,9 +335,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::R3,
         kind: ModuleKind::Rasp,
         name: "Anti-inyección de .so",
-        description: "Compara las librerías cargadas contra la lista firmada en guard.v1: una .so que no estaba en el APK original es inyección.",
+        description: "Compara las librerías cargadas en /proc/self/maps contra la lista firmada en guard.v1 (incluidas las selladas en el contenedor nativo): una .so que no estaba en el APK original y no es del sistema es inyección.",
         cost: "Sin coste apreciable.",
-        requires: "La lista firmada de guard.v1 completa.",
+        requires: "La lista firmada de guard.v1 completa. Las librerías del sistema y de proveedores conocidos (WebView, Play services) se excluyen por ruta; esa lista de exclusión hay que mantenerla.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
@@ -784,7 +787,7 @@ impl ModuleApplication {
                             .push(ModuleNotApplied { id: *id, reason });
                     }
                 }
-                ModuleId::R1 | ModuleId::R2 | ModuleId::R6 => {
+                ModuleId::R1 | ModuleId::R2 | ModuleId::R3 | ModuleId::R6 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
                             id.as_str().to_owned(),
@@ -1342,9 +1345,10 @@ mod tests {
             "not applied: {:?}",
             application.not_applied
         );
-        // Hardened selects R1/R2/R3/R6/M1/M4 too: R1/R2 (Grupo 2)
-        // and R6 (Grupo 1) apply when the guard is bound; the
-        // rest land in not_applied (their groups are pending).
+        // Hardened selects R1/R2/R3/R6/M1/M4 too: R1/R2/R3
+        // (Grupo 2) and R6 (Grupo 1) apply when the guard is
+        // bound; the rest land in not_applied (their groups are
+        // pending).
         let hardened = resolve_modules(
             ProfileBase::Hardened,
             &ModuleSelection::default(),
@@ -1361,22 +1365,23 @@ mod tests {
             ModuleApplication::from_selection_and_transform(&hardened, &both_ran, true);
         assert_eq!(
             application.applied.len(),
-            5,
-            "o1+o2+r1+r2+r6: {application:?}"
+            6,
+            "o1+o2+r1+r2+r3+r6: {application:?}"
         );
         assert_eq!(application.applied[2].id, "r1");
         assert_eq!(application.applied[2].version, 2);
         assert_eq!(application.applied[3].id, "r2");
-        assert_eq!(application.applied[4].id, "r6");
-        assert_eq!(application.applied[4].version, 2);
+        assert_eq!(application.applied[4].id, "r3");
+        assert_eq!(application.applied[5].id, "r6");
+        assert_eq!(application.applied[5].version, 2);
         assert_eq!(
-            application.applied[4].response,
+            application.applied[5].response,
             ModuleResponse::Notify,
             "Hardened defaults R6 to notify"
         );
         assert_eq!(
             application.not_applied.len(),
-            hardened.enabled.len() - 5,
+            hardened.enabled.len() - 6,
             "every other selected module is not applied: {application:?}"
         );
         assert!(

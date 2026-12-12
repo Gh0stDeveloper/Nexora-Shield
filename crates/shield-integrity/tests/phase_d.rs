@@ -653,3 +653,33 @@ fn fase1_applied_modules_round_trip_and_backward_compat() {
     assert_eq!(parsed.applied_modules.len(), 0);
     assert_eq!(parsed.validation_mode, ValidationMode::Local);
 }
+
+/// Fase 1 Grupo 2 (R3): `guard.v1` records the signed native
+/// library basenames, round-trips them, rejects duplicates and
+/// non-basename entries, and stays backward compatible — a
+/// pre-Grupo-2 manifest (no `signed_libraries` field) parses
+/// with an empty list and serializes without the field.
+#[test]
+fn grupo2_signed_libraries_round_trip_and_backward_compat() {
+    let (mut manifest, _) = manifest_and_evidence();
+    manifest.signed_libraries = vec!["libfoo.so".to_owned(), "libnexora_runtime.so".to_owned()];
+    let json = manifest.to_json_pretty().expect("manifest JSON");
+    let round_trip = IntegrityManifest::from_json(&json).expect("manifest parse");
+    assert_eq!(round_trip.signed_libraries, manifest.signed_libraries);
+
+    let mut duplicate = manifest.clone();
+    duplicate.signed_libraries.push("libfoo.so".to_owned());
+    let duplicate_json = serde_json::to_string(&duplicate).expect("duplicate JSON");
+    assert!(IntegrityManifest::from_json(&duplicate_json).is_err());
+
+    let mut path = manifest.clone();
+    path.signed_libraries = vec!["lib/arm64-v8a/libfoo.so".to_owned()];
+    let path_json = serde_json::to_string(&path).expect("path JSON");
+    assert!(IntegrityManifest::from_json(&path_json).is_err());
+
+    let (plain, _) = manifest_and_evidence();
+    let plain_json = plain.to_json_pretty().expect("plain manifest JSON");
+    assert!(!plain_json.contains("signed_libraries"));
+    let parsed = IntegrityManifest::from_json(&plain_json).expect("plain manifest parse");
+    assert_eq!(parsed.signed_libraries.len(), 0);
+}
