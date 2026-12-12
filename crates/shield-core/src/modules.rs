@@ -93,6 +93,14 @@ pub const MODULE_VERSION: u32 = 1;
 ///   response (grave signal by the existing fusion; `close`
 ///   wipes live key material and terminates the process,
 ///   `notify` records and degrades).
+/// * M3 is at version 2: Grupo 3 audited every site where
+///   key/plaintext material outlived its use and shortened
+///   the window (volatile table wipe, zeroizing library
+///   plaintext, sealed-entry zeroize, JNI copy wipe). The
+///   zeroization itself is unconditional in the runtime —
+///   gating a wipe by selection would be perverse — so
+///   selecting M3 records it as applied; not selecting it
+///   does not reintroduce plain buffers.
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -112,6 +120,7 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::R6
         | ModuleId::R7
         | ModuleId::M1
+        | ModuleId::M3
         | ModuleId::M4 => 2,
         _ => MODULE_VERSION,
     }
@@ -416,9 +425,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::M3,
         kind: ModuleKind::Memory,
         name: "Ventana mínima de exposición + wipe",
-        description: "El código y las llaves solo están descifrados mientras se usan; después se vuelven a cifrar o se borran de memoria.",
+        description: "Las llaves solo existen mientras se usan: se derivan por operación en buffers que se borran al terminar, las tablas white-box se reconstruyen por apertura y se borran con escritura volátil en cuanto sirven, el texto plano de las librerías descifradas y las copias que cruzan a Java se borran tras su uso. Lo que no se puede acortar: la imagen runtime revelada vive en memoria para servir lecturas concurrentes (re-descifrar por uso obligaría a guardar los ingredientes de derivación, peor), el DEX ya entregado al cargador de clases de Java y la librería ya cargada por el linker. El borrado es incondicional en el runtime: desactivar M3 no vuelve a dejar buffers en claro, solo deja de registrarlo.",
         cost: "Pequeño coste al descifrar y borrar en cada uso.",
-        requires: "Nada especial.",
+        requires: "Nada especial. Se registra como aplicado al seleccionarlo, sin exigir guard vinculado, porque el borrado va compilado en el runtime.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
@@ -835,6 +844,18 @@ impl ModuleApplication {
                                 .into(),
                         });
                     }
+                }
+                // Grupo 3 (M3): zeroization is compiled into
+                // the runtime unconditionally, so selecting
+                // M3 records it applied even without a bound
+                // guard — there is no manifest to read it
+                // from because there is nothing to switch on.
+                ModuleId::M3 => {
+                    application.applied.push(AppliedModule::new(
+                        id.as_str().to_owned(),
+                        module_version(*id),
+                        selection.response_for(*id),
+                    ));
                 }
                 _ => {
                     application.not_applied.push(ModuleNotApplied {
@@ -1594,6 +1615,25 @@ mod tests {
     /// list from guard.v1, the secure-window callbacks never
     /// registered. R7 selected + guard bound must record
     /// applied at version 2, like R1–R6.
+    #[test]
+    fn m3_selected_records_applied_v2_even_without_guard() {
+        // Grupo 3 (M3): zeroization is unconditional in the
+        // runtime, so the honest record is applied on
+        // selection alone — no guard binding required.
+        let selection = selection_with(ModuleId::M3, true);
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        let application = ModuleApplication::from_selection_and_transform(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            false,
+        );
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "m3");
+        assert_eq!(application.applied[0].version, 2);
+        assert_eq!(application.not_applied.len(), 0);
+    }
+
     #[test]
     fn r7_selected_with_guard_bound_records_applied_v2() {
         let selection = selection_with(ModuleId::R7, true);

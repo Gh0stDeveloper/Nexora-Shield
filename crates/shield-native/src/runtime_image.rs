@@ -680,6 +680,22 @@ impl RuntimeImage {
         self.insert(slot, RuntimeEntryKind::IntVm, &encoded)
     }
 
+    /// Grupo 3 (M3): wipe every entry plaintext in place.
+    /// The revealed image normally lives for the process
+    /// (concurrent `&'static` readers; re-decrypting per use
+    /// would require retaining the derivation ingredients,
+    /// a worse exposure — documented in the Grupo 3
+    /// report), so this exists for owners that do hold the
+    /// image mutably and are done with it, and to pin the
+    /// zeroization in tests.
+    pub fn wipe_plaintext_entries(&mut self) {
+        use zeroize::Zeroize as _;
+        for entry in &mut self.entries {
+            entry.plaintext.as_mut_slice().zeroize();
+            entry.plaintext.clear();
+        }
+    }
+
     /// Seal every String and IntVm entry of this image under the
     /// per-entry image content keys (round 10 phase C, host side,
     /// build time). Each entry is sealed with its own key —
@@ -746,6 +762,13 @@ impl RuntimeImage {
             );
             let ciphertext = seal_aead(&key, &nonce, &aad, &entry.plaintext)
                 .map_err(|_| RuntimeError::obfuscated(MSG_RUNTIME_IMAGE_SEALING_FAILED))?;
+            // Grupo 3 (M3): `clear()` alone left the sealed
+            // plaintext bytes in the allocation's spare
+            // capacity; zeroize first, then clear.
+            {
+                use zeroize::Zeroize as _;
+                entry.plaintext.as_mut_slice().zeroize();
+            }
             entry.plaintext.clear();
             entry.ciphertext = Some(ciphertext);
             entry.nonce = Some(nonce);
@@ -781,7 +804,11 @@ impl RuntimeImage {
     /// Fails closed on any authentication, digest or nonce mismatch,
     /// or on any key/nonce derivation failure.
     pub fn reveal_sealed_entries(&mut self, schedule: &KeySchedule) -> Result<usize> {
-        let mut opened: Vec<(usize, Vec<u8>)> = Vec::new();
+        // Grupo 3 (M3): staging plaintexts in zeroizing
+        // buffers — if any entry fails, the already-opened
+        // ones wipe on drop instead of lingering in freed
+        // heap, and the copy into the entry wipes its source.
+        let mut opened: Vec<(usize, Zeroizing<Vec<u8>>)> = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             let Some(ciphertext) = entry.ciphertext.as_ref() else {
                 continue;
@@ -830,11 +857,11 @@ impl RuntimeImage {
                     MSG_SEALED_RUNTIME_IMAGE_ENTRY_NONCE_MISMATCH,
                 ));
             }
-            opened.push((index, plaintext));
+            opened.push((index, Zeroizing::new(plaintext)));
         }
         for (index, plaintext) in &opened {
             let entry = &mut self.entries[*index];
-            entry.plaintext.clone_from(plaintext);
+            entry.plaintext.clone_from(plaintext.as_ref());
             entry.ciphertext = None;
             entry.nonce = None;
         }
@@ -1199,6 +1226,16 @@ mod tests {
         assert_eq!(image.execute_int_vm(1, &[40, 2]).expect("vm"), 42);
         assert_eq!(image.constant_bits(2).expect("constant"), 41);
         image.authenticate().expect("authenticate");
+    }
+
+    #[test]
+    fn wipe_plaintext_entries_empties_every_entry() {
+        // Grupo 3 (M3): the explicit wipe leaves no entry
+        // plaintext behind (zeroized, then cleared).
+        let mut image = mixed_image();
+        assert!(image.entries.iter().any(|e| !e.plaintext.is_empty()));
+        image.wipe_plaintext_entries();
+        assert!(image.entries.iter().all(|e| e.plaintext.is_empty()));
     }
 
     #[test]

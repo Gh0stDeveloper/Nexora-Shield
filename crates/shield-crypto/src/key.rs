@@ -4,7 +4,7 @@ use crate::obfuscated::{deobfuscate_seeded, deobfuscate_seeded_str};
 use crate::whitebox::WhiteBoxTables;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub const ROOT_SECRET_LEN: usize = 32;
 pub const ITEM_ID_LEN: usize = 32;
@@ -200,12 +200,26 @@ impl KeySchedule {
         let mut secret = [0_u8; ROOT_SECRET_LEN];
         secret.copy_from_slice(root_secret);
         let context_hash = context_hash(&identity);
+        let root_secret = Zeroizing::new(secret);
+        // Grupo 3 (M3): the stack copy must not outlive the
+        // move into the zeroizing buffer.
+        secret.zeroize();
 
         Ok(Self {
-            root_secret: Zeroizing::new(secret),
+            root_secret,
             identity,
             context_hash,
         })
+    }
+
+    /// Grupo 3 (M3): wipe the root secret in place. Callers
+    /// wipe as soon as the opens the schedule served are
+    /// done; the `Zeroizing` buffer also wipes on drop, so
+    /// no path keeps it — this makes the window explicit
+    /// instead of scope-dependent. After wiping, derivations
+    /// produce different keys (the schedule is dead).
+    pub fn wipe(&mut self) {
+        self.root_secret.zeroize();
     }
 
     #[must_use]

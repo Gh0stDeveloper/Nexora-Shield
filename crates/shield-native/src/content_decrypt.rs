@@ -613,14 +613,18 @@ fn try_open_once(
         // exists only inside this block and is zeroed the moment
         // `open_aead` returns — before the checksum and nonce
         // checks run, and on the error path too.
-        let tables = schedule
+        let mut tables = schedule
             .white_box_tables(constants)
             .map_err(|_| generic())?;
-        {
+        let opened = {
             let key: Zeroizing<[u8; 32]> = unwrap_wrapped_content_key(&wrapped, &tables);
             open_aead(&key, &nonce, &aad, &packed[PACKED_DEX_V2_HEADER_LEN_WB..])
-                .map_err(|_| generic())?
-        }
+                .map_err(|_| generic())
+        };
+        // Grupo 3 (M3): wipe the tables the moment the
+        // unwrap they served is done, before any later check.
+        tables.wipe();
+        opened?
     } else {
         let key = schedule
             .content_key_for(KeyDomain::DexUnit, unit_name)

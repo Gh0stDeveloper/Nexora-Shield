@@ -238,11 +238,15 @@ fn reveal_image(certificates: &[[u8; 32]]) -> Result<(), RuntimeError> {
 /// # Errors
 /// Fails closed when no revealed image is installed or the
 /// serialization fails.
-pub fn export_revealed_image() -> Result<Vec<u8>, RuntimeError> {
+pub fn export_revealed_image() -> Result<zeroize::Zeroizing<Vec<u8>>, RuntimeError> {
     let revealed = REVEALED.get().ok_or(RuntimeError::obfuscated(
         MSG_RUNTIME_IMAGE_HAS_NOT_BEEN_REVEALED,
     ))?;
+    // Grupo 3 (M3): the serialized revealed image (every
+    // plaintext entry) crosses to Java for the rewrap, but
+    // the native copy wipes on drop.
     serde_json::to_vec(revealed)
+        .map(zeroize::Zeroizing::new)
         .map_err(|_| RuntimeError::obfuscated(MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE))
 }
 

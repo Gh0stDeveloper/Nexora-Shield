@@ -167,6 +167,10 @@ const MIX_INV: [[u8; 4]; 4] = [
 /// 16 positions x 256 bytes of T-boxes plus 13 rounds x 4 slots x
 /// 256 x `u32` of Ty tables. No key, round key, or encoding key is
 /// stored anywhere in the tables.
+// `Clone` exists for the packer (protect time, on the
+// developer machine) and tamper tests; the runtime never
+// clones tables — it rebuilds them per open and wipes them
+// (Grupo 3, M3).
 #[derive(Clone)]
 pub struct WhiteBoxTables {
     /// Encrypt T-boxes: `[round 0..14][position 0..16][input byte]`.
@@ -188,14 +192,30 @@ impl fmt::Debug for WhiteBoxTables {
     }
 }
 
+impl WhiteBoxTables {
+    /// Grupo 3 (M3): wipe every table byte in place, with
+    /// volatile writes the compiler may not elide as dead
+    /// stores (a plain `fill(0)` before drop is exactly the
+    /// pattern optimizers remove). Callers wipe explicitly
+    /// as soon as the unwrap the tables served is done;
+    /// `Drop` calls this too, so no path keeps them.
+    pub fn wipe(&mut self) {
+        use zeroize::Zeroize as _;
+        // Slice zeroize fills in place; `Vec::zeroize` would
+        // also truncate, leaving empty tables that panic on
+        // any later (mistaken) use instead of failing closed.
+        self.enc_tboxes.as_mut_slice().zeroize();
+        self.enc_ty.as_mut_slice().zeroize();
+        self.dec_tboxes.as_mut_slice().zeroize();
+        self.dec_ty.as_mut_slice().zeroize();
+    }
+}
+
 impl Drop for WhiteBoxTables {
     fn drop(&mut self) {
-        // The tables are key-derived material: never leave them in a
-        // freed allocation.
-        self.enc_tboxes.fill(0);
-        self.enc_ty.fill(0);
-        self.dec_tboxes.fill(0);
-        self.dec_ty.fill(0);
+        // The tables are key-derived material: never leave
+        // them in a freed allocation.
+        self.wipe();
     }
 }
 
@@ -1669,5 +1689,28 @@ mod tests {
         } else {
             None
         }
+    }
+
+    #[test]
+    fn wipe_zeroizes_every_table_byte() {
+        // Grupo 3 (M3): after wipe, the tables digest equals
+        // the digest of a second wiped set (all zero bytes at
+        // the same lengths) and differs from the live digest;
+        // encryption through wiped tables no longer
+        // reproduces the live output.
+        let mut tables = WhiteBoxTables::generate(&[0x42_u8; 32], b"m3-wipe");
+        let live_digest = tables.tables_digest();
+        let block = [0x11_u8; BLOCK_LEN];
+        let live_block = tables.encrypt_block(&block);
+        tables.wipe();
+        assert_ne!(tables.tables_digest(), live_digest);
+        assert_ne!(tables.encrypt_block(&block), live_block);
+        let mut other = WhiteBoxTables::generate(&[0x99_u8; 32], b"other");
+        other.wipe();
+        assert_eq!(
+            tables.tables_digest(),
+            other.tables_digest(),
+            "both wiped sets are the same zero bytes"
+        );
     }
 }

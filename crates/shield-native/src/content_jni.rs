@@ -97,8 +97,15 @@ fn open_packed(
         let _ = env.throw_new("java/lang/SecurityException", &error.0);
         return Err(error);
     }
-    let plain =
-        content_decrypt::open_packed_dex_v2(super::image()?, &lineage, &packed_bytes, &unit_name)?;
+    // Grupo 3 (M3): the DEX plaintext must cross to Java
+    // (the class loader consumes it), but the native copy
+    // wipes the moment the Java array exists.
+    let plain = zeroize::Zeroizing::new(content_decrypt::open_packed_dex_v2(
+        super::image()?,
+        &lineage,
+        &packed_bytes,
+        &unit_name,
+    )?);
     let array = env
         .byte_array_from_slice(&plain)
         .map_err(|_| RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN))?;

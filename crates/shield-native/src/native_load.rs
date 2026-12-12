@@ -261,14 +261,39 @@ pub struct NativeContainerDirectory {
 /// One decrypted library whose plaintext digest verified against
 /// the directory. Returned only as a complete set: the caller
 /// loads nothing until the whole container opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct VerifiedNativeLibrary {
     /// Full APK entry name.
     pub entry: String,
     /// Effective SONAME (the name the linker caches by).
     pub soname: String,
-    /// The verified plaintext `.so` bytes.
-    pub plaintext: Vec<u8>,
+    /// The verified plaintext `.so` bytes. Grupo 3 (M3):
+    /// `Zeroizing`, so the buffer wipes on drop instead of
+    /// leaving a whole decrypted library in freed heap; no
+    /// `Clone`, so it cannot be duplicated into a second
+    /// allocation; `Debug` is manual and redacted (the
+    /// derived one printed the plaintext).
+    pub plaintext: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for VerifiedNativeLibrary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VerifiedNativeLibrary")
+            .field("entry", &self.entry)
+            .field("soname", &self.soname)
+            .field("plaintext_len", &self.plaintext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedNativeLibrary {
+    /// Grupo 3 (M3): wipe the plaintext in place as soon as
+    /// the loader has consumed it; drop wipes too.
+    pub fn wipe(&mut self) {
+        use zeroize::Zeroize as _;
+        self.plaintext.as_mut_slice().zeroize();
+    }
 }
 
 /// Bounds-checked little-endian cursor over container bytes.
@@ -460,7 +485,7 @@ fn open_native_entry(
     entry: &NativeDirectoryEntry,
     schedule: &KeySchedule,
     tables: Option<&WhiteBoxTables>,
-) -> Result<Vec<u8>, RuntimeError> {
+) -> Result<Zeroizing<Vec<u8>>, RuntimeError> {
     if blob.len() < PACKED_DEX_V2_HEADER_LEN
         || &blob[0..8] != PACKED_DEX_V2_MAGIC
         || blob[8] != PACKED_DEX_V2_VERSION
@@ -528,7 +553,9 @@ fn open_native_entry(
     if nonce != expected_nonce {
         return Err(generic());
     }
-    Ok(plain)
+    // Grupo 3 (M3): the plaintext leaves in a zeroizing
+    // buffer from the first moment it is handed out.
+    Ok(Zeroizing::new(plain))
 }
 
 /// Open (decrypt and verify) every entry of the container for
@@ -629,14 +656,20 @@ fn try_open_once_for_preload(
 ) -> Result<Vec<VerifiedNativeLibrary>, RuntimeError> {
     let root = derive_content_root_gated(certificate_sha256, constants, identity, gate)
         .map_err(|_| generic())?;
-    let schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
+    let mut schedule = KeySchedule::new(root.as_ref(), identity.clone()).map_err(|_| generic())?;
     // Tables are rebuilt per attempt (never cached), exactly as
     // the DEX open does for a wrapped unit; a legacy-layout
     // container ignores them.
-    let tables = schedule
+    let mut tables = schedule
         .white_box_tables(constants)
         .map_err(|_| generic())?;
-    open_native_container_with_schedule(container, expected_abi, &schedule, Some(&tables))
+    let opened =
+        open_native_container_with_schedule(container, expected_abi, &schedule, Some(&tables));
+    // Grupo 3 (M3): explicit wipe the moment the open is
+    // done, success or failure — not at scope end.
+    tables.wipe();
+    schedule.wipe();
+    opened
 }
 
 /// The name a memfd preload registers the library under with
@@ -1466,9 +1499,15 @@ mod tests {
         assert_eq!(opened.len(), 2);
         assert_eq!(opened[0].entry, "lib/arm64-v8a/libdep.so");
         assert_eq!(opened[0].soname, "libdep.so");
-        assert_eq!(opened[0].plaintext, specs[0].plaintext);
+        assert_eq!(
+            opened[0].plaintext.as_slice(),
+            specs[0].plaintext.as_slice()
+        );
         assert_eq!(opened[1].entry, "lib/arm64-v8a/libmain.so");
-        assert_eq!(opened[1].plaintext, specs[1].plaintext);
+        assert_eq!(
+            opened[1].plaintext.as_slice(),
+            specs[1].plaintext.as_slice()
+        );
     }
 
     #[test]
@@ -1480,7 +1519,10 @@ mod tests {
         let opened =
             open_native_container_with_schedule(&container, "arm64-v8a", &schedule, Some(&tables))
                 .expect("open wrapped");
-        assert_eq!(opened[1].plaintext, specs[1].plaintext);
+        assert_eq!(
+            opened[1].plaintext.as_slice(),
+            specs[1].plaintext.as_slice()
+        );
         // A wrapped container without tables refuses closed.
         assert!(
             open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err()
@@ -1596,5 +1638,23 @@ mod tests {
         let (_, last_end) = *dir.blob_ranges.last().expect("last");
         assert_eq!(last_end, container.len());
         assert_eq!(total + dir.blob_ranges[0].0, container.len());
+    }
+
+    #[test]
+    fn verified_library_wipe_zeroizes_plaintext_and_debug_redacts() {
+        // Grupo 3 (M3): wipe leaves zero bytes at the same
+        // length, and Debug never prints the plaintext.
+        let schedule = test_schedule();
+        let container = build_container("arm64-v8a", &two_specs(), &schedule, None);
+        let mut opened =
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None)
+                .expect("open");
+        let debug = format!("{:?}", opened[0]);
+        assert!(!debug.contains("ELF-dep"), "debug redacted: {debug}");
+        assert!(debug.contains("plaintext_len"));
+        let len = opened[0].plaintext.len();
+        opened[0].wipe();
+        assert_eq!(opened[0].plaintext.len(), len);
+        assert!(opened[0].plaintext.iter().all(|byte| *byte == 0));
     }
 }
