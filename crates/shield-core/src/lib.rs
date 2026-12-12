@@ -12,6 +12,7 @@ mod android_runtime;
 mod apk_compat;
 mod attestation_executor;
 mod attestation_flow;
+mod catalog;
 mod dex_preflight;
 mod dex_selection;
 mod dex_stage;
@@ -57,6 +58,12 @@ pub use attestation_flow::{
     system_attestation_clock, AttestationClock, AttestationFlowVerifier, BUILD_ATTESTATION_FEATURE,
     DEFAULT_ATTESTATION_PURPOSE,
 };
+pub use catalog::{
+    catalog_module_for, catalog_responses, catalog_validation_modes, client_catalog,
+    client_catalog_json, CatalogDefaultResponses, CatalogInterval, CatalogModule, CatalogPreset,
+    CatalogPresetModule, CatalogRequirements, CatalogResponse, CatalogValidationMode,
+    ClientCatalog, CLIENT_CATALOG_SCHEMA_VERSION,
+};
 pub use dex_preflight::{DexPreflight, DexUnitPreflight, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES};
 pub use dex_selection::{DexSelectorPolicy, DexTransformOptions, MAX_DEX_SELECTOR_RULES};
 pub use dex_stage::{
@@ -84,10 +91,11 @@ pub use keystore_rewrap::{
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
 pub use modules::{
-    default_response_for, module_card, module_version, preset_modules, resolve_modules, A1Outcome,
-    A2Outcome, AssetSkipped, MethodSkipped, ModuleApplication, ModuleCard, ModuleChoice, ModuleId,
-    ModuleKind, ModuleNotApplied, ModuleSelection, O3Outcome, O4Outcome, ResolvedModuleSelection,
-    TransformModuleOutcome, V1Outcome, MODULE_REGISTRY, MODULE_VERSION,
+    default_response_for, module_card, module_version, preset_card, preset_modules,
+    resolve_modules, A1Outcome, A2Outcome, AssetSkipped, IntervalRequirement, MethodSkipped,
+    ModuleApplication, ModuleCard, ModuleChoice, ModuleId, ModuleKind, ModuleNotApplied,
+    ModuleRequirements, ModuleSelection, O3Outcome, O4Outcome, PresetCard, ResolvedModuleSelection,
+    TransformModuleOutcome, V1Outcome, MODULE_REGISTRY, MODULE_VERSION, PRESET_BASES, PRESET_CARDS,
 };
 pub use native_container::{
     elf_dynamic_info, is_native_container_asset, is_system_library, native_container_asset_name,

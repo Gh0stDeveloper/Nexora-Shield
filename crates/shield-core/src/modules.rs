@@ -17,6 +17,16 @@
 //! * the **compatibility validation** (plan §2.3):
 //!   [`validate_selection`], with exact errors for what is
 //!   rejected and recorded warnings for what is only advised.
+//! * the **preset cards** ([`PRESET_CARDS`], Fase 2 Grupo 1):
+//!   Standard/Hardened/Maximum/Custom as a product — name, what
+//!   it includes and why, who it is for, which response it uses
+//!   and its honest warnings. The module list and the default
+//!   responses are always derived from [`preset_modules`] and
+//!   [`default_response_for`]; the card never duplicates them.
+//! * the **client catalog** (`crate::catalog`, Fase 2 Grupo 1):
+//!   the versioned JSON contract the Fase 3 server and the
+//!   Fase 4 native client app consume, emitted from this
+//!   registry so cards, presets and catalog cannot diverge.
 //!
 //! # Where the behaviour groups hook in
 //!
@@ -197,7 +207,7 @@ pub enum ModuleId {
 }
 
 impl ModuleId {
-    /// All 14 module ids, in registry order.
+    /// All 18 module ids, in registry order.
     pub const ALL: [Self; 18] = [
         Self::O1,
         Self::O2,
@@ -243,10 +253,15 @@ impl ModuleId {
         }
     }
 
-    /// Whether this module detects something at runtime (RASP or
-    /// memory). Only these modules have a meaningful response;
-    /// obfuscation, virtualization and reporting modules record
-    /// `log-only` unless the user configures otherwise.
+    /// Whether this module belongs to a runtime family (RASP or
+    /// memory): the preset defaults answer `notify` for it and
+    /// Maximum fixes `close`. M3 is in this set for the recorded
+    /// default only — its zeroization is unconditional and no
+    /// runtime code reads its response, so the response is
+    /// recorded but inert (see
+    /// [`ModuleCard::response_configurable`]). Obfuscation,
+    /// virtualization and reporting modules record `log-only`
+    /// unless the user configures otherwise.
     #[must_use]
     pub const fn is_runtime_response_module(self) -> bool {
         matches!(
@@ -317,10 +332,138 @@ pub enum ModuleKind {
     Attestation,
 }
 
+impl ModuleKind {
+    /// Stable machine-readable id, as the client catalog emits
+    /// it. These strings are contract: they never change spelling
+    /// within a catalog schema version.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Obfuscation => "obfuscation",
+            Self::Virtualization => "virtualization",
+            Self::Rasp => "rasp",
+            Self::Memory => "memory",
+            Self::Attestation => "attestation",
+        }
+    }
+}
+
+/// A configurable periodic interval a module reads from the
+/// profile (M1 watchdog, M2 region re-hash). The bounds are the
+/// exact ones [`validate_selection`] enforces: outside them the
+/// profile is rejected, never silently clamped at protect time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntervalRequirement {
+    /// Profile key that configures it (`m1-interval-seconds`).
+    pub profile_key: &'static str,
+    /// Seconds used when the key is omitted.
+    pub default_seconds: u64,
+    /// Smallest accepted value, in seconds.
+    pub min_seconds: u64,
+    /// Largest accepted value, in seconds.
+    pub max_seconds: u64,
+}
+
+/// The structured requirements of one module (Fase 2 Grupo 1):
+/// the machine-readable half of [`ModuleCard::requires`], so the
+/// Fase 3 server and the Fase 4 native client can validate a
+/// selection without parsing prose. Every field is a plain
+/// boolean, number, stable string or list of stable strings —
+/// no Rust-only types cross into the catalog JSON.
+///
+/// Semantics, field by field (the catalog contract in
+/// `docs/CLIENT-CATALOG.md` repeats them for the client):
+/// * `min_sdk`: module-specific Android API floor, `None` when
+///   the module adds none beyond the preset's own floor.
+/// * `requires_guard_bound`: the module only applies when the
+///   signed `guard.v1` manifest is bound for the build (the
+///   runtime reads the applied list from it); without it the
+///   module records not applied with that exact reason.
+/// * `requires_data_protection`: the data-protection stage must
+///   be on (O4's per-asset key comes from its schedule).
+/// * `requires_internet`: the module cannot do its job offline
+///   (A1 verification). A2 queues offline, so it is `false`
+///   there even though delivery needs the network.
+/// * `requires_server_transport`: full effect needs the Fase 3
+///   server transport, which does not exist yet (A1 verdict,
+///   A2 delivery). The client hooks exist; nothing is faked.
+/// * `requires_cloud_project_number`: A1 only. Without the
+///   protector user's own Google Cloud project number A1
+///   records not applied with the exact reason; the number is
+///   never invented and never travels in the catalog.
+/// * `validation_modes`: modes in which the module can apply;
+///   empty means any mode (A1: `mixed`/`online` only).
+/// * `profile_keys`: profile keys the module reads besides its
+///   own `modules:` entry (`o3-functions`, `o4-assets`, …).
+/// * `function_list_required`: the module applies to nothing
+///   until functions are marked (V1). O3 also reads a list but
+///   Maximum flattens eligible methods without one, so `false`.
+/// * `interval`: periodic-interval contract, when the module
+///   has one (M1, M2).
+/// * `max_asset_bytes` / `no_native_libraries` /
+///   `direct_asset_manager_open_only`: the O4 contract bounds.
+/// * `vm_max_registers` / `vm_max_instructions` /
+///   `vm_max_int_parameters`: the V1 native int-VM tier bounds.
+// The bools are the plain contract fields the native client
+// reads one by one; folding them into flags would hide the
+// contract behind bit positions.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleRequirements {
+    pub min_sdk: Option<u32>,
+    pub requires_guard_bound: bool,
+    pub requires_data_protection: bool,
+    pub requires_internet: bool,
+    pub requires_server_transport: bool,
+    pub requires_cloud_project_number: bool,
+    pub validation_modes: &'static [ValidationMode],
+    pub profile_keys: &'static [&'static str],
+    pub function_list_required: bool,
+    pub interval: Option<IntervalRequirement>,
+    pub max_asset_bytes: Option<u64>,
+    pub no_native_libraries: bool,
+    pub direct_asset_manager_open_only: bool,
+    pub vm_max_registers: Option<u32>,
+    pub vm_max_instructions: Option<u32>,
+    pub vm_max_int_parameters: Option<u32>,
+}
+
+impl ModuleRequirements {
+    /// No structured requirement beyond the preset's own.
+    pub const NONE: Self = Self {
+        min_sdk: None,
+        requires_guard_bound: false,
+        requires_data_protection: false,
+        requires_internet: false,
+        requires_server_transport: false,
+        requires_cloud_project_number: false,
+        validation_modes: &[],
+        profile_keys: &[],
+        function_list_required: false,
+        interval: None,
+        max_asset_bytes: None,
+        no_native_libraries: false,
+        direct_asset_manager_open_only: false,
+        vm_max_registers: None,
+        vm_max_instructions: None,
+        vm_max_int_parameters: None,
+    };
+}
+
 /// One registry card (plan §2.1): the fact sheet the client app
 /// shows the user. Costs are qualitative on purpose — the plan
 /// says O3 and V1 raise size and lower performance, but no
 /// numbers are invented here; the corpus (Fase 5) measures them.
+///
+/// Fase 2 Grupo 1 made the card structured: `limits` is the
+/// explicit "what it does NOT do" half, kept separate from
+/// `description` so neither can quietly overpromise, and the
+/// remaining fields are the machine-readable contract the
+/// Fase 3 server and Fase 4 native client consume through the
+/// catalog JSON (`crate::catalog`). Preset membership and
+/// default responses are NOT stored on the card: they derive
+/// from [`preset_modules`] / [`default_response_for`] at catalog
+/// emission, one source of truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModuleCard {
     pub id: ModuleId,
@@ -329,177 +472,442 @@ pub struct ModuleCard {
     pub name: &'static str,
     /// What it does, in plain words.
     pub description: &'static str,
+    /// What it does NOT do — the honest limits, in plain words.
+    /// Every card carries them; a card without limits would be
+    /// marketing, not a fact sheet.
+    pub limits: &'static str,
     /// What it costs (APK size, performance), in words.
     pub cost: &'static str,
-    /// What it needs (minimum API, hardware, internet).
+    /// What it needs (minimum API, hardware, internet), in
+    /// words. The structured form is [`Self::requirements`].
     pub requires: &'static str,
-    /// What it does not combine with, in words.
+    /// What it does not combine with, in words. The structured
+    /// form is [`Self::incompatible_module_ids`].
     pub incompatible_with: &'static str,
+    /// Modules this one cannot cover the same function as
+    /// (O3/V1). Empty for every other module.
+    pub incompatible_module_ids: &'static [ModuleId],
+    /// Signal-only modules (R4 root, R5 emulator): their signal
+    /// alone never blocks, whatever response was configured;
+    /// they only take part in a blocking response combined
+    /// with a grave signal from another module.
+    pub signal_only: bool,
+    /// Whether configuring a response changes runtime
+    /// behaviour. True exactly where runtime code reads the
+    /// recorded response (R1–R7, M1, M2, M4). False for the
+    /// obfuscation/virtualization/reporting modules and for
+    /// M3 (unconditional zeroization): a response configured
+    /// for them is recorded in `guard.v1` but inert, and
+    /// [`resolve_modules`] warns instead of letting it look
+    /// effective. The client must not offer a response picker
+    /// for a non-configurable module.
+    pub response_configurable: bool,
+    /// Responses the client may offer for this module. All four
+    /// for a configurable module; `log-only` alone otherwise
+    /// (the only meaningful recorded value — M3's preset
+    /// default still records `notify`/`close` by the runtime-
+    /// family rule, inert either way).
+    pub allowed_responses: &'static [ModuleResponse],
+    /// Structured requirements (see [`ModuleRequirements`]).
+    pub requirements: ModuleRequirements,
 }
 
-/// The full registry: 18 cards, one per Fase 1 module.
+/// The full registry: 18 cards, one per Fase 1 module, in
+/// [`ModuleId::ALL`] order.
 pub const MODULE_REGISTRY: [ModuleCard; 18] = [
     ModuleCard {
         id: ModuleId::O1,
         kind: ModuleKind::Obfuscation,
         name: "Ofuscación de strings",
-        description: "Los textos del código (URLs, nombres, mensajes) van codificados en el DEX y se reconstruyen solo cuando se usan. Es ofuscación, no cifrado: la codificación es reversible por quien lea el DEX (regla option-B: sin material de llave en la app).",
-        cost: "Tamaño algo mayor; rendimiento casi igual (la misma cadena se reconstruye cada vez que se usa; no hay caché de descifrado).",
-        requires: "Nada especial. Solo literales de 4 a 128 unidades UTF-16; el DEX debe referenciar [C y String.<init>([C)V para el decodificador en línea.",
+        description: "Los textos del código (URLs, nombres, mensajes) van codificados en el DEX y se reconstruyen solo cuando se usan.",
+        limits: "No es cifrado: la codificación es reversible por quien lea el DEX (sin material de llave en la app), así que un atacante paciente recupera los textos. Solo cubre literales de 4 a 128 unidades UTF-16; el resto queda en claro. No hay caché de descifrado: la misma cadena se reconstruye en claro en memoria cada vez que se usa.",
+        cost: "Tamaño algo mayor; rendimiento casi igual.",
+        requires: "Nada especial. El DEX debe referenciar [C y String.<init>([C)V para el decodificador en línea; si no, O1 queda registrado como no aplicado con ese motivo.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements::NONE,
     },
     ModuleCard {
         id: ModuleId::O2,
         kind: ModuleKind::Obfuscation,
         name: "Ofuscación de nombres",
         description: "Renombra clases, métodos y campos a nombres sin sentido, para que el código no revele lo que hace.",
+        limits: "No oculta la lógica: el código renombrado sigue siendo legible y analizable, solo cuesta más seguirlo. Lo que Android exige que no se renombre (Activities y demás componentes, recursos) se respeta siempre y queda con su nombre real.",
         cost: "Sin coste apreciable de tamaño ni rendimiento.",
         requires: "Nada especial.",
-        incompatible_with: "Nada. Lo que Android exige que no se renombre (Activities, recursos) se respeta siempre.",
+        incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements::NONE,
     },
     ModuleCard {
         id: ModuleId::O3,
         kind: ModuleKind::Obfuscation,
         name: "Ofuscación de flujo de control",
-        description: "Aplana el flujo de control para que el código se lea como un laberinto. En Maximum sin lista aplana los métodos elegibles (el comportamiento ya verificado en el teléfono), excluyendo siempre las funciones marcadas para V1. Con o3-functions explícito se restringe a esas funciones y añade un predicado opaco con rama falsa a cada una. Un método que no verifica tipos se rehúsa entero y queda registrado con su motivo.",
+        description: "Aplana el flujo de control para que el código se lea como un laberinto. En Maximum sin lista aplana los métodos elegibles (el comportamiento ya verificado en el teléfono), excluyendo siempre las funciones marcadas para V1. Con o3-functions explícito se restringe a esas funciones y añade un predicado opaco con rama falsa a cada una.",
+        limits: "Es ofuscación, no cifrado: el flujo aplanado se puede seguir con análisis, y el predicado opaco es evaluable conociendo su identidad. Un método que no verifica tipos se rehúsa entero, queda sin aplanar y registrado con su motivo. Sin lista y sin Maximum no aplana nada y queda registrado como no aplicado.",
         cost: "Sube el tamaño y baja el rendimiento de las funciones aplanadas.",
-        requires: "En Maximum viene activado; fuera de Maximum, funciones marcadas en o3-functions. Sin lista y sin Maximum no aplana nada.",
+        requires: "En Maximum viene activado; fuera de Maximum, funciones marcadas en o3-functions.",
         incompatible_with: "V1 sobre la misma función: una función lleva O3 o V1, nunca las dos.",
+        incompatible_module_ids: &[ModuleId::V1],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements {
+            profile_keys: &["o3-functions"],
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::O4,
         kind: ModuleKind::Obfuscation,
         name: "Cifrado de assets y recursos",
-        description: "Cifra los assets propios de la app (assets/) con AEAD bajo una llave por asset derivada de la llave de contenido del build; se descifran en uso al abrirlos con AssetManager.open. Con o4-assets se eligen archivos concretos; sin lista se cifran todos los assets elegibles salvo o4-exclude. Lo que no se puede cifrar queda en claro y registrado con su motivo, nunca fingido como cifrado.",
+        description: "Cifra los assets propios de la app (assets/) con AEAD bajo una llave por asset derivada de la llave de contenido del build; se descifran en uso al abrirlos con AssetManager.open. Con o4-assets se eligen archivos concretos; sin lista se cifran todos los assets elegibles salvo o4-exclude.",
+        limits: "No cifra lo que Android lee directamente (el manifiesto, resources.arsc y res/, layouts incluidos) ni lo que queda fuera de contrato: eso queda en claro y registrado con su motivo, nunca fingido como cifrado. El asset descifrado existe en claro en memoria mientras se usa. No viene en ningún preset: es opt-in.",
         cost: "Tamaño algo mayor por asset (cabecera y tag AEAD); pequeño coste al abrir cada asset cifrado.",
-        requires: "minSdk 28, sin librerías nativas propias sin probar, assets de hasta 1 MiB leídos solo con AssetManager.open directo y data-protection activado (la llave sale de su schedule). El manifiesto, resources.arsc y res/ (layouts incluidos) los lee Android directamente: no se cifran y quedan registrados como no cifrados con su motivo.",
+        requires: "minSdk 28, sin librerías nativas propias (lib/), assets de hasta 1 MiB leídos solo con AssetManager.open directo y data-protection activado (la llave sale de su schedule).",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements {
+            min_sdk: Some(28),
+            requires_data_protection: true,
+            profile_keys: &["o4-assets", "o4-exclude"],
+            max_asset_bytes: Some(1024 * 1024),
+            no_native_libraries: true,
+            direct_asset_manager_open_only: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::V1,
         kind: ModuleKind::Virtualization,
         name: "Virtualización de funciones críticas",
-        description: "Convierte las funciones marcadas en v1-functions en instrucciones de una máquina virtual propia: el cuerpo original se sustituye por un stub y solo queda el bytecode de la VM en la imagen runtime. Hoy la VM nativa ejecuta solo métodos estáticos puros de enteros (parámetros y retorno int, sin llamadas, sin campos, sin excepciones, hasta 128 registros y 4096 instrucciones): una función marcada fuera de ese contrato — por ejemplo una verificación de licencia típica que llama a otras funciones, lee campos o devuelve boolean/String — se rehúsa entera con el motivo exacto registrado, nunca se virtualiza a medias. Con funciones marcadas se virtualizan esas y solo esas (la selección automática legacy de la VM queda suprimida); sin funciones marcadas, V1 no virtualiza nada y queda registrado como no aplicado con advertencia.",
+        description: "Convierte las funciones marcadas en v1-functions en instrucciones de una máquina virtual propia: el cuerpo original se sustituye por un stub y solo queda el bytecode de la VM en la imagen runtime. Con funciones marcadas se virtualizan esas y solo esas (la selección automática legacy de la VM queda suprimida).",
+        limits: "Hoy la VM nativa ejecuta solo métodos estáticos puros de enteros (parámetros y retorno int, hasta 16 parámetros, sin llamadas, sin campos, sin excepciones, hasta 128 registros y 4096 instrucciones): una función típica de licencia o descifrado — que llama a otras funciones, lee campos o devuelve boolean/String — NO es virtualizable aún y se rehúsa entera con el motivo exacto registrado, nunca a medias. Sin funciones marcadas, V1 no virtualiza nada y queda registrado como no aplicado con advertencia; la virtualización automática legacy es otro camino y no cuenta como V1. La anotación @Virtualize no está cableada: el mecanismo es la lista v1-functions.",
         cost: "Sube el tamaño (bytecode VM + programa en la imagen runtime por función; la evidencia registra los bytes medidos de cada corrida) y baja el rendimiento de las funciones virtualizadas, que corren interpretadas. Es la protección más costosa por función.",
-        requires: "Funciones críticas marcadas en v1-functions que cumplan el contrato entero puro de la VM nativa; nunca se aplica a todo el DEX. La anotación @Virtualize no está cableada: el mecanismo es la lista v1-functions del perfil.",
+        requires: "Funciones críticas marcadas en v1-functions que cumplan el contrato entero puro de la VM nativa; nunca se aplica a todo el DEX.",
         incompatible_with: "O3 sobre la misma función: una función lleva V1 o O3, nunca las dos.",
+        incompatible_module_ids: &[ModuleId::O3],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements {
+            profile_keys: &["v1-functions"],
+            function_list_required: true,
+            vm_max_registers: Some(128),
+            vm_max_instructions: Some(4096),
+            vm_max_int_parameters: Some(16),
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R1,
         kind: ModuleKind::Rasp,
         name: "Anti-debugging",
         description: "Detecta un depurador enganchado a la app mientras corre: TracerPid, depurador JDWP conectado o en espera, agente JDWP en memoria, doble ptrace y herramientas conocidas (gdbserver, lldb, IDA).",
+        limits: "Detecta depuradores conocidos y enganches observables; no hace imposible depurar con root total, solo sube el coste. Con respuesta close, un falso positivo deniega la operación protegida (en Maximum, el arranque): para depurar la propia app en pruebas se usa una respuesta suave o un perfil sin R1.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial. Para depurar la propia app en pruebas se usa una respuesta suave (notify o log-only) o un perfil sin R1; en producción (Maximum) la respuesta es cerrar.",
+        requires: "El manifiesto guard.v1 vinculado: el runtime lee de él los módulos aplicados y su respuesta.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R2,
         kind: ModuleKind::Rasp,
         name: "Anti-hooking (Frida / Xposed)",
         description: "Busca huellas de Frida, Xposed y LSPosed: librerías inyectadas en /proc/self/maps, puerto 27042, archivo frida-server, artefactos de Xposed/LSPosed, contenedores virtuales y mapeos escribibles+ejecutables.",
+        limits: "Las huellas cambian con cada versión de Frida y hay que actualizarlas: una variante nueva o bien escondida puede no verse. La mera presencia del archivo frida-server en el dispositivo ya es señal: en Maximum la app deniega el arranque aunque el servidor no esté corriendo (decisión estricta, verificada en teléfono). Con root total no hay prevención absoluta, solo coste y tiempo del atacante.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial. Las huellas cambian con cada versión de Frida y hay que actualizarlas.",
+        requires: "El manifiesto guard.v1 vinculado: el runtime lee de él los módulos aplicados y su respuesta.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R3,
         kind: ModuleKind::Rasp,
         name: "Anti-inyección de .so",
         description: "Compara las librerías cargadas en /proc/self/maps contra la lista firmada en guard.v1 (incluidas las selladas en el contenedor nativo): una .so que no estaba en el APK original y no es del sistema es inyección.",
+        limits: "Las librerías del sistema y de proveedores conocidos (WebView, Play services, particiones del fabricante) se excluyen por ruta: esa lista de exclusión hay que mantenerla, y una librería inyectada que se disfrace de ruta del sistema con root puede escapar. No ve código inyectado sin librería propia (eso lo cubren R2 y M2).",
         cost: "Sin coste apreciable.",
-        requires: "La lista firmada de guard.v1 completa. Las librerías del sistema y de proveedores conocidos (WebView, Play services) se excluyen por ruta; esa lista de exclusión hay que mantenerla.",
+        requires: "La lista firmada de guard.v1 completa y el manifiesto vinculado.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R4,
         kind: ModuleKind::Rasp,
         name: "Detección de root",
-        description: "Detecta señales de root: binarios su, artefactos de Magisk/KernelSU/APatch, bootloader desbloqueado, verified boot no verde, SELinux permisivo y /system escribible. Es una señal más, nunca bloquea sola: solo participa en un bloqueo combinado con una señal grave de otro módulo.",
+        description: "Detecta señales de root: binarios su, artefactos de Magisk/KernelSU/APatch, bootloader desbloqueado, verified boot no verde, SELinux permisivo y /system escribible.",
+        limits: "Es una señal, nunca bloquea sola: aunque se configure close o degrade, la señal de root sola se capa a aviso y solo participa en un bloqueo combinado con una señal grave de otro módulo. El root bien escondido puede no dejar ninguna de estas huellas.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial.",
+        requires: "El manifiesto guard.v1 vinculado: el runtime lee de él los módulos aplicados y su respuesta.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: true,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R5,
         kind: ModuleKind::Rasp,
         name: "Detección de emulador",
-        description: "Detecta huellas de emulador: perfil de build genérico, modelo de emulador, transporte QEMU, hardware ranchu/goldfish, sensores escasos y telefonía ausente. Es una señal más, nunca bloquea sola: solo participa en un bloqueo combinado con una señal grave de otro módulo.",
+        description: "Detecta huellas de emulador: perfil de build genérico, modelo de emulador, transporte QEMU, hardware ranchu/goldfish, sensores escasos y telefonía ausente.",
+        limits: "Es una señal, nunca bloquea sola: aunque se configure close o degrade, la señal de emulador sola se capa a aviso y solo participa en un bloqueo combinado con una señal grave de otro módulo. Un emulador que imita bien un teléfono real puede no dejar huellas.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial.",
+        requires: "El manifiesto guard.v1 vinculado: el runtime lee de él los módulos aplicados y su respuesta.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: true,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R6,
         kind: ModuleKind::Rasp,
         name: "Verificación de firma e integridad en ejecución",
         description: "Comprueba al arrancar y durante el uso que la firma y los hashes del APK no cambiaron.",
-        cost: "Una re-verificación completa del APK como máximo una vez por minuto; sin hilo en segundo plano (eso es M1).",
-        requires: "El manifiesto guard.v1 firmado.",
+        limits: "Re-verifica como máximo una vez por minuto y en puntos de uso, sin hilo en segundo plano (eso es M1): un cambio entre verificaciones se nota en la siguiente, no al instante. Verifica el APK contra el manifiesto firmado; no verifica el código ya cargado en memoria (eso es M2).",
+        cost: "Una re-verificación completa del APK como máximo una vez por minuto.",
+        requires: "El manifiesto guard.v1 firmado y vinculado.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::R7,
         kind: ModuleKind::Rasp,
         name: "Anti-overlay / anti-captura",
-        description: "Bloquea capturas y grabación de pantalla (FLAG_SECURE en cada Activity de la app protegida) y descarta toques que llegan a través de una ventana superpuesta. No detecta overlays de otras apps: Android no ofrece API pública para enumerarlos, así que R7 previene en vez de detectar.",
+        description: "Bloquea capturas y grabación de pantalla (FLAG_SECURE en cada Activity de la app protegida) y descarta toques que llegan a través de una ventana superpuesta.",
+        limits: "Previene, no detecta: Android no ofrece API pública para enumerar overlays de otras apps, así que R7 no detecta overlays ni avisa de ellos. Si la app quita FLAG_SECURE después de onResume, puede deshacer la prevención. No impide fotografiar la pantalla con otra cámara. No viene en ningún preset: es opt-in y puede molestar al usuario legítimo que graba su pantalla.",
         cost: "Sin coste apreciable.",
-        requires: "Nada especial. Opción aparte y opt-in: puede molestar al usuario legítimo que graba su pantalla. Si la app quita FLAG_SECURE después de onResume, puede deshacerlo.",
+        requires: "El manifiesto guard.v1 vinculado: sin él los callbacks de FLAG_SECURE no se registran y R7 queda registrado como no aplicado.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::M1,
         kind: ModuleKind::Memory,
         name: "Hilo vigilante",
-        description: "Dos hilos nativos que se vigilan entre sí revisan cada pocos segundos (5 s por defecto, configurable con m1-interval-seconds) si algo cambió en la app: depurador enganchado, librerías cargadas contra la lista firmada y huellas de Frida/Xposed. Si un vigilante se para, el otro lo nota y el siguiente uso protegido se degrada. Con root total un atacante puede parar los hilos: la doble vigilancia sube el coste, no lo hace imposible.",
+        description: "Dos hilos nativos que se vigilan entre sí revisan cada pocos segundos (5 s por defecto, configurable con m1-interval-seconds) si algo cambió en la app: depurador enganchado, librerías cargadas contra la lista firmada y huellas de Frida/Xposed. Si un vigilante se para, el otro lo nota y el siguiente uso protegido se degrada.",
+        limits: "Con root total un atacante puede parar ambos hilos: la doble vigilancia sube el coste, no lo hace imposible. Entre tick y tick hay una ventana ciega del tamaño del intervalo. El tick no tiene JNIEnv: algunas señales solo se ven en los puntos de uso.",
         cost: "Pequeño coste de CPU y de despertares cada pocos segundos (una lectura de /proc por tick).",
-        requires: "Nada especial. El intervalo se configura en el perfil (m1-interval-seconds, 1 a 300) y queda firmado en guard.v1.",
+        requires: "El manifiesto guard.v1 vinculado. El intervalo se configura en el perfil (m1-interval-seconds, 1 a 300) y queda firmado en guard.v1.",
         incompatible_with: "Nada. Sin M1, la respuesta ante captura (M4) solo se dispara en los puntos de uso protegido, no en segundo plano.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            profile_keys: &["m1-interval-seconds"],
+            interval: Some(IntervalRequirement {
+                profile_key: "m1-interval-seconds",
+                default_seconds: 5,
+                min_seconds: 1,
+                max_seconds: 300,
+            }),
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::M2,
         kind: ModuleKind::Memory,
         name: "Integridad continua de memoria",
-        description: "Vuelve a hashear las páginas ejecutables de las librerías firmadas cada 15 segundos por defecto (configurable con m2-interval-seconds), no solo al arrancar ni en puntos de uso: si alguien parchea el código en memoria en caliente, el hash cambia y salta como señal grave. La primera pasada fija la línea base; código ya parcheado antes de esa pasada no lo nota M2 (eso lo cubren R3/R6 al cargar). Las regiones anónimas del JIT no se hashean: cambian legítimamente.",
+        description: "Vuelve a hashear las páginas ejecutables de las librerías firmadas cada 15 segundos por defecto (configurable con m2-interval-seconds), no solo al arrancar ni en puntos de uso: si alguien parchea el código en memoria en caliente, el hash cambia y salta como señal grave.",
+        limits: "Ciego al parcheo anterior a la primera pasada: la primera pasada fija la línea base, así que código ya parcheado antes de ella no lo nota M2 (eso lo cubren R3/R6 al cargar). Las regiones anónimas del JIT no se hashean porque cambian legítimamente. Entre pasada y pasada hay una ventana ciega del tamaño del intervalo.",
         cost: "CPU proporcional a los bytes ejecutables firmados por intervalo: unos pocos MiB cada 15 s son milisegundos; librerías extranjeras selladas grandes suben el coste en proporción.",
-        requires: "M1 para correr en segundo plano. Sin M1, corre en los puntos de uso protegido con el mismo intervalo como throttle.",
+        requires: "El manifiesto guard.v1 vinculado y M1 para correr en segundo plano. Sin M1, corre en los puntos de uso protegido con el mismo intervalo como throttle. El intervalo se configura con m2-interval-seconds (1 a 3600) y queda firmado en guard.v1.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            profile_keys: &["m2-interval-seconds"],
+            interval: Some(IntervalRequirement {
+                profile_key: "m2-interval-seconds",
+                default_seconds: 15,
+                min_seconds: 1,
+                max_seconds: 3600,
+            }),
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::M3,
         kind: ModuleKind::Memory,
         name: "Ventana mínima de exposición + wipe",
-        description: "Las llaves solo existen mientras se usan: se derivan por operación en buffers que se borran al terminar, las tablas white-box se reconstruyen por apertura y se borran con escritura volátil en cuanto sirven, el texto plano de las librerías descifradas y las copias que cruzan a Java se borran tras su uso. Lo que no se puede acortar: la imagen runtime revelada vive en memoria para servir lecturas concurrentes (re-descifrar por uso obligaría a guardar los ingredientes de derivación, peor), el DEX ya entregado al cargador de clases de Java y la librería ya cargada por el linker. El borrado es incondicional en el runtime: desactivar M3 no vuelve a dejar buffers en claro, solo deja de registrarlo.",
+        description: "Las llaves solo existen mientras se usan: se derivan por operación en buffers que se borran al terminar, las tablas white-box se reconstruyen por apertura y se borran con escritura volátil en cuanto sirven, el texto plano de las librerías descifradas y las copias que cruzan a Java se borran tras su uso.",
+        limits: "Lo que no se puede acortar: la imagen runtime revelada vive en memoria para servir lecturas concurrentes (re-descifrar por uso obligaría a guardar los ingredientes de derivación, peor), el DEX ya entregado al cargador de clases de Java y la librería ya cargada por el linker. El borrado es incondicional en el runtime: desactivar M3 no vuelve a dejar buffers en claro, solo deja de registrarlo, y su respuesta registrada no cambia ningún comportamiento.",
         cost: "Pequeño coste al descifrar y borrar en cada uso.",
         requires: "Nada especial. Se registra como aplicado al seleccionarlo, sin exigir guard vinculado, porque el borrado va compilado en el runtime.",
         incompatible_with: "Nada.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements::NONE,
     },
     ModuleCard {
         id: ModuleId::M4,
         kind: ModuleKind::Memory,
         name: "Respuesta ante captura",
-        description: "Cuando salta una señal grave (la fusión de señales existente lo decide: riesgo crítico o dos familias de evidencia; root o emulador solos nunca): con respuesta close, borra el material de llave vivo y cierra el proceso de inmediato y en silencio; con notify, registra el evento y degrada (las operaciones protegidas se deniegan y la app sigue viva). Maximum cierra y borra; Hardened avisa y degrada. Si el cierre debe avisar antes al usuario es una decisión pendiente: hoy cierra en silencio.",
+        description: "Cuando salta una señal grave (la fusión de señales existente lo decide: riesgo crítico o dos familias de evidencia; root o emulador solos nunca): con respuesta close, borra el material de llave vivo y cierra el proceso de inmediato y en silencio; con notify, registra el evento y degrada (las operaciones protegidas se deniegan y la app sigue viva). Maximum cierra y borra; Hardened avisa y degrada.",
+        limits: "Solo actúa ante señal grave: una señal leve o sola no dispara el wipe. Sin M1 solo se dispara en los puntos de uso protegido, no en segundo plano. El cierre es silencioso: si debe avisar antes al usuario es una decisión aún pendiente. Con root total el atacante puede intentar capturar el material antes de que salte la señal: M4 sube el coste, no garantiza que nada se capture.",
         cost: "Sin coste hasta que salta.",
-        requires: "M1 (el hilo vigilante) para detectar la captura en segundo plano. Sin M1, M4 solo se dispara en los puntos de uso protegido.",
-        incompatible_with: "Nada. Con A2 (reporte): el reporte se envía antes de cerrar o no se envía.",
+        requires: "El manifiesto guard.v1 vinculado y M1 (el hilo vigilante) para detectar la captura en segundo plano.",
+        incompatible_with: "Nada. Con A2 (reporte): el reporte se intenta antes de cerrar, acotado a 2 segundos, o no se envía.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: true,
+        allowed_responses: &[
+            ModuleResponse::Close,
+            ModuleResponse::Degrade,
+            ModuleResponse::Notify,
+            ModuleResponse::LogOnly,
+        ],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::A1,
         kind: ModuleKind::Attestation,
         name: "Atestación en línea",
-        description: "El servidor pregunta si la app que corre es la original y no está manipulada (Play Integrity o servidor propio). Apagada por defecto en todos los perfiles. Con validación mixta la app funciona sin internet con las comprobaciones locales y verifica al reconectar: si el servidor detecta manipulación, la bloquea. Con validación en línea sin internet no arranca. El servidor es Fase 3: hoy el cliente lleva los ganchos y el modo mixto queda con la verificación pendiente; el modo en línea no arranca hasta que exista el transporte del servidor.",
+        description: "El servidor pregunta si la app que corre es la original y no está manipulada (Play Integrity o servidor propio). Apagada por defecto en todos los perfiles. Con validación mixta la app funciona sin internet con las comprobaciones locales y verifica al reconectar: si el servidor detecta manipulación, la bloquea. Con validación en línea sin internet no arranca.",
+        limits: "El servidor es Fase 3 y aún no existe: hoy el cliente lleva los ganchos, el modo mixto queda con la verificación pendiente y el modo en línea no arranca hasta que exista el transporte del servidor. Sin el número de proyecto de Google Cloud del usuario que protege, A1 no se aplica y el motivo queda registrado: ese número nunca se inventa. En modo local no verifica nada. El veredicto en caché es opt-in explícito con caducidad, complemento y nunca sustituto.",
         cost: "Una llamada de red en cada verificación. Si el servicio de Google falla, la app no muere por eso salvo en modo en línea, donde no arrancar sin veredicto es el diseño elegido.",
-        requires: "Internet, modo de validación mixed u online (en local no verifica nada y queda registrado como no aplicado) y el número de proyecto de Google Cloud configurado: sin ese número A1 no se aplica y el motivo queda registrado; el número es del usuario que protege y nunca se inventa. El veredicto en caché es opt-in explícito con caducidad, complemento y nunca sustituto.",
+        requires: "Internet, modo de validación mixed u online, el número de proyecto de Google Cloud configurado y el manifiesto guard.v1 vinculado.",
         incompatible_with: "Nada. En modo local no verifica nada: necesita modo mixed u online para actuar.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            requires_internet: true,
+            requires_server_transport: true,
+            requires_cloud_project_number: true,
+            validation_modes: &[ValidationMode::Mixed, ValidationMode::Online],
+            profile_keys: &["validation", "attestation"],
+            ..ModuleRequirements::NONE
+        },
     },
     ModuleCard {
         id: ModuleId::A2,
         kind: ModuleKind::Attestation,
         name: "Reporte de amenazas",
-        description: "La app registra qué señales saltaron y cuándo, anonimizado (tipo de amenaza, momento, versión de la app y huella anónima del dispositivo como hash; sin nombres, correos ni contenido de usuarios), para que el desarrollador vea los ataques en el panel. Apagado por defecto. El servidor y el panel son Fase 3: hoy los eventos se encolan en el dispositivo (tope de 128, los repetidos se agrupan, el exceso descarta los más viejos contándolo) y quedan listos para enviar; no sobreviven al cierre del proceso.",
+        description: "La app registra qué señales saltaron y cuándo, anonimizado (tipo de amenaza, momento, versión de la app y huella anónima del dispositivo como hash; sin nombres, correos ni contenido de usuarios), para que el desarrollador vea los ataques en el panel. Apagado por defecto.",
+        limits: "El servidor y el panel son Fase 3 y aún no existen: hoy los eventos se encolan en el dispositivo (tope de 128, los repetidos se agrupan, el exceso descarta los más viejos contándolo) y quedan listos para enviar. La cola vive en el proceso: no sobrevive al cierre de la app, así que un cierre de M4 puede perder lo encolado si el envío previo no cabe en su límite de 2 segundos.",
         cost: "Una llamada de red por envío cuando exista el servidor; en el dispositivo, una cola acotada en memoria.",
-        requires: "Nada para registrar; internet y el servidor de Fase 3 para enviar. Con M4 en cierre, el envío se intenta antes de borrar y cerrar, con un límite de 2 segundos, o no se envía.",
-        incompatible_with: "Nada. Con M4 (cierre): el reporte se envía antes de cerrar o no se envía.",
+        requires: "El manifiesto guard.v1 vinculado para registrar; internet y el servidor de Fase 3 para enviar.",
+        incompatible_with: "Nada. Con M4 (cierre): el reporte se intenta antes de cerrar, acotado a 2 segundos, o no se envía.",
+        incompatible_module_ids: &[],
+        signal_only: false,
+        response_configurable: false,
+        allowed_responses: &[ModuleResponse::LogOnly],
+        requirements: ModuleRequirements {
+            requires_guard_bound: true,
+            requires_server_transport: true,
+            ..ModuleRequirements::NONE
+        },
     },
 ];
 
@@ -627,6 +1035,141 @@ pub fn default_response_for(id: ModuleId, base: ProfileBase) -> ModuleResponse {
     } else {
         ModuleResponse::Notify
     }
+}
+
+/// The four preset bases, in catalog order.
+pub const PRESET_BASES: [ProfileBase; 4] = [
+    ProfileBase::Standard,
+    ProfileBase::Hardened,
+    ProfileBase::Maximum,
+    ProfileBase::Custom,
+];
+
+/// One preset as a product (Fase 2 Grupo 1): the card the
+/// client shows before the user touches individual modules —
+/// what it includes and why, who it is for, which response it
+/// uses, and its honest warnings.
+///
+/// The card deliberately does NOT store the module list or the
+/// default responses: [`Self::modules`] derives from
+/// [`preset_modules`] and [`Self::default_response`] from
+/// [`default_response_for`], so the product text can never
+/// diverge from what a build actually selects. A test pins
+/// that derivation. No price or billing model lives here:
+/// pricing is undecided and nothing in the catalog may bake
+/// one in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresetCard {
+    pub base: ProfileBase,
+    /// Visible name, as the client app shows it.
+    pub name: &'static str,
+    /// What it includes and why, in plain words.
+    pub description: &'static str,
+    /// Who it is for, in plain words.
+    pub audience: &'static str,
+    /// Which response it uses when a signal fires, in words.
+    /// The per-module values derive from
+    /// [`default_response_for`]; this is their summary.
+    pub response_summary: &'static str,
+    /// Honest warnings the user must see before choosing it.
+    pub warnings: &'static [&'static str],
+    /// Android API floor the preset's data-protection stage
+    /// enforces (Standard keeps the API 24-25 on-disk loader;
+    /// Hardened/Maximum require the in-memory loader, API 26+;
+    /// Custom adds no floor of its own beyond the manifest
+    /// contract, API 24).
+    pub min_sdk: u32,
+}
+
+impl PresetCard {
+    /// Modules this preset enables before explicit overrides —
+    /// derived, never duplicated on the card.
+    #[must_use]
+    pub fn modules(&self) -> BTreeSet<ModuleId> {
+        preset_modules(self.base)
+    }
+
+    /// Default response of one module under this preset —
+    /// derived from [`default_response_for`].
+    #[must_use]
+    pub fn default_response(&self, id: ModuleId) -> ModuleResponse {
+        default_response_for(id, self.base)
+    }
+
+    /// Whether online attestation (A1) is on by default.
+    /// Derived from the module set: it is off in every preset
+    /// today, and stays off until a preset deliberately adds
+    /// it — the card cannot claim otherwise.
+    #[must_use]
+    pub fn attestation_on_by_default(&self) -> bool {
+        self.modules().contains(&ModuleId::A1)
+    }
+}
+
+/// The four preset cards, in [`PRESET_BASES`] order.
+pub const PRESET_CARDS: [PresetCard; 4] = [
+    PresetCard {
+        base: ProfileBase::Standard,
+        name: "Standard",
+        description: "La base de siempre más ofuscación de strings y de nombres (O1 + O2): el código deja de leerse a simple vista sin cambiar cómo se comporta la app en ejecución.",
+        audience: "Apps que quieren dificultar la lectura del código sin arriesgar falsos positivos en producción.",
+        response_summary: "Sin defensa en ejecución: ningún módulo detecta ni responde a ataques mientras la app corre.",
+        warnings: &[
+            "No detecta depuradores, Frida/Xposed, root ni inyección: solo ofusca.",
+            "La ofuscación de strings no es cifrado y puede quedar registrada como no aplicada si el DEX no trae los prerrequisitos del decodificador en línea.",
+            "La atestación en línea viene apagada, como en todos los presets.",
+        ],
+        min_sdk: 24,
+    },
+    PresetCard {
+        base: ProfileBase::Hardened,
+        name: "Hardened",
+        description: "Standard más defensa en ejecución que avisa y degrada: anti-debugging, anti-hooking, anti-inyección, verificación de integridad en ejecución, hilo vigilante y respuesta ante captura (R1 + R2 + R3 + R6 + M1 + M4).",
+        audience: "Apps en producción que quieren detectar manipulación y degradar las operaciones protegidas sin cerrar la app ante un falso positivo.",
+        response_summary: "Notify: ante una señal grave se registra el evento y las operaciones protegidas se degradan; la app sigue viva y no se cierra sola.",
+        warnings: &[
+            "No cierra ni borra llaves ante una captura: degrada. Quien quiera cierre inmediato necesita Maximum o subir la respuesta de M4 a mano.",
+            "Root y emulador no vienen incluidos; se pueden añadir como módulos sueltos y nunca bloquean solos.",
+            "Exige minSdk 26 (cargador en memoria); en API 24-25 el build falla cerrado con ese motivo.",
+            "La atestación en línea viene apagada, como en todos los presets.",
+        ],
+        min_sdk: 26,
+    },
+    PresetCard {
+        base: ProfileBase::Maximum,
+        name: "Maximum",
+        description: "Hardened más integridad continua de memoria, ventana mínima de exposición, ofuscación de flujo de control y virtualización de funciones críticas marcadas (M2 + M3 + O3 + V1), con la respuesta fijada a cierre inmediato en todos los módulos de defensa.",
+        audience: "Apps donde una captura debe costar el proceso entero y se acepta que un falso positivo cierre la app.",
+        response_summary: "Close fijado: toda señal de defensa deniega, y ante una señal grave M4 borra el material de llave vivo y cierra el proceso de inmediato y en silencio. Una respuesta más suave configurada a mano se sobrescribe.",
+        warnings: &[
+            "Un falso positivo cierra la app: por ejemplo, la mera presencia del archivo frida-server en el dispositivo deniega el arranque aunque el servidor no esté corriendo (comportamiento estricto verificado en teléfono).",
+            "V1 sin funciones marcadas en v1-functions no virtualiza nada y queda registrado como no aplicado; hoy solo virtualiza métodos estáticos puros de enteros, no una función típica de licencia o descifrado.",
+            "O3 aplana los métodos elegibles: sube el tamaño y baja el rendimiento de lo aplanado.",
+            "Exige minSdk 26 (cargador en memoria); en API 24-25 el build falla cerrado con ese motivo.",
+            "La atestación en línea viene apagada, como en todos los presets; si se activa, Maximum exige el veredicto STRONG.",
+            "Con root total no hay prevención absoluta: Maximum sube el coste y el tiempo del atacante, no lo hace imposible.",
+        ],
+        min_sdk: 26,
+    },
+    PresetCard {
+        base: ProfileBase::Custom,
+        name: "Custom",
+        description: "Parte de nada: ningún módulo viene activado y cada protección se elige una a una. El guard de integridad que la política ya exige sigue presente; lo que no se elige, no se aplica.",
+        audience: "Quien sabe exactamente qué módulos quiere y acepta revisar las advertencias de combinación una a una.",
+        response_summary: "La que se configure por módulo; sin configurar, los módulos de defensa responden notify y el resto solo registra.",
+        warnings: &[
+            "Sin módulos elegidos no hay protección de módulos: Custom vacío no ofusca ni defiende.",
+            "Las combinaciones se validan al proteger (O3 y V1 no pueden cubrir la misma función; A1 necesita modo mixed u online y número de proyecto de Google Cloud), pero elegir mal sigue siendo posible: las advertencias registradas hay que leerlas.",
+            "La atestación en línea viene apagada, como en todos los presets.",
+        ],
+        min_sdk: 24,
+    },
+];
+
+/// The preset card for one base profile.
+#[must_use]
+pub fn preset_card(base: ProfileBase) -> &'static PresetCard {
+    &PRESET_CARDS[base as usize]
 }
 
 /// A user profile resolved to the executable module contract.
@@ -1447,6 +1990,28 @@ pub fn resolve_modules(
         warnings: Vec::new(),
     };
     validate_selection(&mut resolved)?;
+    // Fase 2 Grupo 1: a response configured for a module whose
+    // response no runtime code reads (obfuscation, V1, A1/A2,
+    // M3) is recorded in guard.v1 but inert. Warn with the
+    // exact consequence instead of letting the profile look
+    // effective — the same honesty rule as the R4/R5
+    // signal-only warning.
+    for (id, choice) in &selection.choices {
+        if choice.response.is_some()
+            && resolved.enabled.contains(id)
+            && !module_card(*id).response_configurable
+        {
+            resolved.warnings.push(format!(
+                "a response is configured for module {} but its response has no runtime effect ({}): it is recorded in guard.v1 only; remove the response or accept that it changes nothing",
+                id.as_str(),
+                if *id == ModuleId::M3 {
+                    "zeroization is unconditional"
+                } else {
+                    "the module detects nothing at runtime"
+                }
+            ));
+        }
+    }
     Ok(resolved)
 }
 
@@ -1704,10 +2269,11 @@ fn sorted_unique(names: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_response_for, module_card, module_version, preset_modules, resolve_modules,
-        A1Outcome, AssetSkipped, MethodSkipped, ModuleApplication, ModuleChoice, ModuleId,
-        ModuleResponse, ModuleSelection, O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome,
-        V1Outcome, ValidationMode, MODULE_REGISTRY,
+        default_response_for, module_card, module_version, preset_card, preset_modules,
+        resolve_modules, A1Outcome, AssetSkipped, MethodSkipped, ModuleApplication, ModuleChoice,
+        ModuleId, ModuleResponse, ModuleSelection, O3Outcome, O4Outcome, ProfileBase,
+        TransformModuleOutcome, V1Outcome, ValidationMode, MODULE_REGISTRY, PRESET_BASES,
+        PRESET_CARDS,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -1733,6 +2299,7 @@ mod tests {
             assert!(ids.insert(card.id), "duplicate card {}", card.id);
             assert_ne!(card.name, "");
             assert_ne!(card.description, "");
+            assert_ne!(card.limits, "", "card {} has no honest limits", card.id);
             assert_ne!(card.cost, "");
             assert_ne!(card.requires, "");
             assert_ne!(card.incompatible_with, "");
@@ -2749,6 +3316,334 @@ mod tests {
                 module.id == ModuleId::A2 && module.reason.contains("guard was not bound")
             }),
             "{unbound:?}"
+        );
+    }
+    /// Fase 2 Grupo 1: every card is complete and structured —
+    /// no empty field, limits on all 18, and the machine-readable
+    /// fields agree with the implementation they describe.
+    #[test]
+    fn cards_are_complete_structured_and_consistent() {
+        for card in &MODULE_REGISTRY {
+            assert_ne!(card.cost, "", "{}", card.id);
+            assert_ne!(card.requires, "", "{}", card.id);
+            assert_ne!(card.incompatible_with, "", "{}", card.id);
+            assert!(
+                !card.allowed_responses.is_empty(),
+                "{} offers no response",
+                card.id
+            );
+            // Configurable <=> the client may offer all four.
+            assert_eq!(
+                card.response_configurable,
+                card.allowed_responses.len() == 4,
+                "{}",
+                card.id
+            );
+            if !card.response_configurable {
+                assert_eq!(card.allowed_responses, [ModuleResponse::LogOnly]);
+            }
+            // Signal-only is exactly R4/R5 (permanent rule).
+            assert_eq!(
+                card.signal_only,
+                matches!(card.id, ModuleId::R4 | ModuleId::R5),
+                "{}",
+                card.id
+            );
+            // Incompatibility is symmetric and only O3/V1.
+            for other in card.incompatible_module_ids {
+                assert!(module_card(*other)
+                    .incompatible_module_ids
+                    .contains(&card.id));
+            }
+            assert_eq!(
+                !card.incompatible_module_ids.is_empty(),
+                matches!(card.id, ModuleId::O3 | ModuleId::V1),
+                "{}",
+                card.id
+            );
+            // Interval contract matches the profile key list.
+            if let Some(interval) = card.requirements.interval {
+                assert!(card
+                    .requirements
+                    .profile_keys
+                    .contains(&interval.profile_key));
+                assert!(interval.min_seconds <= interval.default_seconds);
+                assert!(interval.default_seconds <= interval.max_seconds);
+            }
+        }
+        // The exact structured contracts Fase 3/4 validate with.
+        let o4 = module_card(ModuleId::O4).requirements;
+        assert_eq!(o4.min_sdk, Some(28));
+        assert_eq!(o4.max_asset_bytes, Some(1024 * 1024));
+        assert!(o4.no_native_libraries);
+        assert!(o4.direct_asset_manager_open_only);
+        assert!(o4.requires_data_protection);
+        let v1 = module_card(ModuleId::V1).requirements;
+        assert!(v1.function_list_required);
+        assert_eq!(v1.vm_max_registers, Some(128));
+        assert_eq!(v1.vm_max_instructions, Some(4096));
+        assert_eq!(v1.vm_max_int_parameters, Some(16));
+        let a1 = module_card(ModuleId::A1).requirements;
+        assert!(a1.requires_cloud_project_number);
+        assert!(a1.requires_internet);
+        assert!(a1.requires_server_transport);
+        assert_eq!(
+            a1.validation_modes,
+            [ValidationMode::Mixed, ValidationMode::Online]
+        );
+        let m1 = module_card(ModuleId::M1)
+            .requirements
+            .interval
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (m1.default_seconds, m1.min_seconds, m1.max_seconds),
+            (5, 1, 300)
+        );
+        let m2 = module_card(ModuleId::M2)
+            .requirements
+            .interval
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (m2.default_seconds, m2.min_seconds, m2.max_seconds),
+            (15, 1, 3600)
+        );
+        // Guard-bound requirement matches the application record:
+        // R1-R7/M1/M2/M4/A1/A2 need the signed manifest, M3 and
+        // the transform modules do not.
+        for id in ModuleId::ALL {
+            assert_eq!(
+                module_card(id).requirements.requires_guard_bound,
+                matches!(
+                    id,
+                    ModuleId::R1
+                        | ModuleId::R2
+                        | ModuleId::R3
+                        | ModuleId::R4
+                        | ModuleId::R5
+                        | ModuleId::R6
+                        | ModuleId::R7
+                        | ModuleId::M1
+                        | ModuleId::M2
+                        | ModuleId::M4
+                        | ModuleId::A1
+                        | ModuleId::A2
+                ),
+                "{id}"
+            );
+        }
+    }
+
+    /// Fase 2 Grupo 1: the key honest limits of Fase 1 are
+    /// asserted on the cards, so no edit can quietly drop them
+    /// and let a card promise what the implementation does not do.
+    #[test]
+    fn cards_state_the_key_honest_limits() {
+        let limits = |id: ModuleId| module_card(id).limits;
+        // O1 is obfuscation, not encryption, with no decrypt cache.
+        assert!(limits(ModuleId::O1).contains("No es cifrado"));
+        assert!(limits(ModuleId::O1).contains("No hay caché de descifrado"));
+        // R7 prevents screenshots/overlay touches, detects nothing.
+        assert!(limits(ModuleId::R7).contains("no detecta overlays"));
+        assert!(limits(ModuleId::R7).contains("Previene, no detecta"));
+        // V1: pure int->int only; a typical license function is
+        // not virtualizable yet.
+        assert!(limits(ModuleId::V1).contains("NO es virtualizable aún"));
+        assert!(limits(ModuleId::V1).contains("licencia"));
+        assert!(limits(ModuleId::V1).contains("puros de enteros"));
+        // A1: no Cloud project number = not applied, never
+        // invented; the server transport is Fase 3.
+        assert!(limits(ModuleId::A1).contains("nunca se inventa"));
+        assert!(limits(ModuleId::A1).contains("Fase 3"));
+        // A2: in-process queue, does not survive process death.
+        assert!(limits(ModuleId::A2).contains("no sobrevive al cierre"));
+        // R4/R5: signal alone never blocks.
+        assert!(limits(ModuleId::R4).contains("nunca bloquea sola"));
+        assert!(limits(ModuleId::R5).contains("nunca bloquea sola"));
+        // M2: blind to patching before the first pass.
+        assert!(limits(ModuleId::M2).contains("anterior a la primera pasada"));
+        // R2/Maximum: frida-server presence alone denies.
+        assert!(limits(ModuleId::R2).contains("frida-server"));
+        // Root total: cost/time, never absolute prevention.
+        assert!(limits(ModuleId::M1).contains("root total"));
+        assert!(limits(ModuleId::M4).contains("root total"));
+        let maximum = preset_card(ProfileBase::Maximum);
+        assert!(maximum
+            .warnings
+            .iter()
+            .any(|w| w.contains("frida-server") && w.contains("deniega el arranque")));
+        assert!(maximum
+            .warnings
+            .iter()
+            .any(|w| w.contains("root total") && w.contains("no hay prevención absoluta")));
+    }
+
+    /// Fase 2 Grupo 1: preset cards derive their module list
+    /// and default responses from `preset_modules` /
+    /// `default_response_for` — one source of truth, pinned here.
+    #[test]
+    fn preset_cards_derive_from_preset_modules_and_defaults() {
+        assert_eq!(PRESET_CARDS.len(), 4);
+        for (card, base) in PRESET_CARDS.iter().zip(PRESET_BASES) {
+            assert_eq!(card.base, base);
+            assert_eq!(preset_card(base).base, base);
+            assert_eq!(card.modules(), preset_modules(base));
+            assert_ne!(card.name, "");
+            assert_ne!(card.description, "");
+            assert_ne!(card.audience, "");
+            assert_ne!(card.response_summary, "");
+            assert!(!card.warnings.is_empty(), "{}", card.name);
+            assert!(card.warnings.iter().all(|w| !w.is_empty()));
+            // Attestation off by default in every preset.
+            assert!(!card.attestation_on_by_default(), "{}", card.name);
+            assert!(!card.modules().contains(&ModuleId::A1));
+            assert!(!card.modules().contains(&ModuleId::A2));
+            for id in ModuleId::ALL {
+                assert_eq!(card.default_response(id), default_response_for(id, base));
+            }
+        }
+        // Product facts the cards state, checked against code.
+        assert_eq!(preset_card(ProfileBase::Standard).min_sdk, 24);
+        assert_eq!(preset_card(ProfileBase::Hardened).min_sdk, 26);
+        assert_eq!(preset_card(ProfileBase::Maximum).min_sdk, 26);
+        assert_eq!(preset_card(ProfileBase::Custom).min_sdk, 24);
+        assert!(preset_card(ProfileBase::Custom).modules().is_empty());
+        // Maximum fixes close for every runtime-family module it
+        // includes; Hardened answers notify.
+        for id in preset_modules(ProfileBase::Maximum) {
+            if id.is_runtime_response_module() {
+                assert_eq!(
+                    preset_card(ProfileBase::Maximum).default_response(id),
+                    ModuleResponse::Close,
+                    "{id}"
+                );
+            }
+        }
+        for id in preset_modules(ProfileBase::Hardened) {
+            if id.is_runtime_response_module() {
+                assert_eq!(
+                    preset_card(ProfileBase::Hardened).default_response(id),
+                    ModuleResponse::Notify,
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    /// Fase 2 Grupo 1: `response_configurable` is exactly the set
+    /// whose recorded response runtime code reads (R1-R7, M1,
+    /// M2, M4). M3's recorded default is the one inert
+    /// exception, asserted so it stays visible.
+    #[test]
+    fn response_configurable_matches_what_the_runtime_reads() {
+        for id in ModuleId::ALL {
+            assert_eq!(
+                module_card(id).response_configurable,
+                matches!(
+                    id,
+                    ModuleId::R1
+                        | ModuleId::R2
+                        | ModuleId::R3
+                        | ModuleId::R4
+                        | ModuleId::R5
+                        | ModuleId::R6
+                        | ModuleId::R7
+                        | ModuleId::M1
+                        | ModuleId::M2
+                        | ModuleId::M4
+                ),
+                "{id}"
+            );
+            for base in PRESET_BASES {
+                let default = default_response_for(id, base);
+                if module_card(id).response_configurable {
+                    assert!(
+                        module_card(id).allowed_responses.contains(&default),
+                        "{id} default under {} not allowed",
+                        base.as_str()
+                    );
+                } else if id == ModuleId::M3 {
+                    // Recorded by the runtime-family rule, inert:
+                    // notify by default, close under Maximum.
+                    assert_eq!(
+                        default,
+                        if base == ProfileBase::Maximum {
+                            ModuleResponse::Close
+                        } else {
+                            ModuleResponse::Notify
+                        }
+                    );
+                } else {
+                    assert_eq!(default, ModuleResponse::LogOnly, "{id}");
+                }
+            }
+        }
+    }
+
+    /// Fase 2 Grupo 1: configuring a response the runtime never
+    /// reads warns instead of looking effective.
+    #[test]
+    fn inert_configured_response_warns() {
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::O1,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Close),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("module o1") && w.contains("no runtime effect")),
+            "warnings: {:?}",
+            resolved.warnings
+        );
+        // A configurable module's response does not warn.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::R1,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Close),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            !resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("no runtime effect")),
+            "warnings: {:?}",
+            resolved.warnings
+        );
+        // M3 names its exact reason.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::M3,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Notify),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("module m3") && w.contains("zeroization is unconditional")),
+            "warnings: {:?}",
+            resolved.warnings
         );
     }
 }
