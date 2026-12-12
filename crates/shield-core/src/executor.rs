@@ -293,6 +293,7 @@ fn build_rich_evidence(
     native: &NativeBuild,
     rebuild: &RebuildOutcome,
     verification: &FinalVerification,
+    module_application: &crate::ModuleApplication,
 ) -> Result<Vec<u8>> {
     let input = verify_apk_structure(context.input())?;
     let output = verify_apk_structure(&rebuild.signed_apk)?;
@@ -352,6 +353,7 @@ fn build_rich_evidence(
         profile: context.profile().as_str(),
         requested_profile: Some(context.requested_profile()),
         additions: &additions,
+        modules: module_application,
         input: &input,
         output: &output,
         stages,
@@ -1212,6 +1214,18 @@ pub fn execute_production_apk(
     // then refuses as a binding mismatch.
     let plan = executor.bind_integrity_and_rasp(plan)?;
     let plan_diversity = plan.diversity_evidence();
+    // Round 11 Fase 1, Grupo 1: derive the honest per-module
+    // application record from the resolved selection the CLI
+    // attached and what the transform actually did, and attach it
+    // to the plan — the packer records exactly this in `guard.v1`
+    // at staging, and the same record goes into the production
+    // evidence below. Derived here, after the guard is bound, so
+    // the record describes the build that ships.
+    let module_application = crate::ModuleApplication::from_selection_and_transform(
+        context.selectors().modules(),
+        &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
+    );
+    let plan = plan.with_module_application(module_application.clone());
 
     // Native runtime, built against the bound image.
     let native = executor.build_native(&plan, work)?;
@@ -1359,6 +1373,7 @@ pub fn execute_production_apk(
         &native,
         &rebuild,
         &verification,
+        &module_application,
     )?;
     // Round 8, R5 (H2): the summary (public report) lists only the
     // stages that actually ran and verified — a stage whose
@@ -2701,6 +2716,9 @@ mod tests {
                 strings_obfuscated: 0,
                 rename_disabled_reason: None,
                 flow_disabled_reason: None,
+                rename_ran: false,
+                strings_layer_ran: false,
+                strings_layer_disabled_reason: None,
                 opaque_blobs_copied: OpaqueBlobCounts::default(),
                 verifications_passed: Vec::new(),
                 output_sha256: staged_sha256.clone(),
@@ -3021,6 +3039,9 @@ mod tests {
             strings_obfuscated: 0,
             rename_disabled_reason: None,
             flow_disabled_reason: None,
+            rename_ran: false,
+            strings_layer_ran: false,
+            strings_layer_disabled_reason: None,
             opaque_blobs_copied: OpaqueBlobCounts::default(),
             verifications_passed: Vec::new(),
             output_sha256: String::new(),

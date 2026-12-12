@@ -65,11 +65,32 @@ use nexora_shield_integrity::{AppliedModule, ModuleResponse, ValidationMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-/// Version recorded in `guard.v1` for every Fase 1 module in this
-/// scaffold. Behaviour groups bump their module's version when
-/// their implementation changes what the module does; the registry
-/// version here is the scaffold version, shared until then.
+/// Version recorded in `guard.v1` for a Fase 1 module whose
+/// behaviour is still the scaffold's (registered and selected,
+/// nothing implemented yet). Behaviour groups bump their module's
+/// version when their implementation changes what the module does;
+/// see [`module_version`].
 pub const MODULE_VERSION: u32 = 1;
+
+/// The `guard.v1` version of one module's behaviour.
+///
+/// * O1 is at version 2: Grupo 1 (Fase 1) implemented its
+///   behaviour — the honest string-encoding layer, selection-gated.
+///   O2 and R6 follow in their own Grupo 1 commits; until then
+///   they stay at version 1.
+///
+/// A module recorded at version 2 means the behaviour exists; a
+/// module recorded at version 1 means only the selection was
+/// recorded (see [`ModuleApplication`]: a selected module whose
+/// group has not landed is recorded as *not applied*, never as
+/// applied).
+#[must_use]
+pub const fn module_version(id: ModuleId) -> u32 {
+    match id {
+        ModuleId::O1 => 2,
+        _ => MODULE_VERSION,
+    }
+}
 
 /// The 18 Fase 1 modules (plan §1). The id is what the user
 /// writes in the profile (`modules: { o1: true }`) and what
@@ -243,10 +264,10 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
     ModuleCard {
         id: ModuleId::O1,
         kind: ModuleKind::Obfuscation,
-        name: "Cifrado de strings",
-        description: "Los textos del código (URLs, nombres, mensajes) van cifrados en el DEX y se descifran solo cuando se usan.",
-        cost: "Tamaño algo mayor; rendimiento casi igual (la misma cadena se descifra una vez y se guarda).",
-        requires: "Nada especial.",
+        name: "Ofuscación de strings",
+        description: "Los textos del código (URLs, nombres, mensajes) van codificados en el DEX y se reconstruyen solo cuando se usan. Es ofuscación, no cifrado: la codificación es reversible por quien lea el DEX (regla option-B: sin material de llave en la app).",
+        cost: "Tamaño algo mayor; rendimiento casi igual (la misma cadena se reconstruye cada vez que se usa; no hay caché de descifrado).",
+        requires: "Nada especial. Solo literales de 4 a 128 unidades UTF-16; el DEX debe referenciar [C y String.<init>([C)V para el decodificador en línea.",
         incompatible_with: "Nada.",
     },
     ModuleCard {
@@ -549,6 +570,24 @@ impl ResolvedModuleSelection {
         self.enabled.contains(&id)
     }
 
+    /// The effective DEX-transform layer toggles this selection
+    /// implies, given the legacy rename/control-flow toggles of
+    /// the profile that carries it: (rename, control-flow
+    /// flattening, string encoding), as the executor's selector
+    /// policy consumes them.
+    ///
+    /// Round 11 Fase 1, Grupo 1: the string layer follows O1
+    /// exactly — O1 on means the string layer applies, O1 off
+    /// means it does not. The legacy `control-flow` toggle no
+    /// longer bundles the strings layer; it controls flattening
+    /// only (O3's layer, wired by its group later). Renaming
+    /// still follows the legacy toggle in this commit; O2 gates
+    /// it in its own Grupo 1 commit.
+    #[must_use]
+    pub fn dex_layers(&self, rename: bool, control_flow: bool) -> (bool, bool, bool) {
+        (rename, control_flow, self.is_enabled(ModuleId::O1))
+    }
+
     /// The configured response for a module. `LogOnly` when the
     /// module is not enabled (nothing to respond to).
     #[must_use]
@@ -572,9 +611,12 @@ impl ResolvedModuleSelection {
     }
 
     /// The `guard.v1` record for this selection: one entry per
-    /// enabled module, in id order, with the module version and
-    /// the configured response. The packer writes exactly this
-    /// into the manifest; nothing else is recorded.
+    /// enabled module, in id order, with the module's behaviour
+    /// version and the configured response. The packer writes
+    /// exactly this into the manifest — for a selection whose
+    /// behaviour is known to have applied (see
+    /// [`ModuleApplication`]); a selected-but-unimplemented
+    /// module is never recorded through this list.
     #[must_use]
     pub fn applied_modules(&self) -> Vec<AppliedModule> {
         self.enabled
@@ -582,11 +624,134 @@ impl ResolvedModuleSelection {
             .map(|id| {
                 AppliedModule::new(
                     id.as_str().to_owned(),
-                    MODULE_VERSION,
+                    module_version(*id),
                     self.response_for(*id),
                 )
             })
             .collect()
+    }
+}
+
+/// What the DEX transform actually did, as far as the Fase 1
+/// modules are concerned. The orchestrator builds this from the
+/// staged DEX result and hands it to
+/// [`ModuleApplication::from_selection_and_transform`]; the
+/// packer records exactly the resulting application in `guard.v1`.
+/// The reasons are copied verbatim from the records the run
+/// itself wrote — never paraphrased, never invented.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransformModuleOutcome {
+    /// Whether the rename layer ran for this build.
+    pub rename_ran: bool,
+    /// Why renaming did not run (`None` when it ran).
+    pub rename_disabled_reason: Option<String>,
+    /// Whether the string-encoding layer ran for this build.
+    pub strings_ran: bool,
+    /// Why no strings were encoded (`None` when the layer ran
+    /// and its plan was available — even when zero literals were
+    /// eligible).
+    pub strings_disabled_reason: Option<String>,
+}
+
+impl TransformModuleOutcome {
+    /// Build the outcome from the staged DEX result's own
+    /// evidence fields.
+    #[must_use]
+    pub fn from_staged_dex(result: &crate::dex_stage::StagedDexResult) -> Self {
+        Self {
+            rename_ran: result.rename_ran,
+            rename_disabled_reason: result.rename_disabled_reason.clone(),
+            strings_ran: result.strings_layer_ran,
+            strings_disabled_reason: result.strings_layer_disabled_reason.clone(),
+        }
+    }
+}
+
+/// One selected module that did NOT apply, with the exact reason
+/// the run itself recorded. This is the evidence that a selected
+/// module is never silently presented as applied: a selected
+/// module with no behaviour yet lands here, not in `applied`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleNotApplied {
+    pub id: ModuleId,
+    pub reason: String,
+}
+
+/// What a build actually applied, per Fase 1 module: the honest
+/// record. The packer writes `applied` into `guard.v1` and the
+/// production evidence carries `not_applied` with its reasons, so
+/// a build's report says what ran and what did not — and why.
+///
+/// The rule: `is_enabled == true` means *selected*, not
+/// *implemented*. A selected module whose behaviour group has
+/// not landed yet is recorded in `not_applied`, never in
+/// `applied`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleApplication {
+    /// Modules that actually applied, in id order, with their
+    /// behaviour version and configured response — exactly what
+    /// `guard.v1` records.
+    pub applied: Vec<AppliedModule>,
+    /// Selected modules that did not apply, with the exact
+    /// reason each one did not.
+    pub not_applied: Vec<ModuleNotApplied>,
+}
+
+impl ModuleApplication {
+    /// Derive the honest record from the resolved selection and
+    /// what the transform actually did.
+    ///
+    /// * O1 applies when it was selected, the string layer ran,
+    ///   and its plan was available (no disabled reason). When
+    ///   the layer did not run or its plan was unavailable, O1 is
+    ///   recorded as not applied with the run's own reason.
+    /// * O2, R6 and every other selected module: their behaviour
+    ///   groups have not landed in this commit, so a selected one
+    ///   is recorded as not applied with the pending-group reason.
+    ///   Each group adds its own derivation branch when it lands
+    ///   (O2 in its Grupo 1 commit, R6 in its).
+    /// * A module that was not selected is recorded nowhere.
+    #[must_use]
+    pub fn from_selection_and_transform(
+        selection: &ResolvedModuleSelection,
+        transform: &TransformModuleOutcome,
+    ) -> Self {
+        let mut application = Self::default();
+        for id in &selection.enabled {
+            match id {
+                ModuleId::O1 => {
+                    if transform.strings_ran && transform.strings_disabled_reason.is_none() {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
+                    } else {
+                        let reason =
+                            transform
+                                .strings_disabled_reason
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    "string layer did not run although module o1 was selected"
+                                        .into()
+                                });
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    }
+                }
+                _ => {
+                    application.not_applied.push(ModuleNotApplied {
+                        id: *id,
+                        reason: format!(
+                            "module {} is selected but its behaviour is not implemented yet (Fase 1 group pending)",
+                            id.as_str()
+                        ),
+                    });
+                }
+            }
+        }
+        application
     }
 }
 
@@ -720,9 +885,9 @@ fn sorted_unique(names: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_response_for, module_card, preset_modules, resolve_modules, ModuleChoice, ModuleId,
-        ModuleResponse, ModuleSelection, ProfileBase, ValidationMode, MODULE_REGISTRY,
-        MODULE_VERSION,
+        default_response_for, module_card, module_version, preset_modules, resolve_modules,
+        ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection, ProfileBase,
+        TransformModuleOutcome, ValidationMode, MODULE_REGISTRY, MODULE_VERSION,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -977,7 +1142,11 @@ mod tests {
         assert_eq!(applied.len(), 2);
         assert_eq!(applied[0].id, "o1");
         assert_eq!(applied[1].id, "o2");
-        assert!(applied.iter().all(|m| m.version == MODULE_VERSION));
+        // O1 behaviour landed in Grupo 1 (version 2); O2 is still
+        // the scaffold (version 1) until its own Grupo 1 commit.
+        assert_eq!(applied[0].version, module_version(ModuleId::O1));
+        assert_eq!(applied[0].version, 2);
+        assert_eq!(applied[1].version, MODULE_VERSION);
         assert!(applied
             .iter()
             .all(|m| m.response == ModuleResponse::LogOnly));
@@ -997,5 +1166,112 @@ mod tests {
             .functions_for(ModuleId::O3)
             .windows(2)
             .all(|w| w[0] < w[1]));
+    }
+
+    /// Grupo 1 (O1): the honest application record — O1 applies
+    /// only when its layer ran with an available plan; anything
+    /// else selected is recorded as not applied with its reason,
+    /// never as applied.
+    #[test]
+    fn module_application_records_o1_only_when_its_layer_ran() {
+        let standard = resolve_modules(
+            ProfileBase::Standard,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        // O1 selected, layer ran, plan available: applied at v2.
+        let ran = TransformModuleOutcome {
+            rename_ran: true,
+            rename_disabled_reason: None,
+            strings_ran: true,
+            strings_disabled_reason: None,
+        };
+        let application = ModuleApplication::from_selection_and_transform(&standard, &ran);
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o1");
+        assert_eq!(application.applied[0].version, 2);
+        assert_eq!(application.applied[0].response, ModuleResponse::LogOnly);
+        // O2 selected but its group has not landed: not applied,
+        // with the pending-group reason — never recorded as applied.
+        assert_eq!(application.not_applied.len(), 1);
+        assert_eq!(application.not_applied[0].id, ModuleId::O2);
+        assert!(
+            application.not_applied[0]
+                .reason
+                .contains("not implemented yet"),
+            "reason: {}",
+            application.not_applied[0].reason
+        );
+        // O1 selected, layer ran, but the plan was unavailable
+        // (DEX without the decoder prerequisites): not applied,
+        // with the run's own reason.
+        let plan_missing = TransformModuleOutcome {
+            strings_disabled_reason: Some(
+                "DEX does not reference [C / String.<init>([C)V; no inline decoder is available"
+                    .to_owned(),
+            ),
+            ..ran.clone()
+        };
+        let application = ModuleApplication::from_selection_and_transform(&standard, &plan_missing);
+        assert_eq!(application.applied.len(), 0);
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|entry| entry.id == ModuleId::O1
+                    && entry.reason.contains("no inline decoder is available")),
+            "not applied: {:?}",
+            application.not_applied
+        );
+        // O1 selected, layer never ran: not applied with the
+        // fallback reason (the run's reason when it has one is
+        // used verbatim instead).
+        let never_ran = TransformModuleOutcome {
+            strings_ran: false,
+            strings_disabled_reason: None,
+            ..ran
+        };
+        let application = ModuleApplication::from_selection_and_transform(&standard, &never_ran);
+        assert_eq!(application.applied.len(), 0);
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|entry| entry.id == ModuleId::O1 && entry.reason.contains("did not run")),
+            "not applied: {:?}",
+            application.not_applied
+        );
+        // Hardened selects R1/R2/R3/M1/M4 too: all land in
+        // not_applied (their groups are pending), none in applied.
+        let hardened = resolve_modules(
+            ProfileBase::Hardened,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let application = ModuleApplication::from_selection_and_transform(
+            &hardened,
+            &TransformModuleOutcome {
+                rename_ran: true,
+                rename_disabled_reason: None,
+                strings_ran: true,
+                strings_disabled_reason: None,
+            },
+        );
+        assert_eq!(application.applied.len(), 1, "only o1: {application:?}");
+        assert_eq!(
+            application.not_applied.len(),
+            hardened.enabled.len() - 1,
+            "every other selected module is not applied: {application:?}"
+        );
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .all(|entry| entry.reason.contains("not implemented yet")),
+            "not applied: {:?}",
+            application.not_applied
+        );
     }
 }

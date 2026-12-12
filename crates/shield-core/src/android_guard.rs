@@ -242,6 +242,29 @@ impl AndroidRuntimePlan {
         &self.modules
     }
 
+    /// Round 11 Fase 1, Grupo 1: attach the honest per-module
+    /// application record to this plan. The packer records
+    /// exactly `application.applied` in `guard.v1` — never the
+    /// raw selection: a selected-but-unimplemented module is
+    /// recorded as not applied (in the evidence, with its
+    /// reason), never as applied. The orchestrator derives it
+    /// from the resolved selection and the staged DEX result and
+    /// attaches it after the guard is bound, before staging.
+    #[must_use]
+    pub fn with_module_application(mut self, application: crate::ModuleApplication) -> Self {
+        self.module_application = application;
+        self
+    }
+
+    /// Round 11 Fase 1, Grupo 1: the application record attached
+    /// to this plan (empty until `with_module_application` is
+    /// called — a lane that never attaches one records no applied
+    /// modules).
+    #[must_use]
+    pub fn module_application(&self) -> &crate::ModuleApplication {
+        &self.module_application
+    }
+
     pub(super) fn add_guard(
         &self,
         replacements: &mut RuntimePayloads,
@@ -325,11 +348,14 @@ impl AndroidRuntimePlan {
                 2,
             ),
             response_policy: ResponsePolicy::default(),
-            // Round 11 Fase 1: the resolved module selection
-            // attached to this plan is recorded verbatim in
-            // guard.v1 (plan §2.5). No Fase 1 behaviour runs
-            // here — this is the record, not the protection.
-            applied_modules: self.modules.applied_modules(),
+            // Round 11 Fase 1, Grupo 1: the honest application
+            // record attached to this plan is what guard.v1
+            // records (plan §2.5) — exactly the modules that
+            // actually applied, with their behaviour versions.
+            // A selected-but-unimplemented module is never
+            // recorded here; it is recorded as not applied in
+            // the production evidence, with its reason.
+            applied_modules: self.module_application.applied.clone(),
             validation_mode: self.modules.validation_mode,
         })
         .map_err(|_| refuse("APK graph generation failed"))?;

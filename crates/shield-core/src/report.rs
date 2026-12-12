@@ -349,6 +349,13 @@ pub fn applied_stage_names(stages: &[ProductionStageEvidence]) -> Vec<String> {
 ///   with the exact reason (today: no provisioned diversity seed).
 ///   The layers live in the DEX staging step, so the degradation is
 ///   attributed to `dex-transform`, the stage that recorded it;
+/// * the string layer alone (`dex.strings_layer_disabled_reason`,
+///   round 11 Fase 1 Grupo 1, O1) — the stage ran without encoding
+///   strings, with the exact reason (O1 not selected, the layer off
+///   by profile, no provisioned seed, or the DEX lacking the
+///   inline-decoder prerequisites). Its own degradation, so a
+///   selected-but-unapplied O1 stays visible instead of hiding
+///   behind the flow reason;
 /// * a `when-selected` stage whose control is enabled in the frozen
 ///   policy (`executed_controls`) but which has no verified evidence
 ///   against the final artifact. Today this branch is unreachable in
@@ -378,6 +385,14 @@ pub fn derive_profile_evidence(
         degradations.push(ProfileDegradation::new("dex-transform", reason));
     }
     if let Some(reason) = &dex.flow_disabled_reason {
+        degradations.push(ProfileDegradation::new("dex-transform", reason));
+    }
+    // Round 11 Fase 1, Grupo 1 (O1): the string layer has its own
+    // degradation — O1 not selected, the layer off by profile, no
+    // provisioned seed, or the DEX lacking the inline-decoder
+    // prerequisites. A selected-but-unapplied O1 stays visible
+    // here instead of hiding behind the flow reason.
+    if let Some(reason) = &dex.strings_layer_disabled_reason {
         degradations.push(ProfileDegradation::new("dex-transform", reason));
     }
     for stage in stages {
@@ -452,6 +467,13 @@ pub struct ProductionEvidenceInput<'a> {
     /// them, with the reason for each (round 8, R5: the native runtime
     /// library, installed in every run of this round).
     pub additions: &'a [ProfileDegradation],
+    /// The honest per-module application record for this build
+    /// (round 11 Fase 1, Grupo 1): what actually applied and what
+    /// did not, with the exact reason each one did not. The
+    /// orchestrator derives it from the resolved selection and
+    /// the staged DEX result; the evidence carries it so the
+    /// report says what ran, not only what was selected.
+    pub modules: &'a crate::ModuleApplication,
 }
 
 /// The attestation record for the rich evidence document (round 9,
@@ -540,6 +562,7 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
     let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
  "requested_profile":profile_evidence.requested_profile,"applied_profile":profile_evidence.applied_profile,
  "applied_stages":profile_evidence.applied_stages,"degradations":profile_evidence.degradations,"additions":profile_evidence.additions,
+ "modules_applied":input.modules.applied,"modules_not_applied":input.modules.not_applied,
  "protection_scope":"production","production_protected":true,"release_decision":"no-go",
  "input_sha256":input.input.sha256,"input_size":input.input.file_size,"output_sha256":input.output.sha256,"output_size":input.output.file_size,
  "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
@@ -668,6 +691,9 @@ mod tests {
             strings_obfuscated: 0,
             rename_disabled_reason: None,
             flow_disabled_reason: None,
+            rename_ran: false,
+            strings_layer_ran: false,
+            strings_layer_disabled_reason: None,
             opaque_blobs_copied: OpaqueBlobCounts::default(),
             verifications_passed: vec!["dex-verified".to_owned()],
             output_sha256: "bb".to_owned(),
@@ -709,6 +735,7 @@ mod tests {
         }));
         let native_libraries = Box::leak(Box::new(BTreeMap::new()));
         let tool_versions = Box::leak(Box::new(BTreeMap::new()));
+        let modules = Box::leak(Box::new(crate::ModuleApplication::default()));
         ProductionEvidenceInput {
             build_id: "test-build",
             application_id: "com.test.app",
@@ -743,6 +770,7 @@ mod tests {
             signed: true,
             requested_profile: None,
             additions: &[],
+            modules,
         }
     }
 

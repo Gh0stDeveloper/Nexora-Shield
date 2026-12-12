@@ -57,6 +57,29 @@ pub struct StagedDexResult {
     pub rename_disabled_reason: Option<String>,
     /// Why the flow/string layers did not run (`None` when they ran).
     pub flow_disabled_reason: Option<String>,
+    /// Whether the rename layer ran for this build (round 11 Fase
+    /// 1, Grupo 1): `false` when the rename decision or the
+    /// profile disabled it, or when no rename config was
+    /// provisioned. The module-application derivation reads this,
+    /// not the absence of a reason — a run with renaming
+    /// disabled by a missing seed records no reason of its own.
+    pub rename_ran: bool,
+    /// Whether the string-encoding layer ran for this build
+    /// (round 11 Fase 1, Grupo 1, O1): the flow config existed
+    /// and asked for string encoding. `false` when O1 was not
+    /// selected, when the profile turned the layers off, or when
+    /// no flow config was provisioned.
+    pub strings_layer_ran: bool,
+    /// Why no strings were encoded (`None` when the layer ran and
+    /// its plan was available — even when zero literals were
+    /// eligible). Set to the plan's own reason when the layer ran
+    /// but the plan was unavailable (DEX without the decoder
+    /// prerequisites), to the selection/profile reason when the
+    /// layer did not run by selection, and to the no-seed reason
+    /// when no flow config was provisioned. The executor owns
+    /// the selection wording; staging records the layer's own
+    /// reason and the executor refines it.
+    pub strings_layer_disabled_reason: Option<String>,
     /// Opaque blobs the emitter copied into the staged DEX units, per
     /// map-list type. Zero when a unit was produced without an emitter
     /// pass (byte-identical round-trip).
@@ -1507,6 +1530,10 @@ impl ProductionBuildContext {
         } else if let Some(reason) = staging_rename_disabled_reason {
             result.rename_disabled_reason = Some(reason);
         }
+        // Round 11 Fase 1, Grupo 1: whether renaming actually ran
+        // is its own evidence — the module-application derivation
+        // reads this flag, not the absence of a reason.
+        result.rename_ran = staging_rename_ran;
         result.manifest_diff = linked.manifest_diff;
         result.resource_diff = linked.resource_diff;
         result.reflection_allowlist = effective_config
@@ -1672,7 +1699,20 @@ impl ProductionBuildContext {
             )?;
             result.flattened_methods = outcome.flattened_methods;
             result.strings_obfuscated = outcome.strings_obfuscated;
-            result.flow_disabled_reason = outcome.strings_disabled_reason;
+            // Round 11 Fase 1, Grupo 1 (O1): the flow-disabled
+            // reason no longer carries the string plan's reason —
+            // the string layer has its own evidence. When the flow
+            // layers ran, `flow_disabled_reason` stays unset (the
+            // executor records the profile reason when flattening
+            // itself was off); the string plan's unavailability is
+            // the string layer's reason, and a string layer that
+            // never ran by configuration records that instead.
+            result.strings_layer_ran = flow.obfuscate_strings;
+            result.strings_layer_disabled_reason = if flow.obfuscate_strings {
+                outcome.strings_disabled_reason.clone()
+            } else {
+                Some("string encoding disabled by the requested configuration".into())
+            };
             for unit in outcome.units {
                 if let Some(staged_unit) = result
                     .units
@@ -1686,6 +1726,10 @@ impl ProductionBuildContext {
             }
         } else {
             result.flow_disabled_reason = Some(
+                "flow and string layers need a provisioned diversity seed; none was supplied"
+                    .into(),
+            );
+            result.strings_layer_disabled_reason = Some(
                 "flow and string layers need a provisioned diversity seed; none was supplied"
                     .into(),
             );
@@ -1925,6 +1969,9 @@ fn collect_staged_outputs(
         strings_obfuscated: 0,
         rename_disabled_reason: None,
         flow_disabled_reason: None,
+        rename_ran: false,
+        strings_layer_ran: false,
+        strings_layer_disabled_reason: None,
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: Vec::new(),
         output_sha256: String::new(),

@@ -817,8 +817,15 @@ impl OrdinaryProductionExecutor {
         // skipped (the reflection decision still runs, so the flow
         // layer keeps the allowlist it needs); flow off means no flow
         // config.
+        //
+        // Round 11 Fase 1, Grupo 1 (O1): the flow layers split —
+        // flattening follows `control_flow`, string encoding
+        // follows the O1 selection (`strings`). Either one on
+        // provisions a flow config; both off means no flow config
+        // (and staging records the no-seed reason for both).
         let rename_enabled = context.selectors().rename_enabled();
         let flow_enabled = context.selectors().control_flow_enabled();
+        let strings_enabled = context.selectors().strings_enabled();
         let diversity_required = context.policy().enabled(ProductionControl::Diversity);
         let Some(resolved) = resolve_diversity_seed(
             self.material.diversity_seed_source.clone(),
@@ -944,11 +951,16 @@ impl OrdinaryProductionExecutor {
         // and staging reports the exact reason (`transform_dex`
         // overrides the no-seed reason with the profile reason when
         // the profile is the cause).
-        let flow = if flow_enabled {
+        //
+        // Round 11 Fase 1, Grupo 1 (O1): flattening and string
+        // encoding are provisioned independently — `control_flow`
+        // for flattening, the O1 selection (`strings`) for string
+        // encoding. Either one on provisions a flow config.
+        let flow = if flow_enabled || strings_enabled {
             Some(FlowLayerConfig {
                 seed: flow_seed,
-                flatten_control_flow: true,
-                obfuscate_strings: true,
+                flatten_control_flow: flow_enabled,
+                obfuscate_strings: strings_enabled,
                 excluded_methods,
             })
         } else {
@@ -982,6 +994,20 @@ impl OrdinaryProductionExecutor {
             },
             rename_disabled_reason,
         ))
+    }
+}
+
+/// Round 11 Fase 1, Grupo 1 (O1): the exact reason the string
+/// layer did not run because the profile turned it off. When the
+/// attached module selection says O1 is not selected, the reason
+/// names the module; when O1 is selected but the layer is off
+/// anyway (a direct policy caller contradicting its own
+/// selection), the generic profile reason is the honest one.
+fn strings_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
+    if selectors.modules().is_enabled(crate::ModuleId::O1) {
+        "string encoding disabled by the requested user profile".to_owned()
+    } else {
+        "string encoding disabled: module o1 is not selected for this profile".to_owned()
     }
 }
 
@@ -1024,6 +1050,17 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         if !context.selectors().control_flow_enabled() {
             result.flow_disabled_reason =
                 Some("control-flow rewriting disabled by the requested user profile".into());
+        }
+        // Round 11 Fase 1, Grupo 1 (O1): when the string layer did
+        // not run because the profile turned it off, the reason
+        // names the module — O1 not selected — instead of staging's
+        // generic configuration reason. When the layer did not run
+        // although O1 was selected (no seed provisioned), staging's
+        // no-seed reason already says so and is kept. When the
+        // layer ran, staging's reason (the plan's unavailability,
+        // or none) is kept untouched.
+        if !result.strings_layer_ran && !context.selectors().strings_enabled() {
+            result.strings_layer_disabled_reason = Some(strings_off_reason(context.selectors()));
         }
         Ok(TransformedDex {
             staged_apk: staged,
@@ -1084,6 +1121,13 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
             diversity_required,
             &selected,
         )?;
+        // Round 11 Fase 1, Grupo 1: attach the resolved module
+        // selection the CLI carried on the selector policy, so the
+        // packer records its validation mode in `guard.v1` (and
+        // the orchestrator can derive the honest application
+        // record from the same selection). Attaching records the
+        // selection; it does not implement any module.
+        plan = plan.with_modules(context.selectors().modules().clone());
         // Round 11 Fase D, §6.5 (first sub-task): bind the Play
         // Integrity install wiring into the image — the resolved
         // attestation flag and the Cloud project number — so the

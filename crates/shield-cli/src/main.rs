@@ -19,10 +19,11 @@ use phase_k_cli::{
 
 use nexora_shield_core::{
     apk_inspection_json, check_o1_eligibility, default_dex_layers, parse_user_profile, protect_apk,
-    protect_integrated_apk, protect_production_apk_with_selection, DexSelectorPolicy,
-    NativeLibrarySelection, ProductionBuildContext, ProductionControl, ProductionOverrides,
-    ProtectionProfile, ProtectionRequest, SigningCertSource, CONFIG_SCHEMA_VERSION,
-    GENERATED_KEYSTORE_PASSWORD_ENV, INPUT_SIGNATURE_WARNING,
+    protect_integrated_apk, protect_production_apk_with_selection, resolve_modules,
+    DexSelectorPolicy, ModuleSelection, NativeLibrarySelection, ProductionBuildContext,
+    ProductionControl, ProductionOverrides, ProfileBase, ProtectionProfile, ProtectionRequest,
+    SigningCertSource, ValidationMode, CONFIG_SCHEMA_VERSION, GENERATED_KEYSTORE_PASSWORD_ENV,
+    INPUT_SIGNATURE_WARNING,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -646,11 +647,23 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         // policy the production lane already carries, so the transform
         // runs exactly the layers the profile asked for and records
         // the exact reason for any layer it skipped.
-        dex_selectors.set_dex_layers(resolved.rename, resolved.control_flow);
+        //
+        // Round 11 Fase 1, Grupo 1 (O1/O2): the layers follow the
+        // resolved module selection — O1 drives the string layer
+        // (see `ResolvedUserProfile::dex_layers`) — and the
+        // selection itself travels on the policy too, so the
+        // orchestrator can derive the honest application record
+        // from it. The printed values are the effective layers
+        // (after module gating), not the raw profile toggles.
+        let (rename, control_flow, strings) = resolved.dex_layers();
+        dex_selectors.set_dex_layers(rename, control_flow);
+        dex_selectors.set_strings(strings);
+        dex_selectors.set_modules(resolved.modules.clone());
         println!("User profile file: {}", path.display());
         println!("Base profile: {}", resolved.base);
-        println!("DEX rename: {}", resolved.rename);
-        println!("DEX control-flow: {}", resolved.control_flow);
+        println!("DEX rename: {rename}");
+        println!("DEX control-flow: {control_flow}");
+        println!("DEX strings: {strings}");
         profile = carrier;
         overrides = file_overrides;
     } else {
@@ -661,8 +674,25 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         // selector policy defaults to. A Hardened user opts into
         // the full obfuscation with a profile file
         // (`control-flow: true`).
+        //
+        // Round 11 Fase 1, Grupo 1 (O1/O2): the built-in profile
+        // resolves its preset modules, and the DEX layers follow
+        // them exactly like the profile-file path (O1 drives the
+        // string layer); the selection travels on the policy so
+        // the orchestrator can derive the honest application
+        // record from it.
+        let base = match profile {
+            ProtectionProfile::Standard => ProfileBase::Standard,
+            ProtectionProfile::Hardened => ProfileBase::Hardened,
+            ProtectionProfile::Maximum => ProfileBase::Maximum,
+        };
+        let modules = resolve_modules(base, &ModuleSelection::default(), ValidationMode::Local)
+            .map_err(|error| error.to_string())?;
         let (rename, control_flow) = default_dex_layers(profile);
+        let (rename, control_flow, strings) = modules.dex_layers(rename, control_flow);
         dex_selectors.set_dex_layers(rename, control_flow);
+        dex_selectors.set_strings(strings);
+        dex_selectors.set_modules(modules);
     }
 
     let output = output.ok_or_else(|| "protect requires --output <apk>".to_owned())?;

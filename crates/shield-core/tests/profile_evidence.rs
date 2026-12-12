@@ -18,9 +18,9 @@
 
 use nexora_shield_core::{
     applied_stage_names, build_production_evidence, derive_profile_evidence, DiversitySeedEvidence,
-    ObfuscationLevel, OpaqueBlobCounts, ProductionEvidenceInput, ProductionStage,
-    ProductionStageEvidence, ProfileDegradation, RuntimeStageEvidence, StageIntegration,
-    StageRequirement, StagedDexResult,
+    ModuleApplication, ObfuscationLevel, OpaqueBlobCounts, ProductionEvidenceInput,
+    ProductionStage, ProductionStageEvidence, ProfileDegradation, RuntimeStageEvidence,
+    StageIntegration, StageRequirement, StagedDexResult,
 };
 use nexora_shield_package::{ApkInspection, DexFileInspection, ManifestFormat, ManifestInspection};
 use std::collections::BTreeMap;
@@ -80,6 +80,9 @@ fn dex_result() -> StagedDexResult {
         strings_obfuscated: 0,
         rename_disabled_reason: None,
         flow_disabled_reason: None,
+        rename_ran: false,
+        strings_layer_ran: false,
+        strings_layer_disabled_reason: None,
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: vec!["dex-verified".to_owned()],
         output_sha256: "bb".to_owned(),
@@ -134,6 +137,7 @@ fn partial_input() -> ProductionEvidenceInput<'static> {
     let runtime = Box::leak(Box::new(runtime_evidence()));
     let native_libraries = Box::leak(Box::new(BTreeMap::new()));
     let tool_versions = Box::leak(Box::new(BTreeMap::new()));
+    let modules = Box::leak(Box::new(ModuleApplication::default()));
     let mut executed_controls = BTreeMap::new();
     for control in [
         "data-protection",
@@ -180,6 +184,7 @@ fn partial_input() -> ProductionEvidenceInput<'static> {
         signed: true,
         requested_profile: None,
         additions: &[],
+        modules,
     }
 }
 

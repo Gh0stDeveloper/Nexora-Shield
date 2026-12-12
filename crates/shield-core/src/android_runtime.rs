@@ -248,6 +248,16 @@ pub struct AndroidRuntimePlan {
     /// module here records it; it does not implement it (the
     /// behaviour groups own that, reading the same selection).
     modules: crate::ResolvedModuleSelection,
+    /// Round 11 Fase 1, Grupo 1: what the build actually applied,
+    /// per module (see `crate::ModuleApplication`). Empty until
+    /// the orchestrator attaches the derivation — the packer
+    /// records exactly `module_application.applied` in `guard.v1`,
+    /// never the raw selection: a selected-but-unimplemented
+    /// module is recorded as not applied, never as applied. A
+    /// lane that never attaches a derivation records no applied
+    /// modules at all (honest default: nothing was verified as
+    /// applied there).
+    module_application: crate::ModuleApplication,
 }
 
 /// Cached-verdict wiring attached to a runtime plan (round 11
@@ -627,6 +637,7 @@ impl ProductionBuildContext {
             attestation_wiring: None,
             cached_verdict_wiring: None,
             modules: crate::ResolvedModuleSelection::default(),
+            module_application: crate::ModuleApplication::default(),
         })
     }
 }

@@ -92,8 +92,10 @@ impl core::fmt::Display for ProfileBase {
 ///   reveal what the code does.
 /// * `control-flow` — rewrite method control flow so the shape of the code
 ///   is harder to follow.
-/// * `strings` — encrypt string literals so readable text is not visible in
-///   the DEX.
+/// * `strings` — encode string literals so readable text is not visible in
+///   the DEX. Honest obfuscation, not encryption (option B): the literals
+///   are XOR-encoded with a public per-string byte and rebuilt at use;
+///   anyone reading the DEX can undo it.
 /// * `packer` — hide the DEX inside the APK (pack it) so it is not directly
 ///   readable.
 /// * `vm` — run selected methods inside the Shield virtual machine instead
@@ -394,6 +396,16 @@ impl ResolvedUserProfile {
         let mut overrides = self.overrides.clone();
         overrides.requested_profile = Some(self.base.as_str().to_owned());
         (self.carrier, overrides)
+    }
+
+    /// The effective DEX-transform layer toggles for this run
+    /// (rename, control-flow flattening, string encoding), as the
+    /// executor's selector policy consumes them. Delegates to
+    /// `ResolvedModuleSelection::dex_layers` (the one rule for
+    /// both the profile-file and the built-in paths).
+    #[must_use]
+    pub fn dex_layers(&self) -> (bool, bool, bool) {
+        self.modules.dex_layers(self.rename, self.control_flow)
     }
 }
 
@@ -802,6 +814,61 @@ mod tests {
             error.to_string().contains("com.example.Lic.check"),
             "{error}"
         );
+    }
+
+    /// Round 11 Fase 1, Grupo 1 (O1): the effective DEX layers
+    /// follow the module selection for strings — O1 on means the
+    /// string layer applies, O1 off means it does not — while
+    /// rename and control-flow still follow the legacy toggles
+    /// (O2 gates rename in its own commit).
+    #[test]
+    fn dex_layers_follow_o1_for_strings() {
+        // Standard: rename on, flatten off, strings ON (O1 is in
+        // the Standard preset — this is the behaviour change O1
+        // lands: Standard used to run no string layer at all).
+        let standard = parse_user_profile("profile: standard\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(standard.dex_layers(), (true, false, true));
+        let hardened = parse_user_profile("profile: hardened\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(hardened.dex_layers(), (true, false, true));
+        let maximum = parse_user_profile("profile: maximum\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(maximum.dex_layers(), (true, true, true));
+        // Custom: legacy layers keep their always-on default, but
+        // no module is selected — strings stay off.
+        let custom = parse_user_profile("profile: custom\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(custom.dex_layers(), (true, true, false));
+        // An explicit `o1: false` turns the string layer off
+        // under Standard; the other layers are untouched.
+        let no_strings = parse_user_profile("profile: standard\nmodules:\n  o1: false\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(no_strings.dex_layers(), (true, false, false));
+        // An explicit `o1: true` turns it on under Custom.
+        let with_strings = parse_user_profile("profile: custom\nmodules:\n  o1: true\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(with_strings.dex_layers(), (true, true, true));
+        // `control-flow: true` under Standard turns flattening on
+        // without touching the string layer (no longer bundled).
+        let full_standard =
+            parse_user_profile("profile: standard\nprotections:\n  control-flow: true\n")
+                .unwrap_or_else(|_| unreachable!())
+                .resolve()
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(full_standard.dex_layers(), (true, true, true));
     }
 
     /// Round 10 phase B: `require-hardware-keystore` parses as a

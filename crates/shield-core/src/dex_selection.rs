@@ -22,6 +22,26 @@ pub struct DexSelectorPolicy {
     /// without the layers and records the exact reason
     /// (`flow_disabled_reason`). Like `rename`, not a selector rule.
     control_flow: bool,
+    /// Whether the `dex-transform` stage runs the string-encoding
+    /// layer (round 11 Fase 1, Grupo 1, O1). `true` by default; the
+    /// CLI sets it from the resolved profile's O1 selection
+    /// (`ResolvedUserProfile::dex_layers`), so O1 on means the
+    /// layer applies and O1 off means it does not. Split from
+    /// `control_flow` in Grupo 1: the legacy toggle used to bundle
+    /// flattening and strings, which would have vetoed O1 in its
+    /// own Standard/Hardened presets (whose `control-flow`
+    /// default is off). `control_flow` now controls flattening
+    /// only (O3's layer, wired by its group later).
+    strings: bool,
+    /// The resolved Fase 1 module selection this policy carries
+    /// (round 11 Fase 1, Grupo 1). Empty until the CLI attaches
+    /// the resolved profile's selection: the executor reads it
+    /// to attach to the runtime plan (`with_modules`, for the
+    /// `guard.v1` record) and to name the operative reason when
+    /// a module-gated layer is off. The layer toggles above stay
+    /// the authority on whether a layer runs; this selection is
+    /// the evidence of *why*.
+    modules: crate::ResolvedModuleSelection,
 }
 
 impl Default for DexSelectorPolicy {
@@ -34,6 +54,8 @@ impl Default for DexSelectorPolicy {
             // behaviour exactly.
             rename: true,
             control_flow: true,
+            strings: true,
+            modules: crate::ResolvedModuleSelection::default(),
         }
     }
 }
@@ -41,7 +63,10 @@ impl DexSelectorPolicy {
     /// Set the `dex-transform` layer toggles from a resolved user
     /// profile. Both default to `true` (`Default`); calling this with
     /// `false` asks the transform to skip that layer, never to
-    /// silently protect more than asked.
+    /// silently protect more than asked. The string layer has its
+    /// own toggle (`set_strings`, from O1) and is not set here:
+    /// bundling it with `control_flow` would veto O1 in its own
+    /// presets.
     pub fn set_dex_layers(&mut self, rename: bool, control_flow: bool) {
         self.rename = rename;
         self.control_flow = control_flow;
@@ -53,10 +78,40 @@ impl DexSelectorPolicy {
         self.rename
     }
 
-    /// Whether the control-flow + string-encoding layers are requested.
+    /// Whether control-flow flattening is requested. (Grupo 1:
+    /// the string-encoding layer split off into its own toggle,
+    /// `strings_enabled`, following O1.)
     #[must_use]
     pub const fn control_flow_enabled(&self) -> bool {
         self.control_flow
+    }
+
+    /// Set whether the string-encoding layer runs (Grupo 1, O1).
+    /// The CLI sets this from the resolved profile's O1 selection;
+    /// direct callers keep the default (`true`).
+    pub fn set_strings(&mut self, strings: bool) {
+        self.strings = strings;
+    }
+
+    /// Whether the string-encoding layer is requested for this run.
+    #[must_use]
+    pub const fn strings_enabled(&self) -> bool {
+        self.strings
+    }
+
+    /// Attach the resolved Fase 1 module selection to this policy
+    /// (Grupo 1). The executor attaches it to the runtime plan for
+    /// the `guard.v1` record and reads it to name the reason when
+    /// a module-gated layer is off.
+    pub fn set_modules(&mut self, modules: crate::ResolvedModuleSelection) {
+        self.modules = modules;
+    }
+
+    /// The attached Fase 1 module selection (empty until the CLI
+    /// attaches the resolved profile's selection).
+    #[must_use]
+    pub const fn modules(&self) -> &crate::ResolvedModuleSelection {
+        &self.modules
     }
     /// Add one positive selector. Duplicate and oversized policies fail closed.
     ///
@@ -225,5 +280,30 @@ mod tests {
         let overflow = Selector::new(SelectorKind::Class, "Lcom/example/Extra;", None)
             .unwrap_or_else(|_| unreachable!());
         assert!(policy.add_include(overflow).is_err());
+    }
+
+    /// Round 11 Fase 1, Grupo 1 (O1): the string layer has its own
+    /// toggle (default on, so existing callers keep the round-7
+    /// behaviour) and the policy carries the resolved module
+    /// selection the executor attaches to the runtime plan.
+    #[test]
+    fn strings_toggle_defaults_on_and_modules_selection_attaches() {
+        use crate::{ModuleId, ModuleSelection, ProfileBase, ValidationMode};
+        let policy = DexSelectorPolicy::default();
+        assert!(policy.strings_enabled());
+        assert!(policy.modules().enabled.is_empty());
+        let mut policy = DexSelectorPolicy::default();
+        policy.set_strings(false);
+        assert!(!policy.strings_enabled());
+        let modules = crate::resolve_modules(
+            ProfileBase::Standard,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        policy.set_modules(modules);
+        assert!(policy.modules().is_enabled(ModuleId::O1));
+        assert!(policy.modules().is_enabled(ModuleId::O2));
+        assert!(!policy.modules().is_enabled(ModuleId::R6));
     }
 }
