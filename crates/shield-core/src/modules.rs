@@ -78,11 +78,13 @@ pub const MODULE_VERSION: u32 = 1;
 ///   implemented their behaviour — the honest string-encoding
 ///   layer, the rename layer, and live integrity re-verification,
 ///   all selection-gated.
-/// * R1, R2 and R3 are at version 2: Grupo 2 implemented the
-///   RASP selection wiring (only applied modules' checks run,
-///   the response follows `response_for`, evidence recorded
-///   locally) with the anti-debugging, anti-hooking and
-///   anti-injection checks.
+/// * R1–R5 are at version 2: Grupo 2 implemented the RASP
+///   selection wiring (only applied modules' checks run, the
+///   response follows `response_for`, evidence recorded
+///   locally) with the anti-debugging, anti-hooking,
+///   anti-injection, root and emulator checks. Root/emulator
+///   are signal-only: alone they never block, whatever response
+///   was configured.
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -92,9 +94,14 @@ pub const MODULE_VERSION: u32 = 1;
 #[must_use]
 pub const fn module_version(id: ModuleId) -> u32 {
     match id {
-        ModuleId::O1 | ModuleId::O2 | ModuleId::R1 | ModuleId::R2 | ModuleId::R3 | ModuleId::R6 => {
-            2
-        }
+        ModuleId::O1
+        | ModuleId::O2
+        | ModuleId::R1
+        | ModuleId::R2
+        | ModuleId::R3
+        | ModuleId::R4
+        | ModuleId::R5
+        | ModuleId::R6 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -344,7 +351,7 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::R4,
         kind: ModuleKind::Rasp,
         name: "Detección de root",
-        description: "Detecta señales de root en el dispositivo. Es una señal más, nunca bloquea sola.",
+        description: "Detecta señales de root: binarios su, artefactos de Magisk/KernelSU/APatch, bootloader desbloqueado, verified boot no verde, SELinux permisivo y /system escribible. Es una señal más, nunca bloquea sola: solo participa en un bloqueo combinado con una señal grave de otro módulo.",
         cost: "Sin coste apreciable.",
         requires: "Nada especial.",
         incompatible_with: "Nada.",
@@ -353,7 +360,7 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::R5,
         kind: ModuleKind::Rasp,
         name: "Detección de emulador",
-        description: "Detecta huellas de emulador o entorno virtual. Es una señal más, nunca bloquea sola.",
+        description: "Detecta huellas de emulador: perfil de build genérico, modelo de emulador, transporte QEMU, hardware ranchu/goldfish, sensores escasos y telefonía ausente. Es una señal más, nunca bloquea sola: solo participa en un bloqueo combinado con una señal grave de otro módulo.",
         cost: "Sin coste apreciable.",
         requires: "Nada especial.",
         incompatible_with: "Nada.",
@@ -787,7 +794,12 @@ impl ModuleApplication {
                             .push(ModuleNotApplied { id: *id, reason });
                     }
                 }
-                ModuleId::R1 | ModuleId::R2 | ModuleId::R3 | ModuleId::R6 => {
+                ModuleId::R1
+                | ModuleId::R2
+                | ModuleId::R3
+                | ModuleId::R4
+                | ModuleId::R5
+                | ModuleId::R6 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
                             id.as_str().to_owned(),
@@ -914,6 +926,24 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
             "v1 is enabled without marked critical functions: v1 applies to no function until critical functions are marked in v1-functions"
                 .to_owned(),
         );
+    }
+    // Grupo 2 (R4/R5): root and emulator are signal-only —
+    // a configured close/degrade response never blocks on
+    // their signals alone, so the user is warned at selection
+    // time instead of discovering it at runtime.
+    for id in [ModuleId::R4, ModuleId::R5] {
+        if resolved.enabled.contains(&id)
+            && matches!(
+                resolved.response_for(id),
+                ModuleResponse::Close | ModuleResponse::Degrade
+            )
+        {
+            resolved.warnings.push(format!(
+                "{} is signal-only: root/emulator signals alone never block, so its {} response only takes part in a blocking response combined with a grave signal from another module",
+                id.as_str(),
+                resolved.response_for(id).as_str()
+            ));
+        }
     }
     if resolved.enabled.contains(&ModuleId::A1) {
         resolved.warnings.push(
@@ -1153,6 +1183,28 @@ mod tests {
                 .any(|w| w.contains("a1 attestation needs internet")),
             "warnings: {:?}",
             a1.warnings
+        );
+        // Grupo 2: R4 configured close warns that root alone
+        // never blocks.
+        let mut selection = ModuleSelection::default();
+        selection
+            .set(
+                ModuleId::R4,
+                ModuleChoice {
+                    enabled: true,
+                    response: Some(ModuleResponse::Close),
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let r4_close = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            r4_close
+                .warnings
+                .iter()
+                .any(|w| w.contains("r4 is signal-only")),
+            "warnings: {:?}",
+            r4_close.warnings
         );
         // Maximum enables V1 with no marked functions: warned.
         let maximum = resolve_modules(
