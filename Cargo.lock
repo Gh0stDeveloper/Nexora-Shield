@@ -450,9 +450,11 @@ dependencies = [
 name = "nexora-shield-native"
 version = "1.0.0"
 dependencies = [
+ "ed25519-dalek",
  "jni",
  "nexora-shield-attestation",
  "nexora-shield-crypto",
+ "nexora-shield-dex",
  "nexora-shield-integrity",
  "nexora-shield-package",
  "nexora-shield-rasp",

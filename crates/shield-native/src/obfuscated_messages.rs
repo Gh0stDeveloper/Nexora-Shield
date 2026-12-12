@@ -910,3 +910,21 @@ pub(crate) const MSG_VM_METHOD_OUTSIDE_SUPPORTED_INTEGER_RUNTIME_CONTRACT: Obfus
         ],
         0x5eed_0000_0000_0124,
     );
+
+/// "live integrity check denied the protected operation"
+/// (Round 11 Fase 1, Grupo 1, R6: the live re-verification
+/// failed and the configured response denies the operation.
+/// Bytes generated with `work/round11/phase-c/gen_obfuscated.py`
+/// keystream, next free seed 0x125 — the generator's
+/// `--apply` mode is not used for a single addition: it
+/// re-derives the whole table and would collide seeds.)
+pub(crate) const MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION: ObfuscatedStr =
+    ObfuscatedStr::new(
+        &[
+            0x0e, 0xa2, 0xef, 0xa5, 0x98, 0xce, 0x32, 0xa3, 0x9d, 0xf0, 0x1c, 0x03, 0x02, 0x44,
+            0x37, 0x2e, 0xc2, 0xba, 0x1d, 0x94, 0xd5, 0x44, 0x55, 0x68, 0xff, 0x3b, 0x37, 0xed,
+            0x4d, 0x8a, 0x1b, 0x9b, 0x7f, 0x3f, 0xa6, 0xc6, 0xde, 0x2d, 0x50, 0xbf, 0x49, 0xd9,
+            0xca, 0x6b, 0xff, 0x44, 0x45, 0x4a, 0xc2, 0x05, 0x6d,
+        ],
+        0x5eed_0000_0000_0125,
+    );

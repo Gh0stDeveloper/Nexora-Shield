@@ -42,6 +42,7 @@ mod native_load;
 mod obfuscated_messages;
 #[cfg(feature = "android-runtime")]
 mod play_integrity;
+mod r6;
 mod runtime;
 mod runtime_guard;
 mod runtime_image;
@@ -79,6 +80,10 @@ pub use native_load::{
 pub use play_integrity::{
     install_play_integrity_provider, play_integrity_error_code, play_integrity_provider,
     PlayIntegrityProvider,
+};
+pub use r6::{
+    r6_response, reverify, startup_evidence, R6Check, R6Evidence, R6Throttle,
+    R6_REVERIFY_MIN_INTERVAL,
 };
 pub use runtime::{NativeRuntimeDescriptor, NATIVE_RUNTIME_API_VERSION};
 pub use runtime_guard::RuntimeApkGuard;

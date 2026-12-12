@@ -133,8 +133,10 @@ fn export_policy_contains_only_registered_jni_surface() {
     // Round 11 Fase D tarea 4: the fifteenth is the evidence
     // getter (`nGetStrongGateEvidence`) and the sixteenth the
     // cached-verdict verifier (`nVerifyCachedVerdict`).
+    // Round 11 Fase 1 Grupo 1 (R6): the seventeenth is the R6
+    // evidence getter (`nGetR6Evidence`).
     let policy = ExportPolicy::default();
-    assert_eq!(policy.registered.len(), 16);
+    assert_eq!(policy.registered.len(), 17);
     assert!(policy.is_satisfied_by(&[], true));
     assert!(!policy.is_satisfied_by(
         &["Java_dev_nexora_shield_NativeShield_nBind".to_string()],

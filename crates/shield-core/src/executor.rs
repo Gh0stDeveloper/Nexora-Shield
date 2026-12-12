@@ -1224,6 +1224,10 @@ pub fn execute_production_apk(
     let module_application = crate::ModuleApplication::from_selection_and_transform(
         context.selectors().modules(),
         &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
+        // R6 applies only when the signed guard is bound (it is,
+        // here, after bind_integrity_and_rasp; other lanes that
+        // never bind record R6 as not applied).
+        plan.guard_certificate().is_some(),
     );
     let plan = plan.with_module_application(module_application.clone());
 

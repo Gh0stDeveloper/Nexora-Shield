@@ -33,6 +33,13 @@ jni = { version = "=0.21.1", default-features = false }
 # the Android-only pieces (runtime JNI surface, Play Integrity).
 android-runtime = []
 
+[dev-dependencies]
+# Round 11 Fase 1, Grupo 1 (R6): the live re-verification
+# integration test builds a real signed guard fixture — a real DEX
+# for the integrity manifest and an Ed25519 key to sign guard.v1.
+ed25519-dalek = { version = "=3.0.0" }
+nexora-shield-dex = { path = "../shield-dex" }
+
 [build-dependencies]
 nexora-shield-crypto = { path = "../shield-crypto" }
 serde_json = "1.0"

@@ -109,6 +109,11 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             signature: "([B[B[B[BJ)I",
             func: crate::cached_verdict_jni::nx_verify_cached_verdict as *mut c_void,
         },
+        Registration {
+            name: "nGetR6Evidence",
+            signature: "()[B",
+            func: guard::nx_get_r6_evidence as *mut c_void,
+        },
     ]
 }
 

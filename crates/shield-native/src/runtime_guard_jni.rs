@@ -1,28 +1,55 @@
 use super::{image, reject};
 use crate::obfuscated_messages::{
     MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED, MSG_APK_GUARD_ALREADY_INITIALIZED,
-    MSG_APK_GUARD_WAS_NOT_INITIALIZED, MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
-    MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
+    MSG_APK_GUARD_WAS_NOT_INITIALIZED, MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
+    MSG_RASP_DENIED_THE_PROTECTED_OPERATION, MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
     MSG_SPLIT_APK_GUARD_REQUIRES_SPLIT_AWARE_PROTECTION,
 };
+use crate::r6::{reverify, startup_evidence, R6Evidence, R6Throttle, R6_REVERIFY_MIN_INTERVAL};
 use crate::{RuntimeApkGuard, RuntimeError};
 use jni::{
     objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue},
-    sys::jint,
+    sys::{jbyteArray, jint},
     JNIEnv,
 };
-use nexora_shield_integrity::{CertificateObservation, PackageObservation, Sha256Digest};
+use nexora_shield_integrity::{
+    CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest,
+};
 use nexora_shield_rasp::{
     DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation, PolicyMode,
     RaspResponse, ResponseDecision, RiskLevel,
 };
-use std::{io::Read, path::Path, sync::OnceLock};
+use std::{
+    io::Read,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
 
 struct ActiveGuard {
     guard: RuntimeApkGuard,
     debuggable: bool,
     emulator: EmulatorObservation,
     application_id: String,
+    /// Round 11 Fase 1, Grupo 1 (R6): what the live
+    /// re-verification needs — the APK file on disk plus the
+    /// startup certificate/package observations. Re-observing
+    /// the certificate from `PackageManager` would only repeat
+    /// the startup value (the OS kills the process on
+    /// reinstall, so a changed signer cannot appear under a
+    /// live process).
+    apk_path: String,
+    certificate: CertificateObservation,
+    package: PackageObservation,
+    /// The configured R6 response (`None` when R6 was not
+    /// selected: no live verification runs then).
+    r6: Option<ModuleResponse>,
+    /// Throttle for live re-verification (at most one full
+    /// check per interval per process).
+    r6_throttle: Mutex<R6Throttle>,
+    /// Latest R6 evidence (startup check, then each live
+    /// re-verification). Read back through `nGetR6Evidence`.
+    r6_evidence: Mutex<Option<R6Evidence>>,
 }
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -55,7 +82,121 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
             MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
         ));
     }
+    // Round 11 Fase 1, Grupo 1 (R6): the RASP decision passed,
+    // so run the throttled live integrity re-verification. A
+    // failed re-verification applies the configured R6 response
+    // (deny for Close/Degrade, record-and-allow for Notify/
+    // LogOnly). When R6 was not selected this is a no-op.
+    r6_check(guard)?;
     Ok(())
+}
+
+/// Round 11 Fase 1, Grupo 1 (R6): throttled live integrity
+/// re-verification at a protected-use point.
+///
+/// * R6 not selected: no-op.
+/// * A failed `Close`/`Degrade` re-verification stays denied
+///   for the rest of the process, even inside the throttle
+///   window — the stored evidence is sticky, so a tampered APK
+///   cannot buy 60 s of allowed calls after the first failed
+///   check.
+/// * Otherwise the full verification runs at most once per
+///   [`R6_REVERIFY_MIN_INTERVAL`]; a clean re-verification
+///   allows the operation, a failed one applies the configured
+///   response (`Close` also poisons the content derivation, so
+///   every later content open fails closed too).
+fn r6_check(active: &ActiveGuard) -> Result<()> {
+    let Some(response) = active.r6 else {
+        return Ok(());
+    };
+    if let Some(evidence) = active
+        .r6_evidence
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        if !evidence.clean
+            && matches!(
+                evidence.response,
+                ModuleResponse::Close | ModuleResponse::Degrade
+            )
+        {
+            return Err(RuntimeError::obfuscated(
+                MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
+            ));
+        }
+    }
+    let now = Instant::now();
+    let mut throttle = active
+        .r6_throttle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !throttle.check_due(now) {
+        return Ok(());
+    }
+    throttle.mark_checked(now);
+    drop(throttle);
+    let evidence = reverify(
+        Path::new(&active.apk_path),
+        image()?,
+        active.certificate.clone(),
+        active.package.clone(),
+        response,
+    );
+    let clean = evidence.clean;
+    *active
+        .r6_evidence
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
+    if !clean {
+        match response {
+            ModuleResponse::Close => {
+                crate::content_decrypt::poison_content_derivation();
+                return Err(RuntimeError::obfuscated(
+                    MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
+                ));
+            }
+            ModuleResponse::Degrade => {
+                return Err(RuntimeError::obfuscated(
+                    MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
+                ));
+            }
+            ModuleResponse::Notify | ModuleResponse::LogOnly => {
+                // Recorded in the evidence; the operation proceeds.
+            }
+        }
+    }
+    Ok(())
+}
+
+/// JNI entry: `NativeShield.nGetR6Evidence()[B` (round 11 Fase
+/// 1, Grupo 1, R6). Returns the latest R6 evidence record as
+/// JSON bytes (startup check, then each live re-verification),
+/// or `null` when R6 is not selected for this build or no check
+/// has run yet. The evidence is local in-process state — counts
+/// and failure reasons, no secrets — so returning it to the
+/// stub's trust domain (the same process) leaks nothing the app
+/// could not already read.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_get_r6_evidence(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = GUARD.get()?;
+        let evidence = guard
+            .r6_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = evidence.as_ref()?;
+        serde_json::to_vec(evidence).ok()
+    }));
+    match result {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[allow(unsafe_code)]
@@ -111,6 +252,9 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
         | signals)
 }
 
+// The observation sequence is one linear fail-closed chain;
+// splitting it would scatter the exact failure semantics.
+#[allow(clippy::too_many_lines)]
 fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<ActiveGuard> {
     let package = string_call(env, context, "getPackageName")?;
     let info = env
@@ -185,7 +329,12 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
     };
     let application_id = package.clone();
     let package = PackageObservation::new(package, version, None).map_err(|_| failed())?;
-    let guard = RuntimeApkGuard::verify(Path::new(&path), image()?, certificate, package)?;
+    let guard = RuntimeApkGuard::verify(
+        Path::new(&path),
+        image()?,
+        certificate.clone(),
+        package.clone(),
+    )?;
     let fingerprint = build_field(env, "FINGERPRINT")?.to_ascii_lowercase();
     let model = build_field(env, "MODEL")?.to_ascii_lowercase();
     let hardware = build_field(env, "HARDWARE")?.to_ascii_lowercase();
@@ -210,11 +359,23 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
             .is_some_and(|count| count < SPARSE_SENSOR_THRESHOLD),
         missing_telephony_profile: phone_type_none(env, context).unwrap_or(false),
     };
+    // Round 11 Fase 1, Grupo 1 (R6): keep what the live
+    // re-verification needs (APK path + startup observations),
+    // and record the startup check as R6 evidence when R6 is
+    // selected — the startup verification is the first R6 check.
+    let r6 = guard.r6_response;
+    let r6_evidence = r6.map(|response| startup_evidence(&guard, response));
     Ok(ActiveGuard {
         guard,
         debuggable: flags & 2 != 0,
         emulator,
         application_id,
+        apk_path: path,
+        certificate,
+        package,
+        r6,
+        r6_throttle: Mutex::new(R6Throttle::new(R6_REVERIFY_MIN_INTERVAL)),
+        r6_evidence: Mutex::new(r6_evidence),
     })
 }
 

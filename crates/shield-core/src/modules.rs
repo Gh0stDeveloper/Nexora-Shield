@@ -74,10 +74,10 @@ pub const MODULE_VERSION: u32 = 1;
 
 /// The `guard.v1` version of one module's behaviour.
 ///
-/// * O1 is at version 2: Grupo 1 (Fase 1) implemented its
-///   behaviour — the honest string-encoding layer, selection-gated.
-///   O2 and R6 follow in their own Grupo 1 commits; until then
-///   they stay at version 1.
+/// * O1, O2 and R6 are at version 2: Grupo 1 (Fase 1)
+///   implemented their behaviour — the honest string-encoding
+///   layer, the rename layer, and live integrity re-verification,
+///   all selection-gated.
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -87,7 +87,7 @@ pub const MODULE_VERSION: u32 = 1;
 #[must_use]
 pub const fn module_version(id: ModuleId) -> u32 {
     match id {
-        ModuleId::O1 | ModuleId::O2 => 2,
+        ModuleId::O1 | ModuleId::O2 | ModuleId::R6 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -356,7 +356,7 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         kind: ModuleKind::Rasp,
         name: "Verificación de firma e integridad en ejecución",
         description: "Comprueba al arrancar y durante el uso que la firma y los hashes del APK no cambiaron.",
-        cost: "Sin coste apreciable.",
+        cost: "Una re-verificación completa del APK como máximo una vez por minuto; sin hilo en segundo plano (eso es M1).",
         requires: "El manifiesto guard.v1 firmado.",
         incompatible_with: "Nada.",
     },
@@ -706,23 +706,33 @@ pub struct ModuleApplication {
 }
 
 impl ModuleApplication {
-    /// Derive the honest record from the resolved selection and
-    /// what the transform actually did.
+    /// Derive the honest record from the resolved selection, what
+    /// the transform actually did, and whether the signed
+    /// integrity guard was bound for this build.
     ///
     /// * O1 applies when it was selected, the string layer ran,
     ///   and its plan was available (no disabled reason). When
     ///   the layer did not run or its plan was unavailable, O1 is
     ///   recorded as not applied with the run's own reason.
-    /// * O2, R6 and every other selected module: their behaviour
-    ///   groups have not landed in this commit, so a selected one
-    ///   is recorded as not applied with the pending-group reason.
-    ///   Each group adds its own derivation branch when it lands
-    ///   (O2 in its Grupo 1 commit, R6 in its).
+    /// * O2 applies when it was selected and the rename layer
+    ///   ran; otherwise it is recorded as not applied with the
+    ///   run's own reason.
+    /// * R6 applies when it was selected and the integrity guard
+    ///   was bound (`guard_bound`): the runtime re-verifies the
+    ///   APK against the signed `guard.v1` manifest at startup
+    ///   and at protected-use points. Without a bound guard there
+    ///   is no signed manifest to check against, so R6 is
+    ///   recorded as not applied with that reason.
+    /// * Every other selected module: its behaviour group has not
+    ///   landed yet, so it is recorded as not applied with the
+    ///   pending-group reason. Each group adds its own derivation
+    ///   branch when it lands.
     /// * A module that was not selected is recorded nowhere.
     #[must_use]
     pub fn from_selection_and_transform(
         selection: &ResolvedModuleSelection,
         transform: &TransformModuleOutcome,
+        guard_bound: bool,
     ) -> Self {
         let mut application = Self::default();
         for id in &selection.enabled {
@@ -764,6 +774,21 @@ impl ModuleApplication {
                         application
                             .not_applied
                             .push(ModuleNotApplied { id: *id, reason });
+                    }
+                }
+                ModuleId::R6 => {
+                    if guard_bound {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
+                    } else {
+                        application.not_applied.push(ModuleNotApplied {
+                            id: *id,
+                            reason: "integrity guard was not bound for this build; live verification has no signed manifest to check against"
+                                .into(),
+                        });
                     }
                 }
                 _ => {
@@ -1214,7 +1239,7 @@ mod tests {
             strings_ran: true,
             strings_disabled_reason: None,
         };
-        let application = ModuleApplication::from_selection_and_transform(&standard, &ran);
+        let application = ModuleApplication::from_selection_and_transform(&standard, &ran, true);
         assert_eq!(application.applied.len(), 2);
         assert_eq!(application.applied[0].id, "o1");
         assert_eq!(application.applied[0].version, 2);
@@ -1233,7 +1258,8 @@ mod tests {
             ),
             ..ran.clone()
         };
-        let application = ModuleApplication::from_selection_and_transform(&standard, &plan_missing);
+        let application =
+            ModuleApplication::from_selection_and_transform(&standard, &plan_missing, true);
         assert_eq!(application.applied.len(), 1);
         assert_eq!(application.applied[0].id, "o2");
         assert!(
@@ -1253,7 +1279,8 @@ mod tests {
             strings_disabled_reason: None,
             ..ran
         };
-        let application = ModuleApplication::from_selection_and_transform(&standard, &never_ran);
+        let application =
+            ModuleApplication::from_selection_and_transform(&standard, &never_ran, true);
         assert_eq!(application.applied.len(), 1);
         assert_eq!(application.applied[0].id, "o2");
         assert!(
@@ -1274,7 +1301,8 @@ mod tests {
             strings_ran: true,
             strings_disabled_reason: None,
         };
-        let application = ModuleApplication::from_selection_and_transform(&standard, &rename_off);
+        let application =
+            ModuleApplication::from_selection_and_transform(&standard, &rename_off, true);
         assert_eq!(application.applied.len(), 1);
         assert_eq!(application.applied[0].id, "o1");
         assert!(
@@ -1295,7 +1323,7 @@ mod tests {
             strings_disabled_reason: None,
         };
         let application =
-            ModuleApplication::from_selection_and_transform(&standard, &rename_no_reason);
+            ModuleApplication::from_selection_and_transform(&standard, &rename_no_reason, true);
         assert_eq!(application.applied.len(), 1);
         assert!(
             application
@@ -1306,27 +1334,34 @@ mod tests {
             "not applied: {:?}",
             application.not_applied
         );
-        // Hardened selects R1/R2/R3/R6/M1/M4 too: all land in
-        // not_applied (their groups are pending); only O1+O2 apply.
+        // Hardened selects R1/R2/R3/R6/M1/M4 too: R6 applies when
+        // the guard is bound (Grupo 1); the rest land in
+        // not_applied (their groups are pending).
         let hardened = resolve_modules(
             ProfileBase::Hardened,
             &ModuleSelection::default(),
             ValidationMode::Local,
         )
         .unwrap_or_else(|_| unreachable!());
-        let application = ModuleApplication::from_selection_and_transform(
-            &hardened,
-            &TransformModuleOutcome {
-                rename_ran: true,
-                rename_disabled_reason: None,
-                strings_ran: true,
-                strings_disabled_reason: None,
-            },
+        let both_ran = TransformModuleOutcome {
+            rename_ran: true,
+            rename_disabled_reason: None,
+            strings_ran: true,
+            strings_disabled_reason: None,
+        };
+        let application =
+            ModuleApplication::from_selection_and_transform(&hardened, &both_ran, true);
+        assert_eq!(application.applied.len(), 3, "o1+o2+r6: {application:?}");
+        assert_eq!(application.applied[2].id, "r6");
+        assert_eq!(application.applied[2].version, 2);
+        assert_eq!(
+            application.applied[2].response,
+            ModuleResponse::Notify,
+            "Hardened defaults R6 to notify"
         );
-        assert_eq!(application.applied.len(), 2, "only o1+o2: {application:?}");
         assert_eq!(
             application.not_applied.len(),
-            hardened.enabled.len() - 2,
+            hardened.enabled.len() - 3,
             "every other selected module is not applied: {application:?}"
         );
         assert!(
@@ -1337,5 +1372,35 @@ mod tests {
             "not applied: {:?}",
             application.not_applied
         );
+        // R6 selected but the guard was not bound: not applied,
+        // with the exact reason — never presented as applied.
+        let application =
+            ModuleApplication::from_selection_and_transform(&hardened, &both_ran, false);
+        assert_eq!(application.applied.len(), 2, "only o1+o2: {application:?}");
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|entry| entry.id == ModuleId::R6
+                    && entry.reason.contains("integrity guard was not bound")),
+            "not applied: {:?}",
+            application.not_applied
+        );
+        // Maximum forces R6 to close.
+        let maximum = resolve_modules(
+            ProfileBase::Maximum,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let application =
+            ModuleApplication::from_selection_and_transform(&maximum, &both_ran, true);
+        let r6 = application
+            .applied
+            .iter()
+            .find(|entry| entry.id == "r6")
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(r6.version, 2);
+        assert_eq!(r6.response, ModuleResponse::Close);
     }
 }

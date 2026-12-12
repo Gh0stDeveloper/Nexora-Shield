@@ -15,7 +15,7 @@
 
 /// The class the natives are registered on, in JNI internal form.
 /// The literal is the single source of truth for the registration
-/// table; the `.so` itself only carries it XOR-obfuscated (see
+/// table; the `.so` itself only carries it seeded-obfuscated (see
 /// `jni_onload`), so the package name never appears in the library.
 pub const NATIVE_SHIELD_JNI_CLASS: &str = "dev/nexora/shield/NativeShield";
 
@@ -53,7 +53,7 @@ pub const BRIDGE_JNI_METHODS: [RegisteredJniMethod; 2] = [
 /// Runtime registrations bound to the `NativeShield` JNI surface:
 /// the entries `JNI_OnLoad` registers before a protected image is
 /// sealed or verified.
-pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 14] = [
+pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 15] = [
     RegisteredJniMethod {
         name: "nBind",
         signature: "(Ljava/lang/String;)V",
@@ -124,11 +124,16 @@ pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 14] = [
         signature: "([B[B[B[BJ)I",
         function: "nx_verify_cached_verdict",
     },
+    RegisteredJniMethod {
+        name: "nGetR6Evidence",
+        signature: "()[B",
+        function: "nx_get_r6_evidence",
+    },
 ];
 
 /// The full registration table, in registration order: bridge
 /// first, then the runtime surface. `JNI_OnLoad` registers exactly
-/// these (name, signature) pairs — in the Android build all sixteen,
+/// these (name, signature) pairs — in the Android build all seventeen,
 /// in a build without `android-runtime` only the two bridge entries
 /// (see `jni_onload::registrations`).
 #[must_use]
@@ -184,9 +189,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_sixteen_entries_in_registration_order() {
+    fn table_has_seventeen_entries_in_registration_order() {
         let methods = registered_jni_methods();
-        assert_eq!(methods.len(), 16);
+        assert_eq!(methods.len(), 17);
         assert_eq!(methods[0].name, "nativeRuntimeApiVersion");
         assert_eq!(methods[1].name, "nativeAbiCode");
         assert_eq!(methods[2].name, "nBind");
@@ -195,13 +200,14 @@ mod tests {
         assert_eq!(methods[13].name, "nVerifyLocalKeyAttestation");
         assert_eq!(methods[14].name, "nGetStrongGateEvidence");
         assert_eq!(methods[15].name, "nVerifyCachedVerdict");
+        assert_eq!(methods[16].name, "nGetR6Evidence");
         // No duplicate Java method names: a duplicate would make
         // `RegisterNatives` register the second entry over the
         // first and hide the real implementation.
         let mut names: Vec<&str> = methods.iter().map(|method| method.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 17);
     }
 
     #[test]

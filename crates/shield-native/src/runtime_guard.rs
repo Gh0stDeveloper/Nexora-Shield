@@ -5,7 +5,7 @@ use crate::obfuscated_messages::{
 };
 use crate::{RuntimeError, RuntimeImage};
 use nexora_shield_integrity::{
-    apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier,
+    apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier, ModuleResponse,
     PackageObservation, Sha256Digest, SignedApkGuard, MAX_APK_GUARD_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
@@ -19,6 +19,12 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug)]
 pub struct RuntimeApkGuard {
     pub checks_verified: usize,
+    /// Round 11 Fase 1, Grupo 1 (R6): the configured R6 response
+    /// from the guard manifest's applied modules (`Some` when R6
+    /// was selected for this build, `None` otherwise). The JNI
+    /// adapter reads it once at startup and applies it to every
+    /// live re-verification; a guard without R6 never re-verifies.
+    pub r6_response: Option<ModuleResponse>,
     policy: CompiledPolicy,
 }
 
@@ -100,6 +106,11 @@ impl RuntimeApkGuard {
         let policy = CompiledPolicy::compile(policy).map_err(|_| failed())?;
         Ok(Self {
             checks_verified: verdict.checks_total,
+            // Round 11 Fase 1, Grupo 1 (R6): the manifest is the
+            // authority on whether live verification runs — R6
+            // recorded as applied here means the build selected
+            // it; anything else means it did not.
+            r6_response: crate::r6::r6_response(&manifest.applied_modules),
             policy,
         })
     }
