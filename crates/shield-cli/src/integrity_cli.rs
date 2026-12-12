@@ -175,6 +175,7 @@ pub(crate) fn run_integrity_create(args: &[String]) -> Result<(), String> {
         applied_modules: Vec::new(),
         validation_mode: ValidationMode::Local,
         signed_libraries: Vec::new(),
+        watchdog_interval_seconds: 0,
     })
     .map_err(|error| error.to_string())?;
     let json = manifest

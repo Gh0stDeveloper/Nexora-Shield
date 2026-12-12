@@ -161,6 +161,12 @@ pub struct IntegrityManifestInput {
     /// build, where the runtime falls back to the native
     /// artifacts' basenames.
     pub signed_libraries: Vec<String>,
+    /// Fase 1 Grupo 3 (M1): watchdog tick interval in seconds
+    /// (`m1-interval-seconds` in the profile). 0 means the
+    /// runtime default (5 s). Signed like the rest of the
+    /// manifest, so the interval cannot be stretched by
+    /// editing guard.v1.
+    pub watchdog_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +204,18 @@ pub struct IntegrityManifest {
     /// records no libraries keeps the old shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signed_libraries: Vec<String>,
+    /// Fase 1 Grupo 3 (M1): watchdog tick interval in seconds
+    /// (see `IntegrityManifestInput::watchdog_interval_seconds`).
+    /// 0 (the default) serializes away, so a pre-Grupo-3
+    /// manifest parses unchanged and means the runtime default.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub watchdog_interval_seconds: u64,
+}
+
+// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl IntegrityManifest {
@@ -250,6 +268,7 @@ impl IntegrityManifest {
             applied_modules: input.applied_modules,
             validation_mode: input.validation_mode,
             signed_libraries: input.signed_libraries,
+            watchdog_interval_seconds: input.watchdog_interval_seconds,
         };
         manifest.validate()?;
         Ok(manifest)

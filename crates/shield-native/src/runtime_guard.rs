@@ -36,6 +36,11 @@ pub struct RuntimeApkGuard {
     /// packer wrote one, otherwise the native artifacts'
     /// basenames (pre-Grupo-2 manifests).
     pub signed_libraries: Vec<String>,
+    /// Fase 1 Grupo 3: the memory-module selection recorded
+    /// as applied in the signed manifest (M1 with its
+    /// configured response and watchdog interval). Only
+    /// applied modules run; absent means off.
+    pub memory_modules: crate::memory_guard::MemoryModuleConfig,
     policy: CompiledPolicy,
 }
 
@@ -124,6 +129,10 @@ impl RuntimeApkGuard {
             r6_response: crate::r6::r6_response(&manifest.applied_modules),
             rasp_modules: RaspModuleConfig::from_applied(&manifest.applied_modules),
             signed_libraries: signed_library_names(manifest),
+            memory_modules: crate::memory_guard::MemoryModuleConfig::from_applied(
+                &manifest.applied_modules,
+                manifest.watchdog_interval_seconds,
+            ),
             policy,
         })
     }

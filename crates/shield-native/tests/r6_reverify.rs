@@ -84,6 +84,7 @@ fn fixture(
         applied_modules: applied,
         validation_mode: ValidationMode::Local,
         signed_libraries: Vec::new(),
+        watchdog_interval_seconds: 0,
     })
     .expect("integrity manifest");
     let runtime_policy = serde_json::to_vec(&PolicySpec::default()).expect("runtime policy");

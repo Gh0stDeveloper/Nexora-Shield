@@ -124,6 +124,11 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             signature: "()Z",
             func: guard::nx_secure_window_enabled as *mut c_void,
         },
+        Registration {
+            name: "nGetMemoryEvidence",
+            signature: "()[B",
+            func: guard::nx_get_memory_evidence as *mut c_void,
+        },
     ]
 }
 

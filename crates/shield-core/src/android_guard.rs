@@ -363,6 +363,10 @@ impl AndroidRuntimePlan {
             // against — plaintext libraries plus the sealed
             // container's SONAMEs (see `signed_library_names`).
             signed_libraries,
+            // Fase 1 Grupo 3 (M1): the profile's watchdog
+            // interval, signed into the manifest (0 = runtime
+            // default when the profile did not configure one).
+            watchdog_interval_seconds: self.modules.watchdog_interval_seconds,
         })
         .map_err(|_| refuse("APK graph generation failed"))?;
         if let Some(diversity) = &self.diversity {

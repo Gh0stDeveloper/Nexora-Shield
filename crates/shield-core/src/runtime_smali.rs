@@ -445,6 +445,9 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nSecureWindowEnabled()Z
 .end method
 
+.method private static native nGetMemoryEvidence()[B
+.end method
+
 .method public static getR6Evidence()[B
     .registers 1
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetR6Evidence()[B
@@ -455,6 +458,13 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method public static getRaspEvidence()[B
     .registers 1
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetRaspEvidence()[B
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public static getMemoryEvidence()[B
+    .registers 1
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetMemoryEvidence()[B
     move-result-object v0
     return-object v0
 .end method
@@ -1567,6 +1577,10 @@ mod tests {
         assert!(
             helper_source.contains(".method private static native nGetR6Evidence()[B"),
             "the R6 evidence native must be declared or RegisterNatives skips it"
+        );
+        assert!(
+            helper_source.contains(".method private static native nGetMemoryEvidence()[B"),
+            "the M1 evidence native must be declared or RegisterNatives skips it"
         );
     }
 

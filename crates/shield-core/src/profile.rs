@@ -37,7 +37,9 @@
 //!   `degrade`, `notify`, `log-only`) which enables the module with
 //!   that response. An omitted module keeps its preset default
 //!   (see `shield-core::modules::preset_modules`). `o3-functions`
-//!   and `v1-functions` take comma-separated function names.
+//!   and `v1-functions` take comma-separated function names;
+//!   `m1-interval-seconds` takes the M1 watchdog interval
+//!   (1–300, default 5).
 //!
 //! Only a strict subset of YAML is accepted on purpose: the workspace builds
 //! offline with `--locked` and no YAML crate is in `Cargo.lock`, so the
@@ -375,6 +377,25 @@ impl UserProfile {
         *slot = names;
         Ok(())
     }
+
+    /// Grupo 3 (M1): record `m1-interval-seconds`. A second
+    /// value is an error, and a non-integer is rejected with
+    /// the exact expected shape; the 1–300 range itself is
+    /// validated at resolve time (`validate_selection`).
+    fn set_watchdog_interval(&mut self, value: &str) -> Result<()> {
+        if self.modules.watchdog_interval_seconds.is_some() {
+            return Err(CoreError::InvalidRequest(
+                "duplicate module key 'm1-interval-seconds'".into(),
+            ));
+        }
+        let seconds: u64 = value.parse().map_err(|_| {
+            CoreError::InvalidRequest(format!(
+                "invalid value for module key 'm1-interval-seconds': expected an integer number of seconds, got '{value}'"
+            ))
+        })?;
+        self.modules.watchdog_interval_seconds = Some(seconds);
+        Ok(())
+    }
 }
 
 impl ResolvedUserProfile {
@@ -551,6 +572,8 @@ pub fn parse_user_profile(text: &str) -> Result<UserProfile> {
                 // response word.
                 if key == "o3-functions" || key == "v1-functions" {
                     parsed.set_module_functions(key, value)?;
+                } else if key == "m1-interval-seconds" {
+                    parsed.set_watchdog_interval(value)?;
                 } else {
                     parsed.set_module(key, value)?;
                 }
@@ -744,7 +767,7 @@ mod tests {
         // Hardened + M4 with an explicit `notify` response (its
         // preset default) and A1 on: A1 warns, it does not fail.
         let parsed = parse_user_profile(
-            "profile: hardened\nvalidation: mixed\nmodules:\n  m4: notify\n  a1: true\n",
+            "profile: hardened\nvalidation: mixed\nmodules:\n  m4: notify\n  a1: true\n  m1-interval-seconds: 10\n",
         )
         .unwrap_or_else(|_| unreachable!());
         let resolved = parsed.resolve().unwrap_or_else(|_| unreachable!());
@@ -757,6 +780,8 @@ mod tests {
         );
         assert!(resolved.modules.is_enabled(ModuleId::A1));
         assert!(resolved.modules.is_enabled(ModuleId::R1), "preset kept");
+        // Grupo 3 (M1): the watchdog interval parses and resolves.
+        assert_eq!(resolved.modules.watchdog_interval_seconds, 10);
         assert!(
             resolved.modules.warnings.iter().any(|w| w.contains("a1")),
             "warnings: {:?}",

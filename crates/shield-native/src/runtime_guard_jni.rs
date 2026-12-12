@@ -1,4 +1,8 @@
 use super::{image, reject};
+use crate::memory_guard::{
+    heartbeat_degraded, watchdog_collection_failed, watchdog_tick, Heartbeat, MemoryEvidence,
+    MemoryModuleConfig,
+};
 use crate::obfuscated_messages::{
     MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED, MSG_APK_GUARD_ALREADY_INITIALIZED,
     MSG_APK_GUARD_WAS_NOT_INITIALIZED, MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
@@ -23,7 +27,10 @@ use nexora_shield_rasp::{
 use std::{
     io::Read,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::Instant,
 };
 
@@ -63,6 +70,43 @@ struct ActiveGuard {
     /// without the process being recreated, and re-probing the
     /// filesystem on every protected call would tax it.
     modified_system: nexora_shield_rasp::ModifiedSystemObservation,
+    /// Fase 1 Grupo 3 (M1): watchdog state — config from the
+    /// signed manifest, both watchers' heartbeats, the latest
+    /// tick evidence, and the sticky deny a watchdog
+    /// `Close`/`Degrade` sets. The threads themselves are
+    /// spawned by `start` after the guard is installed; they
+    /// read this state through the `GUARD` static.
+    memory: MemoryState,
+}
+
+/// Grupo 3 watchdog state, shared between the two watcher
+/// threads and the protected-use path (`check`).
+struct MemoryState {
+    config: MemoryModuleConfig,
+    heartbeats: Mutex<[Heartbeat; 2]>,
+    /// Whether each watcher thread actually spawned. A peer
+    /// that never spawned is stale from the first tick — a
+    /// heartbeat that never beats must not read as "still
+    /// starting up" forever.
+    spawned: [AtomicBool; 2],
+    evidence: Mutex<Option<MemoryEvidence>>,
+    deny_sticky: AtomicBool,
+    tick_counter: AtomicU64,
+    started: Instant,
+}
+
+impl MemoryState {
+    fn new(config: MemoryModuleConfig) -> Self {
+        Self {
+            config,
+            heartbeats: Mutex::new([Heartbeat::default(), Heartbeat::default()]),
+            spawned: [AtomicBool::new(false), AtomicBool::new(false)],
+            evidence: Mutex::new(None),
+            deny_sticky: AtomicBool::new(false),
+            tick_counter: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
 }
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
 type Result<T> = std::result::Result<T, RuntimeError>;
@@ -77,6 +121,37 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
     let guard = GUARD
         .get()
         .ok_or(RuntimeError::obfuscated(MSG_APK_GUARD_WAS_NOT_INITIALIZED))?;
+    // Fase 1 Grupo 3 (M1): a watchdog Close/Degrade denies
+    // sticky — the next clean tick does not restore the app,
+    // so removing the evidence buys nothing. And if neither
+    // watcher has beaten inside the stale window, this
+    // operation degrades: killing or parking the watchdog
+    // must not open a window at the next protected use. The
+    // heartbeat degrade is not sticky (a watcher beating
+    // again lets the next call through — an OS freeze must
+    // not brick the app).
+    if guard.memory.deny_sticky.load(Ordering::SeqCst) {
+        return Err(RuntimeError::obfuscated(
+            MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+        ));
+    }
+    if guard.memory.config.watchdog_enabled() {
+        let heartbeats = *guard
+            .memory
+            .heartbeats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if heartbeat_degraded(
+            &heartbeats,
+            guard.memory.started,
+            Instant::now(),
+            &guard.memory.config,
+        ) {
+            return Err(RuntimeError::obfuscated(
+                MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+            ));
+        }
+    }
     let decision = decision(env, guard)?;
     // Fase 1 Grupo 2 response semantics: a module `Close`
     // poisons the derivation AND denies the operation; a
@@ -256,6 +331,141 @@ pub(crate) extern "system" fn nx_secure_window_enabled(
     jni::sys::jboolean::from(enabled)
 }
 
+/// JNI entry: `NativeShield.nGetMemoryEvidence()[B` (Fase 1
+/// Grupo 3, M1). Returns the latest watchdog tick evidence as
+/// JSON bytes, or `null` when M1 is not applied or no tick
+/// has run yet. Local in-process state — module ids, signal
+/// codes and responses, no paths and no secrets.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_get_memory_evidence(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = GUARD.get()?;
+        let evidence = guard
+            .memory
+            .evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = evidence.as_ref()?;
+        serde_json::to_vec(evidence).ok()
+    }));
+    match result {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Fase 1 Grupo 3 (M1): spawn the two watchdog threads,
+/// offset by half an interval so an observation lands roughly
+/// every half interval and each watcher sees the other's
+/// heartbeat age vary. Unnamed threads on purpose: a thread
+/// name is visible in `/proc/self/task/*/comm` and would hand
+/// an attacker the exact tids to park. A spawn failure is
+/// recorded (`spawned` stays false, so the peer reads stale
+/// and the use-point heartbeat degrade arms) and never fails
+/// the boot.
+fn spawn_watchdogs() {
+    let Some(guard) = GUARD.get() else {
+        return;
+    };
+    let interval = guard.memory.config.watchdog_interval;
+    for (index, spawned_flag) in guard.memory.spawned.iter().enumerate() {
+        let offset = if index == 0 {
+            std::time::Duration::ZERO
+        } else {
+            interval / 2
+        };
+        let spawned = std::thread::Builder::new().spawn(move || {
+            if !offset.is_zero() {
+                std::thread::sleep(offset);
+            }
+            loop {
+                // A panicking tick must not kill the watcher
+                // silently: catch it, record a collection
+                // failure (degrade sticky), and keep beating.
+                let ticked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    watchdog_tick_once(index);
+                }));
+                if ticked.is_err() {
+                    if let Some(active) = GUARD.get() {
+                        apply_memory_tick(active, watchdog_collection_failed(next_tick(active)));
+                        beat(active, index);
+                    }
+                }
+                std::thread::sleep(interval);
+            }
+        });
+        if spawned.is_ok() {
+            spawned_flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn next_tick(active: &ActiveGuard) -> u64 {
+    active.memory.tick_counter.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn beat(active: &ActiveGuard, index: usize) {
+    active
+        .memory
+        .heartbeats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[index]
+        .beat(Instant::now());
+}
+
+/// One watchdog tick: collect the observation (no `JNIEnv` —
+/// see `collect_observation`), evaluate it with the Grupo 2
+/// evaluators, decide with the portable tick core, apply
+/// poison/sticky-deny, store the evidence, and beat. The
+/// peer's heartbeat is checked before beating our own, so a
+/// peer that stopped is reported by the survivor.
+fn watchdog_tick_once(index: usize) {
+    let Some(active) = GUARD.get() else {
+        return;
+    };
+    let tick = next_tick(active);
+    let peer = 1 - index;
+    let peer_stale = !active.memory.spawned[peer].load(Ordering::SeqCst)
+        || active
+            .memory
+            .heartbeats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[peer]
+            .is_stale(Instant::now(), active.memory.config.peer_stale_after());
+    let outcome = match collect_observation(active, false, false) {
+        Ok(observation) => {
+            let evaluated = evaluate_and_store(active, &observation);
+            watchdog_tick(&active.memory.config, &evaluated, peer_stale, tick)
+        }
+        Err(_) => watchdog_collection_failed(tick),
+    };
+    apply_memory_tick(active, outcome);
+    beat(active, index);
+}
+
+/// Apply one tick decision: poison the derivation and/or set
+/// the sticky deny, and store the evidence record. Never
+/// kills the process here — that is M4, and it decides from
+/// the same evidence (`grave`).
+fn apply_memory_tick(active: &ActiveGuard, outcome: crate::memory_guard::MemoryTickOutcome) {
+    if outcome.poison_key {
+        crate::content_decrypt::poison_content_derivation();
+    }
+    if outcome.deny_operation {
+        active.memory.deny_sticky.store(true, Ordering::SeqCst);
+    }
+    *active
+        .memory
+        .evidence
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.evidence);
+}
+
 /// Fase 1 Grupo 2 (R4): collect the root observation once at
 /// startup. Every probe is fail-open at collection — an
 /// unreadable file or a path the app cannot stat is no
@@ -306,9 +516,20 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
         ));
     }
+    let watchdog = active.memory.config.watchdog_enabled();
     GUARD
         .set(active)
         .map_err(|_| RuntimeError::obfuscated(MSG_APK_GUARD_ALREADY_INITIALIZED))?;
+    // Fase 1 Grupo 3 (M1): spawn the two watchers only now —
+    // they read the installed guard through the static, and a
+    // start that was refused above must not leave threads
+    // running against a guard that never installed. A spawn
+    // failure is recorded in the state (the peer reads stale
+    // and the heartbeat degrade arms), never a boot failure:
+    // the use-point checks still run.
+    if watchdog {
+        spawn_watchdogs();
+    }
     let level = match result.risk_level {
         RiskLevel::Clean => 0,
         RiskLevel::Observed => 1,
@@ -440,6 +661,7 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
     // selected — the startup verification is the first R6 check.
     let r6 = guard.r6_response;
     let r6_evidence = r6.map(|response| startup_evidence(&guard, response));
+    let memory_modules = guard.memory_modules;
     Ok(ActiveGuard {
         guard,
         debuggable: flags & 2 != 0,
@@ -453,18 +675,11 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         r6_evidence: Mutex::new(r6_evidence),
         rasp_evidence: Mutex::new(None),
         modified_system: collect_modified_system(),
+        memory: MemoryState::new(memory_modules),
     })
 }
 
 fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecision> {
-    let status = proc_text("/proc/self/status", 64 * 1024)?;
-    let tracer = status
-        .lines()
-        .find_map(|line| line.strip_prefix("TracerPid:"))
-        .ok_or_else(failed)?
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| failed())?;
     let connected = env
         .call_static_method("android/os/Debug", "isDebuggerConnected", "()Z", &[])
         .and_then(jni::objects::JValueOwned::z)
@@ -472,6 +687,33 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
     let waiting = env
         .call_static_method("android/os/Debug", "waitingForDebugger", "()Z", &[])
         .and_then(jni::objects::JValueOwned::z)
+        .map_err(|_| failed())?;
+    let observation = collect_observation(active, connected, waiting)?;
+    Ok(evaluate_and_store(active, &observation).decision)
+}
+
+/// Collect one full module observation: procfs text
+/// (status/maps/TCP), the artifact probes, and the startup
+/// observations (debuggable, emulator, root). Shared by the
+/// protected-use decision and the M1 watchdog tick — the
+/// watchdog passes `connected = waiting = false` because it
+/// runs on a native thread with no `JNIEnv`; a JDWP debugger
+/// still shows up there through the tracer pid and the JDWP
+/// agent in maps, and the `Debug` flags are still read at
+/// every protected use. That is the honest limit of the
+/// tick's debug view, not a second detector.
+fn collect_observation(
+    active: &ActiveGuard,
+    connected: bool,
+    waiting: bool,
+) -> Result<ModuleObservation> {
+    let status = proc_text("/proc/self/status", 64 * 1024)?;
+    let tracer = status
+        .lines()
+        .find_map(|line| line.strip_prefix("TracerPid:"))
+        .ok_or_else(failed)?
+        .trim()
+        .parse::<u32>()
         .map_err(|_| failed())?;
     let debug = DebugObservation {
         application_debuggable: active.debuggable,
@@ -525,7 +767,7 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
             .iter()
             .any(|path| Path::new(path).exists()),
     };
-    let outcome = active.guard.evaluate_modules(&ModuleObservation {
+    Ok(ModuleObservation {
         debug,
         emulator: active.emulator,
         hooks,
@@ -533,12 +775,23 @@ fn decision(env: &mut JNIEnv<'_>, active: &ActiveGuard) -> Result<ResponseDecisi
         modified_system: active.modified_system,
         signed_libraries: active.guard.signed_libraries.clone(),
         ..ModuleObservation::default()
-    });
+    })
+}
+
+/// Evaluate one observation under the guard's module
+/// selection and store the evidence as the latest RASP
+/// record (`nGetRaspEvidence`), whoever collected it — a
+/// protected use or a watchdog tick.
+fn evaluate_and_store(
+    active: &ActiveGuard,
+    observation: &ModuleObservation,
+) -> nexora_shield_rasp::ModuleOutcome {
+    let outcome = active.guard.evaluate_modules(observation);
     *active
         .rasp_evidence
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.evidence);
-    Ok(outcome.decision)
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome.evidence.clone());
+    outcome
 }
 fn proc_text(path: &str, limit: u64) -> Result<String> {
     let file = std::fs::File::open(path).map_err(|_| failed())?;

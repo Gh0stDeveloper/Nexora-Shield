@@ -31,6 +31,7 @@ mod load_guard;
 mod local_attestation;
 #[cfg(feature = "android-runtime")]
 mod local_key_jni;
+mod memory_guard;
 mod native_load;
 // The message table is consumed by the Android-gated JNI surface
 // (`runtime_jni` and its `#[path]` submodules) as well as by the
@@ -70,6 +71,11 @@ pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};
 pub use local_attestation::{
     verify_local_key_attestation, verify_local_key_attestation_with, MAX_LOCAL_KEY_CHAIN_BYTES,
     MAX_LOCAL_KEY_CHALLENGE_BYTES,
+};
+pub use memory_guard::{
+    grave_signal, heartbeat_degraded, watchdog_collection_failed, watchdog_tick, Heartbeat,
+    MemoryEvidence, MemoryModuleConfig, MemorySignalEvidence, MemoryTickOutcome,
+    WATCHDOG_DEFAULT_INTERVAL, WATCHDOG_MAX_INTERVAL_SECONDS, WATCHDOG_MIN_INTERVAL_SECONDS,
 };
 pub use native_load::{
     load_verified_libraries, open_native_container_for_preload,

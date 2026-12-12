@@ -85,6 +85,10 @@ pub const MODULE_VERSION: u32 = 1;
 ///   anti-injection, root and emulator checks. Root/emulator
 ///   are signal-only: alone they never block, whatever response
 ///   was configured.
+/// * M1 is at version 2: Grupo 3 implemented the watchdog
+///   (dual native threads re-running the RASP module
+///   evaluation every few seconds, peer heartbeat, use-point
+///   heartbeat degrade).
 ///
 /// A module recorded at version 2 means the behaviour exists; a
 /// module recorded at version 1 means only the selection was
@@ -102,7 +106,8 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::R4
         | ModuleId::R5
         | ModuleId::R6
-        | ModuleId::R7 => 2,
+        | ModuleId::R7
+        | ModuleId::M1 => 2,
         _ => MODULE_VERSION,
     }
 }
@@ -388,10 +393,10 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::M1,
         kind: ModuleKind::Memory,
         name: "Hilo vigilante",
-        description: "Un hilo nativo revisa cada pocos segundos si algo cambió en la app (depurador, librerías, huellas, regiones de código) y dispara la respuesta.",
-        cost: "Pequeño coste de CPU cada pocos segundos.",
-        requires: "Nada especial.",
-        incompatible_with: "Nada. La respuesta ante captura (M4) necesita M1 para dispararse.",
+        description: "Dos hilos nativos que se vigilan entre sí revisan cada pocos segundos (5 s por defecto, configurable con m1-interval-seconds) si algo cambió en la app: depurador enganchado, librerías cargadas contra la lista firmada y huellas de Frida/Xposed. Si un vigilante se para, el otro lo nota y el siguiente uso protegido se degrada. Con root total un atacante puede parar los hilos: la doble vigilancia sube el coste, no lo hace imposible.",
+        cost: "Pequeño coste de CPU y de despertares cada pocos segundos (una lectura de /proc por tick).",
+        requires: "Nada especial. El intervalo se configura en el perfil (m1-interval-seconds, 1 a 300) y queda firmado en guard.v1.",
+        incompatible_with: "Nada. Sin M1, la respuesta ante captura (M4) solo se dispara en los puntos de uso protegido, no en segundo plano.",
     },
     ModuleCard {
         id: ModuleId::M2,
@@ -470,6 +475,10 @@ pub struct ModuleSelection {
     /// Functions V1 applies to, as written in
     /// `v1-functions: a.b.C.m, ...`. Empty means "none marked".
     pub v1_functions: Vec<String>,
+    /// Watchdog interval as written in
+    /// `m1-interval-seconds: 5`. `None` means the runtime
+    /// default (5 s).
+    pub watchdog_interval_seconds: Option<u64>,
 }
 
 impl ModuleSelection {
@@ -570,6 +579,10 @@ pub struct ResolvedModuleSelection {
     pub v1_functions: Vec<String>,
     /// Validation mode chosen for this build (plan addendum §8).
     pub validation_mode: ValidationMode,
+    /// Grupo 3 (M1): watchdog interval in seconds as
+    /// configured (`m1-interval-seconds`); 0 means the
+    /// runtime default (5 s). Recorded signed in guard.v1.
+    pub watchdog_interval_seconds: u64,
     /// Non-fatal notes from validation (see
     /// [`validate_selection`]): the user was warned, the run was
     /// not refused.
@@ -801,7 +814,8 @@ impl ModuleApplication {
                 | ModuleId::R4
                 | ModuleId::R5
                 | ModuleId::R6
-                | ModuleId::R7 => {
+                | ModuleId::R7
+                | ModuleId::M1 => {
                     if guard_bound {
                         application.applied.push(AppliedModule::new(
                             id.as_str().to_owned(),
@@ -876,6 +890,7 @@ pub fn resolve_modules(
         o3_functions: sorted_unique(&selection.o3_functions),
         v1_functions: sorted_unique(&selection.v1_functions),
         validation_mode,
+        watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
         warnings: Vec::new(),
     };
     validate_selection(&mut resolved)?;
@@ -900,6 +915,25 @@ pub fn resolve_modules(
 /// * O3 and V1 both enabled with an empty function list on either
 ///   side: the overlap check cannot run until functions are marked.
 fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
+    // Grupo 3 (M1): the watchdog interval is bounded — below
+    // 1 s the wakeup cost stops being negligible, beyond
+    // 300 s the watchdog is decoration. Rejected with the
+    // exact range, never silently clamped at protect time
+    // (the runtime clamps only a hand-written manifest).
+    if resolved.watchdog_interval_seconds != 0
+        && !(1..=300).contains(&resolved.watchdog_interval_seconds)
+    {
+        return Err(CoreError::InvalidRequest(format!(
+            "m1-interval-seconds must be between 1 and 300 (got {}): omit it for the 5 second default",
+            resolved.watchdog_interval_seconds
+        )));
+    }
+    if resolved.watchdog_interval_seconds != 0 && !resolved.enabled.contains(&ModuleId::M1) {
+        resolved.warnings.push(
+            "m1-interval-seconds is set but m1 is not enabled: no watchdog runs, so the interval has no effect"
+                .to_owned(),
+        );
+    }
     if resolved.enabled.contains(&ModuleId::O3) && resolved.enabled.contains(&ModuleId::V1) {
         let overlap: Vec<&String> = resolved
             .o3_functions
@@ -1400,9 +1434,9 @@ mod tests {
             application.not_applied
         );
         // Hardened selects R1/R2/R3/R6/M1/M4 too: R1/R2/R3
-        // (Grupo 2) and R6 (Grupo 1) apply when the guard is
-        // bound; the rest land in not_applied (their groups are
-        // pending).
+        // (Grupo 2), R6 (Grupo 1) and M1 (Grupo 3) apply when
+        // the guard is bound; the rest land in not_applied
+        // (their groups are pending).
         let hardened = resolve_modules(
             ProfileBase::Hardened,
             &ModuleSelection::default(),
@@ -1419,8 +1453,8 @@ mod tests {
             ModuleApplication::from_selection_and_transform(&hardened, &both_ran, true);
         assert_eq!(
             application.applied.len(),
-            6,
-            "o1+o2+r1+r2+r3+r6: {application:?}"
+            7,
+            "o1+o2+r1+r2+r3+r6+m1: {application:?}"
         );
         assert_eq!(application.applied[2].id, "r1");
         assert_eq!(application.applied[2].version, 2);
@@ -1433,9 +1467,16 @@ mod tests {
             ModuleResponse::Notify,
             "Hardened defaults R6 to notify"
         );
+        assert_eq!(application.applied[6].id, "m1");
+        assert_eq!(application.applied[6].version, 2);
+        assert_eq!(
+            application.applied[6].response,
+            ModuleResponse::Notify,
+            "Hardened defaults M1 to notify"
+        );
         assert_eq!(
             application.not_applied.len(),
-            hardened.enabled.len() - 6,
+            hardened.enabled.len() - 7,
             "every other selected module is not applied: {application:?}"
         );
         assert!(
@@ -1476,6 +1517,51 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(r6.version, 2);
         assert_eq!(r6.response, ModuleResponse::Close);
+    }
+
+    /// Grupo 3 (M1): the watchdog interval resolves from the
+    /// selection, out-of-range values are rejected with the
+    /// exact range, and an interval without M1 warns.
+    #[test]
+    fn watchdog_interval_resolves_validates_and_warns() {
+        let mut selection = selection_with(ModuleId::M1, true);
+        selection.watchdog_interval_seconds = Some(10);
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.watchdog_interval_seconds, 10);
+        // Omitted: 0 = runtime default.
+        let resolved = resolve_modules(
+            ProfileBase::Hardened,
+            &ModuleSelection::default(),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(resolved.watchdog_interval_seconds, 0);
+        // Out of range: rejected, naming the bounds. (0 in
+        // the resolved selection is the documented "runtime
+        // default" marker, not a configured interval.)
+        let mut selection = selection_with(ModuleId::M1, true);
+        selection.watchdog_interval_seconds = Some(301);
+        let Err(error) = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+        else {
+            unreachable!()
+        };
+        assert!(error.to_string().contains("between 1 and 300"), "{error}");
+        // Interval without M1: warned, not rejected.
+        let selection = ModuleSelection {
+            watchdog_interval_seconds: Some(10),
+            ..Default::default()
+        };
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .any(|w| w.contains("m1-interval-seconds is set but m1 is not enabled")),
+            "warnings: {:?}",
+            resolved.warnings
+        );
     }
 
     /// Grupo 3 drive-by fix: R7 (Grupo 2) was missing from
