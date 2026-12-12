@@ -126,6 +126,12 @@ pub const MODULE_VERSION: u32 = 1;
 ///   only in mixed/online mode with a configured Cloud project
 ///   number, and online mode does not boot until that transport
 ///   exists — fail-closed by the protector user's design.
+/// * A2 is at version 2: Grupo 6 implemented the client hooks
+///   of anonymized threat reporting (panel-kind events, bounded
+///   local queue with coalescing and counted drops, report
+///   attempted before M4 wipe+close with a 2 s bound). The
+///   server/panel transport is a documented Fase 3 hook; events
+///   queue locally until it exists.
 /// * M3 is at version 2: Grupo 3 audited every site where
 ///   key/plaintext material outlived its use and shortened
 ///   the window (volatile table wipe, zeroizing library
@@ -159,8 +165,8 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::M2
         | ModuleId::M3
         | ModuleId::M4
-        | ModuleId::A1 => 2,
-        ModuleId::A2 => MODULE_VERSION,
+        | ModuleId::A1
+        | ModuleId::A2 => 2,
     }
 }
 
@@ -490,9 +496,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::A2,
         kind: ModuleKind::Attestation,
         name: "Reporte de amenazas",
-        description: "La app envía al servidor (anonimizado) qué señales saltaron y cuándo, para que el desarrollador vea los ataques. Sin datos del usuario.",
-        cost: "Una llamada de red por evento.",
-        requires: "Internet para enviar. Sin conexión, los eventos se pierden o se guardan para después (lo decide el grupo A2).",
+        description: "La app registra qué señales saltaron y cuándo, anonimizado (tipo de amenaza, momento, versión de la app y huella anónima del dispositivo como hash; sin nombres, correos ni contenido de usuarios), para que el desarrollador vea los ataques en el panel. Apagado por defecto. El servidor y el panel son Fase 3: hoy los eventos se encolan en el dispositivo (tope de 128, los repetidos se agrupan, el exceso descarta los más viejos contándolo) y quedan listos para enviar; no sobreviven al cierre del proceso.",
+        cost: "Una llamada de red por envío cuando exista el servidor; en el dispositivo, una cola acotada en memoria.",
+        requires: "Nada para registrar; internet y el servidor de Fase 3 para enviar. Con M4 en cierre, el envío se intenta antes de borrar y cerrar, con un límite de 2 segundos, o no se envía.",
         incompatible_with: "Nada. Con M4 (cierre): el reporte se envía antes de cerrar o no se envía.",
     },
 ];
@@ -937,6 +943,38 @@ impl Default for A1Outcome {
     }
 }
 
+/// Grupo 6 (A2): what threat-reporting wiring this build
+/// carries, for the production evidence. The queue bound and
+/// coalescing window are the client core's constants; the
+/// transport names the Fase 3 hook honestly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct A2Outcome {
+    /// Maximum queued events (oldest dropped first, counted).
+    pub queue_cap: usize,
+    /// Same-kind repeats inside this window coalesce.
+    pub coalesce_window_ms: u64,
+    /// Pre-close report attempt bound, in seconds (M4 + A2).
+    pub report_before_close_timeout_seconds: u64,
+    /// Transport state: `none_fase3_hook` in Fase 1.
+    pub transport: String,
+    /// Exact reason A2 did not apply, when selected but not
+    /// applied (`None` when applied or not selected).
+    pub not_applied_reason: Option<String>,
+}
+
+impl Default for A2Outcome {
+    fn default() -> Self {
+        Self {
+            queue_cap: nexora_shield_attestation::THREAT_QUEUE_CAP,
+            coalesce_window_ms: nexora_shield_attestation::THREAT_COALESCE_WINDOW_MS,
+            report_before_close_timeout_seconds:
+                nexora_shield_attestation::REPORT_BEFORE_CLOSE_TIMEOUT.as_secs(),
+            transport: "none_fase3_hook".to_owned(),
+            not_applied_reason: None,
+        }
+    }
+}
+
 /// One selected module that did NOT apply, with the exact reason
 /// the run itself recorded. This is the evidence that a selected
 /// module is never silently presented as applied: a selected
@@ -985,6 +1023,9 @@ pub struct ModuleApplication {
     /// build (effective validation mode always recorded),
     /// carried into the production evidence.
     pub a1: A1Outcome,
+    /// Grupo 6 (A2): threat-reporting wiring record for this
+    /// build, carried into the production evidence.
+    pub a2: A2Outcome,
 }
 
 impl ModuleApplication {
@@ -1098,11 +1139,40 @@ impl ModuleApplication {
         v1: V1Outcome,
         a1: A1Outcome,
     ) -> Self {
+        Self::from_selection_transform_assets_v1_a1_and_a2(
+            selection,
+            transform,
+            guard_bound,
+            o4,
+            v1,
+            a1,
+            A2Outcome::default(),
+        )
+    }
+
+    /// [`Self::from_selection_transform_assets_v1_and_a1`] plus
+    /// the Grupo 6 A2 wiring outcome: A2 applies when selected
+    /// and the guard is bound (the runtime reads the applied
+    /// list from the signed manifest and only then queues
+    /// events). No server is required to apply — queueing is
+    /// the Fase 1 behaviour; delivery is the Fase 3 hook.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one branch per module, kept together so the record rules read in one place
+    pub fn from_selection_transform_assets_v1_a1_and_a2(
+        selection: &ResolvedModuleSelection,
+        transform: &TransformModuleOutcome,
+        guard_bound: bool,
+        o4: O4Outcome,
+        v1: V1Outcome,
+        a1: A1Outcome,
+        a2: A2Outcome,
+    ) -> Self {
         let mut application = Self {
             o4,
             o3: transform.o3.clone(),
             v1,
             a1,
+            a2,
             ..Self::default()
         };
         for id in &selection.enabled {
@@ -1298,14 +1368,26 @@ impl ModuleApplication {
                         selection.response_for(*id),
                     ));
                 }
+                // Grupo 6 (A2): applied when selected and the
+                // guard is bound — the runtime then queues
+                // anonymized events for the Fase 3 transport
+                // hook. Without a bound guard there is no
+                // signed selection to queue from.
                 ModuleId::A2 => {
-                    application.not_applied.push(ModuleNotApplied {
-                        id: *id,
-                        reason: format!(
-                            "module {} is selected but its behaviour is not implemented yet (Fase 1 group pending)",
-                            id.as_str()
-                        ),
-                    });
+                    if guard_bound {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
+                    } else {
+                        let reason = "integrity guard was not bound for this build; the runtime has no signed manifest to read the applied modules from"
+                            .to_owned();
+                        application.a2.not_applied_reason = Some(reason.clone());
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    }
                 }
             }
         }
@@ -1583,7 +1665,7 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
         && resolved.enabled.contains(&ModuleId::A2)
     {
         resolved.warnings.push(
-            "m4 closes the app on capture and a2 is enabled: the a2 report is sent before closing or not sent at all"
+            "m4 closes the app on capture and a2 is enabled: the a2 report is attempted before the wipe and close, bounded to 2 seconds, or not sent at all (queued events do not survive the close)"
                 .to_owned(),
         );
     }
@@ -2615,6 +2697,58 @@ mod tests {
                 .any(|warning| warning.contains("will not start")),
             "{:?}",
             online.warnings
+        );
+    }
+
+    /// Grupo 6 (A2): applied v2 when selected with the guard
+    /// bound (queueing is the Fase 1 behaviour; delivery is
+    /// the Fase 3 hook), not applied with the exact reason
+    /// without it, and off in every preset.
+    #[test]
+    fn a2_applies_when_selected_with_guard_bound() {
+        assert_eq!(module_version(ModuleId::A2), 2);
+        for base in [
+            ProfileBase::Standard,
+            ProfileBase::Hardened,
+            ProfileBase::Maximum,
+            ProfileBase::Custom,
+        ] {
+            assert!(
+                !preset_modules(base).contains(&ModuleId::A2),
+                "a2 stays off by default in {base:?}"
+            );
+        }
+        let resolved = resolve_modules(
+            ProfileBase::Custom,
+            &selection_with(ModuleId::A2, true),
+            ValidationMode::Local,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let applied = ModuleApplication::from_selection_and_transform(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+        );
+        assert!(
+            applied
+                .applied
+                .iter()
+                .any(|module| module.id == "a2" && module.version == 2),
+            "{applied:?}"
+        );
+        assert_eq!(applied.a2.queue_cap, 128);
+        assert_eq!(applied.a2.report_before_close_timeout_seconds, 2);
+        let unbound = ModuleApplication::from_selection_and_transform(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            false,
+        );
+        assert!(unbound.applied.iter().all(|module| module.id != "a2"));
+        assert!(
+            unbound.not_applied.iter().any(|module| {
+                module.id == ModuleId::A2 && module.reason.contains("guard was not bound")
+            }),
+            "{unbound:?}"
         );
     }
 }

@@ -1221,7 +1221,7 @@ pub fn execute_production_apk(
     // at staging, and the same record goes into the production
     // evidence below. Derived here, after the guard is bound, so
     // the record describes the build that ships.
-    let module_application = crate::ModuleApplication::from_selection_transform_assets_v1_and_a1(
+    let module_application = crate::ModuleApplication::from_selection_transform_assets_v1_a1_and_a2(
         context.selectors().modules(),
         &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
         // R6 applies only when the signed guard is bound (it is,
@@ -1259,6 +1259,9 @@ pub fn execute_production_apk(
             transport: "none_fase3_hook".to_owned(),
             not_applied_reason: None,
         },
+        // Grupo 6 (A2): queue bound, coalescing window and
+        // pre-close timeout from the client core constants.
+        crate::A2Outcome::default(),
     );
     let plan = plan.with_module_application(module_application.clone());
 

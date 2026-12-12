@@ -584,6 +584,12 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
             })?,
         );
         object.insert(
+            "a2_threat_report".to_owned(),
+            serde_json::to_value(&input.modules.a2).map_err(|_| {
+                crate::CoreError::InvalidRequest("production evidence encoding failed".into())
+            })?,
+        );
+        object.insert(
             "validation_mode".to_owned(),
             serde_json::Value::String(input.modules.a1.validation_mode.clone()),
         );

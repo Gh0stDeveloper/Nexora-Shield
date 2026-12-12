@@ -53,7 +53,7 @@ pub const BRIDGE_JNI_METHODS: [RegisteredJniMethod; 2] = [
 /// Runtime registrations bound to the `NativeShield` JNI surface:
 /// the entries `JNI_OnLoad` registers before a protected image is
 /// sealed or verified.
-pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 19] = [
+pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 20] = [
     RegisteredJniMethod {
         name: "nBind",
         signature: "(Ljava/lang/String;)V",
@@ -149,11 +149,16 @@ pub const RUNTIME_JNI_METHODS: [RegisteredJniMethod; 19] = [
         signature: "()[B",
         function: "nx_get_attestation_evidence",
     },
+    RegisteredJniMethod {
+        name: "nGetThreatReportEvidence",
+        signature: "()[B",
+        function: "nx_get_threat_report_evidence",
+    },
 ];
 
 /// The full registration table, in registration order: bridge
 /// first, then the runtime surface. `JNI_OnLoad` registers exactly
-/// these (name, signature) pairs — in the Android build all twenty-one,
+/// these (name, signature) pairs — in the Android build all twenty-two,
 /// in a build without `android-runtime` only the two bridge entries
 /// (see `jni_onload::registrations`).
 #[must_use]
@@ -209,9 +214,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_has_twenty_one_entries_in_registration_order() {
+    fn table_has_twenty_two_entries_in_registration_order() {
         let methods = registered_jni_methods();
-        assert_eq!(methods.len(), 21);
+        assert_eq!(methods.len(), 22);
         assert_eq!(methods[0].name, "nativeRuntimeApiVersion");
         assert_eq!(methods[1].name, "nativeAbiCode");
         assert_eq!(methods[2].name, "nBind");
@@ -225,13 +230,14 @@ mod tests {
         assert_eq!(methods[18].name, "nSecureWindowEnabled");
         assert_eq!(methods[19].name, "nGetMemoryEvidence");
         assert_eq!(methods[20].name, "nGetAttestationEvidence");
+        assert_eq!(methods[21].name, "nGetThreatReportEvidence");
         // No duplicate Java method names: a duplicate would make
         // `RegisterNatives` register the second entry over the
         // first and hide the real implementation.
         let mut names: Vec<&str> = methods.iter().map(|method| method.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 22);
     }
 
     #[test]

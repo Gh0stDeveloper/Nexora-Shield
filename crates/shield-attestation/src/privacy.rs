@@ -1,4 +1,5 @@
 use crate::server::AttestationRequest;
+use crate::threat_report::ThreatEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -12,6 +13,16 @@ pub enum PrivacyDataCategory {
     ProviderId,
     OpaqueAttestationToken,
     SessionChallenge,
+    /// Fase 1 Grupo 6 (A2) panel fields: what fired.
+    ThreatKind,
+    /// When it fired (unix ms).
+    EventTime,
+    /// App version code that was attacked.
+    AppVersion,
+    /// Anonymous device fingerprint: a SHA-256 hash, never a
+    /// raw identifier. Pseudonymous by design (the panel
+    /// counts distinct devices), app-scoped, and irreversible.
+    AnonymousDeviceHash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +59,31 @@ impl PrivacyAudit {
         PrivacyAuditReport {
             categories,
             raw_attestation_token_bytes: request.evidence.token.len(),
+            free_form_device_metadata_fields: 0,
+            stable_device_identifier_fields: 0,
+        }
+    }
+
+    /// Audit one A2 threat event (Fase 1 Grupo 6): the event
+    /// type carries only panel fields — kind, moment, app
+    /// version, anonymous hash — so there is no free-form
+    /// metadata and no stable raw identifier to report. The
+    /// fingerprint counts as an anonymous hash category, not
+    /// an identifier field: the raw device id is hashed at
+    /// collection and never stored.
+    #[must_use]
+    pub fn inspect_threat_event(event: &ThreatEvent) -> PrivacyAuditReport {
+        let mut categories = BTreeSet::from([
+            PrivacyDataCategory::ThreatKind,
+            PrivacyDataCategory::EventTime,
+            PrivacyDataCategory::AppVersion,
+        ]);
+        if event.device_fingerprint.is_some() {
+            categories.insert(PrivacyDataCategory::AnonymousDeviceHash);
+        }
+        PrivacyAuditReport {
+            categories,
+            raw_attestation_token_bytes: 0,
             free_form_device_metadata_fields: 0,
             stable_device_identifier_fields: 0,
         }

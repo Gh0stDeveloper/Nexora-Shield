@@ -1,8 +1,8 @@
 use super::{image, reject};
 use crate::memory_guard::{
-    decide_capture, execute_capture, grave_signal, heartbeat_degraded, parse_executable_regions,
-    terminate_process, watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat,
-    MemoryEvidence, MemoryModuleConfig, RegionBaseline,
+    decide_capture, grave_signal, heartbeat_degraded, parse_executable_regions, terminate_process,
+    watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
+    MemoryModuleConfig, RegionBaseline,
 };
 use crate::obfuscated_messages::{
     MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED, MSG_APK_GUARD_ALREADY_INITIALIZED,
@@ -18,8 +18,9 @@ use jni::{
     JNIEnv,
 };
 use nexora_shield_attestation::{
-    evaluate_a1, A1ClientConfig, ClientAttestationState, ClientValidationMode,
-    NoAttestationProvider, NoServerTransport,
+    anonymous_device_fingerprint, evaluate_a1, report_before_close, threat_kind_for_signal,
+    A1ClientConfig, ClientAttestationState, ClientValidationMode, NoAttestationProvider,
+    NoServerThreatTransport, NoServerTransport, ThreatEvent, ThreatEventQueue,
 };
 use nexora_shield_integrity::{
     CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest, ValidationMode,
@@ -89,6 +90,13 @@ struct ActiveGuard {
     /// protected-use points throttled like R6.
     a1_state: Mutex<ClientAttestationState>,
     a1_last_check: Mutex<Option<Instant>>,
+    /// Fase 1 Grupo 6 (A2): bounded anonymized threat-event
+    /// queue (`nGetThreatReportEvidence`), the anonymous
+    /// device fingerprint hashed at startup (raw ANDROID_ID
+    /// never stored), and the app version code events carry.
+    threat_queue: Mutex<ThreatEventQueue>,
+    device_fingerprint: Option<String>,
+    app_version_code: u64,
 }
 
 /// Grupo 3 watchdog state, shared between the two watcher
@@ -336,6 +344,12 @@ fn r6_check(active: &ActiveGuard) -> Result<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
     if !clean {
+        // Fase 1 Grupo 6 (A2): a failed live re-verification
+        // is an app-modification event.
+        enqueue_threats(
+            active,
+            [("r6", "integrity.live_reverify_failed")].into_iter(),
+        );
         match response {
             ModuleResponse::Close => {
                 crate::content_decrypt::poison_content_derivation();
@@ -345,11 +359,7 @@ fn r6_check(active: &ActiveGuard) -> Result<()> {
                 // capture response is wipe + terminate, not
                 // just poison + deny.
                 if active.memory.config.m4 == Some(ModuleResponse::Close) {
-                    execute_capture(
-                        CaptureAction::WipeAndClose,
-                        crate::content_decrypt::wipe_live_key_material,
-                        terminate_process,
-                    );
+                    capture_close(active);
                 }
                 return Err(RuntimeError::obfuscated(
                     MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION,
@@ -565,6 +575,130 @@ pub(crate) extern "system" fn nx_get_attestation_evidence(
     }
 }
 
+/// Fase 1 Grupo 6 (A2): queue one anonymized event per fired
+/// signal that has a panel kind, when A2 is applied. Off means
+/// nothing is recorded for reporting. Coalescing and the cap
+/// live in the queue core.
+fn enqueue_threats<'a>(active: &ActiveGuard, signals: impl Iterator<Item = (&'a str, &'a str)>) {
+    if !active.guard.a2_applied {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        });
+    let mut queue = active
+        .threat_queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (module, code) in signals {
+        if let Some(kind) = threat_kind_for_signal(module, code) {
+            queue.push(ThreatEvent::new(
+                kind,
+                now_ms,
+                active.app_version_code,
+                active.device_fingerprint.clone(),
+            ));
+        }
+    }
+}
+
+/// Fase 1 Grupo 6 (M4 + A2 ordering, plan §2.3): attempt the
+/// threat report BEFORE the wipe and close, bounded by the
+/// core's 2 s timeout, or not at all. Fase 1's transport
+/// reports no server with the exact reason and returns
+/// immediately, so the close is never delayed today; the
+/// ordering is the same one the Fase 3 transport will run
+/// under. A failed report never prevents wipe + close.
+fn capture_close(active: &ActiveGuard) {
+    let mut queue = active
+        .threat_queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    report_before_close(
+        &mut queue,
+        &NoServerThreatTransport,
+        crate::content_decrypt::wipe_live_key_material,
+        terminate_process,
+    );
+}
+
+/// JNI entry: `NativeShield.nGetThreatReportEvidence()[B`
+/// (Fase 1 Grupo 6, A2). Returns the local queue record as
+/// JSON bytes — cap, dropped count and the queued anonymized
+/// events — or `null` when A2 is not applied. Local
+/// in-process state; the events themselves are the
+/// anonymized panel shape, nothing personal to leak.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_get_threat_report_evidence(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = GUARD.get()?;
+        if !guard.guard.a2_applied {
+            return None;
+        }
+        let queue = guard
+            .threat_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        serde_json::to_vec(&serde_json::json!({
+            "queue_cap": queue.cap(),
+            "queued": queue.len(),
+            "dropped": queue.dropped(),
+            "transport": "none_fase3_hook",
+            "events": queue.events(),
+        }))
+        .ok()
+    }));
+    match result {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Read ANDROID_ID for the A2 anonymous fingerprint. Fail-open
+/// (`None` on any failure, exception cleared): reporting must
+/// never break the boot. The caller hashes it immediately.
+fn android_id(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Option<String> {
+    let resolver = env
+        .call_method(
+            context,
+            "getContentResolver",
+            "()Landroid/content/ContentResolver;",
+            &[],
+        )
+        .and_then(jni::objects::JValueOwned::l)
+        .ok()?;
+    if resolver.is_null() {
+        return None;
+    }
+    let key = env.new_string("android_id").ok()?;
+    let value = env.call_static_method(
+        "android/provider/Settings$Secure",
+        "getString",
+        "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;",
+        &[
+            JValue::Object(&resolver),
+            JValue::Object(&JObject::from(key)),
+        ],
+    );
+    let Ok(value) = value.and_then(jni::objects::JValueOwned::l) else {
+        let _ = env.exception_clear();
+        return None;
+    };
+    if value.is_null() {
+        return None;
+    }
+    let text = JString::from(value);
+    let owned = env.get_string(&text).ok()?.to_str().ok()?.to_owned();
+    Some(owned).filter(|id| !id.is_empty())
+}
+
 /// Fase 1 Grupo 3 (M1): spawn the two watchdog threads,
 /// offset by half an interval so an observation lands roughly
 /// every half interval and each watcher sees the other's
@@ -744,18 +878,23 @@ fn apply_memory_tick(active: &ActiveGuard, outcome: crate::memory_guard::MemoryT
     if outcome.deny_operation {
         active.memory.deny_sticky.store(true, Ordering::SeqCst);
     }
-    // Grupo 3 (M4): the tick's capture action executes after
-    // the evidence is stored below — except the close, which
-    // must not wait: wipe and terminate now. (The evidence
-    // record dies with the process either way; A2 reporting
-    // before close is another group's ordering problem,
-    // warned at protect time.)
+    // Fase 1 Grupo 6 (A2): the tick's synthetic M1/M2 signals
+    // queue here (the R signals already queued in
+    // evaluate_and_store).
+    enqueue_threats(
+        active,
+        outcome
+            .evidence
+            .signals
+            .iter()
+            .filter(|signal| signal.module == "m1" || signal.module == "m2")
+            .map(|signal| (signal.module.as_str(), signal.code.as_str())),
+    );
+    // Grupo 3 (M4) + Grupo 6 (A2): the close attempts the
+    // threat report first (bounded), then wipes and
+    // terminates — report before close or not at all.
     if outcome.capture_action == CaptureAction::WipeAndClose {
-        execute_capture(
-            outcome.capture_action,
-            crate::content_decrypt::wipe_live_key_material,
-            terminate_process,
-        );
+        capture_close(active);
     }
     *active
         .memory
@@ -938,6 +1077,12 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         ))
     };
     let application_id = package.clone();
+    // Fase 1 Grupo 6 (A2): hash the device id at collection;
+    // the raw ANDROID_ID never outlives this call. Fail-open:
+    // no id means events carry no fingerprint, never a boot
+    // failure and never a shared placeholder.
+    let device_fingerprint =
+        android_id(env, context).and_then(|id| anonymous_device_fingerprint(&id, &application_id));
     let package = PackageObservation::new(package, version, None).map_err(|_| failed())?;
     let guard = RuntimeApkGuard::verify(
         Path::new(&path),
@@ -992,6 +1137,9 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         memory: MemoryState::new(memory_modules),
         a1_state: Mutex::new(ClientAttestationState::default()),
         a1_last_check: Mutex::new(None),
+        threat_queue: Mutex::new(ThreatEventQueue::default()),
+        device_fingerprint,
+        app_version_code: version,
     })
 }
 
@@ -1021,11 +1169,8 @@ fn apply_capture(active: &ActiveGuard, grave: bool, report_only: bool) -> Captur
     let action = decide_capture(&active.memory.config, grave, report_only);
     match action {
         CaptureAction::WipeAndClose => {
-            execute_capture(
-                action,
-                crate::content_decrypt::wipe_live_key_material,
-                terminate_process,
-            );
+            // Grupo 6 (A2): report attempt before wipe+close.
+            capture_close(active);
         }
         CaptureAction::Degrade => {
             active.memory.deny_sticky.store(true, Ordering::SeqCst);
@@ -1130,6 +1275,16 @@ fn evaluate_and_store(
     observation: &ModuleObservation,
 ) -> nexora_shield_rasp::ModuleOutcome {
     let outcome = active.guard.evaluate_modules(observation);
+    // Fase 1 Grupo 6 (A2): queue anonymized events for what
+    // fired (no-op when A2 is not applied).
+    enqueue_threats(
+        active,
+        outcome
+            .evidence
+            .signals
+            .iter()
+            .map(|signal| (signal.module.as_str(), signal.code.as_str())),
+    );
     *active
         .rasp_evidence
         .lock()

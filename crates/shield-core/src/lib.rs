@@ -85,8 +85,8 @@ pub use keystore_rewrap::{
 };
 pub use modules::{
     default_response_for, module_card, module_version, preset_modules, resolve_modules, A1Outcome,
-    AssetSkipped, MethodSkipped, ModuleApplication, ModuleCard, ModuleChoice, ModuleId, ModuleKind,
-    ModuleNotApplied, ModuleSelection, O3Outcome, O4Outcome, ResolvedModuleSelection,
+    A2Outcome, AssetSkipped, MethodSkipped, ModuleApplication, ModuleCard, ModuleChoice, ModuleId,
+    ModuleKind, ModuleNotApplied, ModuleSelection, O3Outcome, O4Outcome, ResolvedModuleSelection,
     TransformModuleOutcome, V1Outcome, MODULE_REGISTRY, MODULE_VERSION,
 };
 pub use native_container::{

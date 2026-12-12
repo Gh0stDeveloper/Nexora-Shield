@@ -50,6 +50,12 @@ pub struct RuntimeApkGuard {
     /// Fase 1 Grupo 6: the effective validation mode recorded
     /// signed in guard.v1 (plan addendum §8).
     pub validation_mode: ValidationMode,
+    /// Fase 1 Grupo 6 (A2): whether anonymized threat
+    /// reporting was recorded as applied in the signed
+    /// manifest. Only then are events queued; absent means
+    /// A2 off (the default) and nothing is recorded for
+    /// reporting.
+    pub a2_applied: bool,
     policy: CompiledPolicy,
 }
 
@@ -148,6 +154,10 @@ impl RuntimeApkGuard {
                 .iter()
                 .any(|module| module.id == "a1"),
             validation_mode: manifest.validation_mode,
+            a2_applied: manifest
+                .applied_modules
+                .iter()
+                .any(|module| module.id == "a2"),
             policy,
         })
     }

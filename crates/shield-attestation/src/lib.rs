@@ -29,6 +29,7 @@ mod privacy;
 mod rsa;
 mod server;
 mod session;
+mod threat_report;
 mod x509;
 
 pub use attestation::{
@@ -70,4 +71,10 @@ pub use server::{
 pub use session::{
     AttestationChallenge, ChallengeDeriver, ChallengeNonce, ReplayGuard, SessionId,
     DEFAULT_CHALLENGE_TTL_MS, MAX_CHALLENGE_TTL_MS,
+};
+pub use threat_report::{
+    anonymous_device_fingerprint, report_before_close, threat_kind_for_signal,
+    NoServerThreatTransport, ThreatEvent, ThreatEventQueue, ThreatFlushOutcome, ThreatKind,
+    ThreatPushOutcome, ThreatReportTransport, NO_THREAT_SERVER_REASON, REPORT_BEFORE_CLOSE_TIMEOUT,
+    THREAT_COALESCE_WINDOW_MS, THREAT_QUEUE_CAP,
 };

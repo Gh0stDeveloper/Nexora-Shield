@@ -451,6 +451,9 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method private static native nGetAttestationEvidence()[B
 .end method
 
+.method private static native nGetThreatReportEvidence()[B
+.end method
+
 .method public static getR6Evidence()[B
     .registers 1
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetR6Evidence()[B
@@ -475,6 +478,13 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 .method public static getAttestationEvidence()[B
     .registers 1
     invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetAttestationEvidence()[B
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public static getThreatReportEvidence()[B
+    .registers 1
+    invoke-static {{}}, Ldev/nexora/shield/NativeShield;->nGetThreatReportEvidence()[B
     move-result-object v0
     return-object v0
 .end method

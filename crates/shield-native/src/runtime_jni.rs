@@ -36,6 +36,7 @@ use std::{
 /// (bridge first, then this list in order); the table test in
 /// `jni_onload` fails if a (name, signature) pair drifts.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one registration table, kept in symbols.rs order
 pub(crate) fn android_registrations() -> Vec<Registration> {
     vec![
         Registration {
@@ -133,6 +134,11 @@ pub(crate) fn android_registrations() -> Vec<Registration> {
             name: "nGetAttestationEvidence",
             signature: "()[B",
             func: guard::nx_get_attestation_evidence as *mut c_void,
+        },
+        Registration {
+            name: "nGetThreatReportEvidence",
+            signature: "()[B",
+            func: guard::nx_get_threat_report_evidence as *mut c_void,
         },
     ]
 }
