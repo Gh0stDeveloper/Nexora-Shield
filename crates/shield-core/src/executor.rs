@@ -2726,6 +2726,8 @@ mod tests {
                 rename_ran: false,
                 strings_layer_ran: false,
                 strings_layer_disabled_reason: None,
+
+                o3: crate::modules::O3Outcome::default(),
                 opaque_blobs_copied: OpaqueBlobCounts::default(),
                 verifications_passed: Vec::new(),
                 output_sha256: staged_sha256.clone(),
@@ -3049,6 +3051,8 @@ mod tests {
             rename_ran: false,
             strings_layer_ran: false,
             strings_layer_disabled_reason: None,
+
+            o3: crate::modules::O3Outcome::default(),
             opaque_blobs_copied: OpaqueBlobCounts::default(),
             verifications_passed: Vec::new(),
             output_sha256: String::new(),

@@ -384,6 +384,7 @@ fn real_dex_full_rewrite() {
         reports.push(MethodFlowReport {
             method_idx: *method_idx,
             flattened: false,
+            opaque_predicates: 0,
             strings_decoded: 0,
             blocks_before: assessment.blocks,
             skipped_reason: assessment.reason,

@@ -83,6 +83,8 @@ fn dex_result() -> StagedDexResult {
         rename_ran: false,
         strings_layer_ran: false,
         strings_layer_disabled_reason: None,
+
+        o3: nexora_shield_core::O3Outcome::default(),
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: vec!["dex-verified".to_owned()],
         output_sha256: "bb".to_owned(),

@@ -262,6 +262,7 @@ fn flattened_method_with_parameters_keeps_its_arguments() {
         flatten: true,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let (code, report) = rewrite_test_method(&dex, &config, &StringObfuscationPlan::default());
     assert!(report.flattened, "the method must be flattened");
@@ -319,6 +320,7 @@ fn flattened_method_with_reference_parameter_uses_move_object() {
         flatten: true,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let (code, report) = rewrite_test_method(&dex, &config, &StringObfuscationPlan::default());
     assert!(report.flattened);
@@ -375,6 +377,7 @@ fn flattened_method_with_wide_parameter_uses_move_wide() {
         flatten: true,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let (code, report) = rewrite_test_method(&dex, &config, &StringObfuscationPlan::default());
     assert!(report.flattened);
@@ -429,6 +432,7 @@ fn flattened_instance_method_keeps_this_and_arguments() {
         flatten: true,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let (code, report) = rewrite_test_method(&dex, &config, &StringObfuscationPlan::default());
     assert!(report.flattened);
@@ -494,6 +498,7 @@ fn linear_method_with_parameters_keeps_its_arguments() {
         flatten: false,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let (code, report) = rewrite_test_method(&dex, &config, &plan);
     assert!(!report.flattened, "the method must stay linear");

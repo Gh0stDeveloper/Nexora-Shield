@@ -195,6 +195,7 @@ fn verify_flow_rewrite_accepts_relocated_unselected_method() {
         MethodFlowReport {
             method_idx: 0,
             flattened: false,
+            opaque_predicates: 0,
             strings_decoded: 0,
             blocks_before: 1,
             skipped_reason: Some("not selected for flow rewrite".to_owned()),
@@ -202,6 +203,7 @@ fn verify_flow_rewrite_accepts_relocated_unselected_method() {
         MethodFlowReport {
             method_idx: 1,
             flattened: false,
+            opaque_predicates: 0,
             strings_decoded: 0,
             blocks_before: 1,
             skipped_reason: None,

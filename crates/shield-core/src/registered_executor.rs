@@ -959,12 +959,35 @@ impl OrdinaryProductionExecutor {
         // encoding are provisioned independently — `control_flow`
         // for flattening, the O1 selection (`strings`) for string
         // encoding. Either one on provisions a flow config.
+        // Grupo 4 (O3): the flattening layer carries the O3
+        // selection. Marked functions restrict O3 to them
+        // (flatten + opaque predicate); no list under a
+        // flattening profile is the Maximum all-eligible mode
+        // (phone-verified behaviour, V1-marked excluded at
+        // transform time). The selector toggle already encodes
+        // `dex_layers`: O3 off or O3-with-nothing-to-flatten
+        // means `flow_enabled` is false.
+        let modules = context.selectors().modules();
+        let o3 = if flow_enabled && modules.is_enabled(crate::ModuleId::O3) {
+            Some(nexora_shield_dex::O3FlowSelection {
+                mode: if modules.o3_functions.is_empty() {
+                    nexora_shield_dex::O3Mode::AllEligible
+                } else {
+                    nexora_shield_dex::O3Mode::MarkedOnly
+                },
+                functions: modules.o3_functions.iter().cloned().collect(),
+                v1_functions: modules.v1_functions.iter().cloned().collect(),
+            })
+        } else {
+            None
+        };
         let flow = if flow_enabled || strings_enabled {
             Some(FlowLayerConfig {
                 seed: flow_seed,
                 flatten_control_flow: flow_enabled,
                 obfuscate_strings: strings_enabled,
                 excluded_methods,
+                o3,
             })
         } else {
             None
@@ -1053,6 +1076,22 @@ fn strings_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
 /// reason names the module; when O2 is selected but renaming
 /// is off anyway (a direct policy caller contradicting its own
 /// selection), the generic profile reason is the honest one.
+/// Grupo 4 (O3): the exact reason flattening did not run.
+/// Names the module when O3 is not selected, and the empty
+/// marked list when O3 is selected but the profile neither
+/// flattens eligible methods nor marks functions.
+fn flow_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
+    let modules = selectors.modules();
+    if !modules.is_enabled(crate::ModuleId::O3) {
+        "control-flow rewriting disabled: module o3 is not selected for this profile".to_owned()
+    } else if modules.o3_functions.is_empty() {
+        "control-flow rewriting disabled: module o3 is selected but no functions are marked in o3-functions and the profile does not flatten eligible methods"
+            .to_owned()
+    } else {
+        "control-flow rewriting disabled by the requested user profile".to_owned()
+    }
+}
+
 fn rename_off_reason(selectors: &crate::DexSelectorPolicy) -> String {
     if selectors.modules().is_enabled(crate::ModuleId::O2) {
         "DEX renaming disabled by the requested user profile".to_owned()
@@ -1098,8 +1137,26 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // layers off, the reason is the profile, not the missing
         // seed staging reports for a `None` flow config.
         if !context.selectors().control_flow_enabled() {
-            result.flow_disabled_reason =
-                Some("control-flow rewriting disabled by the requested user profile".into());
+            result.flow_disabled_reason = Some(flow_off_reason(context.selectors()));
+        }
+        // Grupo 4 (O3): when O3 was selected but nothing was
+        // obfuscated and staging recorded no reason of its own
+        // (layer never provisioned: no seed, or nothing to
+        // flatten), the exact reason is the flow reason.
+        if context
+            .selectors()
+            .modules()
+            .is_enabled(crate::ModuleId::O3)
+            && result.o3.flattened.is_empty()
+            && result.o3.opaque_predicates == 0
+            && result.o3.not_applied_reason.is_none()
+        {
+            result.o3.not_applied_reason = Some(
+                result
+                    .flow_disabled_reason
+                    .clone()
+                    .unwrap_or_else(|| flow_off_reason(context.selectors())),
+            );
         }
         // Round 11 Fase 1, Grupo 1 (O1): when the string layer did
         // not run because the profile turned it off, the reason
@@ -1118,6 +1175,7 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // one coherent data-protection flow (packing + O4 sealing + runtime plan)
     fn protect_data_and_runtime(
         &self,
         context: &ProductionBuildContext,

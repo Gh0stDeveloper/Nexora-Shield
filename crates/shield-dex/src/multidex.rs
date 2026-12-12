@@ -36,6 +36,36 @@ pub struct MultiDexSet {
 /// behaviour); `Some` runs layers 1b + 2 on the staged units, after
 /// renaming and metadata stripping, inside the same verified staging
 /// transaction.
+/// Grupo 4 (O3): how the flow layer selects methods for
+/// control-flow obfuscation.
+///
+/// * `AllEligible` — the Maximum preset with no marked
+///   functions: flatten every eligible method (the behaviour
+///   verified on Pedro's phone), except V1-marked functions,
+///   which are excluded and recorded. No opaque predicates:
+///   the verified behaviour is unchanged.
+/// * `MarkedOnly` — an explicit `o3-functions` list restricts
+///   O3 to exactly those functions, flattened plus one opaque
+///   predicate + false branch each. A marked function that
+///   fails the structural/register-type guards is refused
+///   whole and recorded with the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum O3Mode {
+    AllEligible,
+    MarkedOnly,
+}
+
+/// Grupo 4 (O3) selection carried on the flow layer: mode
+/// plus the marked function names (`a.b.C.m`, all overloads
+/// of a marked name) and the V1-marked names O3 must never
+/// touch (plan §2.3, enforced at transform time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct O3FlowSelection {
+    pub mode: O3Mode,
+    pub functions: BTreeSet<String>,
+    pub v1_functions: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowLayerConfig {
     /// Deterministic seed for block order and string keys.
@@ -54,6 +84,11 @@ pub struct FlowLayerConfig {
     /// only encodes literals loaded solely by rewritten methods)
     /// never touches it either.
     pub excluded_methods: Vec<BTreeSet<u32>>,
+    /// Grupo 4 (O3): per-function control-flow selection.
+    /// `None` is the legacy/diagnostic lane (flatten follows
+    /// `flatten_control_flow` for every selected method, no
+    /// opaque predicates, no per-method record).
+    pub o3: Option<O3FlowSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -421,6 +421,11 @@ impl ProductionExecutor for FakeExecutor {
                 strings_obfuscated: 0,
                 rename_disabled_reason: None,
                 flow_disabled_reason: None,
+                rename_ran: false,
+                strings_layer_ran: false,
+                strings_layer_disabled_reason: None,
+
+                o3: nexora_shield_core::O3Outcome::default(),
                 // The fake does not run the emitter or per-unit audits:
                 // no opaque blobs were copied and no verifications ran.
                 // The orchestration does not rely on either field.

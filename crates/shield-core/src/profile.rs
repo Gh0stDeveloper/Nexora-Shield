@@ -916,7 +916,7 @@ mod tests {
     /// rename and control-flow still follow the legacy toggles
     /// (O2 gates rename in its own commit).
     #[test]
-    fn dex_layers_follow_o1_and_o2() {
+    fn dex_layers_follow_o1_o2_and_o3() {
         // Standard: rename on, flatten off, strings ON (O1 is in
         // the Standard preset — this is the behaviour change O1
         // lands: Standard used to run no string layer at all).
@@ -936,13 +936,13 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(maximum.dex_layers(), (true, true, true));
         // Custom: the legacy layers keep their always-on default,
-        // but no module is selected — rename (O2) and strings
-        // (O1) both stay off.
+        // but no module is selected — rename (O2), flattening
+        // (O3, Grupo 4) and strings (O1) all stay off.
         let custom = parse_user_profile("profile: custom\n")
             .unwrap_or_else(|_| unreachable!())
             .resolve()
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(custom.dex_layers(), (false, true, false));
+        assert_eq!(custom.dex_layers(), (false, false, false));
         // An explicit `o1: false` turns the string layer off
         // under Standard; the other layers are untouched.
         let no_strings = parse_user_profile("profile: standard\nmodules:\n  o1: false\n")
@@ -956,7 +956,7 @@ mod tests {
             .unwrap_or_else(|_| unreachable!())
             .resolve()
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(with_strings.dex_layers(), (false, true, true));
+        assert_eq!(with_strings.dex_layers(), (false, false, true));
         // An explicit `o2: false` turns renaming off under
         // Standard; the string layer is untouched.
         let no_rename = parse_user_profile("profile: standard\nmodules:\n  o2: false\n")
@@ -970,15 +970,40 @@ mod tests {
             .unwrap_or_else(|_| unreachable!())
             .resolve()
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(with_rename.dex_layers(), (true, true, false));
-        // `control-flow: true` under Standard turns flattening on
-        // without touching the string layer (no longer bundled).
+        assert_eq!(with_rename.dex_layers(), (true, false, false));
+        // Grupo 4 (O3): `control-flow: true` under Standard no
+        // longer flattens on its own — flattening is O3's layer
+        // and O3 is not in the Standard preset (the O2 wart,
+        // closed for O3 the same way).
         let full_standard =
             parse_user_profile("profile: standard\nprotections:\n  control-flow: true\n")
                 .unwrap_or_else(|_| unreachable!())
                 .resolve()
                 .unwrap_or_else(|_| unreachable!());
-        assert_eq!(full_standard.dex_layers(), (true, true, true));
+        assert_eq!(full_standard.dex_layers(), (true, false, true));
+        // Grupo 4 (O3): marked functions turn flattening on
+        // under Standard (marked-only mode).
+        let marked = parse_user_profile(
+            "profile: standard\nmodules:\n  o3: true\n  o3-functions: com.example.Lic.check\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(marked.dex_layers(), (true, true, true));
+        // O3 selected with nothing marked and no flattening
+        // profile flattens nothing (recorded with its reason).
+        let unmarked = parse_user_profile("profile: standard\nmodules:\n  o3: true\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(unmarked.dex_layers(), (true, false, true));
+        // An explicit `o3: false` turns Maximum's flattening
+        // off; the preset default no longer overrides it.
+        let no_o3 = parse_user_profile("profile: maximum\nmodules:\n  o3: false\n")
+            .unwrap_or_else(|_| unreachable!())
+            .resolve()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(no_o3.dex_layers(), (true, false, true));
     }
 
     /// Round 10 phase B: `require-hardware-keystore` parses as a

@@ -67,7 +67,7 @@ pub use model::{
 };
 pub use multidex::{
     canonical_dex_index, canonical_dex_name, DexInput, DexRewriteOutput, DexUnit, FlowLayerConfig,
-    MultiDexRewriteConfig, MultiDexSet,
+    MultiDexRewriteConfig, MultiDexSet, O3FlowSelection, O3Mode,
 };
 pub use ownership::{
     descriptor_to_dotted, dotted_to_descriptor, package_of, package_of_dotted, Ownership,

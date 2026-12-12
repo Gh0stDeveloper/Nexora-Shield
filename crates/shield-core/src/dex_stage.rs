@@ -3,6 +3,7 @@
 
 use crate::apk_compat::ClassReferenceChange;
 use crate::dex_selection::DexTransformOptions;
+use crate::modules::{MethodSkipped, O3Outcome};
 use crate::obfuscation_inventory::{
     build_inventory_for_apk, inventory_rename_selection, unresolvable_reflection_blockers,
     ObfuscationExclusionSummary, ObfuscationInventory, ObfuscationInventorySummary,
@@ -15,7 +16,7 @@ use nexora_shield_dex::{
     is_literal_only_string, non_code_string_refs, rebuild_with_code_and_renames, rewrite_method,
     structurally_rewritable, verify_flow_rewrite, CompatibilityAnalyzer, DexInput, DexParser,
     DexRewriteOutput, DexValidator, DexWriter, FlowConfig, FlowLayerConfig, MethodFlowReport,
-    MultiDexRewriteConfig, MultiDexSet, NewCode, ReflectionAllowlist, ReflectionSymbol,
+    MultiDexRewriteConfig, MultiDexSet, NewCode, O3Mode, ReflectionAllowlist, ReflectionSymbol,
     RenameConfig, Selection, StringObfuscationPlan, SHARED_MEMBER_NAME_ERROR,
 };
 use nexora_shield_package::{
@@ -80,6 +81,10 @@ pub struct StagedDexResult {
     /// the selection wording; staging records the layer's own
     /// reason and the executor refines it.
     pub strings_layer_disabled_reason: Option<String>,
+    /// Grupo 4 (O3): per-method control-flow record (mode,
+    /// flattened, opaque predicates, refused with reasons,
+    /// V1-marked excluded, marked names not found).
+    pub o3: O3Outcome,
     /// Opaque blobs the emitter copied into the staged DEX units, per
     /// map-list type. Zero when a unit was produced without an emitter
     /// pass (byte-identical round-trip).
@@ -319,6 +324,8 @@ pub struct FlowLayersOutcome {
     pub strings_skipped_by_reason: BTreeMap<String, usize>,
     /// Set when string encoding was unavailable for a unit.
     pub strings_disabled_reason: Option<String>,
+    /// Grupo 4 (O3): per-method outcome across all units.
+    pub o3: O3Outcome,
     /// Per-DEX outcome, in canonical DEX order.
     pub units: Vec<FlowLayerUnit>,
 }
@@ -597,6 +604,56 @@ fn is_authority_shaped(value: &str) -> bool {
 ///
 /// Shared by the diagnostic `transform_dex` and the production
 /// staging path (`stage_dex_rewrite_internal`): the same code,
+/// Grupo 4 (O3): qualified name of a method in the ORIGINAL
+/// (pre-rename) DEX: `Lcom/example/C;` + `m` -> `com.example.C.m`.
+/// Marked `o3-functions`/`v1-functions` names refer to the
+/// app's own names, so matching runs against the original
+/// units, never the renamed staging units. All overloads of a
+/// marked name match (the name carries no signature).
+fn qualified_method_name(dex: &nexora_shield_dex::DexFile, method_idx: u32) -> Option<String> {
+    let method = dex.methods.get(method_idx as usize)?;
+    let class = dex.types.get(method.class_idx as usize)?;
+    let descriptor = &dex.strings.get(class.descriptor_idx as usize)?.value;
+    let name = &dex.strings.get(method.name_idx as usize)?.value;
+    let class_name = descriptor
+        .strip_prefix('L')
+        .and_then(|rest| rest.strip_suffix(';'))
+        .unwrap_or(descriptor)
+        .replace('/', ".");
+    Some(format!("{class_name}.{name}"))
+}
+
+/// Original qualified method names per unit, in unit order.
+fn original_method_names(set: &MultiDexSet) -> Vec<BTreeMap<u32, String>> {
+    set.units
+        .iter()
+        .map(|unit| {
+            (0..unit.dex.methods.len())
+                .filter_map(|index| {
+                    let method_idx = u32::try_from(index).ok()?;
+                    qualified_method_name(&unit.dex, method_idx).map(|name| (method_idx, name))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Normalize a marked function name: accept both the canonical
+/// `com.example.C.m` and the descriptor form
+/// `Lcom/example/C;.m`.
+fn normalize_function_name(marked: &str) -> String {
+    let marked = marked.trim();
+    if let Some((descriptor, name)) = marked.split_once(';') {
+        let class_name = descriptor
+            .strip_prefix('L')
+            .unwrap_or(descriptor)
+            .replace('/', ".");
+        format!("{class_name}{name}")
+    } else {
+        marked.to_owned()
+    }
+}
+
 /// verification and evidence, so a layer that runs in the diagnostic
 /// cannot silently differ in production. `units` are the rewritten
 /// (renamed + metadata-stripped) units, re-parsed from
@@ -637,6 +694,7 @@ fn apply_flow_and_string_layers(
     reflection_allowlist: Option<&ReflectionAllowlist>,
     manifest_excluded_values: &BTreeSet<String>,
     opaque_blobs_copied: &mut OpaqueBlobCounts,
+    original_names: &[BTreeMap<u32, String>],
 ) -> Result<FlowLayersOutcome> {
     // Layers 1b + 2 per unit: string plan, table patches, flow
     // rewrite, emitter rebuild, verification. Asset renames stay on
@@ -651,7 +709,31 @@ fn apply_flow_and_string_layers(
         flatten: flow.flatten_control_flow,
         decode_strings: flow.obfuscate_strings,
         seed: flow.seed,
+        opaque_predicates: false,
     };
+    // Grupo 4 (O3): normalized marked sets, matched against
+    // original method names. `None` keeps the legacy lane.
+    let o3_sets = flow.o3.as_ref().map(|o3| {
+        (
+            o3.mode,
+            o3.functions
+                .iter()
+                .map(|name| normalize_function_name(name))
+                .collect::<BTreeSet<_>>(),
+            o3.v1_functions
+                .iter()
+                .map(|name| normalize_function_name(name))
+                .collect::<BTreeSet<_>>(),
+        )
+    });
+    let mut o3_outcome = O3Outcome {
+        mode: o3_sets.as_ref().map(|(mode, _, _)| match mode {
+            O3Mode::AllEligible => "all_eligible".to_owned(),
+            O3Mode::MarkedOnly => "marked_only".to_owned(),
+        }),
+        ..O3Outcome::default()
+    };
+    let mut o3_marked_found: BTreeSet<String> = BTreeSet::new();
     let mut outcome = FlowLayersOutcome {
         flattened_methods: 0,
         methods_skipped: 0,
@@ -659,6 +741,7 @@ fn apply_flow_and_string_layers(
         strings_skipped: 0,
         strings_skipped_by_reason: BTreeMap::new(),
         strings_disabled_reason: None,
+        o3: O3Outcome::default(),
         units: Vec::with_capacity(units.len()),
     };
     for (index, (name, dex)) in units.iter().enumerate() {
@@ -670,12 +753,56 @@ fn apply_flow_and_string_layers(
             .get(index)
             .cloned()
             .unwrap_or_default();
+        // Grupo 4 (O3): per-method candidate decision. A
+        // V1-marked function never receives O3 (plan §2.3,
+        // enforced here at transform time, not only at
+        // selection validation) and is recorded as excluded.
+        let names_here = original_names.get(index);
+        let mut o3_candidates: BTreeSet<u32> = BTreeSet::new();
+        if let Some((mode, functions, v1_functions)) = &o3_sets {
+            for method_idx in &selection.methods {
+                let Some(name) = names_here.and_then(|names| names.get(method_idx)) else {
+                    continue;
+                };
+                if functions.contains(name) {
+                    o3_marked_found.insert(name.clone());
+                }
+                if v1_functions.contains(name) {
+                    if !o3_outcome.excluded_v1.contains(name) {
+                        o3_outcome.excluded_v1.push(name.clone());
+                    }
+                    continue;
+                }
+                let candidate = match mode {
+                    O3Mode::AllEligible => true,
+                    O3Mode::MarkedOnly => functions.contains(name),
+                };
+                if candidate {
+                    o3_candidates.insert(*method_idx);
+                }
+            }
+        }
+        let config_for = |method_idx: u32| -> FlowConfig {
+            match &o3_sets {
+                None => flow_config.clone(),
+                Some((mode, _, _)) => {
+                    let candidate = o3_candidates.contains(&method_idx);
+                    FlowConfig {
+                        flatten: candidate,
+                        decode_strings: flow.obfuscate_strings,
+                        seed: flow.seed,
+                        opaque_predicates: candidate && *mode == O3Mode::MarkedOnly,
+                    }
+                }
+            }
+        };
         let structurally: BTreeSet<u32> = selection
             .methods
             .iter()
             .copied()
             .filter(|method| {
-                !excluded.contains(method) && structurally_rewritable(dex, *method, &flow_config)
+                !excluded.contains(method)
+                    && structurally_rewritable(dex, *method, &config_for(*method))
             })
             .collect();
         let asset_excluded_here = asset_excluded.get(name).cloned().unwrap_or_default();
@@ -711,7 +838,7 @@ fn apply_flow_and_string_layers(
         let rewrite_set: BTreeSet<u32> = structurally
             .iter()
             .copied()
-            .filter(|method| assess_method(dex, *method, &flow_config, &plan).rewritable)
+            .filter(|method| assess_method(dex, *method, &config_for(*method), &plan).rewritable)
             .collect();
         // Rebuild the plan against the final rewrite set, so every
         // encoded literal is loaded only by methods that will actually
@@ -770,10 +897,29 @@ fn apply_flow_and_string_layers(
         let mut new_code: BTreeMap<u32, NewCode> = BTreeMap::new();
         let mut reports: Vec<MethodFlowReport> = Vec::new();
         for method_idx in &rewrite_set {
-            let (code, report) = rewrite_method(&reparsed, *method_idx, &flow_config, &plan)
-                .map_err(|error| {
-                    CoreError::InvalidRequest(format!("DEX flow rewrite refused: {error}"))
-                })?;
+            let (code, report) =
+                rewrite_method(&reparsed, *method_idx, &config_for(*method_idx), &plan).map_err(
+                    |error| CoreError::InvalidRequest(format!("DEX flow rewrite refused: {error}")),
+                )?;
+            if o3_candidates.contains(method_idx) {
+                let name = names_here
+                    .and_then(|names| names.get(method_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                if report.flattened {
+                    o3_outcome.flattened.push(name.clone());
+                }
+                o3_outcome.opaque_predicates += report.opaque_predicates;
+                if code.is_none() {
+                    o3_outcome.refused.push(MethodSkipped {
+                        function: name,
+                        reason: report
+                            .skipped_reason
+                            .clone()
+                            .unwrap_or_else(|| "flow rewrite produced no code".into()),
+                    });
+                }
+            }
             if let Some(code) = code {
                 outcome.flattened_methods += usize::from(report.flattened);
                 unit_flattened += usize::from(report.flattened);
@@ -791,12 +937,29 @@ fn apply_flow_and_string_layers(
             // and methods reserved for the executor runtime, which
             // are skipped on purpose and say so.
             let reserved = excluded.contains(method_idx);
-            let assessment = assess_method(dex, *method_idx, &flow_config, &plan);
+            let assessment = assess_method(dex, *method_idx, &config_for(*method_idx), &plan);
+            if o3_candidates.contains(method_idx) {
+                o3_outcome.refused.push(MethodSkipped {
+                    function: names_here
+                        .and_then(|names| names.get(method_idx))
+                        .cloned()
+                        .unwrap_or_default(),
+                    reason: if reserved {
+                        "reserved for the executor runtime".to_owned()
+                    } else {
+                        assessment
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "not rewritable".into())
+                    },
+                });
+            }
             outcome.methods_skipped += 1;
             unit_methods_skipped += 1;
             reports.push(MethodFlowReport {
                 method_idx: *method_idx,
                 flattened: false,
+                opaque_predicates: 0,
                 strings_decoded: 0,
                 blocks_before: assessment.blocks,
                 skipped_reason: if reserved {
@@ -837,6 +1000,34 @@ fn apply_flow_and_string_layers(
             strings_skipped_by_reason: unit_skipped_by_reason,
         });
     }
+    // Grupo 4 (O3): finalize the per-method record — sorted,
+    // deduplicated (overloads share a name), marked names that
+    // matched nothing named, and an exact not-applied reason
+    // when nothing was obfuscated.
+    if let Some((mode, functions, _)) = &o3_sets {
+        o3_outcome.flattened.sort();
+        o3_outcome.flattened.dedup();
+        o3_outcome.excluded_v1.sort();
+        o3_outcome.excluded_v1.dedup();
+        o3_outcome
+            .refused
+            .sort_by(|a, b| a.function.cmp(&b.function).then(a.reason.cmp(&b.reason)));
+        o3_outcome.refused.dedup();
+        o3_outcome.marked_not_found = functions.difference(&o3_marked_found).cloned().collect();
+        if o3_outcome.flattened.is_empty() && o3_outcome.opaque_predicates == 0 {
+            o3_outcome.not_applied_reason = Some(match mode {
+                O3Mode::MarkedOnly => format!(
+                    "no marked o3 function could be obfuscated ({} refused, {} not found; see the o3 record)",
+                    o3_outcome.refused.len(),
+                    o3_outcome.marked_not_found.len()
+                ),
+                O3Mode::AllEligible => {
+                    "no eligible method could be flattened (see the o3 record)".into()
+                }
+            });
+        }
+    }
+    outcome.o3 = o3_outcome;
     Ok(outcome)
 }
 
@@ -1132,6 +1323,9 @@ impl ProductionBuildContext {
             flatten_control_flow: options.flatten_control_flow,
             obfuscate_strings: options.obfuscate_strings,
             excluded_methods: Vec::new(),
+            // Diagnostic lane: no module selection, legacy
+            // flatten behaviour, no O3 record.
+            o3: None,
         };
         let manifest_excluded = manifest_excluded_string_values(&source, &directory);
         let flow_outcome = apply_flow_and_string_layers(
@@ -1144,6 +1338,7 @@ impl ProductionBuildContext {
             rename.reflection_allowlist.as_ref(),
             &manifest_excluded,
             &mut opaque_blobs_copied,
+            &original_method_names(&set),
         )?;
         let flattened_methods = flow_outcome.flattened_methods;
         let methods_skipped = flow_outcome.methods_skipped;
@@ -1696,9 +1891,11 @@ impl ProductionBuildContext {
                 effective_config.reflection_allowlist.as_ref(),
                 &manifest_excluded,
                 &mut result.opaque_blobs_copied,
+                &original_method_names(&set),
             )?;
             result.flattened_methods = outcome.flattened_methods;
             result.strings_obfuscated = outcome.strings_obfuscated;
+            result.o3 = outcome.o3.clone();
             // Round 11 Fase 1, Grupo 1 (O1): the flow-disabled
             // reason no longer carries the string plan's reason —
             // the string layer has its own evidence. When the flow
@@ -1972,6 +2169,8 @@ fn collect_staged_outputs(
         rename_ran: false,
         strings_layer_ran: false,
         strings_layer_disabled_reason: None,
+
+        o3: crate::modules::O3Outcome::default(),
         opaque_blobs_copied: OpaqueBlobCounts::default(),
         verifications_passed: Vec::new(),
         output_sha256: String::new(),

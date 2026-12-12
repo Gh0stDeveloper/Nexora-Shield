@@ -152,6 +152,7 @@ fn provisioned_config() -> MultiDexRewriteConfig {
             flatten_control_flow: false,
             obfuscate_strings: false,
             excluded_methods: Vec::new(),
+            o3: None,
         }),
         reflection_allowlist: None,
         rename_selection: None,

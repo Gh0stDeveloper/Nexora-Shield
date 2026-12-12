@@ -97,6 +97,11 @@ pub const MODULE_VERSION: u32 = 1;
 ///   code-region integrity (signed executable mappings
 ///   re-hashed in the watchdog tick, baseline on first
 ///   sight, hot patch is a grave signal).
+/// * O3 is at version 2: Grupo 4 wired the flattening layer
+///   to the O3 selection (Maximum preset flattens eligible
+///   methods, V1-marked excluded; an explicit `o3-functions`
+///   list restricts O3 to those functions and adds opaque
+///   predicates + false branches).
 /// * O4 is at version 2: Grupo 4 implemented asset
 ///   encryption (AEAD container under the per-asset content
 ///   key, `KeyDomain::Resource`, decrypted on
@@ -120,6 +125,7 @@ pub const fn module_version(id: ModuleId) -> u32 {
     match id {
         ModuleId::O1
         | ModuleId::O2
+        | ModuleId::O3
         | ModuleId::O4
         | ModuleId::R1
         | ModuleId::R2
@@ -327,9 +333,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::O3,
         kind: ModuleKind::Obfuscation,
         name: "Ofuscación de flujo de control",
-        description: "Mete ramas falsas y aplana el flujo de las funciones marcadas, para que el código se lea como un laberinto.",
-        cost: "Sube el tamaño y baja el rendimiento de las funciones marcadas.",
-        requires: "Funciones marcadas por el usuario; nunca se aplica a todo el DEX.",
+        description: "Aplana el flujo de control para que el código se lea como un laberinto. En Maximum sin lista aplana los métodos elegibles (el comportamiento ya verificado en el teléfono), excluyendo siempre las funciones marcadas para V1. Con o3-functions explícito se restringe a esas funciones y añade un predicado opaco con rama falsa a cada una. Un método que no verifica tipos se rehúsa entero y queda registrado con su motivo.",
+        cost: "Sube el tamaño y baja el rendimiento de las funciones aplanadas.",
+        requires: "En Maximum viene activado; fuera de Maximum, funciones marcadas en o3-functions. Sin lista y sin Maximum no aplana nada.",
         incompatible_with: "V1 sobre la misma función: una función lleva O3 o V1, nunca las dos.",
     },
     ModuleCard {
@@ -658,13 +664,20 @@ impl ResolvedModuleSelection {
     /// * `strings` follows O1 exactly — O1 on means the string
     ///   layer applies, O1 off means it does not. The legacy
     ///   `control-flow` toggle no longer bundles the strings
-    ///   layer; it controls flattening only (O3's layer, wired
-    ///   by its group later).
+    ///   layer; it controls flattening only.
+    /// * flattening follows O3 (Grupo 4): O3 off means no
+    ///   flattening whatever the legacy toggle says (the O2
+    ///   wart, closed for O3 the same way). O3 on flattens
+    ///   when the profile flattens eligible methods (Maximum's
+    ///   default, no marked functions — the phone-verified
+    ///   behaviour) or when functions are marked in
+    ///   `o3-functions` (which restricts O3 to them). O3 on
+    ///   with neither flattens nothing and records why.
     #[must_use]
     pub fn dex_layers(&self, rename: bool, control_flow: bool) -> (bool, bool, bool) {
         (
             rename && self.is_enabled(ModuleId::O2),
-            control_flow,
+            self.is_enabled(ModuleId::O3) && (control_flow || !self.o3_functions.is_empty()),
             self.is_enabled(ModuleId::O1),
         )
     }
@@ -732,6 +745,9 @@ pub struct TransformModuleOutcome {
     /// and its plan was available — even when zero literals were
     /// eligible).
     pub strings_disabled_reason: Option<String>,
+    /// Grupo 4 (O3): per-method outcome from the staged DEX
+    /// result.
+    pub o3: O3Outcome,
 }
 
 impl TransformModuleOutcome {
@@ -744,6 +760,7 @@ impl TransformModuleOutcome {
             rename_disabled_reason: result.rename_disabled_reason.clone(),
             strings_ran: result.strings_layer_ran,
             strings_disabled_reason: result.strings_layer_disabled_reason.clone(),
+            o3: result.o3.clone(),
         }
     }
 }
@@ -766,6 +783,35 @@ pub struct AssetSkipped {
 pub struct O4Outcome {
     pub encrypted: Vec<String>,
     pub skipped: Vec<AssetSkipped>,
+    pub not_applied_reason: Option<String>,
+}
+
+/// Grupo 4 (O3): one candidate method that was NOT
+/// obfuscated, with the exact reason (structural refusal,
+/// register-type guard, runtime reservation). Its body ships
+/// untouched; the evidence says so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MethodSkipped {
+    pub function: String,
+    pub reason: String,
+}
+
+/// Grupo 4 (O3): what control-flow obfuscation actually did
+/// in a build, per method. `mode` is `all_eligible`
+/// (Maximum preset, no marked functions) or `marked_only`
+/// (explicit `o3-functions`), `None` when the layer never
+/// ran. V1-marked functions excluded from an all-eligible
+/// run are named in `excluded_v1`; marked names that match
+/// no method are named in `marked_not_found` — neither is
+/// silently dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct O3Outcome {
+    pub mode: Option<String>,
+    pub flattened: Vec<String>,
+    pub opaque_predicates: usize,
+    pub refused: Vec<MethodSkipped>,
+    pub excluded_v1: Vec<String>,
+    pub marked_not_found: Vec<String>,
     pub not_applied_reason: Option<String>,
 }
 
@@ -802,6 +848,9 @@ pub struct ModuleApplication {
     /// ran it). Carried into the production evidence; guard.v1
     /// records only the applied list above.
     pub o4: O4Outcome,
+    /// Grupo 4 (O3): per-method control-flow record for this
+    /// build, carried into the production evidence.
+    pub o3: O3Outcome,
 }
 
 impl ModuleApplication {
@@ -850,6 +899,7 @@ impl ModuleApplication {
     /// asset was actually AEAD-sealed; otherwise it records
     /// not applied with the outcome's exact reason.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one branch per module, kept together so the record rules read in one place
     pub fn from_selection_transform_and_assets(
         selection: &ResolvedModuleSelection,
         transform: &TransformModuleOutcome,
@@ -858,6 +908,7 @@ impl ModuleApplication {
     ) -> Self {
         let mut application = Self {
             o4,
+            o3: transform.o3.clone(),
             ..Self::default()
         };
         for id in &selection.enabled {
@@ -923,6 +974,25 @@ impl ModuleApplication {
                             reason: "integrity guard was not bound for this build; the runtime has no signed manifest to read the applied modules from"
                                 .into(),
                         });
+                    }
+                }
+                // Grupo 4 (O3): applied only when a method was
+                // actually flattened or received an opaque
+                // predicate; otherwise the exact reason.
+                ModuleId::O3 => {
+                    if transform.o3.flattened.is_empty() && transform.o3.opaque_predicates == 0 {
+                        let reason = transform.o3.not_applied_reason.clone().unwrap_or_else(|| {
+                            "no method was flattened although module o3 was selected".into()
+                        });
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    } else {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
                     }
                 }
                 // Grupo 4 (O4): applied only when an asset was
@@ -1048,6 +1118,7 @@ pub fn resolve_modules(
 ///   no function until functions are marked.
 /// * O3 and V1 both enabled with an empty function list on either
 ///   side: the overlap check cannot run until functions are marked.
+#[allow(clippy::too_many_lines)] // one validation block per module family, kept in selection order
 fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
     // Grupo 3 (M1): the watchdog interval is bounded — below
     // 1 s the wakeup cost stops being negligible, beyond
@@ -1160,9 +1231,13 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
                 "modules o3 and v1 must not cover the same function: {names} is in both o3-functions and v1-functions; apply o3 or v1 to each function, never both"
             )));
         }
-        if resolved.o3_functions.is_empty() || resolved.v1_functions.is_empty() {
+        if resolved.o3_functions.is_empty() && !resolved.v1_functions.is_empty() {
+            // Grupo 4: no O3 list under a flattening preset
+            // means all-eligible; V1-marked functions are
+            // excluded at transform time and recorded, so the
+            // overlap rule still holds per function.
             resolved.warnings.push(
-                "o3 and v1 are both enabled but at least one of o3-functions / v1-functions is empty: the per-function overlap check cannot run until functions are marked"
+                "o3 has no marked functions and v1 does: if the profile flattens eligible methods (Maximum), v1-marked functions are excluded from o3 at transform time and recorded in the evidence"
                     .to_owned(),
             );
         }
@@ -1225,7 +1300,7 @@ mod tests {
     use super::{
         default_response_for, module_card, module_version, preset_modules, resolve_modules,
         AssetSkipped, ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection,
-        O4Outcome, ProfileBase, TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
+        O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -1547,6 +1622,7 @@ mod tests {
             rename_disabled_reason: None,
             strings_ran: true,
             strings_disabled_reason: None,
+            o3: O3Outcome::default(),
         };
         let application = ModuleApplication::from_selection_and_transform(&standard, &ran, true);
         assert_eq!(application.applied.len(), 2);
@@ -1609,6 +1685,7 @@ mod tests {
             ),
             strings_ran: true,
             strings_disabled_reason: None,
+            o3: O3Outcome::default(),
         };
         let application =
             ModuleApplication::from_selection_and_transform(&standard, &rename_off, true);
@@ -1630,6 +1707,7 @@ mod tests {
             rename_disabled_reason: None,
             strings_ran: true,
             strings_disabled_reason: None,
+            o3: O3Outcome::default(),
         };
         let application =
             ModuleApplication::from_selection_and_transform(&standard, &rename_no_reason, true);
@@ -1658,6 +1736,7 @@ mod tests {
             rename_disabled_reason: None,
             strings_ran: true,
             strings_disabled_reason: None,
+            o3: O3Outcome::default(),
         };
         let application =
             ModuleApplication::from_selection_and_transform(&hardened, &both_ran, true);
@@ -1851,6 +1930,55 @@ mod tests {
     /// reasons) rides the application, and a selection that
     /// sealed nothing records not applied with its reason.
     #[test]
+    fn o3_records_applied_only_when_a_method_was_obfuscated() {
+        let mut selection = selection_with(ModuleId::O3, true);
+        selection.o3_functions = vec!["com.example.Lic.check".into()];
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        let base = TransformModuleOutcome {
+            rename_ran: false,
+            rename_disabled_reason: None,
+            strings_ran: false,
+            strings_disabled_reason: None,
+            o3: O3Outcome::default(),
+        };
+        // Nothing obfuscated: not applied, exact reason kept.
+        let refused = TransformModuleOutcome {
+            o3: O3Outcome {
+                mode: Some("marked_only".into()),
+                not_applied_reason: Some(
+                    "no marked o3 function could be obfuscated (1 refused, 0 not found; see the o3 record)"
+                        .into(),
+                ),
+                ..O3Outcome::default()
+            },
+            ..base.clone()
+        };
+        let application =
+            ModuleApplication::from_selection_and_transform(&resolved, &refused, true);
+        assert_eq!(application.applied, []);
+        assert_eq!(application.not_applied.len(), 1);
+        assert_eq!(application.not_applied[0].id, ModuleId::O3);
+        assert!(application.not_applied[0].reason.contains("no marked"));
+        // A flattened marked method: applied at v2, record kept.
+        let done = TransformModuleOutcome {
+            o3: O3Outcome {
+                mode: Some("marked_only".into()),
+                flattened: vec!["com.example.Lic.check".into()],
+                opaque_predicates: 1,
+                ..O3Outcome::default()
+            },
+            ..base
+        };
+        let application = ModuleApplication::from_selection_and_transform(&resolved, &done, true);
+        assert_eq!(application.applied.len(), 1);
+        assert_eq!(application.applied[0].id, "o3");
+        assert_eq!(application.applied[0].version, 2);
+        assert_eq!(application.o3.flattened, ["com.example.Lic.check"]);
+        assert_eq!(application.o3.opaque_predicates, 1);
+    }
+
+    #[test]
     fn o4_records_applied_only_when_an_asset_was_sealed() {
         let resolved = resolve_modules(
             ProfileBase::Custom,
@@ -1892,7 +2020,7 @@ mod tests {
             true,
             empty,
         );
-        assert!(application.applied.is_empty());
+        assert_eq!(application.applied, []);
         assert_eq!(application.not_applied.len(), 1);
         assert_eq!(application.not_applied[0].id, ModuleId::O4);
         assert!(application.not_applied[0]

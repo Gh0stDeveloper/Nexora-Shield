@@ -199,6 +199,7 @@ fn flatten_config() -> FlowConfig {
         flatten: true,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     }
 }
 
@@ -476,6 +477,7 @@ fn typecheck_does_not_block_linear_rewrites() {
         flatten: false,
         decode_strings: true,
         seed: 0x1234,
+        opaque_predicates: false,
     };
     let plan = StringObfuscationPlan::default();
     let assessment = assess_method(&dex, 0, &config, &plan);

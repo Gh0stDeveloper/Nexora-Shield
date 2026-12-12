@@ -1,4 +1,10 @@
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::assert_is_empty,
+    clippy::cast_possible_truncation,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 
 use nexora_shield_dex::{
     emit_dex, find_shared_member_name_collision, rebuild_with_code, refresh_integrity,
@@ -774,7 +780,7 @@ fn single_dex_native_method_keeps_name() {
 /// Move the single method of a `build_test_dex*` fixture from
 /// `direct_methods` to `virtual_methods` and drop the static bit
 /// from its access flags, so the rename gate sees a virtual method.
-/// Layout of the fixture class_data (all single-byte ULEBs except
+/// Layout of the fixture `class_data` (all single-byte ULEBs except
 /// the code offset):
 /// `[static_fields=0, instance_fields=0, direct=1, virtual=0,
 ///  method_idx_delta=0, access_flags=0x09, code_off]`.

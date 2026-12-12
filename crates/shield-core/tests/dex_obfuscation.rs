@@ -22,8 +22,8 @@ use nexora_shield_core::{
     ProtectionRequest,
 };
 use nexora_shield_dex::{
-    refresh_integrity, DexInput, DexParser, DexValidator, DexWriter, MultiDexRewriteConfig,
-    MultiDexSet, RenameConfig, Selection,
+    refresh_integrity, DexInput, DexParser, DexValidator, DexWriter, FlowLayerConfig,
+    MultiDexRewriteConfig, MultiDexSet, O3FlowSelection, O3Mode, RenameConfig, Selection,
 };
 use nexora_shield_package::{read_decoded_entry, read_zip_directory, sha256_file};
 use std::collections::BTreeMap;
@@ -1246,5 +1246,111 @@ fn staging_retries_without_rename_on_shared_member_name() {
     let first = read_dex_from_apk(&staging, "classes.dex");
     let reparsed = DexParser::parse(&first).unwrap();
     assert!(DexValidator::validate(&reparsed).is_ok());
+    cleanup(&directory);
+}
+
+// --- Grupo 4 (O3): selective control-flow obfuscation ---------------------
+
+fn o3_config(selection: O3FlowSelection) -> MultiDexRewriteConfig {
+    MultiDexRewriteConfig {
+        rename: None,
+        rename_selection: None,
+        strip_metadata: true,
+        conservative_cross_dex_reflection: true,
+        flow: Some(FlowLayerConfig {
+            seed: 0x51,
+            flatten_control_flow: true,
+            obfuscate_strings: false,
+            excluded_methods: Vec::new(),
+            o3: Some(selection),
+        }),
+        reflection_allowlist: None,
+        protected_asset_paths: std::collections::BTreeSet::new(),
+    }
+}
+
+fn stage_flow_apk(
+    label: &str,
+    selection: O3FlowSelection,
+) -> (PathBuf, nexora_shield_core::StagedDexResult) {
+    let directory = test_directory(label);
+    let input = directory.join("input.apk");
+    let dex = build_flow_dex();
+    write_stored_zip(
+        &input,
+        &[
+            ("AndroidManifest.xml", b"<manifest/>"),
+            ("classes.dex", &dex),
+        ],
+    );
+    let context = context_for(&input, &directory);
+    let staging = directory.join("staging.apk");
+    let (result, _retrace) = context
+        .stage_dex_for_executor(&staging, &o3_config(selection))
+        .unwrap();
+    (directory, result)
+}
+
+#[test]
+fn o3_marked_only_flattens_exactly_the_marked_function() {
+    let (directory, result) = stage_flow_apk(
+        "o3-marked",
+        O3FlowSelection {
+            mode: O3Mode::MarkedOnly,
+            functions: [
+                "com.test.F.branch".to_owned(),
+                "com.test.F.missing".to_owned(),
+            ]
+            .into_iter()
+            .collect(),
+            v1_functions: std::collections::BTreeSet::new(),
+        },
+    );
+    assert_eq!(result.o3.mode.as_deref(), Some("marked_only"));
+    assert_eq!(result.o3.flattened, ["com.test.F.branch"]);
+    assert_eq!(result.o3.opaque_predicates, 1);
+    assert_eq!(result.o3.marked_not_found, ["com.test.F.missing"]);
+    assert!(result.o3.refused.is_empty(), "{:?}", result.o3.refused);
+    assert_eq!(result.flattened_methods, 1);
+    cleanup(&directory);
+}
+
+#[test]
+fn o3_marked_only_leaves_unmarked_methods_untouched() {
+    let (directory, result) = stage_flow_apk(
+        "o3-unmarked",
+        O3FlowSelection {
+            mode: O3Mode::MarkedOnly,
+            functions: ["com.test.F.other".to_owned()].into_iter().collect(),
+            v1_functions: std::collections::BTreeSet::new(),
+        },
+    );
+    assert!(result.o3.flattened.is_empty());
+    assert_eq!(result.o3.opaque_predicates, 0);
+    assert_eq!(result.o3.marked_not_found, ["com.test.F.other"]);
+    assert_eq!(result.flattened_methods, 0);
+    assert!(result.o3.not_applied_reason.is_some());
+    cleanup(&directory);
+}
+
+#[test]
+fn o3_all_eligible_excludes_v1_marked_functions() {
+    // Maximum shape: flatten eligible methods, but a V1-marked
+    // function must never receive O3 (plan §2.3) — excluded at
+    // transform time and recorded, even though the preset
+    // would flatten it.
+    let (directory, result) = stage_flow_apk(
+        "o3-v1-excluded",
+        O3FlowSelection {
+            mode: O3Mode::AllEligible,
+            functions: std::collections::BTreeSet::new(),
+            v1_functions: ["com.test.F.branch".to_owned()].into_iter().collect(),
+        },
+    );
+    assert_eq!(result.o3.mode.as_deref(), Some("all_eligible"));
+    assert!(result.o3.flattened.is_empty());
+    assert_eq!(result.o3.excluded_v1, ["com.test.F.branch"]);
+    assert_eq!(result.flattened_methods, 0);
+    assert!(result.o3.not_applied_reason.is_some());
     cleanup(&directory);
 }

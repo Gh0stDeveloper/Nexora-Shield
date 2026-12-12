@@ -74,6 +74,12 @@ pub struct FlowConfig {
     pub flatten: bool,
     pub decode_strings: bool,
     pub seed: u64,
+    /// Grupo 4 (O3): insert one opaque predicate + false
+    /// branch at method entry (see `opaque_sequence`). Only
+    /// set for explicitly marked O3 functions; the Maximum
+    /// preset's all-eligible flattening keeps it off, so the
+    /// phone-verified Maximum behaviour is unchanged.
+    pub opaque_predicates: bool,
 }
 
 impl Default for FlowConfig {
@@ -82,6 +88,7 @@ impl Default for FlowConfig {
             flatten: true,
             decode_strings: true,
             seed: 0x4e45_584f_5241_5348,
+            opaque_predicates: false,
         }
     }
 }
@@ -98,6 +105,8 @@ pub struct NewCode {
 pub struct MethodFlowReport {
     pub method_idx: u32,
     pub flattened: bool,
+    /// Grupo 4 (O3): opaque predicates inserted (0 or 1).
+    pub opaque_predicates: usize,
     pub strings_decoded: usize,
     pub blocks_before: usize,
     pub skipped_reason: Option<String>,
@@ -188,7 +197,7 @@ pub fn assess_method(
         0
     };
     if !config.flatten {
-        if decode_sites == 0 {
+        if decode_sites == 0 && !config.opaque_predicates {
             return skipped("no planned string site in this method", 0, 0);
         }
         return no_reason(0, decode_sites);
@@ -203,7 +212,7 @@ pub fn assess_method(
             decode_sites,
         );
     }
-    if cfg.blocks.len() < 2 && decode_sites == 0 {
+    if cfg.blocks.len() < 2 && decode_sites == 0 && !config.opaque_predicates {
         return skipped("single basic block with no string site to decode", 1, 0);
     }
     if estimated_new_size(code, &cfg, plan, config) > MAX_FLATTENED_INSNS {
@@ -273,7 +282,9 @@ fn structural_reason(code: &CodeItem, config: &FlowConfig) -> Option<String> {
     }) {
         return Some("a branch targets a move-result instruction".into());
     }
-    let extras = usize::from(config.flatten) + if config.decode_strings { 5 } else { 0 };
+    let extras = usize::from(config.flatten)
+        + if config.opaque_predicates { 2 } else { 0 }
+        + if config.decode_strings { 5 } else { 0 };
     // The rewrite grows the frame by the temporaries AND by the
     // parameter registers, which move to the top of the frame (see
     // `param_entry_moves`); both must fit below 256 registers.
@@ -307,6 +318,9 @@ fn estimated_new_size(
     // entry moves that restore the parameters (at most one move of two
     // units per parameter slot).
     let mut size = code.insns_size + 6 + 4 + 2 * cfg.blocks.len() as u32;
+    if config.opaque_predicates {
+        size += OPAQUE_SEQUENCE_LEN;
+    }
     size += 5 * cfg.blocks.len() as u32;
     size += 2 * u32::from(code.ins_size);
     if config.decode_strings {
@@ -457,6 +471,7 @@ pub fn rewrite_method(
     let mut report = MethodFlowReport {
         method_idx,
         flattened: false,
+        opaque_predicates: 0,
         strings_decoded: 0,
         blocks_before: assessment.blocks,
         skipped_reason: assessment.reason.clone(),
@@ -475,7 +490,24 @@ pub fn rewrite_method(
     } else {
         None
     };
-    let extras = usize::from(config.flatten) + if config.decode_strings { 5 } else { 0 };
+    // Grupo 4 (O3): a marked single-block method gets the
+    // opaque predicate on the linear path instead of a
+    // one-state dispatcher; the state temporary stays
+    // allocated (extras below) but unused.
+    let effective;
+    let config = if config.flatten && config.opaque_predicates && assessment.blocks < 2 {
+        effective = FlowConfig {
+            flatten: false,
+            ..config.clone()
+        };
+        &effective
+    } else {
+        config
+    };
+    let extras = usize::from(config.flatten)
+        + if config.opaque_predicates { 2 } else { 0 }
+        + if config.decode_strings { 5 } else { 0 }
+        + usize::from(config.opaque_predicates && assessment.blocks < 2);
     let extras_u16 = u16::try_from(extras).map_err(|_| DexError::InvalidInstruction {
         offset: 0,
         reason: "rewrite temporaries overflow the register count".into(),
@@ -500,6 +532,7 @@ pub fn rewrite_method(
             reason: "rewrite temporaries overflow the register count".into(),
         })?;
     report.flattened = flattened;
+    report.opaque_predicates = usize::from(config.opaque_predicates);
     report.strings_decoded = strings_decoded;
     Ok((
         Some(NewCode {
@@ -521,6 +554,8 @@ struct Emitter<'a> {
     prefix: Vec<u16>,
     // Temporary registers, allocated above the original register file.
     state: u16,
+    opaque_a: u16,
+    opaque_b: u16,
     this_reg: u16,
     array_reg: u16,
     tmp_reg: u16,
@@ -547,6 +582,13 @@ impl<'a> Emitter<'a> {
         } else {
             0
         };
+        let (opaque_a, opaque_b) = if config.opaque_predicates {
+            let regs = (next, next + 1);
+            next += 2;
+            regs
+        } else {
+            (0, 0)
+        };
         let (this_reg, array_reg, tmp_reg, index_reg, key_reg) = if config.decode_strings {
             (next, next + 1, next + 2, next + 3, next + 4)
         } else {
@@ -564,6 +606,8 @@ impl<'a> Emitter<'a> {
             prerequisites,
             prefix,
             state,
+            opaque_a,
+            opaque_b,
             this_reg,
             array_reg,
             tmp_reg,
@@ -571,6 +615,20 @@ impl<'a> Emitter<'a> {
             key_reg,
             direct_new_array,
         }
+    }
+
+    /// Entry moves plus the O3 opaque sequence, when enabled.
+    fn entry_prefix(&self) -> Vec<u16> {
+        let mut prefix = self.prefix.clone();
+        if self.config.opaque_predicates {
+            prefix.extend_from_slice(&opaque_sequence(
+                self.config.seed,
+                self.method_idx,
+                self.opaque_a,
+                self.opaque_b,
+            ));
+        }
+        prefix
     }
 
     fn emit(&mut self) -> Result<(Vec<u16>, usize, bool)> {
@@ -586,8 +644,9 @@ impl<'a> Emitter<'a> {
     fn emit_linear(&mut self) -> Result<(Vec<u16>, usize, bool)> {
         // New offset of every original instruction start. The entry
         // moves run first, so the body starts at their length.
+        let entry_prefix = self.entry_prefix();
         let origin =
-            u32::try_from(self.prefix.len()).map_err(|_| DexError::InvalidInstruction {
+            u32::try_from(entry_prefix.len()).map_err(|_| DexError::InvalidInstruction {
                 offset: 0,
                 reason: "entry moves overflow the code size".into(),
             })?;
@@ -598,7 +657,7 @@ impl<'a> Emitter<'a> {
             cursor += self.emitted_width(instruction);
         }
         let mut out: Vec<u16> = Vec::with_capacity(cursor as usize);
-        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(&entry_prefix);
         let mut strings_decoded = 0_usize;
         for instruction in &self.code.instructions {
             let at = *new_offset_of
@@ -638,8 +697,9 @@ impl<'a> Emitter<'a> {
         // type-agnostic dead end (a typed return would need a valid value
         // for every possible return type). The entry moves run before
         // the prologue, so every offset below is shifted by their length.
+        let entry_prefix = self.entry_prefix();
         let origin =
-            u32::try_from(self.prefix.len()).map_err(|_| DexError::InvalidInstruction {
+            u32::try_from(entry_prefix.len()).map_err(|_| DexError::InvalidInstruction {
                 offset: 0,
                 reason: "entry moves overflow the code size".into(),
             })?;
@@ -662,7 +722,7 @@ impl<'a> Emitter<'a> {
         // Pass 2: emit.
         let mut out: Vec<u16> =
             Vec::with_capacity((payload_offset + 4 + 2 * blocks.len() as u32) as usize);
-        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(&entry_prefix);
         out.extend_from_slice(&const16(
             self.state,
             u16::try_from(entry_id).map_err(|_| DexError::InvalidInstruction {
@@ -1238,6 +1298,59 @@ fn shuffled_order(count: usize, seed: u64) -> Vec<usize> {
     order
 }
 
+/// Length of the O3 opaque-predicate sequence, in code units.
+pub const OPAQUE_SEQUENCE_LEN: u32 = 15;
+
+/// Grupo 4 (O3): one opaque predicate + false branch.
+///
+/// ```text
+///   const/16 a, x
+///   const/16 b, x + 1
+///   mul-int a, a, b        // x(x+1) is always even,
+///   and-int/lit8 a, a, 1   // including under int overflow:
+///   if-eqz a, real         // parity survives mod 2^32
+///   const/16 a, fake       // false branch, never executed
+///   goto/32 real
+/// real:
+/// ```
+///
+/// Semantics: the predicate is identically true for every
+/// `x`, so control always reaches `real` with every original
+/// register untouched — only the two dedicated temporaries
+/// (allocated above the original frame) are written, both as
+/// `int`, so the verifier merge at `real` sees one consistent
+/// type from both edges. The false branch is real code the
+/// verifier must accept (it writes the same temporary as
+/// `int` and jumps to `real`) but execution never takes it.
+/// Honest limit: `x` is a seed-derived immediate in the code,
+/// so a reader who evaluates the identity can prove the
+/// branch dead — this is obfuscation that costs analysis
+/// time, not a proof of opacity. It is only emitted for
+/// explicitly marked O3 functions whose method already
+/// passed the structural and register-type guards; a method
+/// that fails those guards is refused whole, predicate
+/// included.
+fn opaque_sequence(seed: u64, method_idx: u32, reg_a: u16, reg_b: u16) -> [u16; 15] {
+    let mixed = seed ^ u64::from(method_idx).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let x = (mixed >> 16) as u16;
+    let fake = x ^ 0x5a5a;
+    let mut out = [0_u16; 15];
+    out[0..2].copy_from_slice(&const16(reg_a, x));
+    out[2..4].copy_from_slice(&const16(reg_b, x.wrapping_add(1)));
+    // mul-int a, a, b (23x)
+    out[4] = 0x92 | (reg_a << 8);
+    out[5] = reg_a | (reg_b << 8);
+    // and-int/lit8 a, a, 1 (22b)
+    out[6] = 0xd6 | (reg_a << 8);
+    out[7] = reg_a | (1 << 8);
+    // if-eqz a, +7 -> real (22t)
+    out[8] = 0x38 | (reg_a << 8);
+    out[9] = 7;
+    out[10..12].copy_from_slice(&const16(reg_a, fake));
+    out[12..15].copy_from_slice(&goto32(3));
+    out
+}
+
 fn const16(reg: u16, literal: u16) -> [u16; 2] {
     [0x0013 | (reg << 8), literal]
 }
@@ -1480,9 +1593,27 @@ pub fn verify_flow_rewrite(
                     "flattened method has an inconsistent register file".into(),
                 ))?;
             let entry_moves = param_entry_moves(original, *method_idx, original_code, grown)?;
-            let prologue_at = entry_moves.len();
+            // Grupo 4 (O3): marked methods carry the opaque
+            // sequence between the entry moves and the
+            // dispatcher prologue.
+            let prologue_at = entry_moves.len()
+                + if report.opaque_predicates > 0 {
+                    OPAQUE_SEQUENCE_LEN as usize
+                } else {
+                    0
+                };
+            let opaque_ok = report.opaque_predicates == 0 || {
+                let seq = &rebuilt_code.insns[entry_moves.len()..prologue_at];
+                seq.len() == OPAQUE_SEQUENCE_LEN as usize
+                    && seq[4] & 0x00ff == 0x92
+                    && seq[6] & 0x00ff == 0xd6
+                    && seq[8] & 0x00ff == 0x38
+                    && seq[9] == 7
+                    && seq[12] & 0x00ff == 0x2a
+            };
             if rebuilt_code.insns.len() < prologue_at + 5
-                || rebuilt_code.insns[..prologue_at] != entry_moves[..]
+                || rebuilt_code.insns[..entry_moves.len()] != entry_moves[..]
+                || !opaque_ok
                 || rebuilt_code.insns[prologue_at] & 0x00ff != 0x13
                 || rebuilt_code.insns[prologue_at + 2] & 0x00ff != 0x2b
             {
@@ -1855,6 +1986,7 @@ mod tests {
         let report = MethodFlowReport {
             method_idx: 0,
             flattened: true,
+            opaque_predicates: 0,
             strings_decoded: 1,
             blocks_before: 3,
             skipped_reason: None,
@@ -1875,6 +2007,7 @@ mod tests {
         let report = MethodFlowReport {
             method_idx: 0,
             flattened: true,
+            opaque_predicates: 0,
             strings_decoded: 1,
             blocks_before: 3,
             skipped_reason: None,

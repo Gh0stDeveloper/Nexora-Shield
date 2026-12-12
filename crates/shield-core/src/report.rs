@@ -562,7 +562,7 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
     let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
  "requested_profile":profile_evidence.requested_profile,"applied_profile":profile_evidence.applied_profile,
  "applied_stages":profile_evidence.applied_stages,"degradations":profile_evidence.degradations,"additions":profile_evidence.additions,
- "modules_applied":input.modules.applied,"modules_not_applied":input.modules.not_applied,"o4_assets":input.modules.o4,
+ "modules_applied":input.modules.applied,"modules_not_applied":input.modules.not_applied,"o4_assets":input.modules.o4,"o3_flow":input.modules.o3,
  "protection_scope":"production","production_protected":true,"release_decision":"no-go",
  "input_sha256":input.input.sha256,"input_size":input.input.file_size,"output_sha256":input.output.sha256,"output_size":input.output.file_size,
  "entry_count":input.output.entry_count,"dex_count":input.output.dex_files.len(),
@@ -694,6 +694,8 @@ mod tests {
             rename_ran: false,
             strings_layer_ran: false,
             strings_layer_disabled_reason: None,
+
+            o3: crate::modules::O3Outcome::default(),
             opaque_blobs_copied: OpaqueBlobCounts::default(),
             verifications_passed: vec!["dex-verified".to_owned()],
             output_sha256: "bb".to_owned(),
