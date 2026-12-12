@@ -7,7 +7,7 @@ use crate::{RuntimeError, RuntimeImage};
 use nexora_shield_integrity::ArtifactKind;
 use nexora_shield_integrity::{
     apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier, ModuleResponse,
-    PackageObservation, Sha256Digest, SignedApkGuard, MAX_APK_GUARD_BYTES,
+    PackageObservation, Sha256Digest, SignedApkGuard, ValidationMode, MAX_APK_GUARD_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
@@ -41,6 +41,15 @@ pub struct RuntimeApkGuard {
     /// configured response and watchdog interval). Only
     /// applied modules run; absent means off.
     pub memory_modules: crate::memory_guard::MemoryModuleConfig,
+    /// Fase 1 Grupo 6 (A1): whether online attestation was
+    /// recorded as applied in the signed manifest. Only then
+    /// does the client evaluate validation modes; absent means
+    /// A1 off (the default in every preset) and nothing is
+    /// attested.
+    pub a1_applied: bool,
+    /// Fase 1 Grupo 6: the effective validation mode recorded
+    /// signed in guard.v1 (plan addendum §8).
+    pub validation_mode: ValidationMode,
     policy: CompiledPolicy,
 }
 
@@ -134,6 +143,11 @@ impl RuntimeApkGuard {
                 manifest.watchdog_interval_seconds,
                 manifest.region_interval_seconds,
             ),
+            a1_applied: manifest
+                .applied_modules
+                .iter()
+                .any(|module| module.id == "a1"),
+            validation_mode: manifest.validation_mode,
             policy,
         })
     }

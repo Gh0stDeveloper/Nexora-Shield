@@ -1221,7 +1221,7 @@ pub fn execute_production_apk(
     // at staging, and the same record goes into the production
     // evidence below. Derived here, after the guard is bound, so
     // the record describes the build that ships.
-    let module_application = crate::ModuleApplication::from_selection_transform_assets_and_v1(
+    let module_application = crate::ModuleApplication::from_selection_transform_assets_v1_and_a1(
         context.selectors().modules(),
         &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
         // R6 applies only when the signed guard is bound (it is,
@@ -1234,6 +1234,31 @@ pub fn execute_production_apk(
         // Grupo 5 (V1): the per-function virtualization
         // outcome the runtime-selection planner recorded.
         plan.v1_outcome().clone(),
+        // Grupo 6 (A1): the online-attestation wiring the
+        // plan actually bound — effective validation mode,
+        // whether a Cloud project number was configured
+        // (never the number itself), the attestation control
+        // and the cached-verdict opt-in. A1 records applied
+        // only when all of it can actually run.
+        crate::A1Outcome {
+            validation_mode: context
+                .selectors()
+                .modules()
+                .validation_mode
+                .as_str()
+                .to_owned(),
+            cloud_project_configured: plan
+                .attestation_wiring()
+                .is_some_and(|wiring| wiring.cloud_project_number != 0),
+            attestation_control_enabled: plan
+                .attestation_wiring()
+                .is_some_and(|wiring| wiring.enabled),
+            cached_verdict_opt_in: plan
+                .cached_verdict_wiring()
+                .is_some_and(|wiring| wiring.enabled),
+            transport: "none_fase3_hook".to_owned(),
+            not_applied_reason: None,
+        },
     );
     let plan = plan.with_module_application(module_application.clone());
 

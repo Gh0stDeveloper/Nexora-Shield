@@ -84,7 +84,7 @@ pub use keystore_rewrap::{
     REWRAP_IMAGE_FILE, REWRAP_KEY_ALIAS, REWRAP_KEY_VERSION, REWRAP_MARKER_FILE,
 };
 pub use modules::{
-    default_response_for, module_card, module_version, preset_modules, resolve_modules,
+    default_response_for, module_card, module_version, preset_modules, resolve_modules, A1Outcome,
     AssetSkipped, MethodSkipped, ModuleApplication, ModuleCard, ModuleChoice, ModuleId, ModuleKind,
     ModuleNotApplied, ModuleSelection, O3Outcome, O4Outcome, ResolvedModuleSelection,
     TransformModuleOutcome, V1Outcome, MODULE_REGISTRY, MODULE_VERSION,

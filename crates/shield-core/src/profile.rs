@@ -115,8 +115,12 @@ impl core::fmt::Display for ProfileBase {
 ///   debuggers and tampering while the app runs.
 /// * `diversity` — make each build different so one cracked build does not
 ///   crack all builds.
-/// * `attestation` — ask a remote attestation service to confirm the device
-///   and app are genuine before sensitive work runs.
+/// * `attestation` — the legacy attestation control: ask a remote
+///   attestation service to confirm the device and app are genuine
+///   before sensitive work runs. Grupo 6 (A1): selecting module
+///   `a1` turns this control on unless it is explicitly `false`
+///   (then A1 records not applied with that reason); this control
+///   alone does not select A1, exactly as `vm` does not select V1.
 /// * `require-hardware-keystore` — round 10 phase B: the first boot
 ///   refuses fail-closed when the device cannot provide hardware
 ///   Keystore (TEE or `StrongBox`). Omitted means the base default
@@ -233,6 +237,19 @@ impl UserProfile {
             ProfileBase::Hardened => ProtectionProfile::Hardened,
             ProfileBase::Maximum => ProtectionProfile::Maximum,
         };
+        // Round 11 Fase 1: the module selection resolves first
+        // (preset defaults + explicit `modules:` overrides,
+        // validated here so an incompatible selection fails at
+        // resolve time with an exact error, before any build work
+        // starts). Grupo 6 (A1) needs it before the policy: A1
+        // selected turns the legacy `attestation` control on
+        // unless the profile explicitly refused it. The
+        // validation mode defaults to `local` (current behaviour).
+        let validation_mode = self.validation_mode.unwrap_or_default();
+        let mut modules = resolve_modules(self.base, &self.modules, validation_mode)?;
+        let attestation = self
+            .attestation
+            .or_else(|| modules.is_enabled(crate::ModuleId::A1).then_some(true));
         let mut overrides = ProductionOverrides::default();
         let selections = [
             (
@@ -243,7 +260,7 @@ impl UserProfile {
             (ProductionControl::Diversity, self.diversity),
             (ProductionControl::IntegrityGraph, self.guard),
             (ProductionControl::RaspRuntime, self.rasp),
-            (ProductionControl::Attestation, self.attestation),
+            (ProductionControl::Attestation, attestation),
         ];
         for (control, value) in selections {
             if let Some(enabled) = value {
@@ -275,14 +292,6 @@ impl UserProfile {
         // the Standard carrier) so its pre-E1 always-on default
         // survives: PLAN §7.1, "Standard/Custom no cambian".
         let (default_rename, default_control_flow) = default_dex_layers_for_base(self.base);
-        // Round 11 Fase 1: the module selection resolves from the
-        // same base (preset defaults + explicit `modules:`
-        // overrides) and is validated here, so an incompatible
-        // selection fails at resolve time with an exact error,
-        // before any build work starts. The validation mode
-        // defaults to `local` (current behaviour).
-        let validation_mode = self.validation_mode.unwrap_or_default();
-        let mut modules = resolve_modules(self.base, &self.modules, validation_mode)?;
         // Grupo 5 (V1) coherence between the legacy `vm`
         // toggle and module V1 — two paths, documented, never
         // silently conflated:
@@ -308,6 +317,32 @@ impl UserProfile {
         if self.vm == Some(false) && modules.v1_marked_mode() {
             modules.warnings.push(
                 "vm: false with module v1 marked functions: the marked functions still virtualize by module v1; vm governs only the legacy auto-eligible VM path, which marked mode suppresses"
+                    .to_owned(),
+            );
+        }
+        // Grupo 6 (A1) coherence between the legacy
+        // `attestation` toggle and module A1 — same two-path
+        // rule as vm/V1, never silently conflated:
+        // * `attestation: false` with A1 selected: the control
+        //   stays off and A1 records not applied with that
+        //   exact reason.
+        // * `attestation: true` with A1 explicitly off: the
+        //   legacy attestation stage still runs; A1 is not
+        //   selected and is never recorded as applied.
+        let a1_explicitly_off = self
+            .modules
+            .choices
+            .get(&crate::ModuleId::A1)
+            .is_some_and(|choice| !choice.enabled);
+        if self.attestation == Some(false) && modules.is_enabled(crate::ModuleId::A1) {
+            modules.warnings.push(
+                "attestation: false with module a1 enabled: the attestation control stays off, so module a1 records as not applied with that reason"
+                    .to_owned(),
+            );
+        }
+        if self.attestation == Some(true) && a1_explicitly_off {
+            modules.warnings.push(
+                "attestation: true with module a1 disabled: the legacy attestation stage still runs; module a1 is not selected and will not be recorded as applied"
                     .to_owned(),
             );
         }
@@ -1127,5 +1162,63 @@ mod tests {
             marked.modules.warnings
         );
         assert!(marked.modules.v1_marked_mode());
+    }
+
+    /// Grupo 6 (A1): selecting A1 wires the legacy
+    /// attestation control on; explicit contradictions warn
+    /// with the exact semantics (attestation: false records
+    /// A1 not applied; attestation: true alone never applies
+    /// A1).
+    #[test]
+    fn fase1_a1_and_legacy_attestation_coherence() {
+        let selected =
+            parse_user_profile("profile: custom\nvalidation: mixed\nmodules:\n  a1: true\n")
+                .unwrap_or_else(|_| unreachable!())
+                .resolve()
+                .unwrap_or_else(|_| unreachable!());
+        assert!(selected.modules.is_enabled(crate::ModuleId::A1));
+        assert!(
+            selected
+                .policy
+                .enabled(crate::ProductionControl::Attestation),
+            "selecting a1 turns the attestation control on"
+        );
+        let refused = parse_user_profile(
+            "profile: custom\nvalidation: mixed\nprotections:\n  attestation: false\nmodules:\n  a1: true\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(!refused
+            .policy
+            .enabled(crate::ProductionControl::Attestation));
+        assert!(
+            refused
+                .modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("records as not applied")),
+            "{:?}",
+            refused.modules.warnings
+        );
+        let legacy_only = parse_user_profile(
+            "profile: custom\nprotections:\n  attestation: true\nmodules:\n  a1: false\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(legacy_only
+            .policy
+            .enabled(crate::ProductionControl::Attestation));
+        assert!(!legacy_only.modules.is_enabled(crate::ModuleId::A1));
+        assert!(
+            legacy_only
+                .modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("legacy attestation stage still runs")),
+            "{:?}",
+            legacy_only.modules.warnings
+        );
     }
 }

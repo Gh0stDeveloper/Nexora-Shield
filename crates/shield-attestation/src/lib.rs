@@ -18,6 +18,7 @@
 
 mod attestation;
 mod cached_verdict;
+mod client;
 mod der;
 mod ec;
 mod error;
@@ -37,6 +38,11 @@ pub use attestation::{
 pub use cached_verdict::{
     build_canonical_verdict, parse_cached_verdict, CachedVerdict, CachedVerdictVerifier,
     CACHED_VERDICT_DEFAULT_TTL_SECONDS, CACHED_VERDICT_DOMAIN, CACHED_VERDICT_LEN,
+};
+pub use client::{
+    cached_verdict_fresh, evaluate_a1, A1ClientConfig, A1DecisionKind, A1Evidence,
+    AttestationTransport, ClientAttestationState, ClientValidationMode, NoServerTransport,
+    ServerVerdict, TransportError, NO_SERVER_REASON,
 };
 pub use error::{AttestationError, Result};
 pub use local_key::{

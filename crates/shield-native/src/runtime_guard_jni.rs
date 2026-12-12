@@ -17,8 +17,12 @@ use jni::{
     sys::{jbyteArray, jint},
     JNIEnv,
 };
+use nexora_shield_attestation::{
+    evaluate_a1, A1ClientConfig, ClientAttestationState, ClientValidationMode,
+    NoAttestationProvider, NoServerTransport,
+};
 use nexora_shield_integrity::{
-    CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest,
+    CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest, ValidationMode,
 };
 use nexora_shield_rasp::{
     DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation,
@@ -78,6 +82,13 @@ struct ActiveGuard {
     /// spawned by `start` after the guard is installed; they
     /// read this state through the `GUARD` static.
     memory: MemoryState,
+    /// Fase 1 Grupo 6 (A1): client attestation state — sticky
+    /// manipulation block, pending-verification flag, latest
+    /// evidence (`nGetAttestationEvidence`). Evaluated at
+    /// startup and, while verification is pending, at
+    /// protected-use points throttled like R6.
+    a1_state: Mutex<ClientAttestationState>,
+    a1_last_check: Mutex<Option<Instant>>,
 }
 
 /// Grupo 3 watchdog state, shared between the two watcher
@@ -180,6 +191,36 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
             return Err(RuntimeError::obfuscated(
                 MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
             ));
+        }
+    }
+    // Fase 1 Grupo 6 (A1): a manipulation verdict blocks
+    // stickily, and while verification is pending (mixed mode
+    // offline) the exchange is retried at protected-use points
+    // at most once a minute — reconnecting is noticed without
+    // a network callback, and a manipulation verdict then
+    // blocks immediately.
+    if guard.guard.a1_applied {
+        let (blocked, pending) = {
+            let state = guard
+                .a1_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.is_blocked(), state.pending_verification())
+        };
+        if blocked {
+            return Err(RuntimeError::obfuscated(
+                MSG_RASP_DENIED_THE_PROTECTED_OPERATION,
+            ));
+        }
+        if pending {
+            let due = guard
+                .a1_last_check
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60));
+            if due {
+                a1_check(guard)?;
+            }
         }
     }
     let outcome = decision(env, guard)?;
@@ -422,6 +463,99 @@ pub(crate) extern "system" fn nx_get_memory_evidence(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let evidence = evidence.as_ref()?;
         serde_json::to_vec(evidence).ok()
+    }));
+    match result {
+        Ok(Some(bytes)) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(std::ptr::null_mut(), JByteArray::into_raw),
+        Ok(None) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Fase 1 Grupo 6 (A1): evaluate online attestation once
+/// against the Fase 3 transport hook. Fase 1 ships only
+/// `NoServerTransport` (no server exists yet — it reports the
+/// exact reason instead of fabricating a verdict) and the
+/// provider is never reached without a server challenge; when
+/// the Fase 3 transport lands it passes the installed Play
+/// Integrity provider here. Mixed mode therefore runs on local
+/// checks with verification pending, and online mode refuses
+/// to boot — fail-closed by the protector user's design,
+/// warned at protect time. The cached verdict stays the
+/// existing stub-driven D4 path (slots 4103-4108); this core
+/// consults a parsed verdict only when a caller supplies one,
+/// which no Fase 1 caller can mint without a server.
+fn a1_check(active: &ActiveGuard) -> Result<()> {
+    if !active.guard.a1_applied {
+        return Ok(());
+    }
+    let image = image()?;
+    let slot = |slot: u32| image.constant_bits(slot).ok().unwrap_or(0);
+    let config = A1ClientConfig {
+        applied: true,
+        mode: match active.guard.validation_mode {
+            ValidationMode::Local => ClientValidationMode::Local,
+            ValidationMode::Mixed => ClientValidationMode::Mixed,
+            ValidationMode::Online => ClientValidationMode::Online,
+        },
+        cloud_project_configured: slot(crate::content_decrypt::ATTESTATION_CLOUD_PROJECT_SLOT) != 0,
+        cached_verdict_opt_in: slot(crate::content_decrypt::CACHED_VERDICT_ENABLED_SLOT) != 0,
+        cached_verdict_max_ttl_seconds: slot(crate::content_decrypt::CACHED_VERDICT_MAX_TTL_SLOT)
+            .cast_signed(),
+    };
+    let now_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    let evidence = {
+        let mut state = active
+            .a1_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evaluate_a1(
+            &mut state,
+            &config,
+            &NoServerTransport,
+            &NoAttestationProvider,
+            None,
+            now_unix_seconds,
+        )
+    };
+    *active
+        .a1_last_check
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    if evidence.decision.allows() {
+        Ok(())
+    } else {
+        Err(RuntimeError::obfuscated(
+            MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
+        ))
+    }
+}
+
+/// JNI entry: `NativeShield.nGetAttestationEvidence()[B`
+/// (Fase 1 Grupo 6, A1). Returns the latest A1 evidence as
+/// JSON bytes — effective validation mode, decision and exact
+/// reason — or `null` when A1 is not applied or no evaluation
+/// has run. Local in-process state, no token and no device
+/// data.
+#[allow(unsafe_code)]
+pub(crate) extern "system" fn nx_get_attestation_evidence(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = GUARD.get()?;
+        if !guard.guard.a1_applied {
+            return None;
+        }
+        let state = guard
+            .a1_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        serde_json::to_vec(state.last_evidence()?).ok()
     }));
     match result {
         Ok(Some(bytes)) => env
@@ -691,6 +825,11 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
         ));
     }
+    // Fase 1 Grupo 6 (A1) at startup: mixed mode records
+    // verification pending and starts on local checks; online
+    // mode without a server verdict does not boot
+    // (fail-closed). A1 not applied asks nothing.
+    a1_check(&active)?;
     let watchdog = active.memory.config.watchdog_enabled();
     GUARD
         .set(active)
@@ -851,6 +990,8 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
         rasp_evidence: Mutex::new(None),
         modified_system: collect_modified_system(),
         memory: MemoryState::new(memory_modules),
+        a1_state: Mutex::new(ClientAttestationState::default()),
+        a1_last_check: Mutex::new(None),
     })
 }
 

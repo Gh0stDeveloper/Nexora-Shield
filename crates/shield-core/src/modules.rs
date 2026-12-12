@@ -116,6 +116,16 @@ pub const MODULE_VERSION: u32 = 1;
 ///   function. Without marked functions V1 applies to
 ///   nothing (recorded warning, not an error, so the
 ///   Maximum preset still resolves).
+/// * A1 is at version 2: Grupo 6 wired the selection to the
+///   client side of online attestation (validation modes
+///   local/mixed/online, verdict handling with a sticky
+///   manipulation block, service-failure degradation outside
+///   online mode, cached verdict strictly opt-in with expiry).
+///   The server transport is a documented Fase 3 hook
+///   (`NoServerTransport` in shield-attestation): A1 applies
+///   only in mixed/online mode with a configured Cloud project
+///   number, and online mode does not boot until that transport
+///   exists — fail-closed by the protector user's design.
 /// * M3 is at version 2: Grupo 3 audited every site where
 ///   key/plaintext material outlived its use and shortened
 ///   the window (volatile table wipe, zeroizing library
@@ -148,8 +158,9 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::M1
         | ModuleId::M2
         | ModuleId::M3
-        | ModuleId::M4 => 2,
-        _ => MODULE_VERSION,
+        | ModuleId::M4
+        | ModuleId::A1 => 2,
+        ModuleId::A2 => MODULE_VERSION,
     }
 }
 
@@ -470,9 +481,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::A1,
         kind: ModuleKind::Attestation,
         name: "Atestación en línea",
-        description: "El servidor pregunta si la app que corre es la original y no está manipulada (Play Integrity o servidor propio). Apagada por defecto.",
-        cost: "Una llamada de red en cada verificación; si el servicio falla, la app no debe morir por eso.",
-        requires: "Internet y cuenta de Play (para Play Integrity). Sin internet no tiene sentido.",
+        description: "El servidor pregunta si la app que corre es la original y no está manipulada (Play Integrity o servidor propio). Apagada por defecto en todos los perfiles. Con validación mixta la app funciona sin internet con las comprobaciones locales y verifica al reconectar: si el servidor detecta manipulación, la bloquea. Con validación en línea sin internet no arranca. El servidor es Fase 3: hoy el cliente lleva los ganchos y el modo mixto queda con la verificación pendiente; el modo en línea no arranca hasta que exista el transporte del servidor.",
+        cost: "Una llamada de red en cada verificación. Si el servicio de Google falla, la app no muere por eso salvo en modo en línea, donde no arrancar sin veredicto es el diseño elegido.",
+        requires: "Internet, modo de validación mixed u online (en local no verifica nada y queda registrado como no aplicado) y el número de proyecto de Google Cloud configurado: sin ese número A1 no se aplica y el motivo queda registrado; el número es del usuario que protege y nunca se inventa. El veredicto en caché es opt-in explícito con caducidad, complemento y nunca sustituto.",
         incompatible_with: "Nada. En modo local no verifica nada: necesita modo mixed u online para actuar.",
     },
     ModuleCard {
@@ -885,6 +896,47 @@ pub struct V1Outcome {
     pub not_applied_reason: Option<String>,
 }
 
+/// Grupo 6 (A1): what online-attestation wiring this build
+/// actually carries, for the production evidence. The effective
+/// validation mode is always recorded, selected or not, so the
+/// evidence names the mode the build shipped with. The Cloud
+/// project number itself never travels here — only whether one
+/// was configured. `transport` names the Fase 3 hook honestly:
+/// Fase 1 has no server, so no verdict can arrive yet.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct A1Outcome {
+    /// Effective validation mode of this build (`local` /
+    /// `mixed` / `online`), recorded signed in guard.v1.
+    pub validation_mode: String,
+    /// Whether a Google Cloud project number was configured
+    /// (slot 4100 non-zero). Without one A1 cannot apply.
+    pub cloud_project_configured: bool,
+    /// Whether the legacy `attestation` production control is
+    /// on (A1 selection turns it on unless explicitly refused;
+    /// the legacy control alone never applies A1).
+    pub attestation_control_enabled: bool,
+    /// Rule D4: cached verdict opt-in as wired (slot 4103).
+    pub cached_verdict_opt_in: bool,
+    /// Transport state: `none_fase3_hook` in Fase 1.
+    pub transport: String,
+    /// Exact reason A1 did not apply, when selected but not
+    /// applied (`None` when applied or not selected).
+    pub not_applied_reason: Option<String>,
+}
+
+impl Default for A1Outcome {
+    fn default() -> Self {
+        Self {
+            validation_mode: ValidationMode::Local.as_str().to_owned(),
+            cloud_project_configured: false,
+            attestation_control_enabled: false,
+            cached_verdict_opt_in: false,
+            transport: "none_fase3_hook".to_owned(),
+            not_applied_reason: None,
+        }
+    }
+}
+
 /// One selected module that did NOT apply, with the exact reason
 /// the run itself recorded. This is the evidence that a selected
 /// module is never silently presented as applied: a selected
@@ -929,6 +981,10 @@ pub struct ModuleApplication {
     /// legacy virtualization is never silent and never
     /// presented as module V1.
     pub v1: V1Outcome,
+    /// Grupo 6 (A1): online-attestation wiring record for this
+    /// build (effective validation mode always recorded),
+    /// carried into the production evidence.
+    pub a1: A1Outcome,
 }
 
 impl ModuleApplication {
@@ -1009,10 +1065,44 @@ impl ModuleApplication {
         o4: O4Outcome,
         v1: V1Outcome,
     ) -> Self {
+        Self::from_selection_transform_assets_v1_and_a1(
+            selection,
+            transform,
+            guard_bound,
+            o4,
+            v1,
+            A1Outcome {
+                validation_mode: selection.validation_mode.as_str().to_owned(),
+                ..A1Outcome::default()
+            },
+        )
+    }
+
+    /// [`Self::from_selection_transform_assets_and_v1`] plus
+    /// the Grupo 6 A1 wiring outcome: A1 applies only when it
+    /// was selected in mixed/online validation mode with a
+    /// configured Cloud project number, the attestation control
+    /// wired, and the guard bound (the runtime reads the
+    /// applied list and the mode from the signed manifest).
+    /// Local mode, a missing project number, a refused control
+    /// or an unbound guard each record not applied with the
+    /// exact reason — the number is the protector user's and is
+    /// never invented to make A1 apply.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one branch per module, kept together so the record rules read in one place
+    pub fn from_selection_transform_assets_v1_and_a1(
+        selection: &ResolvedModuleSelection,
+        transform: &TransformModuleOutcome,
+        guard_bound: bool,
+        o4: O4Outcome,
+        v1: V1Outcome,
+        a1: A1Outcome,
+    ) -> Self {
         let mut application = Self {
             o4,
             o3: transform.o3.clone(),
             v1,
+            a1,
             ..Self::default()
         };
         for id in &selection.enabled {
@@ -1149,6 +1239,53 @@ impl ModuleApplication {
                         ));
                     }
                 }
+                // Grupo 6 (A1): applied only when the client
+                // hooks can actually run — mixed/online mode,
+                // Cloud project configured, attestation control
+                // wired, guard bound. Each missing piece records
+                // its exact reason; the Fase 3 transport hook
+                // being absent does not un-apply the client
+                // behaviour (mixed pending / online fail-closed
+                // is exactly what the client does without it),
+                // and the evidence says so.
+                ModuleId::A1 => {
+                    let reason = if selection.validation_mode == ValidationMode::Local {
+                        Some(
+                            "module a1 selected with validation mode local: online attestation has no transport in local mode; only on-device checks run"
+                                .to_owned(),
+                        )
+                    } else if !application.a1.cloud_project_configured {
+                        Some(
+                            "module a1 selected but no Google Cloud project number is configured: online attestation cannot be applied without it (the number is the protector user's and is never invented)"
+                                .to_owned(),
+                        )
+                    } else if !application.a1.attestation_control_enabled {
+                        Some(
+                            "module a1 selected but the attestation control is off (attestation: false): the Play Integrity install wiring is disabled, so a1 cannot attest"
+                                .to_owned(),
+                        )
+                    } else if !guard_bound {
+                        Some(
+                            "integrity guard was not bound for this build; the runtime has no signed manifest to read the applied modules from"
+                                .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    match reason {
+                        None => application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        )),
+                        Some(reason) => {
+                            application.a1.not_applied_reason = Some(reason.clone());
+                            application
+                                .not_applied
+                                .push(ModuleNotApplied { id: *id, reason });
+                        }
+                    }
+                }
                 // Grupo 3 (M3): zeroization is compiled into
                 // the runtime unconditionally, so selecting
                 // M3 records it applied even without a bound
@@ -1161,7 +1298,7 @@ impl ModuleApplication {
                         selection.response_for(*id),
                     ));
                 }
-                _ => {
+                ModuleId::A2 => {
                     application.not_applied.push(ModuleNotApplied {
                         id: *id,
                         reason: format!(
@@ -1422,6 +1559,24 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
             "a1 attestation needs internet: if the protected app is meant to work offline, a1 cannot verify anything while offline"
                 .to_owned(),
         );
+        // Grupo 6 (A1): the mode decides whether A1 can act at
+        // all, and online mode is fail-closed against a server
+        // that does not exist yet (Fase 3). Warned with the
+        // exact consequence, never silently reinterpreted.
+        match resolved.validation_mode {
+            ValidationMode::Local => resolved.warnings.push(
+                "a1 is enabled with validation mode local: online attestation has no transport in local mode, so a1 records as not applied and only on-device checks run; choose validation mixed or online for a1 to act"
+                    .to_owned(),
+            ),
+            ValidationMode::Online => resolved.warnings.push(
+                "a1 with validation mode online does not boot without a server verdict (fail-closed), and the attestation server is Fase 3: until that transport exists an online build will not start"
+                    .to_owned(),
+            ),
+            ValidationMode::Mixed => resolved.warnings.push(
+                "a1 with validation mode mixed runs offline on local checks with server verification pending until the Fase 3 transport exists; a manipulation verdict then blocks the app"
+                    .to_owned(),
+            ),
+        }
     }
     if resolved.enabled.contains(&ModuleId::M4)
         && resolved.response_for(ModuleId::M4) == ModuleResponse::Close
@@ -1468,9 +1623,9 @@ fn sorted_unique(names: &[String]) -> Vec<String> {
 mod tests {
     use super::{
         default_response_for, module_card, module_version, preset_modules, resolve_modules,
-        AssetSkipped, MethodSkipped, ModuleApplication, ModuleChoice, ModuleId, ModuleResponse,
-        ModuleSelection, O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome, V1Outcome,
-        ValidationMode, MODULE_REGISTRY,
+        A1Outcome, AssetSkipped, MethodSkipped, ModuleApplication, ModuleChoice, ModuleId,
+        ModuleResponse, ModuleSelection, O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome,
+        V1Outcome, ValidationMode, MODULE_REGISTRY,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -2330,6 +2485,136 @@ mod tests {
         assert!(
             resolve_modules(ProfileBase::Custom, &overlap, ValidationMode::Local).is_err(),
             "normalized o3/v1 overlap must reject"
+        );
+    }
+
+    /// Grupo 6 (A1): applied v2 only when selected in
+    /// mixed/online mode with a configured Cloud project
+    /// number, the attestation control wired and the guard
+    /// bound; local mode and a missing project number record
+    /// not applied with the exact reason (the number is never
+    /// invented). A1 is in no preset.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one derivation matrix, kept together
+    fn a1_applies_only_with_mode_project_control_and_guard() {
+        assert_eq!(module_version(ModuleId::A1), 2);
+        for base in [
+            ProfileBase::Standard,
+            ProfileBase::Hardened,
+            ProfileBase::Maximum,
+            ProfileBase::Custom,
+        ] {
+            assert!(
+                !preset_modules(base).contains(&ModuleId::A1),
+                "a1 stays off by default in {base:?}"
+            );
+        }
+        let derive = |mode: ValidationMode, a1: A1Outcome, guard_bound: bool| {
+            let resolved = resolve_modules(
+                ProfileBase::Custom,
+                &selection_with(ModuleId::A1, true),
+                mode,
+            )
+            .unwrap_or_else(|_| unreachable!());
+            ModuleApplication::from_selection_transform_assets_v1_and_a1(
+                &resolved,
+                &TransformModuleOutcome::default(),
+                guard_bound,
+                O4Outcome::default(),
+                V1Outcome::default(),
+                a1,
+            )
+        };
+        let wired = A1Outcome {
+            validation_mode: "mixed".to_owned(),
+            cloud_project_configured: true,
+            attestation_control_enabled: true,
+            ..A1Outcome::default()
+        };
+        let applied = derive(ValidationMode::Mixed, wired.clone(), true);
+        assert!(
+            applied
+                .applied
+                .iter()
+                .any(|module| module.id == "a1" && module.version == 2),
+            "{applied:?}"
+        );
+        assert_eq!(applied.a1.validation_mode, "mixed");
+        // No Cloud project number: not applied, exact reason.
+        let no_project = derive(
+            ValidationMode::Mixed,
+            A1Outcome {
+                cloud_project_configured: false,
+                ..wired.clone()
+            },
+            true,
+        );
+        assert!(no_project.applied.iter().all(|module| module.id != "a1"));
+        assert!(
+            no_project.not_applied.iter().any(|module| {
+                module.id == ModuleId::A1
+                    && module
+                        .reason
+                        .contains("no Google Cloud project number is configured")
+            }),
+            "{no_project:?}"
+        );
+        assert!(no_project
+            .a1
+            .not_applied_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("never invented")));
+        // Local mode: no transport, not applied.
+        let local = derive(
+            ValidationMode::Local,
+            A1Outcome {
+                validation_mode: "local".to_owned(),
+                ..wired.clone()
+            },
+            true,
+        );
+        assert!(
+            local.not_applied.iter().any(|module| {
+                module.id == ModuleId::A1 && module.reason.contains("validation mode local")
+            }),
+            "{local:?}"
+        );
+        // Control refused / guard unbound: exact reasons.
+        let refused = derive(
+            ValidationMode::Online,
+            A1Outcome {
+                attestation_control_enabled: false,
+                ..wired.clone()
+            },
+            true,
+        );
+        assert!(
+            refused.not_applied.iter().any(|module| {
+                module.id == ModuleId::A1 && module.reason.contains("attestation control is off")
+            }),
+            "{refused:?}"
+        );
+        let unbound = derive(ValidationMode::Mixed, wired, false);
+        assert!(
+            unbound.not_applied.iter().any(|module| {
+                module.id == ModuleId::A1 && module.reason.contains("guard was not bound")
+            }),
+            "{unbound:?}"
+        );
+        // Mode warnings name the consequence.
+        let online = resolve_modules(
+            ProfileBase::Custom,
+            &selection_with(ModuleId::A1, true),
+            ValidationMode::Online,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(
+            online
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("will not start")),
+            "{:?}",
+            online.warnings
         );
     }
 }

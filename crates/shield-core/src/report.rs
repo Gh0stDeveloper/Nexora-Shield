@@ -559,7 +559,11 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
         input.dex,
         input.additions.to_vec(),
     );
-    let value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
+    // Grupo 6 (A1): inserted after the literal below — the
+    // json! macro is at its recursion limit with the existing
+    // keys, and the evidence must still carry the effective
+    // validation mode and the A1 wiring record.
+    let mut value = serde_json::json!({"schema_version":1,"build_id":input.build_id,"application_id":input.application_id,"profile":input.profile,
  "requested_profile":profile_evidence.requested_profile,"applied_profile":profile_evidence.applied_profile,
  "applied_stages":profile_evidence.applied_stages,"degradations":profile_evidence.degradations,"additions":profile_evidence.additions,
  "modules_applied":input.modules.applied,"modules_not_applied":input.modules.not_applied,"o4_assets":input.modules.o4,"o3_flow":input.modules.o3,"v1_virtualization":input.modules.v1,
@@ -572,6 +576,18 @@ pub fn build_production_evidence(input: &ProductionEvidenceInput) -> crate::Resu
  "dex":input.dex,"runtime":input.runtime,"native_source_sha256":input.native_source_sha256,"native_libraries":input.native_libraries,
  "tool_versions":input.tool_versions,"diversity":input.diversity,
  "source_commit":option_env!("NEXORA_SOURCE_COMMIT").unwrap_or("not-recorded")});
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "a1_attestation".to_owned(),
+            serde_json::to_value(&input.modules.a1).map_err(|_| {
+                crate::CoreError::InvalidRequest("production evidence encoding failed".into())
+            })?,
+        );
+        object.insert(
+            "validation_mode".to_owned(),
+            serde_json::Value::String(input.modules.a1.validation_mode.clone()),
+        );
+    }
     serde_json::to_vec_pretty(&value)
         .map_err(|_| crate::CoreError::InvalidRequest("production evidence encoding failed".into()))
 }
