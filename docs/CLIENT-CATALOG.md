@@ -7,6 +7,9 @@ protección tal como existe hoy: los 18 módulos, los 4 presets, las
 4 respuestas configurables y los 3 modos de validación. Lo emite el
 protector (`shield-core::client_catalog_json`), lo servirá el
 servidor de la Fase 3 y lo consumirá la app cliente de la Fase 4.
+El mismo contrato incluye la matriz de compatibilidad
+(sección 10), la API de validación de selección (sección 11) y
+el resultado legible de proteger (sección 12), con su CLI.
 
 La app cliente será una **aplicación nativa Android, casi todo C++
 con el mínimo indispensable de Kotlin** (no un panel web). Por eso
@@ -345,7 +348,99 @@ Respuesta (forma fija):
   `unknown_preset`, `unknown_validation_mode`,
   `unknown_module`, `unknown_response`, `duplicate_module`).
 
-## 12. Límites del contrato
+## 12. Resultado de proteger (JSON)
+
+El documento que el servidor de la Fase 3 devolverá junto al
+APK protegido y que la app nativa mostrará: qué se pidió, qué
+se aplicó **de verdad**, qué no y por qué exacto, y los avisos
+de la validación. En Rust:
+`shield-core::protection_result` / `protection_result_json`,
+con `schema_version: 1` propio (independiente del catálogo y
+de la API de validación) y las mismas reglas de forma: campos
+simples, enums como strings estables, forma fija con
+`null`/`[]` en vez de campos ausentes.
+
+Todo se **deriva** de los registros de la corrida: la
+selección resuelta (con sus avisos y códigos), el registro
+honesto de aplicación (`ModuleApplication`: `applied` con
+versión y respuesta efectiva — las mismas entradas que lleva
+`guard.v1` — y `not_applied` con el motivo exacto registrado)
+y las tarjetas para los nombres visibles. No hay una segunda
+copia de ningún hecho: el resumen por módulo, las listas
+`applied`/`not_applied` y los conteos salen de una sola
+pasada sobre el registro de módulos.
+
+```json
+{
+  "schema_version": 1,
+  "preset": "maximum",
+  "preset_name": "Maximum",
+  "validation_mode": "local",
+  "validation_mode_name": "Local",
+  "cached_verdict_opt_in": false,
+  "summary": "Preset Maximum (maximum), validación Local: 10 de 12 módulos seleccionados aplicados, 2 no aplicados. Avisos de validación: 1.",
+  "counts": { "selected": 12, "applied": 10, "not_applied": 2, "not_selected": 6 },
+  "requested": {
+    "modules": [ { "id": "o1", "name": "Ofuscación de strings", "response": "log-only" } ],
+    "o3_functions": [],
+    "v1_functions": [],
+    "o4_assets": [],
+    "o4_exclude": [],
+    "m1_interval_seconds": 5,
+    "m2_interval_seconds": 15
+  },
+  "warnings": [
+    { "code": "v1_without_functions", "module": "v1", "message": "…" }
+  ],
+  "applied": [
+    { "id": "o2", "name": "Ofuscación de nombres", "version": 2, "response": "log-only", "summary": "Aplicado: Ofuscación de nombres (v2, respuesta log-only)." }
+  ],
+  "not_applied": [
+    { "id": "o1", "name": "Ofuscación de strings", "response": "log-only", "reason": "…motivo exacto de la corrida…", "summary": "No aplicado: Ofuscación de strings. Motivo: …" }
+  ],
+  "modules": [
+    { "id": "o1", "name": "Ofuscación de strings", "kind": "obfuscation", "status": "not_applied", "version": null, "response": "log-only", "reason": "…", "summary": "…" }
+  ]
+}
+```
+
+| Campo | Tipo | Semántica |
+|---|---|---|
+| `preset` / `preset_name` | string | Preset del que partió la selección y su nombre visible (tarjeta). |
+| `validation_mode` / `validation_mode_name` | string | Modo con el que salió el build y su nombre visible. |
+| `cached_verdict_opt_in` | bool | Opt-in de veredicto en caché tal como quedó cableado (apagado por defecto, complemento con caducidad, nunca sustituto). |
+| `summary` | string | Una línea en palabras simples: preset, modo, cuántos de los seleccionados se aplicaron y cuántos avisos hubo. |
+| `counts` | objeto | `selected`, `applied`, `not_applied`, `not_selected`. En una corrida real `selected = applied + not_applied` y los tres estados suman los 18 módulos. |
+| `requested` | objeto | La selección pedida ya resuelta: módulos con su respuesta efectiva (Maximum ya aplicado), listas `o3/v1/o4` e intervalos efectivos (el defecto si se omitieron). |
+| `warnings[]` | objeto[] | Avisos de la validación al resolver, con el mismo `code` estable de la matriz (sección 10), módulo nombrado o `null`, y mensaje exacto. |
+| `applied[]` | objeto[] | Módulos que se aplicaron de verdad, en orden de registro: `id`, `name`, `version` de comportamiento y `response` efectiva — el registro de `guard.v1` — más una línea `summary` lista para mostrar. |
+| `not_applied[]` | objeto[] | Módulos seleccionados que **no** se aplicaron: `id`, `name`, la `response` que estaba configurada (nunca tuvo efecto), el `reason` exacto que registró la corrida, sin parafrasear, y su línea `summary`. |
+| `modules[]` | objeto[] | Los 18 módulos con su `status` en este build (`applied` / `not_applied` / `not_selected`), `kind`, `version` (solo si aplicado, si no `null`), `response` (solo si seleccionado), `reason` (solo si no aplicado) y línea `summary`. La app puede pintar la lista completa sin cruzar nada. |
+
+Un módulo seleccionado que no se aplicó nunca se presenta
+como aplicado: su motivo viaja en el documento. Sin campos
+de precio y sin número de proyecto de Google Cloud, igual
+que el catálogo: si A1 no se aplicó por falta del número, el
+motivo lo dice y el número nunca viaja.
+
+CLI (mismos documentos, sin servidor):
+
+- `nexora-shield client-catalog [--output <file>]`: emite el
+  catálogo de las secciones 3–10 (stdout, o archivo; `-` es
+  stdout).
+- `nexora-shield client-validate [request.json|-]`: valida
+  una petición de la sección 11 (archivo o stdin), imprime
+  el resultado JSON y sale con código `0` si es válida, `2`
+  si es inválida (errores y avisos van en el JSON) y `1` en
+  error de uso o de lectura.
+- `nexora-shield protect … --client-result <file|->`: además
+  del APK, emite este resultado derivado de la corrida real
+  (con `-`, stdout lleva solo el JSON). Solo en la lane de
+  producción: `package-apk`, `--plan-only` y
+  `--engine-config` no producen el registro honesto y se
+  rechazan en vez de adivinar un resultado.
+
+## 13. Límites del contrato
 
 - El catálogo describe qué se puede elegir y con qué contrato; no
   garantiza que un módulo se aplique a un APK concreto. Eso lo dice

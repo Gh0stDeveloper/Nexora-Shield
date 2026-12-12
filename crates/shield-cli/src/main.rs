@@ -2,10 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod client_cli;
 mod data_cli;
 mod integrity_cli;
 mod phase_k_cli;
 
+use client_cli::{print_client_help, run_client_catalog, run_client_validate};
 use data_cli::{
     print_data_help, run_data_benchmark, run_data_inspect, run_data_protect, run_data_unprotect,
 };
@@ -19,11 +21,11 @@ use phase_k_cli::{
 
 use nexora_shield_core::{
     apk_inspection_json, check_o1_eligibility, default_dex_layers, parse_user_profile, protect_apk,
-    protect_integrated_apk, protect_production_apk_with_selection, resolve_modules,
-    DexSelectorPolicy, ModuleSelection, NativeLibrarySelection, ProductionBuildContext,
-    ProductionControl, ProductionOverrides, ProfileBase, ProtectionProfile, ProtectionRequest,
-    SigningCertSource, ValidationMode, CONFIG_SCHEMA_VERSION, GENERATED_KEYSTORE_PASSWORD_ENV,
-    INPUT_SIGNATURE_WARNING,
+    protect_integrated_apk, protect_production_apk_with_selection, protection_result_json,
+    resolve_modules, DexSelectorPolicy, ModuleSelection, NativeLibrarySelection,
+    ProductionBuildContext, ProductionControl, ProductionOverrides, ProfileBase, ProtectionProfile,
+    ProtectionRequest, SigningCertSource, ValidationMode, CONFIG_SCHEMA_VERSION,
+    GENERATED_KEYSTORE_PASSWORD_ENV, INPUT_SIGNATURE_WARNING,
 };
 use nexora_shield_dex::{
     CompatibilityAnalyzer, ControlFlowGraph, DexInput, DexParser, DexValidator, DexWriter,
@@ -97,6 +99,18 @@ fn run() -> Result<(), String> {
         "integrity-inspect" => run_integrity_inspect(&args),
         "integrity-help" => {
             print_integrity_help();
+            Ok(())
+        }
+        "client-catalog" => run_client_catalog(&args),
+        "client-validate" => match run_client_validate(&args)? {
+            0 => Ok(()),
+            // Invalid selection: the result JSON is already on
+            // stdout; exit 2 distinguishes it from a usage/IO
+            // error (exit 1, message on stderr).
+            code => std::process::exit(code),
+        },
+        "client-help" => {
+            print_client_help();
             Ok(())
         }
         _ => Err(format!(
@@ -453,6 +467,7 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
     let mut min_sdk = 24_u32;
     let mut public_report = None;
     let mut private_report = None;
+    let mut client_result = None;
     let mut plan_only = false;
     let mut integrated_config = None;
     let mut overrides = ProductionOverrides::default();
@@ -603,6 +618,17 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
                     args,
                     index,
                     "--private-report",
+                )?));
+                index += 2;
+            }
+            "--client-result" => {
+                if client_result.is_some() {
+                    return Err("duplicate --client-result".into());
+                }
+                client_result = Some(PathBuf::from(require_value(
+                    args,
+                    index,
+                    "--client-result",
                 )?));
                 index += 2;
             }
@@ -796,6 +822,19 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
         native_library_selection: native_selection,
     };
 
+    // Fase 2 Grupo 3: the client-readable result is derived
+    // from the production run's honest application record, so
+    // only the production lane can emit it. The legacy
+    // packaging lane, plan-only and the integrated engine
+    // produce no such record; asking there is refused instead
+    // of emitting a result that would have to guess.
+    if client_result.is_some() && (phase_a_only || plan_only || integrated_config.is_some()) {
+        return Err(
+            "--client-result requires the production protect lane (not package-apk, --plan-only or --engine-config)"
+                .into(),
+        );
+    }
+
     if let Some(configuration) = integrated_config {
         if phase_a_only
             || plan_only
@@ -960,6 +999,29 @@ fn run_protect(args: &[String], phase_a_only: bool) -> Result<(), String> {
             "production executor returned success without verified protection evidence".into(),
         );
     }
+    // Fase 2 Grupo 3: the client-readable result, derived
+    // from the resolved selection this run executed and the
+    // honest application record the evidence carries (the
+    // same record guard.v1 was written from). With
+    // `--client-result -` stdout carries only the JSON, for
+    // scripting; with a file, the receipt below stays and the
+    // file is written after it. The APK is already published
+    // at this point, so a write failure says so instead of
+    // implying the protection failed.
+    if let Some(path) = &client_result {
+        let json = protection_result_json(dex_selectors.modules(), &evidence.module_application);
+        if path.as_os_str() == "-" {
+            print!("{json}");
+            return Ok(());
+        }
+        fs::write(path, json).map_err(|error| {
+            format!(
+                "protected APK published, but writing --client-result {} failed: {error}",
+                path.display()
+            )
+        })?;
+        println!("Client result: {}", path.display());
+    }
     println!("Nexora Shield production protection: OK — production_protected=true");
     println!("Output SHA-256: {}", evidence.output_sha256);
     println!("Input SHA-256: {}", evidence.input_sha256);
@@ -1072,6 +1134,9 @@ COMMANDS:\n\
   integrity-verify Verify full/distributed integrity evidence\n\
   integrity-inspect Validate and inspect an integrity manifest\n\
   integrity-help   Show Phase D integrity commands\n\
+  client-catalog   Emit the client catalog JSON (modules, presets, responses, modes, rules)\n\
+  client-validate  Validate a selection request JSON (exit 0 valid, 2 invalid)\n\
+  client-help      Show client-contract commands\n\
   profiles         List stable protection profiles\n\n\
 OPTIONS:\n\
   -h, --help       Print help\n\
@@ -1134,7 +1199,8 @@ OPTIONS:\n\
   --exclude-native-lib <lib/<abi>/<file>.so>  Leave this native library unencrypted (repeatable; Hardened/Maximum)\n\
   --protect-native-lib <lib/<abi>/<file>.so>  Encrypt this native library (repeatable; Hardened/Maximum)\n\
   --public-report <file>      Write non-sensitive JSON report\n\
-  --private-report <file>     Write private build JSON report"
+  --private-report <file>     Write private build JSON report\n\
+  --client-result <file|->    Write the client-readable protection result JSON (preset, requested selection, applied/not-applied with reasons, warnings); '-' prints only the JSON to stdout"
     );
 }
 

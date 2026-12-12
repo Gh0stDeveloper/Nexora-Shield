@@ -1207,8 +1207,17 @@ pub struct ResolvedModuleSelection {
     pub region_interval_seconds: u64,
     /// Non-fatal notes from validation (see
     /// [`validate_selection`]): the user was warned, the run was
-    /// not refused.
+    /// not refused. Messages only; the same findings with
+    /// their stable codes are in `warning_issues`.
     pub warnings: Vec<String>,
+    /// The same validation warnings as `warnings`, with the
+    /// stable code and named module of each finding (Fase 2
+    /// Grupo 3): the client-readable protection result carries
+    /// these so the client can switch on codes, not parse
+    /// messages. Populated from the same findings list as
+    /// `warnings` in both resolution paths, so the two can
+    /// never disagree.
+    pub warning_issues: Vec<SelectionIssue>,
 }
 
 impl ResolvedModuleSelection {
@@ -1988,13 +1997,15 @@ pub fn resolve_modules(
         watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
         region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
         warnings: Vec::new(),
+        warning_issues: Vec::new(),
     };
     let (errors, warnings) =
         validate_selection_collect(&resolved, selection, &SelectionValidationContext::default());
     if let Some(first) = errors.into_iter().next() {
         return Err(CoreError::InvalidRequest(first.message));
     }
-    resolved.warnings = warnings.into_iter().map(|issue| issue.message).collect();
+    resolved.warnings = warnings.iter().map(|issue| issue.message.clone()).collect();
+    resolved.warning_issues = warnings;
     Ok(resolved)
 }
 
@@ -2047,9 +2058,11 @@ pub(crate) fn resolve_modules_with_context(
         watchdog_interval_seconds: selection.watchdog_interval_seconds.unwrap_or(0),
         region_interval_seconds: selection.region_interval_seconds.unwrap_or(0),
         warnings: Vec::new(),
+        warning_issues: Vec::new(),
     };
     let (errors, warnings) = validate_selection_collect(&resolved, selection, context);
     resolved.warnings = warnings.iter().map(|issue| issue.message.clone()).collect();
+    resolved.warning_issues.clone_from(&warnings);
     (resolved, errors, warnings)
 }
 

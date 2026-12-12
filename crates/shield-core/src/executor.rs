@@ -135,6 +135,16 @@ pub struct ProductionEvidence {
     pub profile: String,
     /// One entry per stage in the frozen graph, in graph order.
     pub stages: Vec<StageEvidence>,
+    /// The honest per-module application record of this run
+    /// (Fase 2 Grupo 3): what actually applied and what did
+    /// not, with exact reasons — the same record the rich
+    /// evidence carries and `guard.v1` was written from.
+    /// Skipped in the JSON: the summary document's shape is
+    /// unchanged; the client-readable result
+    /// (`protection_result_json`) is derived from this record
+    /// plus the resolved selection, never re-derived.
+    #[serde(skip)]
+    pub module_application: crate::ModuleApplication,
     /// Signed APK inside the executor workspace. Skipped in the JSON: it
     /// is a temporary path, not part of the evidence.
     #[serde(skip)]
@@ -1393,6 +1403,7 @@ pub fn execute_production_apk(
                     .unwrap_or_else(|| default_stage_detail(planned.stage)),
             })
             .collect(),
+        module_application: module_application.clone(),
         signed_apk: Some(rebuild.signed_apk.clone()),
         rich_evidence: Vec::new(),
         workspace: Some(workspace),

@@ -34,6 +34,7 @@ mod plan;
 mod policy;
 mod production;
 mod profile;
+mod protection_result;
 mod registered_executor;
 mod report;
 mod resource_rename;
@@ -123,6 +124,12 @@ pub use production::{
 pub use profile::{
     default_dex_layers, default_dex_layers_for_base, parse_user_profile, ProfileBase,
     ResolvedUserProfile, UserProfile,
+};
+pub use protection_result::{
+    protection_result, protection_result_json, ProtectionResult, ProtectionResultApplied,
+    ProtectionResultCounts, ProtectionResultModule, ProtectionResultNotApplied,
+    ProtectionResultRequested, ProtectionResultRequestedModule, ProtectionResultWarning,
+    PROTECTION_RESULT_SCHEMA_VERSION,
 };
 pub use registered_executor::{OrdinaryExecutorMaterial, OrdinaryProductionExecutor};
 pub use report::{
