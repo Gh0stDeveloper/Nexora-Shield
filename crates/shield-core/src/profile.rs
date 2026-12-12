@@ -100,8 +100,15 @@ impl core::fmt::Display for ProfileBase {
 ///   anyone reading the DEX can undo it.
 /// * `packer` — hide the DEX inside the APK (pack it) so it is not directly
 ///   readable.
-/// * `vm` — run selected methods inside the Shield virtual machine instead
-///   of as plain DEX.
+/// * `vm` — the legacy VM control: run the auto-eligible
+///   pure-integer methods inside the Shield virtual machine
+///   instead of as plain DEX. Grupo 5 (V1): this is NOT
+///   module V1 and does not select it. Module V1
+///   (`modules: { v1: true }` + `v1-functions`) virtualizes
+///   exactly the marked eligible functions and suppresses
+///   the legacy auto-eligible selection; without marked
+///   functions V1 virtualizes nothing and records not
+///   applied with a warning, whatever `vm` says.
 /// * `guard` — check the APK integrity at runtime; the app refuses to run
 ///   tampered code.
 /// * `rasp` — runtime application self-protection: detect root, hooks,
@@ -275,7 +282,35 @@ impl UserProfile {
         // before any build work starts. The validation mode
         // defaults to `local` (current behaviour).
         let validation_mode = self.validation_mode.unwrap_or_default();
-        let modules = resolve_modules(self.base, &self.modules, validation_mode)?;
+        let mut modules = resolve_modules(self.base, &self.modules, validation_mode)?;
+        // Grupo 5 (V1) coherence between the legacy `vm`
+        // toggle and module V1 — two paths, documented, never
+        // silently conflated:
+        // * `vm: true` with V1 explicitly off: the legacy
+        //   auto-eligible VM still runs; V1 is not selected
+        //   and is never recorded as applied because of it.
+        // * `vm: false` with V1 in marked mode: the marked
+        //   functions still virtualize by module V1 (the
+        //   module selection is the user's explicit choice);
+        //   `vm` governs only the legacy auto selection,
+        //   which marked mode suppresses anyway.
+        let v1_explicitly_off = self
+            .modules
+            .choices
+            .get(&crate::ModuleId::V1)
+            .is_some_and(|choice| !choice.enabled);
+        if self.vm == Some(true) && v1_explicitly_off {
+            modules.warnings.push(
+                "vm: true with module v1 disabled: the legacy auto-eligible VM path still virtualizes the pure-integer methods it covers; module v1 is not selected and will not be recorded as applied"
+                    .to_owned(),
+            );
+        }
+        if self.vm == Some(false) && modules.v1_marked_mode() {
+            modules.warnings.push(
+                "vm: false with module v1 marked functions: the marked functions still virtualize by module v1; vm governs only the legacy auto-eligible VM path, which marked mode suppresses"
+                    .to_owned(),
+            );
+        }
         Ok(ResolvedUserProfile {
             base: self.base,
             policy,
@@ -1052,5 +1087,45 @@ mod tests {
             .resolve()
             .unwrap_or_else(|_| unreachable!());
         assert!(!custom.require_hardware_keystore);
+    }
+
+    /// Grupo 5 (V1): the legacy `vm` toggle and module V1
+    /// are two paths; contradictory explicit choices warn
+    /// with the exact semantics instead of silently
+    /// conflating them.
+    #[test]
+    fn fase1_v1_and_legacy_vm_coherence_warnings() {
+        let legacy_only = parse_user_profile(
+            "profile: custom\nprotections:\n  vm: true\nmodules:\n  v1: false\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(
+            legacy_only
+                .modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("legacy auto-eligible VM path still")),
+            "{:?}",
+            legacy_only.modules.warnings
+        );
+        assert!(!legacy_only.modules.is_enabled(crate::ModuleId::V1));
+        let marked = parse_user_profile(
+            "profile: custom\nprotections:\n  vm: false\nmodules:\n  v1: true\n  v1-functions: com.example.Lic.check\n",
+        )
+        .unwrap_or_else(|_| unreachable!())
+        .resolve()
+        .unwrap_or_else(|_| unreachable!());
+        assert!(
+            marked
+                .modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("still virtualize by module v1")),
+            "{:?}",
+            marked.modules.warnings
+        );
+        assert!(marked.modules.v1_marked_mode());
     }
 }

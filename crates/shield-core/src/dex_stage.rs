@@ -3,7 +3,7 @@
 
 use crate::apk_compat::ClassReferenceChange;
 use crate::dex_selection::DexTransformOptions;
-use crate::modules::{MethodSkipped, O3Outcome};
+use crate::modules::{normalize_function_name, MethodSkipped, O3Outcome};
 use crate::obfuscation_inventory::{
     build_inventory_for_apk, inventory_rename_selection, unresolvable_reflection_blockers,
     ObfuscationExclusionSummary, ObfuscationInventory, ObfuscationInventorySummary,
@@ -610,7 +610,10 @@ fn is_authority_shaped(value: &str) -> bool {
 /// app's own names, so matching runs against the original
 /// units, never the renamed staging units. All overloads of a
 /// marked name match (the name carries no signature).
-fn qualified_method_name(dex: &nexora_shield_dex::DexFile, method_idx: u32) -> Option<String> {
+pub(crate) fn qualified_method_name(
+    dex: &nexora_shield_dex::DexFile,
+    method_idx: u32,
+) -> Option<String> {
     let method = dex.methods.get(method_idx as usize)?;
     let class = dex.types.get(method.class_idx as usize)?;
     let descriptor = &dex.strings.get(class.descriptor_idx as usize)?.value;
@@ -636,22 +639,6 @@ fn original_method_names(set: &MultiDexSet) -> Vec<BTreeMap<u32, String>> {
                 .collect()
         })
         .collect()
-}
-
-/// Normalize a marked function name: accept both the canonical
-/// `com.example.C.m` and the descriptor form
-/// `Lcom/example/C;.m`.
-fn normalize_function_name(marked: &str) -> String {
-    let marked = marked.trim();
-    if let Some((descriptor, name)) = marked.split_once(';') {
-        let class_name = descriptor
-            .strip_prefix('L')
-            .unwrap_or(descriptor)
-            .replace('/', ".");
-        format!("{class_name}{name}")
-    } else {
-        marked.to_owned()
-    }
 }
 
 /// verification and evidence, so a layer that runs in the diagnostic

@@ -47,7 +47,10 @@ use nexora_shield_package::{
     rewrite_with_additions_and_deletions, sha256_file, verify_apk_structure,
     verify_preserved_entry_payload,
 };
-use nexora_shield_vm::{DexLowerer, EligibilityPolicy};
+use nexora_shield_vm::{
+    DexLowerer, EligibilityAnalyzer, EligibilityPolicy, EligibilityReason, OpcodeAllocation,
+    OpcodeStream, PerformanceEstimator,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -263,6 +266,12 @@ pub struct AndroidRuntimePlan {
     /// this plan. Default empty: O4 not selected, or a lane
     /// that never ran it.
     o4_outcome: crate::O4Outcome,
+    /// Grupo 5 (V1): per-function virtualization outcome
+    /// recorded when the executor planned the runtime
+    /// selection (marked mode vs the legacy auto-eligible
+    /// VM path). Default empty: a lane that never planned
+    /// a V1 selection.
+    v1_outcome: crate::V1Outcome,
 }
 
 /// Cached-verdict wiring attached to a runtime plan (round 11
@@ -644,6 +653,7 @@ impl ProductionBuildContext {
             modules: crate::ResolvedModuleSelection::default(),
             module_application: crate::ModuleApplication::default(),
             o4_outcome: crate::O4Outcome::default(),
+            v1_outcome: crate::V1Outcome::default(),
         })
     }
 }
@@ -800,6 +810,23 @@ impl AndroidRuntimePlan {
     #[must_use]
     pub fn with_o4_outcome(mut self, outcome: crate::O4Outcome) -> Self {
         self.o4_outcome = outcome;
+        self
+    }
+
+    /// Grupo 5 (V1): the per-function virtualization
+    /// outcome this plan recorded. The orchestrator folds
+    /// it into the module-application derivation and the
+    /// evidence.
+    #[must_use]
+    pub const fn v1_outcome(&self) -> &crate::V1Outcome {
+        &self.v1_outcome
+    }
+
+    /// Grupo 5 (V1): attach the virtualization outcome the
+    /// runtime-selection planner produced for this build.
+    #[must_use]
+    pub fn with_v1_outcome(mut self, outcome: crate::V1Outcome) -> Self {
+        self.v1_outcome = outcome;
         self
     }
 
@@ -2282,7 +2309,7 @@ fn protect_binding(
     diversity: Option<&mut diversity::RuntimeDiversity>,
 ) -> Result<RuntimeEntryKind> {
     // The classifier must agree with `binding_identity` (and with the
-    // eligibility selection in `resolve_eligible_runtime_selection`):
+    // eligibility selection in `plan_runtime_selection`):
     // the runtime binds static, executable, unsynchronized methods
     // only. Classifying by body shape alone would select an instance
     // `String()` getter here and let the selector refuse it later,
@@ -3168,112 +3195,478 @@ pub fn resolve_executor_runtime_selection(
     crate::dex_preflight::resolve_effective_selection(&set, policy)
 }
 
-/// The executor's single runtime-selection path (round 8, PLAN-ROUND-4
-/// §6.8): one classification pass that returns BOTH the eligible
-/// method selection and the explicit selector policy built from it.
+/// Grupo 5 (V1): the executor's single runtime-selection
+/// path, now V1-aware. One classification pass over the
+/// effective (transformed) DEX returns the method selection
+/// `prepare_runtime_for_executor` receives, the explicit
+/// selector policy built from it, and the per-function V1
+/// outcome the evidence records.
 ///
-/// Before this, the two halves were resolved separately — the
-/// transform-config provisioning classified the eligible methods for
-/// the flow reservation, and the runtime-plan preparation classified
-/// them again and then built the selectors from the second result —
-/// so the two halves could disagree (and each re-read and re-parsed
-/// the DEX set). Both executor call sites now use this one function:
-/// the flow reservation takes the selection and ignores the policy;
-/// the runtime plan takes both. The two call sites still resolve on
-/// different APKs — the reservation on the input, the plan on the
-/// transformed APK — because the reservation must be computed before
-/// staging and staging leaves eligible method bodies untouched, so
-/// the later selection agrees; that is inherent to the pipeline
-/// order, not a second selection path.
+/// Two VM paths, kept distinct on purpose (the decision
+/// this group documents):
+///
+/// * **Legacy auto-eligible VM** — the pre-existing runtime
+///   binding: every method the runtime covers (literal
+///   `String()` getters, literal constant getters, and
+///   pure-integer methods lowered to the int-VM) is claimed
+///   automatically. It is governed by the legacy
+///   `vm`/`vm-shield` control and the base runtime, NOT by
+///   module V1: `vm: true` does not select V1, and V1 is
+///   never recorded as applied because of it. The outcome
+///   counts it in `legacy_virtualized` so it is never
+///   silent and never presented as the module.
+/// * **Module V1 marked mode** — V1 selected with marked
+///   functions in `v1-functions`: exactly the marked
+///   eligible overloads are virtualized by the module and
+///   the legacy auto-eligible int-VM selection is
+///   suppressed (marked functions only, never the whole
+///   DEX, never a substitute function). String/constant
+///   getters stay claimed — they are data protection, not
+///   virtualization. A marked function the native int-VM
+///   tier cannot execute is refused whole with the exact
+///   reason; a marked name matching no defined method is
+///   named not found; a marked function also marked for
+///   O3 is excluded (plan §2.3, symmetric with Grupo 4's
+///   transform-time exclusion of V1-marked functions from
+///   O3).
+///
+/// V1 selected with no marked functions virtualizes
+/// nothing by the module: the outcome records not applied
+/// with that exact reason (the scaffold's warning, not an
+/// error — the Maximum preset keeps resolving and keeps
+/// its phone-verified legacy behaviour). V1 not selected
+/// virtualizes nothing by the module either; the marked
+/// list is inert and warned about at resolve time.
+///
+/// Marked names refer to the app's original (pre-rename)
+/// names, so matching runs against the original input DEX
+/// (`original`); method indices are stable across the
+/// transform (the same invariant the O3 layer relies on),
+/// and each virtualized index is re-validated against the
+/// effective DEX before it is selected — a body the
+/// transform changed under a marked name fails closed
+/// instead of virtualizing something else. Both executor
+/// call sites use this one function: the flow reservation
+/// (original == effective == input, before staging, so
+/// marked bodies are reserved from flattening/string
+/// encoding exactly like legacy-claimed bodies) and the
+/// runtime plan (original input + transformed APK).
 ///
 /// # Errors
-/// Rejects an unreadable DEX set and an input with no runtime-eligible
-/// method at all (same as the selection it wraps).
-pub(crate) fn resolve_runtime_selection(
-    source: &Path,
-) -> Result<(Vec<Selection>, DexSelectorPolicy)> {
-    let selected = resolve_eligible_runtime_selection(source)?;
-    let selectors = eligible_runtime_selectors(source, &selected)?;
-    Ok((selected, selectors))
+/// Rejects an unreadable DEX set, a unit-inventory mismatch
+/// between original and effective, a marked body that no
+/// longer classifies as int-VM after the transform, and a
+/// selection with no runtime-eligible method at all
+/// (protecting nothing is a no-op, and no-ops fail closed;
+/// the guard-only split that would lift this is the
+/// documented pending work in `executor.rs`).
+pub(crate) fn plan_runtime_selection(
+    original: &Path,
+    effective: &Path,
+    modules: &crate::ResolvedModuleSelection,
+) -> Result<(Vec<Selection>, DexSelectorPolicy, crate::V1Outcome)> {
+    let original_set = {
+        let directory = read_zip_directory(original)?;
+        read_runtime_dex(original, &directory)?
+    };
+    let effective_set = if effective == original {
+        original_set.clone()
+    } else {
+        let directory = read_zip_directory(effective)?;
+        read_runtime_dex(effective, &directory)?
+    };
+    plan_runtime_selection_in(&original_set, &effective_set, modules)
 }
 
-/// Derive a methods-only runtime selection for the default (empty)
-/// selector policy: every method the executor runtime covers, and
-/// nothing else.
-///
-/// The frozen policy selects everything by default (`select_all`), and
-/// the runtime refuses classes, fields and arbitrary methods — so an
-/// empty policy cannot be passed through as-is. Instead the executor
-/// classifies every defined method with the exact predicate the
-/// eligibility gate uses (`protect_binding` against a scratch image)
-/// and keeps only the methods that pass: literal-only `String()`
-/// getters, literal constant getters, and pure-integer methods. A
-/// method that fails classification is skipped, never refused: the
-/// default policy protects what the runtime covers; an explicit
-/// `--method` selector that names an uncovered method still fails
-/// closed in `assess_runtime_selection`.
-///
-/// The returned selection is the exact set `prepare_runtime_for_executor`
-/// receives. The companion `eligible_runtime_selectors` builds the
-/// explicit policy the re-prepared runtime context needs (its
-/// `prepare_runtime` requires non-empty includes); the two are built
-/// from the same classification, so they can never disagree.
-///
-/// # Errors
-/// Rejects an unreadable DEX set and an input with no runtime-eligible
-/// method at all (protecting nothing is a no-op, and no-ops fail closed).
-pub(crate) fn resolve_eligible_runtime_selection(source: &Path) -> Result<Vec<Selection>> {
-    let directory = read_zip_directory(source)?;
-    let set = read_runtime_dex(source, &directory)?;
-    let identity = BuildIdentity::new("dev.nexora.shield.executor-assessment", "assessment")
-        .map_err(|_| refuse("invalid runtime assessment identity"))?;
-    let mut image =
-        RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime assessment image"))?;
-    let mut selected = Vec::with_capacity(set.units.len());
-    let mut eligible = 0usize;
-    let mut ordinal = 0u32;
-    for unit in &set.units {
-        let mut slot = Selection::default();
-        for index in 0..u32::try_from(unit.dex.methods.len())
-            .map_err(|_| refuse("too many runtime methods"))?
-        {
-            // Classification only: the scratch image is discarded. A
-            // method that fails here is ineligible, not an error.
-            if protect_binding(&unit.dex, index, ordinal, &mut image, None).is_ok() {
-                slot.methods.insert(index);
-                eligible += 1;
-            }
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| refuse("too many runtime methods"))?;
-        }
-        selected.push(slot);
+/// [`plan_runtime_selection`] over already-parsed DEX sets
+/// (the unit-testable core).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn plan_runtime_selection_in(
+    original_set: &MultiDexSet,
+    effective_set: &MultiDexSet,
+    modules: &crate::ResolvedModuleSelection,
+) -> Result<(Vec<Selection>, DexSelectorPolicy, crate::V1Outcome)> {
+    if original_set.units.len() != effective_set.units.len() {
+        return Err(refuse("resolved runtime DEX inventory mismatch"));
     }
+    // Classify every effective method with the exact
+    // predicate the eligibility gate uses (`protect_binding`
+    // against a scratch image). A method that fails is
+    // ineligible, not an error.
+    let effective_kinds = classify_runtime_methods(effective_set)?;
+    let mut outcome = crate::V1Outcome::default();
+    let mut selected: Vec<Selection> = vec![Selection::default(); effective_set.units.len()];
+
+    if modules.v1_marked_mode() {
+        outcome.mode = Some("marked_only".to_owned());
+        let marked: BTreeSet<String> = modules
+            .v1_functions
+            .iter()
+            .map(|name| crate::modules::normalize_function_name(name))
+            .collect();
+        let o3_marked: BTreeSet<String> = if modules.is_enabled(crate::ModuleId::O3) {
+            modules
+                .o3_functions
+                .iter()
+                .map(|name| crate::modules::normalize_function_name(name))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        // Original-name classification for the marked
+        // overloads: eligibility is judged on the body the
+        // user marked, before any transform layer ran.
+        let original_kinds = classify_runtime_methods(original_set)?;
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        for (unit_index, unit) in original_set.units.iter().enumerate() {
+            for index in 0..u32::try_from(unit.dex.methods.len())
+                .map_err(|_| refuse("too many runtime methods"))?
+            {
+                if unit.dex.encoded_method(index).is_none() {
+                    continue;
+                }
+                let Some(name) = crate::dex_stage::qualified_method_name(&unit.dex, index) else {
+                    continue;
+                };
+                if !marked.contains(&name) {
+                    continue;
+                }
+                found.insert(name.clone());
+                if o3_marked.contains(&name) {
+                    // Plan §2.3, V1 side: a function marked
+                    // for O3 is never virtualized, even when
+                    // the selection validator was bypassed
+                    // (descriptor/canonical mix). Grupo 4
+                    // enforces the symmetric exclusion from
+                    // the O3 side at transform time.
+                    if !outcome.excluded_o3.contains(&name) {
+                        outcome.excluded_o3.push(name.clone());
+                    }
+                    outcome.refused.push(crate::MethodSkipped {
+                        function: name,
+                        reason: "function is marked for both o3 and v1: apply o3 or v1 to each function, never both (plan 2.3); it was not virtualized"
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                match original_kinds[unit_index].get(&index) {
+                    Some(RuntimeEntryKind::IntVm) => {
+                        // Re-validate on the effective DEX:
+                        // the index must still classify as
+                        // int-VM after the transform, or the
+                        // marked body changed under us.
+                        if effective_kinds[unit_index].get(&index) != Some(&RuntimeEntryKind::IntVm)
+                        {
+                            return Err(refuse(&format!(
+                                "marked v1 function '{name}' no longer classifies as a pure-integer VM method after the DEX transform; refusing to virtualize a changed body"
+                            )));
+                        }
+                        selected[unit_index].methods.insert(index);
+                        if !outcome.virtualized.contains(&name) {
+                            outcome.virtualized.push(name);
+                        }
+                        measure_v1_cost(&unit.dex, index, &mut outcome)?;
+                    }
+                    kind => {
+                        outcome.refused.push(crate::MethodSkipped {
+                            function: name,
+                            reason: v1_refusal_reason(&unit.dex, index, kind.copied()),
+                        });
+                    }
+                }
+            }
+        }
+        outcome.marked_not_found = marked.difference(&found).cloned().collect();
+        // String/constant getters stay claimed (data
+        // protection, not virtualization); every other
+        // auto-eligible int-VM method is suppressed:
+        // marked functions only.
+        for (unit_index, kinds) in effective_kinds.iter().enumerate() {
+            for (index, kind) in kinds {
+                if matches!(kind, RuntimeEntryKind::String | RuntimeEntryKind::Constant) {
+                    selected[unit_index].methods.insert(*index);
+                }
+            }
+        }
+        outcome.virtualized.sort();
+        outcome.excluded_o3.sort();
+        outcome
+            .refused
+            .sort_by(|a, b| a.function.cmp(&b.function).then(a.reason.cmp(&b.reason)));
+        outcome.refused.dedup();
+        if outcome.virtualized.is_empty() {
+            outcome.not_applied_reason = Some(format!(
+                "no marked v1 function could be virtualized ({} refused, {} not found, {} excluded by o3; see the v1 record)",
+                outcome.refused.len(),
+                outcome.marked_not_found.len(),
+                outcome.excluded_o3.len()
+            ));
+        }
+    } else {
+        outcome.mode = Some("legacy_auto".to_owned());
+        for (unit_index, kinds) in effective_kinds.iter().enumerate() {
+            for (index, kind) in kinds {
+                selected[unit_index].methods.insert(*index);
+                if *kind == RuntimeEntryKind::IntVm {
+                    outcome.legacy_virtualized += 1;
+                }
+            }
+        }
+        if modules.is_enabled(crate::ModuleId::V1) {
+            outcome.not_applied_reason = Some(
+                "v1 is enabled without marked critical functions: v1 virtualized no function until critical functions are marked in v1-functions (any virtualized methods in this build are the legacy auto-eligible VM path, not module v1)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let eligible: usize = selected.iter().map(|slot| slot.methods.len()).sum();
     if eligible == 0 {
         return Err(refuse(
             "no runtime-eligible methods in the transformed DEX; the executor runtime covers literal-only String() getters, literal constant getters and pure-integer methods only",
         ));
     }
-    Ok(selected)
+    let selectors = runtime_selectors_for(effective_set, &selected)?;
+    Ok((selected, selectors, outcome))
 }
 
-/// Build the explicit method-selector policy for an eligible runtime
-/// selection: one `--method`-style selector per selected method
-/// (owner descriptor + exact method name). The policy exists only so
-/// the re-prepared runtime context passes its explicit-selection
-/// requirement; the executor passes the exact `Selection` (from
-/// `resolve_eligible_runtime_selection`) to the runtime entry point,
-/// so overloads sharing a name can never widen the selection.
+/// Classify every defined method of every unit with the
+/// runtime's own predicate (`protect_binding` against a
+/// scratch image, one running ordinal across units so no
+/// two methods share a scratch slot). Methods that fail
+/// classification are absent from the map: ineligible,
+/// never an error here.
+fn classify_runtime_methods(set: &MultiDexSet) -> Result<Vec<BTreeMap<u32, RuntimeEntryKind>>> {
+    let identity = BuildIdentity::new("dev.nexora.shield.executor-assessment", "assessment")
+        .map_err(|_| refuse("invalid runtime assessment identity"))?;
+    let mut image =
+        RuntimeImage::new(identity).map_err(|_| refuse("invalid runtime assessment image"))?;
+    let mut kinds = Vec::with_capacity(set.units.len());
+    let mut ordinal = 0u32;
+    for unit in &set.units {
+        let mut unit_kinds = BTreeMap::new();
+        for index in 0..u32::try_from(unit.dex.methods.len())
+            .map_err(|_| refuse("too many runtime methods"))?
+        {
+            if let Ok(kind) = protect_binding(&unit.dex, index, ordinal, &mut image, None) {
+                unit_kinds.insert(index, kind);
+            }
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or_else(|| refuse("too many runtime methods"))?;
+        }
+        kinds.push(unit_kinds);
+    }
+    Ok(kinds)
+}
+
+/// The exact reason a marked function was NOT virtualized.
+/// Judged against the native int-VM contract the runtime
+/// actually executes today (static, pure-integer, no
+/// calls/fields/exceptions — `EligibilityPolicy` with the
+/// narrow flags `protect_binding` lowers with), never
+/// weakened to let a function in: a typical license check
+/// (calls, field reads, boolean/String return) is refused
+/// here with each failing fact named.
+#[allow(clippy::too_many_lines)]
+fn v1_refusal_reason(
+    dex: &nexora_shield_dex::DexFile,
+    index: u32,
+    kind: Option<RuntimeEntryKind>,
+) -> String {
+    match kind {
+        Some(RuntimeEntryKind::String) => {
+            return "marked function is a literal-only String() getter: it is claimed as a protected string (data protection), not virtualized by v1, whose native tier executes pure-integer methods only"
+                .to_owned();
+        }
+        Some(RuntimeEntryKind::Constant) => {
+            return "marked function is a literal constant getter: it is claimed as a protected constant (data protection), not virtualized by v1, whose native tier executes pure-integer methods only"
+                .to_owned();
+        }
+        _ => {}
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    if let Some(encoded) = dex.encoded_method(index) {
+        if encoded.access_flags & 0x8 == 0 {
+            reasons.push(
+                "method is not static (the native int-VM tier binds static methods only)"
+                    .to_owned(),
+            );
+        }
+        if encoded.access_flags & 0x20 != 0 {
+            reasons.push("method is synchronized".to_owned());
+        }
+        if encoded.access_flags & 0x100 != 0 {
+            reasons.push("method is native".to_owned());
+        }
+        if encoded.access_flags & 0x400 != 0 {
+            reasons.push("method is abstract".to_owned());
+        }
+        if encoded.access_flags & 0x20000 != 0 {
+            reasons.push("method is declared synchronized".to_owned());
+        }
+    } else {
+        reasons.push("method is not defined in the DEX".to_owned());
+    }
+    if let Some(method) = dex.methods.get(index as usize) {
+        if let Some(proto) = dex.protos.get(usize::from(method.proto_idx)) {
+            let return_type = dex
+                .type_descriptor(proto.return_type_idx)
+                .unwrap_or("<invalid>");
+            if return_type != "I" {
+                reasons.push(format!(
+                    "return type is {return_type}, not I (the native int-VM tier returns int only)"
+                ));
+            }
+            if proto.parameters.len() > 16 {
+                reasons.push(format!(
+                    "method takes {} parameters, more than the 16 the native int-VM tier accepts",
+                    proto.parameters.len()
+                ));
+            }
+            for parameter in &proto.parameters {
+                let parameter_type = dex
+                    .type_descriptor(u32::from(*parameter))
+                    .unwrap_or("<invalid>");
+                if parameter_type != "I" {
+                    reasons.push(format!(
+                        "parameter type is {parameter_type}, not I (the native int-VM tier takes int parameters only)"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    let report = EligibilityAnalyzer::analyze(
+        dex,
+        index,
+        EligibilityPolicy {
+            allow_calls: false,
+            allow_fields: false,
+            allow_exceptions: false,
+            ..EligibilityPolicy::default()
+        },
+    );
+    for reason in &report.reasons {
+        reasons.push(match reason {
+            EligibilityReason::MissingCode => "method has no code".to_owned(),
+            EligibilityReason::TooManyRegisters { observed, maximum } => format!(
+                "method uses {observed} registers, more than the {maximum} the VM lowering accepts"
+            ),
+            EligibilityReason::TooManyInstructions { observed, maximum } => format!(
+                "method has {observed} instructions, more than the {maximum} the VM lowering accepts"
+            ),
+            EligibilityReason::UnsupportedOpcode { offset, opcode } => format!(
+                "unsupported DEX opcode 0x{opcode:02x} at offset {offset} (the VM lowering does not support it)"
+            ),
+            EligibilityReason::CallsDisabled => {
+                "method contains calls (the native int-VM tier runs without a host and refuses Call)".to_owned()
+            }
+            EligibilityReason::FieldsDisabled => {
+                "method accesses fields (the native int-VM tier runs without a host and refuses field access)".to_owned()
+            }
+            EligibilityReason::ExceptionsDisabled => {
+                "method declares exception handlers (the native int-VM tier contract refuses exceptions)".to_owned()
+            }
+            EligibilityReason::WideMoveResultUnsupported { offset } => format!(
+                "wide move-result at offset {offset} is not supported (64-bit values are outside the VM contract)"
+            ),
+            EligibilityReason::WideFieldUnsupported { offset, opcode } => format!(
+                "wide field access (opcode 0x{opcode:02x}) at offset {offset} is not supported"
+            ),
+            EligibilityReason::OrphanMoveResult { offset } => {
+                format!("orphan move-result at offset {offset}")
+            }
+            EligibilityReason::OrphanMoveException { offset } => {
+                format!("orphan move-exception at offset {offset}")
+            }
+            EligibilityReason::WideValueUnsupported { block_start } => format!(
+                "method uses wide (64-bit) values from block {block_start} (long/double are outside the VM contract)"
+            ),
+            EligibilityReason::MalformedIr(detail) => {
+                format!("method IR construction failed: {detail}")
+            }
+            EligibilityReason::TypeAnalysisFailed(detail) => {
+                format!("method type analysis failed: {detail}")
+            }
+        });
+    }
+    if reasons.is_empty() {
+        // Classified as neither int-VM nor a getter, yet no
+        // eligibility fact fired: the native tier's own
+        // validation refused the lowered program (for
+        // example a non-integer constant). Name that tier
+        // instead of inventing a finer reason.
+        reasons.push(
+            "lowered program exceeds the supported pure-integer contract of the native int-VM tier"
+                .to_owned(),
+        );
+    }
+    format!(
+        "marked function is not virtualizable by the native int-VM tier: {}",
+        reasons.join("; ")
+    )
+}
+
+/// Measure one virtualized method's cost on its lowered
+/// program: encoded opcode-stream bytes (allocation-
+/// independent operand widths), original DEX code bytes,
+/// and the `PerformanceEstimator` weighted cost. Measured
+/// on this run's program, never from a table.
+fn measure_v1_cost(
+    dex: &nexora_shield_dex::DexFile,
+    index: u32,
+    outcome: &mut crate::V1Outcome,
+) -> Result<()> {
+    let lowered = DexLowerer::lower(
+        dex,
+        index,
+        EligibilityPolicy {
+            allow_calls: false,
+            allow_fields: false,
+            allow_exceptions: false,
+            ..EligibilityPolicy::default()
+        },
+    )
+    .map_err(|_| refuse("marked v1 method is not VM eligible"))?;
+    let allocation = OpcodeAllocation::derive_public("nexora-shield/v1-cost-measurement")
+        .map_err(|_| refuse("VM opcode allocation failed"))?;
+    let stream = OpcodeStream::encode(&lowered.instructions, &allocation)
+        .map_err(|_| refuse("VM bytecode encoding failed"))?;
+    let estimate = PerformanceEstimator::estimate(&lowered);
+    outcome.vm_bytecode_bytes += stream.bytes.len();
+    outcome.vm_instructions += estimate.instruction_count;
+    outcome.weighted_cost = outcome.weighted_cost.saturating_add(estimate.weighted_cost);
+    if let Some(code) = dex.code_for_method(index) {
+        outcome.dex_code_bytes += code.insns.len() * 2;
+    }
+    // Relative cost over the whole marked set, in the
+    // estimator's basis points (10000 = same weighted cost
+    // as one unit per instruction).
+    let baseline = u64::try_from(outcome.vm_instructions)
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let ratio = outcome
+        .weighted_cost
+        .saturating_mul(10_000)
+        .checked_div(baseline)
+        .unwrap_or(u64::MAX);
+    outcome.relative_cost_basis_points = u32::try_from(ratio).unwrap_or(u32::MAX);
+    Ok(())
+}
+
+/// Build the explicit method-selector policy for a runtime
+/// selection: one `--method`-style selector per selected
+/// method (owner descriptor + exact method name). The
+/// policy exists only so the re-prepared runtime context
+/// passes its explicit-selection requirement; the executor
+/// passes the exact `Selection` to the runtime entry point,
+/// so overloads sharing a name can never widen it.
 ///
 /// # Errors
-/// Rejects an empty selection and methods whose owner or name cannot
-/// be named as a selector.
-pub(crate) fn eligible_runtime_selectors(
-    source: &Path,
-    selected: &[Selection],
-) -> Result<DexSelectorPolicy> {
-    let directory = read_zip_directory(source)?;
-    let set = read_runtime_dex(source, &directory)?;
+/// Rejects an empty selection and methods whose owner or
+/// name cannot be named as a selector.
+fn runtime_selectors_for(set: &MultiDexSet, selected: &[Selection]) -> Result<DexSelectorPolicy> {
     if selected.len() != set.units.len() {
         return Err(refuse("resolved runtime DEX inventory mismatch"));
     }
@@ -3289,12 +3682,17 @@ pub(crate) fn eligible_runtime_selectors(
                 .split('(')
                 .next()
                 .ok_or_else(|| refuse("invalid runtime method signature"))?;
-            policy
-                .add_include(
-                    Selector::new(SelectorKind::Method, owner, Some(name.to_owned()))
-                        .map_err(|_| refuse("invalid runtime method selector"))?,
-                )
+            // Overloads share one selector (owner + name);
+            // the exact Selection is what the runtime binds,
+            // so a duplicate selector rule is not an error
+            // here — it names the same overload set.
+            let selector = Selector::new(SelectorKind::Method, owner, Some(name.to_owned()))
                 .map_err(|_| refuse("invalid runtime method selector"))?;
+            if !policy.includes().contains(&selector) {
+                policy
+                    .add_include(selector)
+                    .map_err(|_| refuse("invalid runtime method selector"))?;
+            }
             count += 1;
         }
     }
@@ -4611,5 +5009,462 @@ mod tests {
             verify_identity_delegate_factory_in(std::slice::from_ref(&dex)).is_err(),
             "a missing delegate class must refuse"
         );
+    }
+
+    /// Grupo 5 (V1) fixture: one class `Lcom/test/C;` with
+    /// two pure-integer methods (`add`, `mul`), a typical
+    /// license-check shape (`check()Z` calling `add`), and a
+    /// literal string getter (`secret`). Method indices:
+    /// 0 add, 1 mul, 2 check, 3 secret.
+    #[allow(clippy::too_many_lines)]
+    fn v1_fixture_set() -> MultiDexSet {
+        use nexora_shield_dex::{
+            ClassData, ClassDef, CodeItem, DexFile, DexHeader, DexString, DexUnit, EncodedMethod,
+            Instruction, MethodId, ProtoId, ReferenceKind, TypeId,
+        };
+        let string = |value: &str| DexString {
+            value: value.to_owned(),
+            data_offset: 0,
+            data_start: 0,
+            byte_len: 0,
+            utf16_len: 0,
+        };
+        let instruction = |offset: u32, opcode: u8, width: u32, reference| Instruction {
+            offset,
+            opcode,
+            width,
+            pseudo: None,
+            branch_targets: Vec::new(),
+            reference,
+            secondary_reference: None,
+        };
+        let code = |offset: u32,
+                    registers_size: u16,
+                    ins_size: u16,
+                    insns: Vec<u16>,
+                    instructions: Vec<Instruction>| CodeItem {
+            offset,
+            registers_size,
+            ins_size,
+            outs_size: 0,
+            tries_size: 0,
+            debug_info_off: 0,
+            insns_size: u32::try_from(insns.len()).unwrap_or(0),
+            insns,
+            instructions,
+            tries: Vec::new(),
+            handlers: Vec::new(),
+        };
+        // add(II)I / mul(II)I: op v0, v1, v2; return v0.
+        let int_code = |offset: u32, opcode: u16| {
+            code(
+                offset,
+                3,
+                2,
+                vec![opcode, 0x0201, 0x000f],
+                vec![
+                    instruction(0, u8::try_from(opcode & 0xff).unwrap_or(0), 2, None),
+                    instruction(2, 0x0f, 1, None),
+                ],
+            )
+        };
+        let dex = DexFile {
+            bytes: Vec::new(),
+            header: DexHeader {
+                version: "039".to_owned(),
+                checksum: 0,
+                signature: [0u8; 20],
+                file_size: 0,
+                header_size: 0,
+                endian_tag: 0,
+                link_size: 0,
+                link_off: 0,
+                map_off: 0,
+                string_ids_size: 0,
+                string_ids_off: 0,
+                type_ids_size: 0,
+                type_ids_off: 0,
+                proto_ids_size: 0,
+                proto_ids_off: 0,
+                field_ids_size: 0,
+                field_ids_off: 0,
+                method_ids_size: 0,
+                method_ids_off: 0,
+                class_defs_size: 0,
+                class_defs_off: 0,
+                data_size: 0,
+                data_off: 0,
+            },
+            // 0 I, 1 Z, 2 String, 3 C, 4 add, 5 mul, 6 check,
+            // 7 secret, 8 literal, 9 Object
+            strings: vec![
+                string("I"),
+                string("Z"),
+                string("Ljava/lang/String;"),
+                string("Lcom/test/C;"),
+                string("add"),
+                string("mul"),
+                string("check"),
+                string("secret"),
+                string("s3cr3t"),
+                string("Ljava/lang/Object;"),
+            ],
+            // types: 0 I, 1 Z, 2 String, 3 C, 4 Object
+            types: vec![
+                TypeId { descriptor_idx: 0 },
+                TypeId { descriptor_idx: 1 },
+                TypeId { descriptor_idx: 2 },
+                TypeId { descriptor_idx: 3 },
+                TypeId { descriptor_idx: 9 },
+            ],
+            protos: vec![
+                ProtoId {
+                    shorty_idx: 0,
+                    return_type_idx: 0,
+                    parameters_off: 1,
+                    parameters: vec![0, 0],
+                },
+                ProtoId {
+                    shorty_idx: 1,
+                    return_type_idx: 1,
+                    parameters_off: 0,
+                    parameters: Vec::new(),
+                },
+                ProtoId {
+                    shorty_idx: 2,
+                    return_type_idx: 2,
+                    parameters_off: 0,
+                    parameters: Vec::new(),
+                },
+            ],
+            fields: Vec::new(),
+            methods: vec![
+                MethodId {
+                    class_idx: 3,
+                    proto_idx: 0,
+                    name_idx: 4,
+                },
+                MethodId {
+                    class_idx: 3,
+                    proto_idx: 0,
+                    name_idx: 5,
+                },
+                MethodId {
+                    class_idx: 3,
+                    proto_idx: 1,
+                    name_idx: 6,
+                },
+                MethodId {
+                    class_idx: 3,
+                    proto_idx: 2,
+                    name_idx: 7,
+                },
+            ],
+            classes: vec![ClassDef {
+                class_idx: 3,
+                access_flags: 0x0001,
+                superclass_idx: 4,
+                interfaces_off: 0,
+                source_file_idx: u32::MAX,
+                annotations_off: 0,
+                class_data_off: 1,
+                static_values_off: 0,
+            }],
+            class_data: BTreeMap::from([(
+                3u32,
+                ClassData {
+                    static_fields: Vec::new(),
+                    instance_fields: Vec::new(),
+                    direct_methods: (0..4u32)
+                        .map(|method_idx| EncodedMethod {
+                            method_idx,
+                            access_flags: 0x0009,
+                            code_off: 100 + method_idx * 100,
+                        })
+                        .collect(),
+                    virtual_methods: Vec::new(),
+                },
+            )]),
+            code_items: BTreeMap::from([
+                (100u32, int_code(100, 0x0090)),
+                (200u32, int_code(200, 0x0092)),
+                (
+                    300u32,
+                    code(
+                        300,
+                        1,
+                        0,
+                        vec![0x0071, 0x0000, 0x0000, 0x000a, 0x000f],
+                        vec![
+                            instruction(0, 0x71, 3, Some((ReferenceKind::Method, 0))),
+                            instruction(3, 0x0a, 1, None),
+                            instruction(4, 0x0f, 1, None),
+                        ],
+                    ),
+                ),
+                (
+                    400u32,
+                    code(
+                        400,
+                        1,
+                        0,
+                        vec![0x001a, 8, 0x0011],
+                        vec![
+                            instruction(0, 0x1a, 2, Some((ReferenceKind::String, 8))),
+                            instruction(2, 0x11, 1, None),
+                        ],
+                    ),
+                ),
+            ]),
+        };
+        MultiDexSet {
+            units: vec![DexUnit {
+                name: "classes.dex".to_owned(),
+                index: 1,
+                dex,
+            }],
+        }
+    }
+
+    fn v1_modules(marked: &[&str]) -> crate::ResolvedModuleSelection {
+        let mut selection = crate::ModuleSelection::default();
+        selection
+            .set(
+                crate::ModuleId::V1,
+                crate::ModuleChoice {
+                    enabled: true,
+                    response: None,
+                },
+            )
+            .expect("v1 choice");
+        selection.v1_functions = marked.iter().map(|name| (*name).to_owned()).collect();
+        crate::resolve_modules(
+            crate::ProfileBase::Custom,
+            &selection,
+            crate::ValidationMode::Local,
+        )
+        .expect("resolve v1 modules")
+    }
+
+    #[test]
+    fn v1_marked_mode_virtualizes_exactly_the_marked_function() {
+        // Grupo 5: marked mode virtualizes the marked
+        // eligible function only — the unmarked pure-integer
+        // `mul` is NOT claimed (legacy auto suppressed), the
+        // string getter stays claimed as data protection,
+        // and the not-found marked name is named.
+        let set = v1_fixture_set();
+        let modules = v1_modules(&["com.test.C.add", "com.test.C.missing"]);
+        let (selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert_eq!(outcome.mode.as_deref(), Some("marked_only"));
+        assert_eq!(outcome.virtualized, ["com.test.C.add"]);
+        assert_eq!(outcome.marked_not_found, ["com.test.C.missing"]);
+        assert!(outcome.refused.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.legacy_virtualized, 0);
+        assert!(outcome.not_applied_reason.is_none());
+        assert!(selected[0].methods.contains(&0), "add selected");
+        assert!(!selected[0].methods.contains(&1), "mul suppressed");
+        assert!(selected[0].methods.contains(&3), "secret getter kept");
+        // Measured cost on this run's lowered program.
+        assert!(outcome.vm_bytecode_bytes > 0, "{outcome:?}");
+        assert_eq!(outcome.dex_code_bytes, 6);
+        assert_eq!(outcome.vm_instructions, 2);
+        assert!(outcome.weighted_cost > 0);
+        assert!(outcome.relative_cost_basis_points > 0);
+        // Semantics: the virtualized program returns exactly
+        // what the original method returns, through the
+        // native int-VM tier that executes it on device.
+        let lowered = DexLowerer::lower(
+            &set.units[0].dex,
+            0,
+            EligibilityPolicy {
+                allow_calls: false,
+                allow_fields: false,
+                allow_exceptions: false,
+                ..EligibilityPolicy::default()
+            },
+        )
+        .expect("lower add");
+        let identity = BuildIdentity::new("com.test.c", "v1-test").expect("identity");
+        let mut image = RuntimeImage::new(identity).expect("image");
+        image.protect_int_vm(0, &lowered).expect("protect vm");
+        for (left, right) in [(40, 2), (-1, 1), (i32::MAX, 1), (i32::MIN, -1)] {
+            assert_eq!(
+                image.execute_int_vm(0, &[left, right]).expect("execute vm"),
+                left.wrapping_add(right),
+                "add({left}, {right})"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_marked_ineligible_function_is_refused_with_exact_reason() {
+        // Grupo 5: a typical license check (calls, boolean
+        // return) is refused whole with each failing fact
+        // named; nothing is substituted for it, the legacy
+        // auto selection stays suppressed, and V1 records
+        // not applied with the exact summary.
+        let set = v1_fixture_set();
+        let modules = v1_modules(&["com.test.C.check"]);
+        let (selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert!(outcome.virtualized.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.refused.len(), 1);
+        assert_eq!(outcome.refused[0].function, "com.test.C.check");
+        assert!(
+            outcome.refused[0].reason.contains("contains calls"),
+            "{}",
+            outcome.refused[0].reason
+        );
+        assert!(
+            outcome.refused[0].reason.contains("return type is Z"),
+            "{}",
+            outcome.refused[0].reason
+        );
+        let reason = outcome.not_applied_reason.expect("not applied reason");
+        assert!(reason.contains("1 refused"), "{reason}");
+        assert!(!selected[0].methods.contains(&0), "no substitute");
+        assert!(!selected[0].methods.contains(&1), "legacy suppressed");
+        assert!(selected[0].methods.contains(&3), "getter still claimed");
+    }
+
+    #[test]
+    fn v1_off_virtualizes_nothing_by_the_module() {
+        // Grupo 5: V1 not selected (marked list inert) —
+        // the module virtualizes nothing; the legacy
+        // auto-eligible path is counted separately, never
+        // presented as V1.
+        let set = v1_fixture_set();
+        let selection = crate::ModuleSelection {
+            v1_functions: vec!["com.test.C.add".to_owned()],
+            ..crate::ModuleSelection::default()
+        };
+        let modules = crate::resolve_modules(
+            crate::ProfileBase::Custom,
+            &selection,
+            crate::ValidationMode::Local,
+        )
+        .expect("resolve");
+        assert!(
+            modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("v1 is not enabled")),
+            "{:?}",
+            modules.warnings
+        );
+        let (selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert_eq!(outcome.mode.as_deref(), Some("legacy_auto"));
+        assert!(outcome.virtualized.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.legacy_virtualized, 2, "add + mul, legacy only");
+        assert!(outcome.not_applied_reason.is_none());
+        assert!(selected[0].methods.contains(&1));
+    }
+
+    #[test]
+    fn v1_maximum_without_marked_functions_virtualizes_nothing_by_the_module() {
+        // Grupo 5: Maximum includes V1; with no marked
+        // functions the preset resolves with the recorded
+        // warning, V1 virtualizes nothing and records not
+        // applied with the exact reason, and the legacy
+        // auto-eligible path keeps its verified behaviour.
+        let set = v1_fixture_set();
+        let modules = crate::resolve_modules(
+            crate::ProfileBase::Maximum,
+            &crate::ModuleSelection::default(),
+            crate::ValidationMode::Local,
+        )
+        .expect("maximum resolves");
+        assert!(modules.is_enabled(crate::ModuleId::V1));
+        assert!(
+            modules
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("v1 is enabled without marked")),
+            "{:?}",
+            modules.warnings
+        );
+        let (_selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert_eq!(outcome.mode.as_deref(), Some("legacy_auto"));
+        assert!(outcome.virtualized.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.legacy_virtualized, 2);
+        let reason = outcome
+            .not_applied_reason
+            .clone()
+            .expect("not applied reason");
+        assert!(
+            reason.contains("without marked critical functions"),
+            "{reason}"
+        );
+        // The honest record: V1 not applied, never applied
+        // on the legacy path's behalf.
+        let application = crate::ModuleApplication::from_selection_transform_assets_and_v1(
+            &modules,
+            &crate::TransformModuleOutcome::default(),
+            true,
+            crate::O4Outcome::default(),
+            outcome,
+        );
+        assert!(
+            application.applied.iter().all(|module| module.id != "v1"),
+            "{application:?}"
+        );
+        assert!(
+            application
+                .not_applied
+                .iter()
+                .any(|module| module.id == crate::ModuleId::V1),
+            "{application:?}"
+        );
+    }
+
+    #[test]
+    fn v1_o3_overlap_is_refused_at_transform_time_both_ways() {
+        // Grupo 5 (plan §2.3): the O3 side already excludes
+        // V1-marked functions at transform time (Grupo 4
+        // test `o3_all_eligible_excludes_v1_marked_functions`);
+        // here the V1 side refuses a function also marked
+        // for O3 — written in descriptor form to prove the
+        // normalized comparison — even when the selection
+        // was constructed bypassing the validator (which
+        // also rejects it; see the modules test).
+        let set = v1_fixture_set();
+        let mut modules = v1_modules(&["com.test.C.add"]);
+        modules.enabled.insert(crate::ModuleId::O3);
+        modules.o3_functions = vec!["Lcom/test/C;.add".to_owned()];
+        let (selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert!(outcome.virtualized.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.excluded_o3, ["com.test.C.add"]);
+        assert_eq!(outcome.refused.len(), 1);
+        assert!(
+            outcome.refused[0].reason.contains("both o3 and v1"),
+            "{}",
+            outcome.refused[0].reason
+        );
+        assert!(!selected[0].methods.contains(&0), "not virtualized");
+    }
+
+    #[test]
+    fn v1_marked_string_getter_is_refused_as_not_virtualization() {
+        // Grupo 5: a marked literal string getter is data
+        // protection, not V1 virtualization — refused for
+        // V1 with that exact reason, still claimed as a
+        // protected string.
+        let set = v1_fixture_set();
+        let modules = v1_modules(&["com.test.C.secret"]);
+        let (selected, _selectors, outcome) =
+            plan_runtime_selection_in(&set, &set, &modules).expect("plan");
+        assert!(outcome.virtualized.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.refused.len(), 1);
+        assert!(
+            outcome.refused[0].reason.contains("String() getter"),
+            "{}",
+            outcome.refused[0].reason
+        );
+        assert!(selected[0].methods.contains(&3), "still string-claimed");
     }
 }

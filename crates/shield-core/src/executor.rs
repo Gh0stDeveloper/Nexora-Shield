@@ -1221,7 +1221,7 @@ pub fn execute_production_apk(
     // at staging, and the same record goes into the production
     // evidence below. Derived here, after the guard is bound, so
     // the record describes the build that ships.
-    let module_application = crate::ModuleApplication::from_selection_transform_and_assets(
+    let module_application = crate::ModuleApplication::from_selection_transform_assets_and_v1(
         context.selectors().modules(),
         &crate::TransformModuleOutcome::from_staged_dex(&transformed.result),
         // R6 applies only when the signed guard is bound (it is,
@@ -1231,6 +1231,9 @@ pub fn execute_production_apk(
         // Grupo 4 (O4): the per-asset outcome the plan
         // recorded while sealing (or refusing to seal).
         plan.o4_outcome().clone(),
+        // Grupo 5 (V1): the per-function virtualization
+        // outcome the runtime-selection planner recorded.
+        plan.v1_outcome().clone(),
     );
     let plan = plan.with_module_application(module_application.clone());
 
@@ -1305,6 +1308,7 @@ pub fn execute_production_apk(
         &native_libraries,
         &verification,
         plan_diversity.as_ref(),
+        &module_application,
         &mut details,
     )?;
 
@@ -1818,7 +1822,7 @@ pub(crate) fn requirement_of(
 /// evidence verified. A `Required` stage whose evidence is missing or
 /// below its threshold fails closed; a stage whose control is not enabled
 /// stays unpromoted (and is not `Required`, so readiness does not need it).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn promote_runtime_stages(
     context: &mut ProductionBuildContext,
     rebuild: &RebuildOutcome,
@@ -1826,6 +1830,7 @@ fn promote_runtime_stages(
     native_libraries: &BTreeMap<String, String>,
     verification: &FinalVerification,
     plan_diversity: Option<&crate::RuntimeDiversityEvidence>,
+    module_application: &crate::ModuleApplication,
     details: &mut BTreeMap<ProductionStage, String>,
 ) -> Result<()> {
     let policy = context.policy();
@@ -1898,20 +1903,56 @@ fn promote_runtime_stages(
     }
     if policy.enabled(ProductionControl::VmShield) {
         if runtime.virtualized_methods == 0 {
-            return Err(CoreError::InvalidRequest(
-                "vm-shield virtualized no methods; no protection claimed".into(),
-            ));
+            // Grupo 5 (V1): zero virtualized methods is not
+            // always a failed stage. When module V1 was
+            // selected, its outcome explains the zero exactly
+            // (no marked functions — the scaffold's warning,
+            // so Maximum keeps resolving — or every marked
+            // function refused/not found/O3-excluded, recorded
+            // per function). The stage then promotes with the
+            // honest zero and the reason in its detail, and
+            // V1 records not applied — never as applied. An
+            // explicit legacy `vm: true` with V1 not selected
+            // still fails closed: the user asked the legacy
+            // control for virtualization and got none.
+            let v1_explains_zero = context
+                .selectors()
+                .modules()
+                .is_enabled(crate::ModuleId::V1)
+                && module_application.v1.virtualized.is_empty()
+                && module_application.v1.not_applied_reason.is_some();
+            if !v1_explains_zero {
+                return Err(CoreError::InvalidRequest(
+                    "vm-shield virtualized no methods; no protection claimed".into(),
+                ));
+            }
+            let reason = module_application
+                .v1
+                .not_applied_reason
+                .clone()
+                .unwrap_or_default();
+            promote_verified(
+                context,
+                ProductionStage::VmShield,
+                Some(&runtime.output_sha256),
+                &format!(
+                    "virtualized_methods=0 output_sha256={} v1_not_applied={reason}",
+                    runtime.output_sha256
+                ),
+                details,
+            )?;
+        } else {
+            promote_verified(
+                context,
+                ProductionStage::VmShield,
+                Some(&runtime.output_sha256),
+                &format!(
+                    "virtualized_methods={} output_sha256={}",
+                    runtime.virtualized_methods, runtime.output_sha256
+                ),
+                details,
+            )?;
         }
-        promote_verified(
-            context,
-            ProductionStage::VmShield,
-            Some(&runtime.output_sha256),
-            &format!(
-                "virtualized_methods={} output_sha256={}",
-                runtime.virtualized_methods, runtime.output_sha256
-            ),
-            details,
-        )?;
     }
     if policy.enabled(ProductionControl::Diversity) {
         match (&runtime.diversity, plan_diversity) {

@@ -70,7 +70,7 @@ use crate::{
     android_binary_xml::{
         runtime_manifest_application, runtime_manifest_contract, runtime_manifest_version,
     },
-    android_runtime::{resolve_diversity_seed, resolve_runtime_selection},
+    android_runtime::{plan_runtime_selection, resolve_diversity_seed},
     attestation_executor::{
         AttestationCheckOutcome, AttestationCheckRequest, AttestationVerifier,
         NO_ATTESTATION_PROVIDER,
@@ -936,19 +936,28 @@ impl OrdinaryProductionExecutor {
         } else {
             (None, decision.reason)
         };
-        // Reserve the runtime-eligible methods. Nothing eligible is
+        // Reserve the runtime-claimed methods. Nothing eligible is
         // not an error here — it just reserves nothing (the runtime
         // stage later fails closed on its own terms when it covers
         // nothing). The selection comes from the executor's single
-        // runtime-selection path (`resolve_runtime_selection`); the
-        // explicit selector policy it also returns is not needed
+        // runtime-selection path (`plan_runtime_selection`, Grupo 5
+        // V1-aware): in marked mode exactly the marked virtualized
+        // overloads plus the string/constant getters are reserved,
+        // so an unmarked pure-integer method is free for the flow
+        // layers again instead of being reserved for a legacy VM
+        // claim that marked mode suppresses. The explicit selector
+        // policy and the V1 outcome it also returns are not needed
         // here, only the method sets.
-        let excluded_methods = resolve_runtime_selection(context.input())
-            .unwrap_or_default()
-            .0
-            .iter()
-            .map(|selection| selection.methods.clone())
-            .collect::<Vec<_>>();
+        let excluded_methods = plan_runtime_selection(
+            context.input(),
+            context.input(),
+            context.selectors().modules(),
+        )
+        .unwrap_or_default()
+        .0
+        .iter()
+        .map(|selection| selection.methods.clone())
+        .collect::<Vec<_>>();
         // Round 8, R5: the flow + string layers run only when the
         // profile asks for them. A disabled layer is a plain `None`,
         // and staging reports the exact reason (`transform_dex`
@@ -976,7 +985,16 @@ impl OrdinaryProductionExecutor {
                     nexora_shield_dex::O3Mode::MarkedOnly
                 },
                 functions: modules.o3_functions.iter().cloned().collect(),
-                v1_functions: modules.v1_functions.iter().cloned().collect(),
+                // Grupo 5 (V1): only a selected V1 excludes
+                // its marked functions from O3. A marked list
+                // without the module is inert (warned at
+                // resolve time) and must not silently keep
+                // functions out of the flattening either.
+                v1_functions: if modules.is_enabled(crate::ModuleId::V1) {
+                    modules.v1_functions.iter().cloned().collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                },
             })
         } else {
             None
@@ -1204,10 +1222,17 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         };
         // Eligible methods first (fail-closed when nothing is covered),
         // then the explicit selector policy the runtime context requires.
-        // Both halves come from the executor's single runtime-selection
-        // path (`resolve_runtime_selection`), so the selection and the
-        // policy can never disagree.
-        let (selected, selectors) = resolve_runtime_selection(transformed_apk)?;
+        // Both halves — and the Grupo 5 V1 outcome — come from the
+        // executor's single runtime-selection path
+        // (`plan_runtime_selection`), so the selection, the policy
+        // and the evidence can never disagree. Marked V1 names match
+        // against the original input (pre-rename names); the binding
+        // indices are validated against the transformed APK.
+        let (selected, selectors, v1_outcome) = plan_runtime_selection(
+            context.input(),
+            transformed_apk,
+            context.selectors().modules(),
+        )?;
         let runtime_context = ProductionBuildContext::prepare_with_resolved_policy(
             &request,
             context.policy(),
@@ -1236,6 +1261,13 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // record from the same selection). Attaching records the
         // selection; it does not implement any module.
         plan = plan.with_modules(context.selectors().modules().clone());
+        // Grupo 5 (V1): attach the per-function virtualization
+        // outcome the planner produced, so the orchestrator
+        // derives the honest module record (applied only when
+        // a marked function was actually virtualized) and the
+        // evidence carries the refused/not-found reasons and
+        // the measured cost.
+        plan = plan.with_v1_outcome(v1_outcome);
         // Round 11 Fase D, §6.5 (first sub-task): bind the Play
         // Integrity install wiring into the image — the resolved
         // attestation flag and the Cloud project number — so the

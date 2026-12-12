@@ -106,6 +106,16 @@ pub const MODULE_VERSION: u32 = 1;
 ///   encryption (AEAD container under the per-asset content
 ///   key, `KeyDomain::Resource`, decrypted on
 ///   `AssetManager.open` in the native runtime).
+/// * V1 is at version 2: Grupo 5 wired the marked-function
+///   selection (`v1-functions`) to the native int-VM tier.
+///   Marked mode virtualizes exactly the marked eligible
+///   overloads and suppresses the legacy auto-eligible VM
+///   selection; a marked function the tier cannot execute
+///   is refused whole with the exact reason, never
+///   virtualized in part and never replaced by another
+///   function. Without marked functions V1 applies to
+///   nothing (recorded warning, not an error, so the
+///   Maximum preset still resolves).
 /// * M3 is at version 2: Grupo 3 audited every site where
 ///   key/plaintext material outlived its use and shortened
 ///   the window (volatile table wipe, zeroizing library
@@ -127,6 +137,7 @@ pub const fn module_version(id: ModuleId) -> u32 {
         | ModuleId::O2
         | ModuleId::O3
         | ModuleId::O4
+        | ModuleId::V1
         | ModuleId::R1
         | ModuleId::R2
         | ModuleId::R3
@@ -351,9 +362,9 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         id: ModuleId::V1,
         kind: ModuleKind::Virtualization,
         name: "Virtualización de funciones críticas",
-        description: "Convierte funciones elegidas en instrucciones de una máquina virtual propia: el código original desaparece y solo queda el bytecode de la VM.",
-        cost: "Sube mucho el tamaño y baja mucho el rendimiento de las funciones virtualizadas. Es la protección más costosa.",
-        requires: "Funciones críticas marcadas por el usuario; nunca se aplica a todo el DEX.",
+        description: "Convierte las funciones marcadas en v1-functions en instrucciones de una máquina virtual propia: el cuerpo original se sustituye por un stub y solo queda el bytecode de la VM en la imagen runtime. Hoy la VM nativa ejecuta solo métodos estáticos puros de enteros (parámetros y retorno int, sin llamadas, sin campos, sin excepciones, hasta 128 registros y 4096 instrucciones): una función marcada fuera de ese contrato — por ejemplo una verificación de licencia típica que llama a otras funciones, lee campos o devuelve boolean/String — se rehúsa entera con el motivo exacto registrado, nunca se virtualiza a medias. Con funciones marcadas se virtualizan esas y solo esas (la selección automática legacy de la VM queda suprimida); sin funciones marcadas, V1 no virtualiza nada y queda registrado como no aplicado con advertencia.",
+        cost: "Sube el tamaño (bytecode VM + programa en la imagen runtime por función; la evidencia registra los bytes medidos de cada corrida) y baja el rendimiento de las funciones virtualizadas, que corren interpretadas. Es la protección más costosa por función.",
+        requires: "Funciones críticas marcadas en v1-functions que cumplan el contrato entero puro de la VM nativa; nunca se aplica a todo el DEX. La anotación @Virtualize no está cableada: el mecanismo es la lista v1-functions del perfil.",
         incompatible_with: "O3 sobre la misma función: una función lleva V1 o O3, nunca las dos.",
     },
     ModuleCard {
@@ -704,6 +715,24 @@ impl ResolvedModuleSelection {
         }
     }
 
+    /// Grupo 5 (V1): whether V1 runs in marked mode — the
+    /// module is selected AND at least one critical function
+    /// is marked in `v1-functions`. Marked mode virtualizes
+    /// exactly the marked eligible overloads and suppresses
+    /// the legacy auto-eligible VM selection (the
+    /// pre-existing runtime binding that claims every
+    /// pure-integer method it covers, governed by the
+    /// `vm`/`vm-shield` control, not by this module).
+    /// Selected with no marked functions is not marked
+    /// mode: V1 virtualizes nothing, records not applied
+    /// with the warning, and the legacy selection is
+    /// untouched — the Maximum preset keeps resolving and
+    /// keeps its phone-verified behaviour.
+    #[must_use]
+    pub fn v1_marked_mode(&self) -> bool {
+        self.is_enabled(ModuleId::V1) && !self.v1_functions.is_empty()
+    }
+
     /// The `guard.v1` record for this selection: one entry per
     /// enabled module, in id order, with the module's behaviour
     /// version and the configured response. The packer writes
@@ -815,6 +844,47 @@ pub struct O3Outcome {
     pub not_applied_reason: Option<String>,
 }
 
+/// Grupo 5 (V1): what virtualization actually did in a
+/// build, per function, with the measured cost.
+///
+/// `mode` is `marked_only` (V1 selected with marked
+/// functions: exactly those overloads were candidates and
+/// the legacy auto-eligible VM selection was suppressed),
+/// `legacy_auto` (no marked mode: the pre-existing runtime
+/// binding claimed the auto-eligible pure-integer methods
+/// it covers — that is the `vm`/`vm-shield` legacy path,
+/// NOT module V1, and `legacy_virtualized` counts it so
+/// the two are never confused), or `None` when no runtime
+/// selection ran at all (a lane that never planned one).
+///
+/// `virtualized` names only functions module V1 itself
+/// virtualized (original pre-rename names, all overloads
+/// of a marked name). A marked function the native int-VM
+/// tier cannot execute is in `refused` with the exact
+/// reason; a marked name matching no defined method is in
+/// `marked_not_found`; a marked function also marked for
+/// O3 is in `excluded_o3` (plan §2.3, enforced at
+/// transform time as well as at selection validation).
+/// The cost fields are measured on the lowered programs
+/// of this run (`PerformanceEstimator` + encoded opcode
+/// stream bytes + original DEX code bytes), never
+/// estimated from a table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct V1Outcome {
+    pub mode: Option<String>,
+    pub virtualized: Vec<String>,
+    pub refused: Vec<MethodSkipped>,
+    pub marked_not_found: Vec<String>,
+    pub excluded_o3: Vec<String>,
+    pub legacy_virtualized: usize,
+    pub vm_bytecode_bytes: usize,
+    pub dex_code_bytes: usize,
+    pub vm_instructions: usize,
+    pub weighted_cost: u64,
+    pub relative_cost_basis_points: u32,
+    pub not_applied_reason: Option<String>,
+}
+
 /// One selected module that did NOT apply, with the exact reason
 /// the run itself recorded. This is the evidence that a selected
 /// module is never silently presented as applied: a selected
@@ -851,6 +921,14 @@ pub struct ModuleApplication {
     /// Grupo 4 (O3): per-method control-flow record for this
     /// build, carried into the production evidence.
     pub o3: O3Outcome,
+    /// Grupo 5 (V1): per-function virtualization record for
+    /// this build (marked mode vs the legacy auto-eligible
+    /// VM path, refused/not-found with exact reasons, and
+    /// the measured cost), carried into the production
+    /// evidence. Present even when V1 was not selected, so
+    /// legacy virtualization is never silent and never
+    /// presented as module V1.
+    pub v1: V1Outcome,
 }
 
 impl ModuleApplication {
@@ -899,16 +977,42 @@ impl ModuleApplication {
     /// asset was actually AEAD-sealed; otherwise it records
     /// not applied with the outcome's exact reason.
     #[must_use]
-    #[allow(clippy::too_many_lines)] // one branch per module, kept together so the record rules read in one place
     pub fn from_selection_transform_and_assets(
         selection: &ResolvedModuleSelection,
         transform: &TransformModuleOutcome,
         guard_bound: bool,
         o4: O4Outcome,
     ) -> Self {
+        Self::from_selection_transform_assets_and_v1(
+            selection,
+            transform,
+            guard_bound,
+            o4,
+            V1Outcome::default(),
+        )
+    }
+
+    /// [`Self::from_selection_transform_and_assets`] plus the
+    /// Grupo 5 V1 per-function outcome: V1 applies only when
+    /// at least one marked function was actually virtualized
+    /// by the module; a selection that virtualized nothing
+    /// (no marked functions, or every marked function
+    /// refused / not found / O3-excluded) records not
+    /// applied with the outcome's exact reason. Legacy
+    /// auto-eligible virtualization never counts here.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one branch per module, kept together so the record rules read in one place
+    pub fn from_selection_transform_assets_and_v1(
+        selection: &ResolvedModuleSelection,
+        transform: &TransformModuleOutcome,
+        guard_bound: bool,
+        o4: O4Outcome,
+        v1: V1Outcome,
+    ) -> Self {
         let mut application = Self {
             o4,
             o3: transform.o3.clone(),
+            v1,
             ..Self::default()
         };
         for id in &selection.enabled {
@@ -1007,6 +1111,32 @@ impl ModuleApplication {
                                 .clone()
                                 .unwrap_or_else(|| {
                                     "no asset was encrypted although module o4 was selected".into()
+                                });
+                        application
+                            .not_applied
+                            .push(ModuleNotApplied { id: *id, reason });
+                    } else {
+                        application.applied.push(AppliedModule::new(
+                            id.as_str().to_owned(),
+                            module_version(*id),
+                            selection.response_for(*id),
+                        ));
+                    }
+                }
+                // Grupo 5 (V1): applied only when a marked
+                // function was actually virtualized by the
+                // module; legacy auto-eligible virtualization
+                // (counted in the outcome) never applies it.
+                ModuleId::V1 => {
+                    if application.v1.virtualized.is_empty() {
+                        let reason =
+                            application
+                                .v1
+                                .not_applied_reason
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    "no marked v1 function was virtualized although module v1 was selected"
+                                        .into()
                                 });
                         application
                             .not_applied
@@ -1216,10 +1346,20 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
         );
     }
     if resolved.enabled.contains(&ModuleId::O3) && resolved.enabled.contains(&ModuleId::V1) {
+        // Grupo 5: compare normalized names, so the
+        // descriptor form (`Lcom/example/C;.m`) cannot
+        // smuggle an overlap past the canonical form
+        // (`com.example.C.m`) — the transform-time checks
+        // on both sides normalize the same way.
+        let v1_normalized: BTreeSet<String> = resolved
+            .v1_functions
+            .iter()
+            .map(|name| normalize_function_name(name))
+            .collect();
         let overlap: Vec<&String> = resolved
             .o3_functions
             .iter()
-            .filter(|name| resolved.v1_functions.contains(name))
+            .filter(|name| v1_normalized.contains(&normalize_function_name(name)))
             .collect();
         if !overlap.is_empty() {
             let names = overlap
@@ -1245,6 +1385,17 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
     if resolved.enabled.contains(&ModuleId::V1) && resolved.v1_functions.is_empty() {
         resolved.warnings.push(
             "v1 is enabled without marked critical functions: v1 applies to no function until critical functions are marked in v1-functions"
+                .to_owned(),
+        );
+    }
+    // Grupo 5 (V1): marked functions without the module
+    // virtualize nothing by V1 — warned, like the O4 lists,
+    // so the list is never silently inert. (The legacy
+    // auto-eligible VM path is a separate control; it does
+    // not read this list.)
+    if !resolved.v1_functions.is_empty() && !resolved.enabled.contains(&ModuleId::V1) {
+        resolved.warnings.push(
+            "v1-functions are set but v1 is not enabled: no function is virtualized by module v1, so the list has no effect"
                 .to_owned(),
         );
     }
@@ -1284,6 +1435,24 @@ fn validate_selection(resolved: &mut ResolvedModuleSelection) -> Result<()> {
     Ok(())
 }
 
+/// Normalize a marked function name: accept both the
+/// canonical `com.example.C.m` and the descriptor form
+/// `Lcom/example/C;.m`. One rule for selection validation
+/// and both transform-time checks (O3 exclusion and V1
+/// planning), so the forms can never disagree.
+pub(crate) fn normalize_function_name(marked: &str) -> String {
+    let marked = marked.trim();
+    if let Some((descriptor, name)) = marked.split_once(';') {
+        let class_name = descriptor
+            .strip_prefix('L')
+            .unwrap_or(descriptor)
+            .replace('/', ".");
+        format!("{class_name}{name}")
+    } else {
+        marked.to_owned()
+    }
+}
+
 fn sorted_unique(names: &[String]) -> Vec<String> {
     let mut sorted: Vec<String> = names
         .iter()
@@ -1299,8 +1468,9 @@ fn sorted_unique(names: &[String]) -> Vec<String> {
 mod tests {
     use super::{
         default_response_for, module_card, module_version, preset_modules, resolve_modules,
-        AssetSkipped, ModuleApplication, ModuleChoice, ModuleId, ModuleResponse, ModuleSelection,
-        O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome, ValidationMode, MODULE_REGISTRY,
+        AssetSkipped, MethodSkipped, ModuleApplication, ModuleChoice, ModuleId, ModuleResponse,
+        ModuleSelection, O3Outcome, O4Outcome, ProfileBase, TransformModuleOutcome, V1Outcome,
+        ValidationMode, MODULE_REGISTRY,
     };
 
     fn selection_with(choice: ModuleId, enabled: bool) -> ModuleSelection {
@@ -2085,5 +2255,81 @@ mod tests {
         let resolved = resolve_modules(ProfileBase::Custom, &listed, ValidationMode::Local)
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(resolved.o4_assets, ["assets/a.bin", "assets/b.bin"]);
+    }
+
+    #[test]
+    fn v1_records_applied_only_when_a_marked_function_virtualized() {
+        // Grupo 5: version 2, applied exactly when the
+        // outcome carries a virtualized marked function;
+        // refused/not-found and the legacy auto count never
+        // apply it.
+        assert_eq!(module_version(ModuleId::V1), 2);
+        let mut selection = selection_with(ModuleId::V1, true);
+        selection.v1_functions = vec!["com.example.Lic.check".to_owned()];
+        let resolved = resolve_modules(ProfileBase::Custom, &selection, ValidationMode::Local)
+            .unwrap_or_else(|_| unreachable!());
+        let applied = ModuleApplication::from_selection_transform_assets_and_v1(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+            O4Outcome::default(),
+            V1Outcome {
+                mode: Some("marked_only".to_owned()),
+                virtualized: vec!["com.example.Lic.check".to_owned()],
+                vm_bytecode_bytes: 9,
+                ..V1Outcome::default()
+            },
+        );
+        assert!(
+            applied
+                .applied
+                .iter()
+                .any(|module| module.id == "v1" && module.version == 2),
+            "{applied:?}"
+        );
+        let refused = ModuleApplication::from_selection_transform_assets_and_v1(
+            &resolved,
+            &TransformModuleOutcome::default(),
+            true,
+            O4Outcome::default(),
+            V1Outcome {
+                mode: Some("marked_only".to_owned()),
+                refused: vec![MethodSkipped {
+                    function: "com.example.Lic.check".to_owned(),
+                    reason: "marked function is not virtualizable".to_owned(),
+                }],
+                legacy_virtualized: 3,
+                not_applied_reason: Some("v1 virtualized no marked function".to_owned()),
+                ..V1Outcome::default()
+            },
+        );
+        assert!(
+            refused.applied.iter().all(|module| module.id != "v1"),
+            "{refused:?}"
+        );
+        assert!(
+            refused.not_applied.iter().any(|module| {
+                module.id == ModuleId::V1 && module.reason == "v1 virtualized no marked function"
+            }),
+            "{refused:?}"
+        );
+        // The O3/V1 overlap is rejected on normalized
+        // names: descriptor form cannot bypass canonical.
+        let mut overlap = selection_with(ModuleId::O3, true);
+        overlap
+            .set(
+                ModuleId::V1,
+                ModuleChoice {
+                    enabled: true,
+                    response: None,
+                },
+            )
+            .unwrap_or_else(|_| unreachable!());
+        overlap.o3_functions = vec!["Lcom/example/Lic;.check".to_owned()];
+        overlap.v1_functions = vec!["com.example.Lic.check".to_owned()];
+        assert!(
+            resolve_modules(ProfileBase::Custom, &overlap, ValidationMode::Local).is_err(),
+            "normalized o3/v1 overlap must reject"
+        );
     }
 }
