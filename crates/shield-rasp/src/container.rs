@@ -57,6 +57,8 @@ pub const EXTERNAL_PROVIDER_PACKAGES: &[&str] = &[
     "com.google.android.gms",
     "com.android.chrome",
     "com.google.android.webview",
+    "com.google.android.trichromelibrary",
+    "com.android.webview",
     "com.android.angle",
 ];
 

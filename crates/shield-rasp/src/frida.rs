@@ -184,7 +184,10 @@ pub fn detect_frida_port(tcp_text: &str, tcp6_text: &str) -> bool {
 pub fn detect_writable_executable_mapping(maps_text: &str) -> bool {
     maps_text.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("dalvik-jit-code-cache") || lower.contains("memfd:jit-cache") {
+        if lower.contains("dalvik-jit-code-cache")
+            || lower.contains("dalvik-jit-zygote-cache")
+            || lower.contains("memfd:jit-cache")
+        {
             return false;
         }
         line.split_whitespace()
@@ -390,6 +393,9 @@ mod tests {
         ));
         assert!(!detect_writable_executable_mapping(
             "7f100000-7f200000 rwxp 00000000 00:00 0 /memfd:jit-cache (deleted)\n"
+        ));
+        assert!(!detect_writable_executable_mapping(
+            "7f100000-7f200000 rwxp 00000000 00:00 0 [anon:dalvik-jit-zygote-cache]\n"
         ));
         // Any other writable+executable mapping still fires,
         // including alongside a JIT cache.

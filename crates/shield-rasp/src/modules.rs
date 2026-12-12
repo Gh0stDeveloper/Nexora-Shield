@@ -703,7 +703,13 @@ fn evaluate_r3(observation: &ModuleObservation) -> Vec<RaspSignal> {
 
 /// System locations whose libraries are never an injection:
 /// the platform partitions and APEX modules. A `.so` loaded
-/// from here is the OS's, whatever its name.
+/// from here is the OS's, whatever its name. Fase 1 Maximum
+/// phone-test fix (2026-12-12): Xiaomi/HyperOS ships a
+/// `/mi_ext/` system partition and some OEMs use `/oem/` or
+/// `/cust/`; a library from there is the OS's exactly like
+/// `/system_ext/`, and counting it as injection would make
+/// Maximum wipe+close on a clean Xiaomi phone the first time
+/// such a library loads.
 pub const SYSTEM_LIBRARY_PATH_PREFIXES: &[&str] = &[
     "/system/",
     "/apex/",
@@ -711,15 +717,21 @@ pub const SYSTEM_LIBRARY_PATH_PREFIXES: &[&str] = &[
     "/product/",
     "/system_ext/",
     "/odm/",
+    "/mi_ext/",
+    "/oem/",
+    "/cust/",
 ];
 
 /// Legitimate external providers whose libraries load into app
 /// processes from outside the app's own package: WebView/Chrome
-/// (`libmonochrome.so`) and Play services Dynamite modules.
-/// Without this allowlist R3 would false-positive on ordinary
-/// devices; it must be maintained as providers move.
+/// (`libmonochrome.so`, including the Trichrome library package
+/// and the AOSP WebView package) and Play services Dynamite
+/// modules. Without this allowlist R3 would false-positive on
+/// ordinary devices; it must be maintained as providers move.
 pub const EXTERNAL_PROVIDER_MARKERS: &[&str] = &[
     "com.google.android.webview",
+    "com.google.android.trichromelibrary",
+    "com.android.webview",
     "com.android.chrome",
     "com.google.android.gms",
     "com.android.angle",
@@ -1070,7 +1082,9 @@ mod tests {
                     "7f000000-7f001000 r-xp 00000000 00:00 0 /apex/com.android.art/lib64/libart.so\n\
                      7f100000-7f200000 r--p 00000000 00:00 0 /data/user/0/com.google.android.gms/app_chimera/m/base.apk\n\
                      7f200000-7f300000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]\n\
-                     7f300000-7f400000 r-xp 00000000 00:00 0 /data/app/~~hash==/dev.nexora.runtime-hash==/lib/arm64/libnexora_runtime.so\n"
+                     7f300000-7f400000 r-xp 00000000 00:00 0 /data/app/~~hash==/dev.nexora.runtime-hash==/lib/arm64/libnexora_runtime.so\n\
+                     7f400000-7f500000 r-xp 00000000 00:00 0 /mi_ext/lib64/libmiui_runtime.so\n\
+                     7f500000-7f600000 r-xp 00000000 00:00 0 /data/app/com.google.android.trichromelibrary/lib/libmonochrome.so\n"
                         .to_owned(),
                 status_text: "TracerPid:\t0\n".to_owned(),
                 application_id: "dev.nexora.runtime".to_owned(),
