@@ -27,6 +27,16 @@ pub struct ServerLimits {
     /// in seconds from completion. After that the artifacts
     /// are deleted and downloads answer `result_expired`.
     pub result_ttl_seconds: u64,
+    /// Largest A2 threat-report batch accepted in one
+    /// request (the Fase 1 client queue cap is 128, so one
+    /// flush never exceeds this by design).
+    pub max_threat_events_per_batch: usize,
+    /// Largest number of alerts the in-memory store holds.
+    /// A batch that would exceed it is refused exactly
+    /// (`alert_store_full`), never silently dropped.
+    pub max_alerts_stored: usize,
+    /// Largest Play Integrity token accepted, in bytes.
+    pub max_integrity_token_bytes: usize,
 }
 
 impl Default for ServerLimits {
@@ -41,6 +51,9 @@ impl Default for ServerLimits {
             max_keystore_bytes: 1024 * 1024,
             max_queued_jobs: 32,
             result_ttl_seconds: 24 * 60 * 60,
+            max_threat_events_per_batch: 128,
+            max_alerts_stored: 100_000,
+            max_integrity_token_bytes: 16 * 1024,
         }
     }
 }
@@ -91,6 +104,14 @@ pub struct ServerConfig {
     pub zipalign: Option<PathBuf>,
     /// Explicit apksigner path; `None` discovers likewise.
     pub apksigner: Option<PathBuf>,
+    /// Google Cloud project number for A1 Play Integrity,
+    /// configured by the operator. `None` (the default)
+    /// means A1 is not applied and answers `not_configured`
+    /// with the exact reason; the number belongs to the
+    /// protector user and is never invented. The number
+    /// itself is never logged or returned by the API (only
+    /// whether one is configured).
+    pub cloud_project_number: Option<u64>,
 }
 
 impl ServerConfig {
@@ -105,6 +126,7 @@ impl ServerConfig {
             protector_signing: None,
             zipalign: None,
             apksigner: None,
+            cloud_project_number: None,
         }
     }
 
@@ -155,12 +177,27 @@ impl ServerConfig {
             ("max_selection_bytes", limits.max_selection_bytes),
             ("max_keystore_bytes", limits.max_keystore_bytes),
             ("max_queued_jobs", limits.max_queued_jobs),
+            (
+                "max_threat_events_per_batch",
+                limits.max_threat_events_per_batch,
+            ),
+            ("max_alerts_stored", limits.max_alerts_stored),
+            (
+                "max_integrity_token_bytes",
+                limits.max_integrity_token_bytes,
+            ),
         ] {
             if value == 0 {
                 return Err(ServerError::invalid_config(format!(
                     "limit {name} must be greater than zero"
                 )));
             }
+        }
+        if self.cloud_project_number == Some(0) {
+            return Err(ServerError::invalid_config(
+                "cloud project number 0 means none configured; leave it unset instead of configuring 0"
+                    .into(),
+            ));
         }
         if let Some(signing) = &self.protector_signing {
             if signing.alias.is_empty() {

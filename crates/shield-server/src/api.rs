@@ -14,6 +14,19 @@
 //! - `GET  /v1/jobs/{id}` — job status JSON.
 //! - `GET  /v1/jobs/{id}/apk` — protected APK download.
 //! - `GET  /v1/jobs/{id}/result` — Fase 2 result JSON.
+//! - `POST /v1/packages/bind` — bind package→owner email.
+//! - `GET  /v1/packages?owner_email=…` — owner's packages.
+//! - `GET  /v1/packages/{package}` — one binding.
+//! - `POST /v1/attestation/verify` — A1 verdict exchange.
+//! - `POST /v1/threat-reports` — A2 anonymized intake.
+//! - `GET  /v1/alerts?owner_email=…[&package_name=…]` —
+//!   owner alert panel (aggregates + newest page).
+//!
+//! Grupo 2 online routes resolve against the package→email
+//! registry, never client claims alone. A2 intake is
+//! schema-strict: a free-form field or a stable identifier
+//! is refused exactly and nothing is stored. All of it
+//! rides the Grupo 1 loopback surface (no TLS/auth yet).
 //!
 //! The submit envelope is one JSON document (fixed shape,
 //! unknown fields rejected) with the APK and the client
@@ -24,6 +37,9 @@
 //! codes. No price or plan field exists anywhere.
 
 use crate::error::ServerError;
+use crate::online::{
+    BindRequest, OnlineValidationMode, PackageBindingRequest, ThreatEventRecord, THREAT_KINDS,
+};
 use crate::queue::{JobServer, SubmitRequest};
 use crate::signing::{ClientKeystore, SigningOption};
 use nexora_shield_core::{client_catalog_json, validate_selection_json};
@@ -72,7 +88,10 @@ impl ApiResponse {
 /// every refusal is an exact coded error.
 #[must_use]
 pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiResponse {
-    let path = path.split('?').next().unwrap_or(path);
+    let (path, query) = match path.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (path, ""),
+    };
     match (method, path) {
         ("GET", "/v1/health") => ApiResponse::json(
             200,
@@ -82,6 +101,11 @@ pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiR
         ),
         ("GET", "/v1/catalog") => ApiResponse::json(200, client_catalog_json()),
         ("POST", "/v1/validate-selection") => validate_selection(server, body),
+        ("POST", "/v1/packages/bind") => bind_package(server, body),
+        ("POST", "/v1/attestation/verify") => verify_attestation(server, body),
+        ("POST", "/v1/threat-reports") => threat_reports(server, body),
+        ("GET", "/v1/packages") => owner_packages(server, query),
+        ("GET", "/v1/alerts") => alert_panel(server, query),
         ("POST", "/v1/jobs") => {
             let limit = server.config().max_request_body_bytes();
             if body.len() > limit {
@@ -95,6 +119,21 @@ pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiR
                 ))
             } else {
                 submit_job(server, body)
+            }
+        }
+        ("GET", _) if path.starts_with("/v1/packages/") => {
+            let package = &path["/v1/packages/".len()..];
+            if package.is_empty() || package.contains('/') {
+                ApiResponse::error(&ServerError::new(
+                    "unknown_route",
+                    404,
+                    format!("no such route: {method} {path}"),
+                ))
+            } else {
+                match server.registry().binding(package) {
+                    Ok(binding) => ApiResponse::json(200, binding.to_json()),
+                    Err(error) => ApiResponse::error(&error),
+                }
             }
         }
         ("GET", _) => match job_route(path) {
@@ -162,8 +201,17 @@ fn valid_job_id(id: &str) -> bool {
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/v1/health" | "/v1/catalog" | "/v1/validate-selection" | "/v1/jobs"
+        "/v1/health"
+            | "/v1/catalog"
+            | "/v1/validate-selection"
+            | "/v1/jobs"
+            | "/v1/packages/bind"
+            | "/v1/packages"
+            | "/v1/attestation/verify"
+            | "/v1/threat-reports"
+            | "/v1/alerts"
     ) || job_route(path).is_some()
+        || path.starts_with("/v1/packages/")
 }
 
 fn validate_selection(server: &JobServer, body: &[u8]) -> ApiResponse {
@@ -201,6 +249,17 @@ struct SubmitEnvelope {
     apk_base64: String,
     #[serde(default)]
     client_ref: Option<String>,
+    #[serde(default)]
+    binding: Option<BindingEnvelope>,
+}
+
+/// Package→owner binding carried by a protect submission;
+/// registered only when the job reaches `ready`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingEnvelope {
+    package_name: String,
+    owner_email: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +332,10 @@ fn parse_submit(
         selection_json,
         signing,
         client_ref: envelope.client_ref.take(),
+        binding: envelope.binding.map(|binding| PackageBindingRequest {
+            package_name: binding.package_name,
+            owner_email: binding.owner_email,
+        }),
     })
 }
 
@@ -500,4 +563,471 @@ pub fn decode_base64(text: &str) -> core::result::Result<Vec<u8>, String> {
     }
     out.truncate(out.len() - padding);
     Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// Fase 3 Grupo 2: online validation surface (A1/A2, registry,
+// alert panel). Strict fixed-shape JSON: an unknown field is
+// refused exactly, and in A2 intake a free-form field or a
+// stable identifier gets its own exact code — the Fase 1
+// privacy audit shape is enforced at the door, nothing is
+// stored from a refused batch.
+// ---------------------------------------------------------------------
+
+/// Largest Grupo 2 request body (bind / verify / reports).
+/// A 128-event A2 batch is far below this; the bound exists
+/// so a hostile body cannot allocate without limit.
+const MAX_ONLINE_BODY_BYTES: usize = 256 * 1024;
+
+/// Field names that must never appear in an A2 event: stable
+/// device/user identifiers. Their presence is refused as
+/// `stable_identifier_field`, distinct from a merely unknown
+/// field, so a client bug that starts sending raw ids is
+/// named exactly.
+const STABLE_IDENTIFIER_FIELDS: [&str; 14] = [
+    "android_id",
+    "device_id",
+    "imei",
+    "imsi",
+    "serial",
+    "mac_address",
+    "advertising_id",
+    "gaid",
+    "user_id",
+    "account_id",
+    "email",
+    "owner_email",
+    "phone",
+    "name",
+];
+
+/// Field names that are free-form content. Refused as
+/// `free_form_field`: the panel schema has no place for
+/// text a person typed or a path from their device.
+const FREE_FORM_FIELDS: [&str; 10] = [
+    "message",
+    "note",
+    "notes",
+    "comment",
+    "description",
+    "path",
+    "file_path",
+    "stack_trace",
+    "content",
+    "text",
+];
+
+fn parse_online_body(body: &[u8], what: &str) -> Result<serde_json::Value, ServerError> {
+    if body.len() > MAX_ONLINE_BODY_BYTES {
+        return Err(ServerError::new(
+            "request_too_large",
+            413,
+            format!(
+                "{what} body is {} bytes; the limit is {MAX_ONLINE_BODY_BYTES} bytes",
+                body.len()
+            ),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        ServerError::malformed(format!(
+            "{what} body is not the documented JSON shape: {error}"
+        ))
+    })?;
+    if !value.is_object() {
+        return Err(ServerError::malformed(format!(
+            "{what} body must be a JSON object"
+        )));
+    }
+    check_schema_version(&value, what)?;
+    Ok(value)
+}
+
+fn check_schema_version(value: &serde_json::Value, what: &str) -> Result<(), ServerError> {
+    match value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(version) if version == u64::from(SERVER_API_SCHEMA_VERSION) => Ok(()),
+        Some(version) => Err(ServerError::new(
+            "unsupported_schema_version",
+            400,
+            format!("{what} schema_version must be {SERVER_API_SCHEMA_VERSION} (got {version})"),
+        )),
+        None => Err(ServerError::malformed(format!(
+            "{what} requires schema_version {SERVER_API_SCHEMA_VERSION}"
+        ))),
+    }
+}
+
+/// Refuse any key outside `allowed`, with the A2 privacy
+/// codes for identifier/free-form names when `privacy` is on.
+fn check_keys(
+    value: &serde_json::Value,
+    allowed: &[&str],
+    what: &str,
+    privacy: bool,
+) -> Result<(), ServerError> {
+    let Some(object) = value.as_object() else {
+        return Err(ServerError::malformed(format!(
+            "{what} must be a JSON object"
+        )));
+    };
+    for key in object.keys() {
+        if allowed.contains(&key.as_str()) {
+            continue;
+        }
+        if privacy && STABLE_IDENTIFIER_FIELDS.contains(&key.as_str()) {
+            return Err(ServerError::new(
+                "stable_identifier_field",
+                400,
+                format!(
+                    "{what} field '{key}' is a stable identifier: threat events carry only the anonymous device fingerprint hash, never a raw identifier; nothing was stored"
+                ),
+            ));
+        }
+        if privacy && FREE_FORM_FIELDS.contains(&key.as_str()) {
+            return Err(ServerError::new(
+                "free_form_field",
+                400,
+                format!(
+                    "{what} field '{key}' is free-form content: the anonymized threat-event schema has no free-form fields; nothing was stored"
+                ),
+            ));
+        }
+        return Err(ServerError::new(
+            "unknown_field",
+            400,
+            format!(
+                "{what} field '{key}' is not part of the documented schema; nothing was stored"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn required_str<'a>(
+    value: &'a serde_json::Value,
+    field: &str,
+    what: &str,
+) -> Result<&'a str, ServerError> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ServerError::malformed(format!("{what} requires string field '{field}'")))
+}
+
+fn optional_bool(value: &serde_json::Value, field: &str, what: &str) -> Result<bool, ServerError> {
+    match value.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ServerError::malformed(format!(
+            "{what} field '{field}' must be a boolean"
+        ))),
+    }
+}
+
+fn bind_package(server: &JobServer, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<(crate::online::PackageBinding, bool), ServerError> {
+        let value = parse_online_body(body, "package binding")?;
+        check_keys(
+            &value,
+            &[
+                "schema_version",
+                "package_name",
+                "owner_email",
+                "validation_mode",
+                "a1_selected",
+                "a2_selected",
+            ],
+            "package binding",
+            false,
+        )?;
+        let mode = match value.get("validation_mode") {
+            None | Some(serde_json::Value::Null) => OnlineValidationMode::Local,
+            Some(serde_json::Value::String(text)) => OnlineValidationMode::parse(text)?,
+            Some(_) => {
+                return Err(ServerError::malformed(
+                    "package binding field 'validation_mode' must be a string".into(),
+                ))
+            }
+        };
+        server.bind_package(&BindRequest {
+            package_name: required_str(&value, "package_name", "package binding")?.to_owned(),
+            owner_email: required_str(&value, "owner_email", "package binding")?.to_owned(),
+            validation_mode: mode,
+            a1_selected: optional_bool(&value, "a1_selected", "package binding")?,
+            a2_selected: optional_bool(&value, "a2_selected", "package binding")?,
+            source_job_id: None,
+        })
+    })();
+    match parsed {
+        Ok((binding, created)) => {
+            ApiResponse::json(if created { 201 } else { 200 }, binding.to_json())
+        }
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn verify_attestation(server: &JobServer, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<crate::online::AttestationAnswer, ServerError> {
+        let value = parse_online_body(body, "attestation verify")?;
+        check_keys(
+            &value,
+            &["schema_version", "package_name", "integrity_token"],
+            "attestation verify",
+            false,
+        )?;
+        server.verify_attestation(
+            required_str(&value, "package_name", "attestation verify")?,
+            required_str(&value, "integrity_token", "attestation verify")?,
+        )
+    })();
+    match parsed {
+        Ok(answer) => ApiResponse::json(answer.http_status, answer.to_json()),
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn threat_reports(server: &JobServer, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<(String, Vec<u64>), ServerError> {
+        let value = parse_online_body(body, "threat reports")?;
+        check_keys(
+            &value,
+            &["schema_version", "package_name", "events"],
+            "threat reports",
+            true,
+        )?;
+        let package_name = required_str(&value, "package_name", "threat reports")?.to_owned();
+        let events = value
+            .get("events")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                ServerError::malformed("threat reports requires array field 'events'".into())
+            })?;
+        let limit = server.config().limits.max_threat_events_per_batch;
+        if events.is_empty() || events.len() > limit {
+            return Err(ServerError::new(
+                "threat_batch_invalid_size",
+                413,
+                format!(
+                    "threat report batch carries {} events; the limit is 1-{limit} events",
+                    events.len()
+                ),
+            ));
+        }
+        let mut records = Vec::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            records.push(parse_threat_event(event, index)?);
+        }
+        let ids = server.store_threat_reports(&package_name, records)?;
+        Ok((package_name, ids))
+    })();
+    match parsed {
+        Ok((package_name, ids)) => {
+            let document = serde_json::json!({
+                "schema_version": SERVER_API_SCHEMA_VERSION,
+                "package_name": package_name,
+                "accepted": ids.len(),
+                "alert_ids": ids,
+            });
+            let mut text = serde_json::to_string_pretty(&document)
+                .unwrap_or_else(|_| unreachable!("threat report answer serialization cannot fail"));
+            text.push('\n');
+            ApiResponse::json(202, text)
+        }
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+/// One A2 event, exactly the Fase 1 schema. Every defect is
+/// an exact refusal and the whole batch stores nothing.
+fn parse_threat_event(
+    event: &serde_json::Value,
+    index: usize,
+) -> Result<ThreatEventRecord, ServerError> {
+    let what = format!("threat event {index}");
+    check_keys(
+        event,
+        &[
+            "kind",
+            "occurred_at_unix_ms",
+            "app_version_code",
+            "device_fingerprint",
+            "occurrences",
+        ],
+        &what,
+        true,
+    )?;
+    let kind = required_str(event, "kind", &what)?;
+    if !THREAT_KINDS.contains(&kind) {
+        return Err(ServerError::malformed(format!(
+            "{what} kind '{kind}' is not one of {}",
+            THREAT_KINDS.join(", ")
+        )));
+    }
+    let occurred_at_unix_ms = event
+        .get("occurred_at_unix_ms")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ServerError::malformed(format!(
+                "{what} requires positive integer field 'occurred_at_unix_ms'"
+            ))
+        })?;
+    // Client clocks skew, but an event far in the future is
+    // a malformed clock, not panel data. Five minutes of
+    // skew is honoured; beyond that the batch is refused.
+    let now_ms = crate::job::now_unix().saturating_mul(1000);
+    if occurred_at_unix_ms > now_ms.saturating_add(300_000) {
+        return Err(ServerError::malformed(format!(
+            "{what} occurred_at_unix_ms {occurred_at_unix_ms} is more than 5 minutes in the future"
+        )));
+    }
+    let app_version_code = event
+        .get("app_version_code")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ServerError::malformed(format!(
+                "{what} requires positive integer field 'app_version_code'"
+            ))
+        })?;
+    let device_fingerprint = match event.get("device_fingerprint") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => {
+            let valid = text.len() == 64
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if !valid {
+                return Err(ServerError::new(
+                    "invalid_device_fingerprint",
+                    400,
+                    format!(
+                        "{what} device_fingerprint must be null or the 64-character lower-case hex SHA-256 anonymous fingerprint; a raw device identifier is never accepted"
+                    ),
+                ));
+            }
+            Some(text.clone())
+        }
+        Some(_) => {
+            return Err(ServerError::malformed(format!(
+                "{what} field 'device_fingerprint' must be a string or null"
+            )))
+        }
+    };
+    let occurrences = match event.get("occurrences") {
+        None | Some(serde_json::Value::Null) => 1,
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|count| (1..=10_000).contains(count))
+            .ok_or_else(|| {
+                ServerError::malformed(format!(
+                    "{what} field 'occurrences' must be an integer in 1-10000"
+                ))
+            })?,
+    };
+    Ok(ThreatEventRecord {
+        kind: kind.to_owned(),
+        occurred_at_unix_ms,
+        app_version_code,
+        device_fingerprint,
+        occurrences,
+    })
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if key == name {
+                return Some(percent_decode(value));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = core::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn owner_packages(server: &JobServer, query: &str) -> ApiResponse {
+    let Some(owner_email) = query_param(query, "owner_email") else {
+        return ApiResponse::error(&ServerError::malformed(
+            "GET /v1/packages requires query parameter owner_email".into(),
+        ));
+    };
+    match server.registry().bindings_for_owner(&owner_email) {
+        Ok(bindings) => {
+            let packages: Vec<serde_json::Value> = bindings
+                .iter()
+                .map(|binding| {
+                    serde_json::from_str(&binding.to_json()).unwrap_or(serde_json::Value::Null)
+                })
+                .collect();
+            let document = serde_json::json!({
+                "schema_version": SERVER_API_SCHEMA_VERSION,
+                "owner_email": bindings[0].owner_email,
+                "packages": packages,
+            });
+            let mut text = serde_json::to_string_pretty(&document)
+                .unwrap_or_else(|_| unreachable!("owner packages serialization cannot fail"));
+            text.push('\n');
+            ApiResponse::json(200, text)
+        }
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn alert_panel(server: &JobServer, query: &str) -> ApiResponse {
+    let Some(owner_email) = query_param(query, "owner_email") else {
+        return ApiResponse::error(&ServerError::malformed(
+            "GET /v1/alerts requires query parameter owner_email".into(),
+        ));
+    };
+    let package_name = query_param(query, "package_name");
+    let limit = match query_param(query, "limit") {
+        None => 100,
+        Some(text) => match text.parse::<usize>() {
+            Ok(limit) if (1..=500).contains(&limit) => limit,
+            _ => {
+                return ApiResponse::error(&ServerError::malformed(
+                    "GET /v1/alerts limit must be an integer in 1-500".into(),
+                ))
+            }
+        },
+    };
+    match server
+        .registry()
+        .alert_panel(&owner_email, package_name.as_deref(), limit)
+    {
+        Ok(panel) => ApiResponse::json(200, panel.to_json()),
+        Err(error) => ApiResponse::error(&error),
+    }
 }

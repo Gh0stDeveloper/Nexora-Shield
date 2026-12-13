@@ -24,10 +24,15 @@
 use crate::config::ServerConfig;
 use crate::error::{Result, ServerError};
 use crate::job::{now_unix, IssueRecord, JobFailure, JobRecord, JobState, JobStatus};
+use crate::online::{
+    AttestationAnswer, BindRequest, GoogleVerdictKind, GoogleVerifyRequest, NoEmailProvider,
+    OnlineRegistry, OnlineServices, OnlineValidationMode, PackageBinding, PackageBindingRequest,
+    ThreatEventRecord, NO_CLOUD_PROJECT_REASON, NO_GOOGLE_VERIFIER_REASON,
+};
 use crate::protector::{ProtectJob, Protector};
 use crate::signing::{resolve_signing, SigningOption};
 use nexora_shield_core::{
-    parse_selection_request_json, validate_selection_request, SelectionRequest,
+    parse_selection_request_json, validate_selection_request, ModuleId, SelectionRequest,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -105,12 +110,18 @@ pub struct SubmitRequest {
     pub signing: SigningOption,
     /// Opaque client reference for the authorization hook.
     pub client_ref: Option<String>,
+    /// Package→owner-email binding to register when (and
+    /// only when) the job reaches `ready`. `None` protects
+    /// without binding; online validation and threat
+    /// reports then resolve nothing for the package.
+    pub binding: Option<PackageBindingRequest>,
 }
 
 #[derive(Debug)]
 struct PendingJob {
     selection: SelectionRequest,
     signing: SigningOption,
+    binding: Option<PackageBindingRequest>,
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +139,8 @@ pub struct JobServer {
     config: ServerConfig,
     protector: Arc<dyn Protector>,
     authorizer: Arc<dyn Authorizer>,
+    online: OnlineServices,
+    registry: OnlineRegistry,
     inner: Mutex<Inner>,
     wake: Condvar,
 }
@@ -154,6 +167,24 @@ impl JobServer {
         protector: Arc<dyn Protector>,
         authorizer: Arc<dyn Authorizer>,
     ) -> Result<Self> {
+        Self::with_online(config, protector, authorizer, OnlineServices::default())
+    }
+
+    /// Build with online-validation services plugged in
+    /// (Google verifier / email hook). The default
+    /// [`JobServer::new`] leaves both unconfigured: A1
+    /// answers `not_configured` exactly and owner emails
+    /// record unverified, never faked.
+    ///
+    /// # Errors
+    ///
+    /// Exact configuration or filesystem reason.
+    pub fn with_online(
+        config: ServerConfig,
+        protector: Arc<dyn Protector>,
+        authorizer: Arc<dyn Authorizer>,
+        online: OnlineServices,
+    ) -> Result<Self> {
         config.validate()?;
         fs::create_dir_all(config.work_root.join("jobs")).map_err(|error| {
             ServerError::invalid_config(format!(
@@ -165,6 +196,8 @@ impl JobServer {
             config,
             protector,
             authorizer,
+            online,
+            registry: OnlineRegistry::default(),
             inner: Mutex::new(Inner::default()),
             wake: Condvar::new(),
         })
@@ -251,6 +284,13 @@ impl JobServer {
         self.check_submit_limits(&request)?;
         let selection = parse_selection_request_json(&request.selection_json)
             .map_err(|issue| ServerError::new(issue.code, 400, issue.message))?;
+        if let Some(binding) = &request.binding {
+            // Exact shape + ownership-collision refusal now,
+            // so a protect run is never wasted on a binding
+            // that cannot land at `ready`.
+            self.registry
+                .check_bindable(&binding.package_name, &binding.owner_email)?;
+        }
         self.authorizer
             .authorize(&AuthorizationRequest {
                 client_ref: request.client_ref.clone(),
@@ -321,6 +361,7 @@ impl JobServer {
             PendingJob {
                 selection,
                 signing: request.signing,
+                binding: request.binding,
             },
         );
         inner.queue.push_back(job_id.clone());
@@ -396,6 +437,216 @@ impl JobServer {
             ));
         }
         Ok(record.dir.clone())
+    }
+
+    /// The package→email registry + alert store.
+    #[must_use]
+    pub const fn registry(&self) -> &OnlineRegistry {
+        &self.registry
+    }
+
+    /// Whether a Google Cloud project number is configured
+    /// (the number itself is never exposed).
+    #[must_use]
+    pub const fn cloud_project_configured(&self) -> bool {
+        self.config.cloud_project_number.is_some()
+    }
+
+    /// Bind a package to its owner email through the email
+    /// hook. See [`OnlineRegistry::bind`] for the exact
+    /// ownership-collision rule (open transfer decision,
+    /// reversible default).
+    ///
+    /// # Errors
+    /// Exact malformed/collision reason; nothing overwritten.
+    pub fn bind_package(&self, request: &BindRequest) -> Result<(PackageBinding, bool)> {
+        match &self.online.email_verifier {
+            Some(verifier) => self.registry.bind(request, verifier.as_ref()),
+            None => self.registry.bind(request, &NoEmailProvider),
+        }
+    }
+
+    /// A1: verify one Play Integrity token for a bound
+    /// package, resolving mode/selection against the
+    /// registry record. Local mode and unselected A1 ask
+    /// nothing; mixed/online without a configured project
+    /// number or verifier transport answer `not_configured`
+    /// with the exact reason and the Fase 1 boot decision
+    /// (mixed pending, online fail-closed) — never a faked
+    /// verdict. A configured verifier's verdict is checked
+    /// for package binding and freshness before it counts.
+    ///
+    /// # Errors
+    /// `unknown_package`, or the exact token-size refusal.
+    // Long because every mode/configuration outcome is
+    // decided in one place with its exact reason, mirroring
+    // the Fase 1 client core; splitting it would scatter
+    // the boot-decision table.
+    #[allow(clippy::too_many_lines)]
+    pub fn verify_attestation(
+        &self,
+        package_name: &str,
+        integrity_token: &str,
+    ) -> Result<AttestationAnswer> {
+        let binding = self.registry.binding(package_name)?;
+        let mode = binding.validation_mode;
+        let answer = |applied, outcome, reason_code, message: String, boot, strong, status| {
+            AttestationAnswer {
+                package_name: binding.package_name.clone(),
+                validation_mode: mode,
+                applied,
+                outcome,
+                reason_code,
+                message,
+                boot_decision: boot,
+                strong_integrity: strong,
+                http_status: status,
+            }
+        };
+        if !binding.a1_selected {
+            return Ok(answer(
+                false,
+                "not_applied_a1_not_selected",
+                Some("a1_not_selected".to_owned()),
+                "module a1 was not selected for this package: online attestation does not run and only on-device checks apply".to_owned(),
+                "allow_local",
+                None,
+                200,
+            ));
+        }
+        if mode == OnlineValidationMode::Local {
+            return Ok(answer(
+                false,
+                "not_applied_local_mode",
+                Some("a1_local_not_applied".to_owned()),
+                "validation mode local has no online attestation transport: a1 is not applied and only on-device checks run".to_owned(),
+                "allow_local",
+                None,
+                200,
+            ));
+        }
+        let Some(cloud_project_number) = self.config.cloud_project_number else {
+            return Ok(answer(
+                false,
+                "not_configured",
+                Some("cloud_project_not_configured".to_owned()),
+                NO_CLOUD_PROJECT_REASON.to_owned(),
+                mode.boot_without_verdict(),
+                None,
+                503,
+            ));
+        };
+        let Some(verifier) = &self.online.google_verifier else {
+            return Ok(answer(
+                false,
+                "not_configured",
+                Some("google_verifier_not_configured".to_owned()),
+                NO_GOOGLE_VERIFIER_REASON.to_owned(),
+                mode.boot_without_verdict(),
+                None,
+                503,
+            ));
+        };
+        if integrity_token.is_empty()
+            || integrity_token.len() > self.config.limits.max_integrity_token_bytes
+        {
+            return Err(ServerError::new(
+                "integrity_token_invalid_size",
+                413,
+                format!(
+                    "integrity token is {} bytes; the limit is 1-{} bytes",
+                    integrity_token.len(),
+                    self.config.limits.max_integrity_token_bytes
+                ),
+            ));
+        }
+        let verdict = match verifier.verify(&GoogleVerifyRequest {
+            cloud_project_number,
+            package_name: binding.package_name.clone(),
+            integrity_token: integrity_token.to_owned(),
+        }) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                return Ok(answer(
+                    true,
+                    "rejected",
+                    Some(error.code),
+                    error.message,
+                    "deny_rejected",
+                    None,
+                    200,
+                ));
+            }
+        };
+        if verdict.package_name != binding.package_name {
+            return Ok(answer(
+                true,
+                "rejected",
+                Some("package_mismatch".to_owned()),
+                format!(
+                    "the integrity verdict is bound to package {}, not {}; it does not count for this package",
+                    verdict.package_name, binding.package_name
+                ),
+                "deny_rejected",
+                None,
+                200,
+            ));
+        }
+        if verdict.expires_at_unix < now_unix() {
+            return Ok(answer(
+                true,
+                "expired",
+                Some("verdict_expired".to_owned()),
+                "the integrity verdict has expired: it does not count and a fresh verdict is required".to_owned(),
+                mode.boot_without_verdict(),
+                None,
+                200,
+            ));
+        }
+        Ok(match verdict.kind {
+            GoogleVerdictKind::Verified { strong_integrity } => answer(
+                true,
+                "verified",
+                None,
+                "the app and device verified against Google Play Integrity".to_owned(),
+                "allow_verified",
+                Some(strong_integrity),
+                200,
+            ),
+            GoogleVerdictKind::Manipulation { reason_code } => answer(
+                true,
+                "manipulation",
+                Some(reason_code),
+                "manipulation was detected: the app is blocked".to_owned(),
+                "deny_manipulation",
+                None,
+                200,
+            ),
+            GoogleVerdictKind::Rejected { reason_code } => answer(
+                true,
+                "rejected",
+                Some(reason_code),
+                "the integrity evidence was rejected without a manipulation finding".to_owned(),
+                "deny_rejected",
+                None,
+                200,
+            ),
+        })
+    }
+
+    /// A2: store one already schema-validated anonymized
+    /// batch against the registry record.
+    ///
+    /// # Errors
+    /// `unknown_package` or `alert_store_full`, exactly;
+    /// nothing stored on error.
+    pub fn store_threat_reports(
+        &self,
+        package_name: &str,
+        events: Vec<ThreatEventRecord>,
+    ) -> Result<Vec<u64>> {
+        self.registry
+            .store_alerts(package_name, events, self.config.limits.max_alerts_stored)
     }
 
     /// Delete ready artifacts past their TTL and mark them
@@ -501,13 +752,16 @@ impl JobServer {
         self.transition(job_id, JobState::Validating);
 
         // Fase 2 validation, the same API the client contract
-        // documents. The server has no Google Cloud project
-        // number transport in Grupo 1 (that is Grupo 2), so
-        // the context says so exactly instead of trusting a
-        // client claim: A1 then warns and records not-applied
-        // with its exact reason, never a faked verdict.
+        // documents. The Cloud context is the operator's
+        // server configuration, never a client claim and
+        // never invented: without a configured project
+        // number A1 warns and records not-applied with its
+        // exact reason; with one, the mixed/online warnings
+        // still state the verdict-transport consequence
+        // exactly.
         let mut selection = pending.selection;
-        selection.context.cloud_project_configured = Some(false);
+        selection.context.cloud_project_configured =
+            Some(self.config.cloud_project_number.is_some());
         let validation = validate_selection_request(&selection);
         if !validation.valid {
             let errors: Vec<IssueRecord> =
@@ -537,6 +791,19 @@ impl JobServer {
         // verified right after the run below.
         drop(pending.signing);
 
+        let binding = pending.binding.clone();
+        let (a1_selected, a2_selected) =
+            validation
+                .resolved
+                .as_ref()
+                .map_or((false, false), |resolved| {
+                    (
+                        resolved.is_enabled(ModuleId::A1),
+                        resolved.is_enabled(ModuleId::A2),
+                    )
+                });
+        let validation_mode =
+            OnlineValidationMode::parse(selection.validation_mode.as_str()).unwrap_or_default();
         self.transition(job_id, JobState::Protecting);
         let job = ProtectJob {
             job_id: job_id.to_owned(),
@@ -553,7 +820,24 @@ impl JobServer {
         // proves the tmpfs keystore and password variables
         // are gone.
         let custody = material.dispose();
-        self.finish_job(job_id, &dir, &job, outcome, custody);
+        self.finish_job(
+            job_id,
+            &dir,
+            &job,
+            outcome,
+            custody,
+            binding
+                .as_ref()
+                .map(|binding| BindRequest {
+                    package_name: binding.package_name.clone(),
+                    owner_email: binding.owner_email.clone(),
+                    validation_mode,
+                    a1_selected,
+                    a2_selected,
+                    source_job_id: Some(job_id.to_owned()),
+                })
+                .as_ref(),
+        );
     }
 
     /// Publish a finished run or record its exact failure,
@@ -569,6 +853,7 @@ impl JobServer {
         job: &ProtectJob,
         outcome: Result<crate::protector::ProtectOutcome>,
         custody: Result<()>,
+        binding: Option<&BindRequest>,
     ) {
         match (outcome, custody) {
             (Ok(outcome), Ok(())) => {
@@ -597,6 +882,18 @@ impl JobServer {
                 if let Err(error) = remove_and_verify(&job.input_path) {
                     self.fail_job(job_id, error, Vec::new());
                     return;
+                }
+                // Package→owner binding lands exactly at
+                // ready: a failed job binds nothing, and a
+                // binding that cannot land (ownership
+                // collision) fails the job exactly instead of
+                // delivering a package whose alerts/verdicts
+                // would resolve to someone else.
+                if let Some(binding) = binding {
+                    if let Err(error) = self.bind_package(binding) {
+                        self.fail_job(job_id, error, Vec::new());
+                        return;
+                    }
                 }
                 let mut inner = self.lock();
                 if let Some(record) = inner.jobs.get_mut(job_id) {

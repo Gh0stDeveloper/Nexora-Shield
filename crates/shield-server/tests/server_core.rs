@@ -145,6 +145,7 @@ fn submit_unsigned(server: &JobServer, selection_json: &str) -> String {
                 play_certificate_sha256: None,
             },
             client_ref: None,
+            binding: None,
         })
         .unwrap()
 }
@@ -268,6 +269,7 @@ fn client_keystore_is_not_retained_after_the_job() {
                 None,
             ))),
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     assert!(server.process_next());
@@ -342,6 +344,7 @@ fn client_keystore_refuses_non_tmpfs_storage() {
                 None,
             ))),
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     assert!(server.process_next());
@@ -369,6 +372,7 @@ fn cleanup_on_protect_failure_removes_everything() {
                 None,
             ))),
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     assert!(server.process_next());
@@ -409,6 +413,7 @@ fn size_limits_reject_exactly_at_submit() {
                 play_certificate_sha256: None,
             },
             client_ref: None,
+            binding: None,
         })
         .unwrap_err();
     assert_eq!(apk_error.code, "apk_too_large");
@@ -435,6 +440,7 @@ fn size_limits_reject_exactly_at_submit() {
                 play_certificate_sha256: None,
             },
             client_ref: None,
+            binding: None,
         })
         .unwrap_err();
     assert_eq!(selection_error.code, "selection_too_large");
@@ -450,6 +456,7 @@ fn size_limits_reject_exactly_at_submit() {
                 None,
             ))),
             client_ref: None,
+            binding: None,
         })
         .unwrap_err();
     assert_eq!(keystore_error.code, "keystore_too_large");
@@ -463,6 +470,7 @@ fn size_limits_reject_exactly_at_submit() {
                 play_certificate_sha256: None,
             },
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     let queue_error = server
@@ -473,6 +481,7 @@ fn size_limits_reject_exactly_at_submit() {
                 play_certificate_sha256: None,
             },
             client_ref: None,
+            binding: None,
         })
         .unwrap_err();
     assert_eq!(queue_error.code, "queue_full");
@@ -489,6 +498,7 @@ fn protector_certificate_option_needs_configuration() {
             selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ProtectorCertificate,
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     assert!(server.process_next());
@@ -532,6 +542,7 @@ fn protector_certificate_option_signs_when_configured() {
             selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ProtectorCertificate,
             client_ref: None,
+            binding: None,
         })
         .unwrap();
     assert!(server.process_next());
@@ -577,6 +588,7 @@ fn authorization_hook_denies_with_exact_reason_and_stores_nothing() {
                 play_certificate_sha256: None,
             },
             client_ref: Some("client-1".to_owned()),
+            binding: None,
         })
         .unwrap_err();
     assert_eq!(error.code, "authorization_denied");

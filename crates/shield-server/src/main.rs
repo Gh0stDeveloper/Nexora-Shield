@@ -43,6 +43,7 @@ fn run() -> Result<(), String> {
     let mut zipalign: Option<PathBuf> = None;
     let mut apksigner: Option<PathBuf> = None;
     let mut max_apk_mib: Option<usize> = None;
+    let mut cloud_project_number: Option<u64> = None;
 
     let mut index = 0;
     while index < args.len() {
@@ -98,6 +99,13 @@ fn run() -> Result<(), String> {
                 })?);
                 index += 2;
             }
+            "--cloud-project-number" => {
+                let text = value(index, "--cloud-project-number")?;
+                cloud_project_number = Some(text.parse::<u64>().map_err(|_| {
+                    format!("--cloud-project-number expects a positive integer, got '{text}'")
+                })?);
+                index += 2;
+            }
             option => return Err(format!("unknown option '{option}' (see --help)")),
         }
     }
@@ -111,6 +119,14 @@ fn run() -> Result<(), String> {
     }
     if let Some(mib) = max_apk_mib {
         config.limits.max_apk_bytes = mib.saturating_mul(1024 * 1024);
+    }
+    config.cloud_project_number = cloud_project_number;
+    if let Some(number) = cloud_project_number {
+        // Wire the same number into the protect pipeline's
+        // existing slot-4100 environment contract, so the
+        // build and the verdict endpoint agree. The number
+        // is the operator's; it is never printed.
+        std::env::set_var("NEXORA_SHIELD_CLOUD_PROJECT_NUMBER", number.to_string());
     }
     config.zipalign.clone_from(&zipalign);
     config.apksigner.clone_from(&apksigner);
@@ -164,6 +180,14 @@ fn run() -> Result<(), String> {
             "not configured (option B jobs fail with that exact reason)"
         }
     );
+    println!(
+        "a1 attestation: {}",
+        if server.cloud_project_configured() {
+            "cloud project configured, but no Play Integrity verifier transport is plugged in (a1 answers not_configured exactly)"
+        } else {
+            "not configured (no cloud project number; a1 records not-applied, never invented)"
+        }
+    );
     println!("no TLS or transport authentication yet: do not expose beyond loopback");
     let _worker = server.start_worker();
     serve(&listener, &server).map_err(|error| error.to_string())
@@ -182,7 +206,9 @@ Options:\n\
   --protector-keystore <file>   Signing option B keystore (with the two options below)\n\
   --protector-alias <name>      Signing option B key alias\n\
   --protector-ks-pass-env <var> Env var holding the option B keystore password\n\
-  --protector-key-pass-env <var> Env var holding the option B key password\n\n\
+  --protector-key-pass-env <var> Env var holding the option B key password\n\
+  --cloud-project-number <n>    Google Cloud project number for A1 (operator's;\n\
+                                without it A1 records not-applied, never invented)\n\n\
 Loopback only: no TLS or transport authentication yet (docs/SERVER.md)."
     );
 }

@@ -1,4 +1,4 @@
-# Servidor (Fase 3 Grupo 1: núcleo)
+# Servidor (Fase 3: Grupo 1 núcleo + Grupo 2 validación en línea)
 
 ## 1. Qué es y qué no es
 
@@ -32,13 +32,12 @@ Límites honestos del Grupo 1, sin fingir:
   variables de entorno por trabajo, que no deben competir con
   otro firmado). Sin base de datos ni persistencia: un reinicio
   pierde la cola y los estados.
-- Sin transporte de veredicto de atestación: A1 sigue sin
-  aplicarse sin el número de proyecto de Google Cloud del
-  usuario (nunca se inventa; el contexto de validación del
-  servidor lo dice exactamente) y A2 sigue encolando en el
-  proceso de la app. Eso es el Grupo 2.
-- Sin binding paquete→email, sin panel de alertas, sin llave
-  entregada por servidor, sin nombres finales de licencia.
+- Grupo 2 añade el lado servidor de la validación en línea
+  (§6): transporte de veredicto A1 detrás de una costura de
+  verificador de Google, ingesta A2 con esquema estricto,
+  registro paquete→correo y panel de alertas (datos/API).
+  Sigue sin llave entregada por servidor y sin nombres
+  finales de licencia.
 - **Sin precios ni planes horneados**: la autorización/cuota es
   un gancho (`Authorizer`) cuyo implementador del Grupo 1
   permite todo. Cuando el modelo de cobro se decida, se enchufa
@@ -137,6 +136,12 @@ documento.
 | `GET /v1/jobs/{id}` | `200` estado del trabajo (abajo); `404 unknown_job` |
 | `GET /v1/jobs/{id}/apk` | `200` APK protegido; `409 job_not_ready`; `410 result_expired` |
 | `GET /v1/jobs/{id}/result` | `200` resultado JSON de la Fase 2 (§12); mismos errores |
+| `POST /v1/packages/bind` | `201`/`200` registro paquete→correo (§6) |
+| `GET /v1/packages?owner_email=…` | `200` paquetes del dueño |
+| `GET /v1/packages/{paquete}` | `200` un registro; `404 unknown_package` |
+| `POST /v1/attestation/verify` | veredicto A1 (§6); `503` no-configurado exacto |
+| `POST /v1/threat-reports` | `202` lote A2 aceptado; rechazo exacto si viola el esquema |
+| `GET /v1/alerts?owner_email=…[&package_name=…][&limit=…]` | panel de alertas del dueño (§6) |
 
 El id de trabajo son 128 bits aleatorios en hex: en el Grupo 1
 (sin autenticación de transporte, solo loopback) actúa como
@@ -157,7 +162,8 @@ acotado por los límites—:
   "selection": { "schema_version": 1, "preset": "standard" },
   "signing": { "option": "unsigned" },
   "apk_base64": "…",
-  "client_ref": null
+  "client_ref": null,
+  "binding": { "package_name": "com.example.app", "owner_email": "dueno@example.com" }
 }
 ```
 
@@ -228,3 +234,120 @@ con un resultado fingido. El opt-in de veredicto en caché sigue
 sin cablearse del cliente al executor (límite ya registrado en
 la Fase 2): se valida y se avisa, y el resultado dice lo que se
 cableó de verdad.
+
+## 6. Validación en línea (Grupo 2): A1, A2, registro y panel
+
+### Registro paquete→correo del dueño
+
+Al proteger con `binding` en el submit, el paquete queda
+ligado al correo del dueño **solo cuando el trabajo llega a
+`ready`** (un trabajo fallido no liga nada; una colisión de
+propiedad se rechaza ya en el submit, antes de proteger).
+También se puede ligar directo con `POST /v1/packages/bind`
+(`package_name`, `owner_email`, `validation_mode`,
+`a1_selected`, `a2_selected`). El registro guarda el modo de
+validación elegido por quien protege y si A1/A2 fueron
+seleccionados: la validación A1 y las alertas A2 se resuelven
+contra ese registro, nunca contra afirmaciones del cliente.
+
+**Decisiones abiertas (identidad, recuperación si se pierde
+el correo, transferencia entre dueños):** aún no decididas.
+La opción por defecto implementada es reversible y no se
+presenta como cerrada: un paquete se liga a exactamente un
+correo; re-ligar al mismo correo actualiza el registro;
+ligar a un correo distinto se rechaza con
+`409 package_already_bound` y el registro queda intacto (no
+hay transferencia silenciosa). **No se envía ningún correo**:
+la verificación de correo es un gancho (`EmailVerifier`) cuyo
+implementador enviado registra `unverified` con el motivo
+exacto (sin proveedor configurado); en tests un doble marca
+`verified`. La forma del correo se valida, la propiedad no se
+asume de la forma.
+
+### A1 — transporte de veredicto Play Integrity
+
+`POST /v1/attestation/verify` con `{package_name,
+integrity_token}`. El token es opaco: nunca se registra en
+logs ni se devuelve. Respuestas de forma fija: `applied`,
+`outcome`, `reason_code`, `message` exacto, `boot_decision`
+(la misma decisión que el núcleo cliente de la Fase 1) y
+`strong_integrity` cuando verifica.
+
+- A1 no seleccionado o modo **local**: `200`
+  `not_applied_a1_not_selected` / `not_applied_local_mode`;
+  no se pregunta nada a nadie.
+- Modo mixto/en-línea **sin número de proyecto Cloud
+  configurado por el operador**: `503 not_configured` con el
+  motivo exacto (`cloud_project_not_configured`). El número
+  es del usuario que protege, **nunca se inventa**; sin él A1
+  sigue no aplicado. En mixto la app corre con verificación
+  pendiente (`allow_pending_verification`); en línea no
+  arranca (`deny_online_without_verdict`, fail-closed).
+- Número configurado pero **sin transporte verificador de
+  Google enchufado**: `503 not_configured`
+  (`google_verifier_not_configured`), mismo trato. Límite
+  honesto: el cliente HTTPS real contra Google no está
+  construido en este grupo (no hay cliente HTTP en
+  `Cargo.lock` ni credenciales que custodiar);
+  `GoogleIntegrityVerifier` es la costura, probada con un
+  doble sin red ni credenciales reales. El binario acepta
+  `--cloud-project-number` (también cablea el slot 4100 del
+  build por el contrato de entorno existente; el número
+  nunca se imprime ni se devuelve) pero sigue sin verificador,
+  así que A1 responde no-configurado hasta que exista ese
+  transporte.
+- Con verificador: `verified` (con `strong_integrity`
+  independiente; STRONG es otro mecanismo y no se confunde),
+  `manipulation` (bloqueo), `rejected` (token inválido,
+  paquete del veredicto distinto al registrado, con código
+  exacto) o `expired` (veredicto caducado: no cuenta, el
+  arranque sigue el modo). El contexto de validación al
+  proteger refleja la configuración del operador
+  (`cloud_project_configured`), nunca una afirmación del
+  cliente. Atestación apagada por defecto y veredicto en
+  caché solo opt-in explícito (D4) quedan intactos.
+
+### A2 — ingesta de reportes anonimizados
+
+`POST /v1/threat-reports` con `{package_name, events[]}`:
+exactamente el esquema de la Fase 1 por evento (`kind` de la
+lista del panel, `occurred_at_unix_ms`, `app_version_code`,
+`device_fingerprint` huella SHA-256 hex de 64 o `null`,
+`occurrences`). Validación estricta, todo-o-nada: un campo
+libre (`message`, `path`, …) se rechaza `free_form_field`,
+un identificador estable (`android_id`, `device_id`,
+`email`, …) `stable_identifier_field`, cualquier otro campo
+`unknown_field`, una huella que no sea el hash anonimizado
+`invalid_device_fingerprint` — en todos los casos con el
+motivo exacto y **sin guardar nada del lote**. Coherente con
+la auditoría de privacidad de la Fase 1: 0 campos libres, 0
+identificadores estables, el id crudo nunca se acepta ni se
+guarda. Paquete no ligado: `404 unknown_package`. Lote
+1–128 eventos (el tope de la cola cliente); almacén con tope
+configurable y rechazo exacto `alert_store_full`, nunca
+descarte silencioso.
+
+### Panel de alertas (datos/API)
+
+`GET /v1/alerts?owner_email=…` (filtro opcional
+`package_name`, `limit` 1–500): agregados del dueño
+—eventos, ocurrencias, conteo por tipo (los 7 tipos siempre
+presentes), huellas anónimas distintas, primera/última
+ocurrencia— y la página más reciente de alertas, sin
+identificadores estables ni campos libres. Dueño sin
+paquetes: `404 unknown_owner`; paquete ajeno:
+`404 unknown_package`. La vista previa HTML es del Grupo 3.
+
+### Límites honestos del Grupo 2
+
+- Registro y alertas **en memoria**, como la cola del Grupo
+  1: un reinicio los pierde. Persistencia = grupo posterior.
+- Todo detrás de la misma superficie loopback, **sin TLS ni
+  autenticación todavía**: el correo del dueño en las
+  respuestas del panel es tan privado como la interfaz
+  loopback; exponerlo fuera espera al grupo TLS/auth. No se
+  expone bind no-loopback.
+- Sin cliente real de Google ni proveedor de correo (arriba);
+  sin precios horneados; `guard.v1` sigue manifiesto firmado
+  en texto plano; Bloqueo 3, passthrough API 24–25, cifrado
+  .so API 26+, STRONG y Maximum estricto intactos.

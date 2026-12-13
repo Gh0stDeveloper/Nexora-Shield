@@ -20,14 +20,24 @@
 //! and an authorization/quota hook with no values baked in
 //! (pricing is not decided).
 //!
-//! What Grupo 1 is not: no deployment, no TLS or transport
-//! authentication (loopback bind only), no persistence or
-//! multi-worker queue, no attestation verdict transport
-//! (A1 still records not-applied without the user's Google
-//! Cloud project number, which is never invented), no A2
-//! delivery, no email binding, no alert panel. Those are
-//! later Fase 3 groups; `docs/SERVER.md` states each limit
-//! exactly instead of faking it.
+//! Grupo 2 adds the online-validation server side
+//! ([`online`]): the A1 Play Integrity verdict exchange
+//! behind a Google-verifier seam (unconfigured by default —
+//! no Cloud project number is ever invented, A1 records
+//! not-applied with the exact reason), A2 anonymized
+//! threat-report intake with strict schema enforcement, the
+//! package→owner-email registry (binding lands when a
+//! protect job reaches `ready`), and the owner alert panel
+//! data/API. Email verification is a hook that sends
+//! nothing; identity/recovery/transfer stay open decisions
+//! with a documented reversible default.
+//!
+//! What this still is not: no deployment, no TLS or
+//! transport authentication (loopback bind only), no
+//! persistence (queue, registry and alerts are in memory)
+//! or multi-worker queue, no real Google HTTPS client or
+//! mail provider plugged in. `docs/SERVER.md` states each
+//! limit exactly instead of faking it.
 
 #![forbid(unsafe_code)]
 
@@ -36,6 +46,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod job;
+pub mod online;
 pub mod protector;
 pub mod queue;
 pub mod signing;
@@ -44,6 +55,13 @@ pub use api::{handle, ApiResponse, SERVER_API_SCHEMA_VERSION};
 pub use config::{ProtectorSigningConfig, ServerConfig, ServerLimits};
 pub use error::{Result, ServerError};
 pub use job::{JobFailure, JobState, JobStatus, JOB_STATUS_SCHEMA_VERSION};
+pub use online::{
+    AlertPanel, AttestationAnswer, BindRequest, EmailVerification, EmailVerifier,
+    GoogleIntegrityVerifier, GoogleVerdict, GoogleVerdictKind, GoogleVerifyError,
+    GoogleVerifyRequest, NoEmailProvider, OnlineRegistry, OnlineServices, OnlineValidationMode,
+    PackageBinding, PackageBindingRequest, StoredAlert, ThreatEventRecord, NO_CLOUD_PROJECT_REASON,
+    NO_EMAIL_PROVIDER_REASON, NO_GOOGLE_VERIFIER_REASON, THREAT_KINDS,
+};
 pub use protector::{ProductionProtector, ProtectJob, ProtectOutcome, Protector};
 pub use queue::{
     AllowAllAuthorizer, AuthorizationDenied, AuthorizationRequest, Authorizer, JobServer,
