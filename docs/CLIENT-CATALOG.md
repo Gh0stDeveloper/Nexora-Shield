@@ -452,3 +452,16 @@ CLI (mismos documentos, sin servidor):
 - `guard.v1` sigue siendo un manifiesto firmado en texto plano;
   su posible cifrado es una decisión abierta y este contrato no
   lo presupone.
+
+## 14. Servidor (Fase 3 Grupo 1)
+
+El núcleo del servidor existe (`crates/shield-server`,
+contrato completo en `docs/SERVER.md`): sirve este catálogo
+(`GET /v1/catalog`), valida selecciones sin proteger
+(`POST /v1/validate-selection`, la API de la sección 11),
+acepta trabajos (`POST /v1/jobs`), expone su estado honesto
+(`GET /v1/jobs/{id}`) y entrega el APK protegido y este
+resultado (`GET /v1/jobs/{id}/apk`, `GET /v1/jobs/{id}/result`).
+Sin despliegue, sin TLS/autenticación todavía (solo loopback)
+y sin precios: el contrato de datos de este documento no
+cambia por ello.

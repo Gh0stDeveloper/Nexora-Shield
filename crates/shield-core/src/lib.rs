@@ -141,8 +141,9 @@ pub use resource_rename::{
     PlannedResourceRename, ResourceExclusionReason, ResourceExclusionSummary, ResourceRenamePlan,
 };
 pub use selection_validation::{
-    validate_selection_json, validate_selection_request, CompatibilityRule, SelectionRequest,
-    SelectionValidation, COMPATIBILITY_RULES, SELECTION_VALIDATION_SCHEMA_VERSION,
+    parse_selection_request_json, validate_selection_json, validate_selection_request,
+    CompatibilityRule, SelectionRequest, SelectionValidation, COMPATIBILITY_RULES,
+    SELECTION_VALIDATION_SCHEMA_VERSION,
 };
 pub use signing_cert::{
     GeneratedKeystore, PlayCert, ResolvedSigningCert, SigningCertSource,

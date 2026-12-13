@@ -321,35 +321,44 @@ fn request_error(code: &'static str, module: Option<ModuleId>, message: String) 
     })
 }
 
-/// Validate a selection given as JSON and return the result as
-/// JSON — the exact bytes the Fase 3 server answers and the
-/// native C++ client parses. Malformed requests (unknown
-/// preset/module/response/mode, duplicate module, wrong
-/// schema version, unknown field) come back as `valid: false`
-/// with a stable code, never as a panic or a guess.
-#[must_use]
-pub fn validate_selection_json(request_json: &str) -> String {
-    let parsed: SelectionRequestJson = match serde_json::from_str(request_json) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return request_error(
-                "malformed_request",
-                None,
-                format!("selection request is not the documented JSON shape: {error}"),
-            );
-        }
-    };
+/// Parse a selection request given as JSON (the fixed shape of
+/// `docs/CLIENT-CATALOG.md` §11) into the structured request
+/// [`validate_selection_request`] consumes. Fase 3 Grupo 1: the
+/// server parses once with this and then validates and protects
+/// from the same structured request, instead of re-reading the
+/// JSON or reimplementing the shape. Malformed requests
+/// (unknown preset/module/response/mode, duplicate module,
+/// wrong schema version, unknown field) come back as the exact
+/// [`SelectionIssue`] [`validate_selection_json`] reports, with
+/// the same stable code and message; nothing is guessed.
+///
+/// # Errors
+///
+/// Returns the exact issue for a malformed request.
+// Long because every malformed shape maps to its exact
+// stable code in one place; splitting it would scatter the
+// code/message contract validate_selection_json answers.
+#[allow(clippy::too_many_lines)]
+pub fn parse_selection_request_json(
+    request_json: &str,
+) -> Result<SelectionRequest, SelectionIssue> {
+    let parsed: SelectionRequestJson =
+        serde_json::from_str(request_json).map_err(|error| SelectionIssue {
+            code: "malformed_request",
+            module: None,
+            message: format!("selection request is not the documented JSON shape: {error}"),
+        })?;
     if parsed.schema_version != Some(SELECTION_VALIDATION_SCHEMA_VERSION) {
-        return request_error(
-            "unsupported_schema_version",
-            None,
-            format!(
+        return Err(SelectionIssue {
+            code: "unsupported_schema_version",
+            module: None,
+            message: format!(
                 "selection request schema_version must be {SELECTION_VALIDATION_SCHEMA_VERSION} (got {})",
                 parsed
                     .schema_version
                     .map_or_else(|| "none".to_owned(), |version| version.to_string())
             ),
-        );
+        });
     }
     let base = match parsed.preset.as_deref().unwrap_or("standard") {
         "standard" => ProfileBase::Standard,
@@ -357,11 +366,13 @@ pub fn validate_selection_json(request_json: &str) -> String {
         "maximum" => ProfileBase::Maximum,
         "custom" => ProfileBase::Custom,
         other => {
-            return request_error(
-                "unknown_preset",
-                None,
-                format!("unknown preset '{other}': expected standard, hardened, maximum or custom"),
-            );
+            return Err(SelectionIssue {
+                code: "unknown_preset",
+                module: None,
+                message: format!(
+                    "unknown preset '{other}': expected standard, hardened, maximum or custom"
+                ),
+            });
         }
     };
     let validation_mode = match parsed.validation_mode.as_deref().unwrap_or("local") {
@@ -369,11 +380,13 @@ pub fn validate_selection_json(request_json: &str) -> String {
         "mixed" => ValidationMode::Mixed,
         "online" => ValidationMode::Online,
         other => {
-            return request_error(
-                "unknown_validation_mode",
-                None,
-                format!("unknown validation mode '{other}': expected local, mixed or online"),
-            );
+            return Err(SelectionIssue {
+                code: "unknown_validation_mode",
+                module: None,
+                message: format!(
+                    "unknown validation mode '{other}': expected local, mixed or online"
+                ),
+            });
         }
     };
     let mut selection = ModuleSelection {
@@ -386,30 +399,38 @@ pub fn validate_selection_json(request_json: &str) -> String {
         ..ModuleSelection::default()
     };
     for choice in parsed.modules {
-        let id = match ModuleId::from_str(&choice.id) {
-            Ok(id) => id,
-            Err(error) => return request_error("unknown_module", None, error.to_string()),
-        };
+        let id = ModuleId::from_str(&choice.id).map_err(|error| SelectionIssue {
+            code: "unknown_module",
+            module: None,
+            message: error.to_string(),
+        })?;
         let response = match choice.response.as_deref() {
             None => None,
-            Some(word) => match ModuleResponse::from_str(word) {
-                Ok(response) => Some(response),
-                Err(message) => {
-                    return request_error("unknown_response", Some(id), message);
-                }
-            },
+            Some(word) => {
+                Some(
+                    ModuleResponse::from_str(word).map_err(|message| SelectionIssue {
+                        code: "unknown_response",
+                        module: Some(id),
+                        message,
+                    })?,
+                )
+            }
         };
-        if let Err(error) = selection.set(
-            id,
-            ModuleChoice {
-                enabled: choice.enabled,
-                response,
-            },
-        ) {
-            return request_error("duplicate_module", Some(id), error.to_string());
-        }
+        selection
+            .set(
+                id,
+                ModuleChoice {
+                    enabled: choice.enabled,
+                    response,
+                },
+            )
+            .map_err(|error| SelectionIssue {
+                code: "duplicate_module",
+                module: Some(id),
+                message: error.to_string(),
+            })?;
     }
-    let request = SelectionRequest {
+    Ok(SelectionRequest {
         base,
         selection,
         validation_mode,
@@ -423,14 +444,28 @@ pub fn validate_selection_json(request_json: &str) -> String {
             data_protection: parsed.context.data_protection,
             cloud_project_configured: parsed.context.cloud_project_configured,
         },
-    };
-    validation_json(&validate_selection_request(&request))
+    })
+}
+
+/// Validate a selection given as JSON and return the result as
+/// JSON — the exact bytes the Fase 3 server answers and the
+/// native C++ client parses. Malformed requests (unknown
+/// preset/module/response/mode, duplicate module, wrong
+/// schema version, unknown field) come back as `valid: false`
+/// with a stable code, never as a panic or a guess.
+#[must_use]
+pub fn validate_selection_json(request_json: &str) -> String {
+    match parse_selection_request_json(request_json) {
+        Ok(request) => validation_json(&validate_selection_request(&request)),
+        Err(issue) => request_error(issue.code, issue.module, issue.message),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        validate_selection_json, validate_selection_request, SelectionRequest, COMPATIBILITY_RULES,
+        parse_selection_request_json, validate_selection_json, validate_selection_request,
+        SelectionRequest, COMPATIBILITY_RULES,
     };
     use crate::modules::{
         module_card, preset_modules, ModuleChoice, ModuleId, ModuleSelection,
@@ -956,6 +991,53 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!());
             assert_eq!(value["valid"], false, "{input}");
             assert_eq!(value["errors"][0]["code"], code, "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_selection_request_json_matches_the_json_contract() {
+        // Fase 3 Grupo 1: the server parses the same document
+        // validate_selection_json answers, then validates and
+        // protects from the structured request. Both paths must
+        // agree on the request and on every malformed code.
+        let parsed = parse_selection_request_json(
+            r#"{"schema_version":1,"preset":"custom","validation_mode":"mixed",
+                "cached_verdict_opt_in":true,
+                "modules":[{"id":"r2","enabled":true,"response":"degrade"}],
+                "v1_functions":["com.example.Lic.check"],
+                "m1_interval_seconds":9,
+                "context":{"cloud_project_configured":false}}"#,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(parsed.base, ProfileBase::Custom);
+        assert_eq!(parsed.validation_mode, ValidationMode::Mixed);
+        assert!(parsed.context.cached_verdict_opt_in);
+        assert_eq!(parsed.context.cloud_project_configured, Some(false));
+        assert_eq!(parsed.selection.watchdog_interval_seconds, Some(9));
+        assert_eq!(
+            parsed.selection.v1_functions,
+            vec!["com.example.Lic.check".to_owned()]
+        );
+        let choice = parsed
+            .selection
+            .choices
+            .get(&ModuleId::R2)
+            .unwrap_or_else(|| unreachable!());
+        assert!(choice.enabled);
+        assert_eq!(choice.response, Some(ModuleResponse::Degrade));
+        for (input, code) in [
+            (r#"{"schema_version":2}"#, "unsupported_schema_version"),
+            (r#"{"schema_version":1,"preset":"ultra"}"#, "unknown_preset"),
+            ("not json", "malformed_request"),
+        ] {
+            let issue = parse_selection_request_json(input)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(issue.code, code, "{input}");
+            let value: serde_json::Value = serde_json::from_str(&validate_selection_json(input))
+                .unwrap_or_else(|_| unreachable!());
+            assert_eq!(value["errors"][0]["code"], code, "{input}");
+            assert_eq!(value["errors"][0]["message"], issue.message, "{input}");
         }
     }
 }

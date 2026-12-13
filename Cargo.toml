@@ -14,6 +14,7 @@ members = [
     "crates/shield-rasp",
     "crates/shield-vm",
     "crates/shield-cli",
+    "crates/shield-server",
 ]
 
 # Round 11 phase C (task 1): the runtime `.so` is the bootstrap

@@ -1,0 +1,24 @@
+[package]
+name = "nexora-shield-server"
+description = "Server core for Nexora Shield: job queue, selection validation, protect/sign pipeline and the client API surface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Fase 3 Grupo 1: no new external dependencies. Everything here
+# was already in Cargo.lock (serde/serde_json/zeroize via
+# shield-core, the path crates); there is no HTTP framework in
+# the lock, so the transport is a minimal std-only HTTP/1.1
+# layer (see docs/SERVER.md for the exact limit).
+[dependencies]
+nexora-shield-core = { path = "../shield-core" }
+nexora-shield-package = { path = "../shield-package" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zeroize = "1.8"
+
+[lints]
+workspace = true

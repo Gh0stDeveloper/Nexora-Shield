@@ -492,6 +492,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexora-shield-server"
+version = "1.0.0"
+dependencies = [
+ "nexora-shield-core",
+ "nexora-shield-package",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "nexora-shield-vm"
 version = "1.0.0"
 dependencies = [
