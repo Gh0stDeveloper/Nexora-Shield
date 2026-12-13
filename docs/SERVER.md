@@ -43,9 +43,13 @@ Límites honestos del Grupo 1, sin fingir:
   permite todo. Cuando el modelo de cobro se decida, se enchufa
   ahí sin cambiar cola ni API.
 - `guard.v1` sigue siendo el manifiesto firmado en texto plano;
-  no se cifra. Bloqueo 3 estricto, passthrough nativo API 24–25,
-  cifrado .so API 26+, STRONG para gating y Maximum estricto
-  quedan intactos: el servidor no toca el runtime.
+  no se cifra. Bloqueo 3 (multiproceso VPN soportado con un
+  provider del guard por proceso, sin bajar la estrictura de
+  Maximum; `directBootAware` sigue rechazado), passthrough
+  nativo API 24–25, cifrado .so API 26+, STRONG para gating y
+  Maximum estricto quedan intactos: el servidor no toca el
+  runtime, solo lee los hechos de proceso del manifiesto del
+  APK en preflight para la validación (nunca del cliente).
 
 ## 2. Cola de trabajos y estados honestos
 
@@ -57,7 +61,12 @@ Límites honestos del Grupo 1, sin fingir:
 - `validating`: validación de selección con la **misma API de
   la Fase 2**. Combinación inválida = trabajo `failed` con
   **todos** los errores (código estable, módulo, mensaje) y
-  **no se protege nada**.
+  **no se protege nada**. En preflight el servidor lee del
+  manifiesto del APK subido los hechos de proceso (procesos
+  secundarios declarados, `directBootAware`) y los pasa a la
+  validación: nunca vienen del cliente. Un manifiesto
+  ilegible deja los hechos desconocidos y el protector falla
+  cerrado después, como antes.
 - `protecting`: el pipeline de producción protege. El pipeline
   actual protege y firma en una corrida monolítica y no expone
   el instante en que empieza la firma, así que este estado
@@ -159,7 +168,7 @@ acotado por los límites—:
 ```json
 {
   "schema_version": 1,
-  "selection": { "schema_version": 1, "preset": "standard" },
+  "selection": { "schema_version": 2, "preset": "standard" },
   "signing": { "option": "unsigned" },
   "apk_base64": "…",
   "client_ref": null,
@@ -379,5 +388,7 @@ la Fase 3.
   expone bind no-loopback.
 - Sin cliente real de Google ni proveedor de correo (arriba);
   sin precios horneados; `guard.v1` sigue manifiesto firmado
-  en texto plano; Bloqueo 3, passthrough API 24–25, cifrado
-  .so API 26+, STRONG y Maximum estricto intactos.
+  en texto plano; Bloqueo 3 (multiproceso con guard por
+  proceso, `directBootAware` rechazado), passthrough API
+  24–25, cifrado .so API 26+, STRONG y Maximum estricto
+  intactos.

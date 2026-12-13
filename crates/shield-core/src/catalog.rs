@@ -41,8 +41,11 @@ use serde::Serialize;
 /// semantics changed); additive fields still bump it so the
 /// native client can pin the exact shape it was built against.
 /// Schema 2 (Fase 2 Grupo 2) adds `compatibility_rules`: the
-/// selection matrix as declarative data.
-pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 2;
+/// selection matrix as declarative data. Schema 3 (Bloqueo
+/// 3, multiproceso) adds the multiprocess warning and the
+/// direct-boot error to that matrix and states the
+/// per-process limits on the A2/M1 cards.
+pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 3;
 
 /// The whole catalog document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

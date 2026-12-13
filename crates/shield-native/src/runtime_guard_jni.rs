@@ -34,7 +34,7 @@ use std::{
     io::Read,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
     time::Instant,
@@ -135,6 +135,22 @@ impl MemoryState {
     }
 }
 static GUARD: OnceLock<ActiveGuard> = OnceLock::new();
+/// Bloqueo 3 (multiproceso): `nStart` is idempotent per
+/// process. Each declared process gets its own guard
+/// provider clone and therefore its own first `nStart`
+/// (separate process, separate statics, full decision —
+/// Maximum denies in `:vpn` exactly like in the main
+/// process); a second call in the SAME process returns the
+/// status the first installation produced, without
+/// re-running the decision or re-applying poison. The lock
+/// serializes concurrent first calls so the loser observes
+/// the installed guard instead of racing the `OnceLock`.
+static START_LOCK: Mutex<()> = Mutex::new(());
+/// Status word of the installed guard, for the idempotent
+/// second `nStart`. Written before `GUARD` is set, under
+/// `START_LOCK`, so a reader that sees `GUARD` set under
+/// the same lock always reads the real status.
+static GUARD_START_STATUS: AtomicI32 = AtomicI32::new(0);
 type Result<T> = std::result::Result<T, RuntimeError>;
 fn failed() -> RuntimeError {
     RuntimeError::obfuscated(MSG_ANDROID_GUARD_OBSERVATION_OR_VERIFICATION_FAILED)
@@ -966,6 +982,18 @@ pub(crate) extern "system" fn nx_start(
 }
 
 fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
+    // Idempotent per process (see `START_LOCK`): the first
+    // installation runs the full fail-closed decision below;
+    // a repeat call returns its status untouched. A first
+    // call that was refused leaves `GUARD` unset, so a retry
+    // re-runs the decision and refuses again — idempotency
+    // never turns a denial into a pass.
+    let _start_guard = START_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if GUARD.get().is_some() {
+        return Ok(GUARD_START_STATUS.load(Ordering::SeqCst));
+    }
     let active = collect_and_verify(env, context)?;
     let outcome = decision(env, &active)?;
     let result = &outcome.decision;
@@ -998,6 +1026,23 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     // (fail-closed). A1 not applied asks nothing.
     a1_check(&active)?;
     let watchdog = active.memory.config.watchdog_enabled();
+    let level = match result.risk_level {
+        RiskLevel::Clean => 0,
+        RiskLevel::Observed => 1,
+        RiskLevel::Elevated => 2,
+        RiskLevel::High => 3,
+        RiskLevel::Critical => 4,
+    };
+    let signals = i32::try_from(result.signals_evaluated).map_err(|_| failed())?;
+    let status = (1 << 25)
+        | if result.policy_mode == PolicyMode::ReportOnly {
+            1 << 24
+        } else {
+            0
+        }
+        | (level << 16)
+        | signals;
+    GUARD_START_STATUS.store(status, Ordering::SeqCst);
     GUARD
         .set(active)
         .map_err(|_| RuntimeError::obfuscated(MSG_APK_GUARD_ALREADY_INITIALIZED))?;
@@ -1011,22 +1056,7 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     if watchdog {
         spawn_watchdogs();
     }
-    let level = match result.risk_level {
-        RiskLevel::Clean => 0,
-        RiskLevel::Observed => 1,
-        RiskLevel::Elevated => 2,
-        RiskLevel::High => 3,
-        RiskLevel::Critical => 4,
-    };
-    let signals = i32::try_from(result.signals_evaluated).map_err(|_| failed())?;
-    Ok((1 << 25)
-        | if result.policy_mode == PolicyMode::ReportOnly {
-            1 << 24
-        } else {
-            0
-        }
-        | (level << 16)
-        | signals)
+    Ok(status)
 }
 
 // The observation sequence is one linear fail-closed chain;

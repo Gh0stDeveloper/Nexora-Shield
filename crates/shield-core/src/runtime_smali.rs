@@ -362,6 +362,8 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 
 .field public static guardStatus:I
 
+.field private static guardInstalled:Z
+
 .field private static secureWindowInstalled:Z
 
 .method static constructor <clinit>()V
@@ -513,11 +515,24 @@ pub(crate) fn helper(fingerprint: &str) -> String {
 {VERIFY_LOCAL_KEY_ATTESTATION_WRAPPER}
 {GET_STRONG_GATE_EVIDENCE_WRAPPER}
 {VERIFY_CACHED_VERDICT_WRAPPER}
-.method public static install(Landroid/content/Context;)V
+# Bloqueo 3 (multiproceso): install is idempotent per
+# process and synchronized — each declared process has its
+# own guard provider clone and its own statics, so the
+# first install in EACH process runs the full native
+# decision (Maximum denies in :vpn exactly like in the
+# main process); a repeat call in the same process returns
+# without touching the native side again. The flag is set
+# only after nStart succeeds: a refused first install
+# stays refused on retry, never latched as installed.
+.method public static synchronized install(Landroid/content/Context;)V
     .registers 4
+    sget-boolean v0, Ldev/nexora/shield/NativeShield;->guardInstalled:Z
+    if-nez v0, :already_installed
     invoke-static {{p0}}, Ldev/nexora/shield/NativeShield;->nStart(Landroid/content/Context;)I
     move-result v0
     sput v0, Ldev/nexora/shield/NativeShield;->guardStatus:I
+    const/4 v1, 0x1
+    sput-boolean v1, Ldev/nexora/shield/NativeShield;->guardInstalled:Z
     invoke-static {{v0}}, Ljava/lang/Integer;->toString(I)Ljava/lang/String;
     move-result-object v0
     const-string v1, "NEXORA_GUARD_STATUS="
@@ -550,6 +565,8 @@ pub(crate) fn helper(fingerprint: &str) -> String {
     goto :secure_return
     :secure_failed
     :secure_return
+    return-void
+    :already_installed
     return-void
 .end method
 
@@ -1601,6 +1618,40 @@ mod tests {
         assert!(
             helper_source.contains(".method private static native nGetMemoryEvidence()[B"),
             "the M1 evidence native must be declared or RegisterNatives skips it"
+        );
+    }
+
+    #[test]
+    fn install_is_synchronized_and_idempotent_per_process() {
+        // Bloqueo 3 (multiproceso): one guard provider clone
+        // per declared process means install runs once per
+        // process; a repeat call in the same process must
+        // return without re-entering nStart (which used to
+        // throw on the already-set GUARD), and the flag must
+        // latch only after nStart succeeds so a refused
+        // first install is never recorded as installed.
+        let source = helper("deadbeef");
+        assert!(
+            source
+                .contains(".method public static synchronized install(Landroid/content/Context;)V"),
+            "install must be synchronized"
+        );
+        assert!(
+            source.contains(".field private static guardInstalled:Z"),
+            "install must carry its idempotency flag"
+        );
+        let flag_read = source
+            .find("sget-boolean v0, Ldev/nexora/shield/NativeShield;->guardInstalled:Z")
+            .expect("install must read the flag");
+        let n_start = source
+            .find("NativeShield;->nStart(Landroid/content/Context;)I")
+            .expect("install must call nStart");
+        let flag_write = source
+            .find("sput-boolean v1, Ldev/nexora/shield/NativeShield;->guardInstalled:Z")
+            .expect("install must latch the flag");
+        assert!(
+            flag_read < n_start && n_start < flag_write,
+            "flag read before nStart, latched only after it succeeds"
         );
     }
 

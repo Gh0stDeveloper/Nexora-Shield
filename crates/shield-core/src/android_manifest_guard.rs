@@ -18,9 +18,172 @@ const ATTR_NAME_ID: u32 = 0x0101_0003;
 /// it as `appComponentFactory(0x0101057a)`.
 const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 
+/// Process facts read from a compiled manifest (Bloqueo 3,
+/// multiproceso): the secondary processes components declare
+/// with `android:process` (activity/activity-alias/service/
+/// receiver, distinct, declaration order, the package's own
+/// default process excluded) and whether any element declares
+/// `android:directBootAware="true"`. The Fase 2 validation
+/// context carries these facts (the Fase 3 server fills them
+/// from the uploaded APK's manifest in preflight, never from
+/// the client), and `inject_guard_provider` injects one guard
+/// provider clone per secondary process so the guard starts
+/// in every process the app declares — a `:vpn` `VpnService`
+/// process included, with the same Maximum strictness there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestProcessFacts {
+    /// Secondary `android:process` values, exact as declared.
+    pub secondary_processes: Vec<String>,
+    /// Any element declares `android:directBootAware="true"`.
+    pub direct_boot_aware: bool,
+}
+
+/// Component tags whose `android:process` declares a process
+/// the guard must start in. `<application android:process>`
+/// (renames the default process for everything, stub and
+/// guard included) and an app `<provider android:process>`
+/// stay refused by `audit_process_contract`, each with its
+/// own message, so they never reach this list.
+const PROCESS_COMPONENT_TAGS: &[&str] = &["activity", "activity-alias", "service", "receiver"];
+
+/// Bound on injected per-process guard providers: a manifest
+/// declaring more distinct secondary processes than this is
+/// refused instead of growing the manifest without limit.
+const MAX_SECONDARY_PROCESSES: usize = 64;
+
+/// Read the [`ManifestProcessFacts`] of a compiled manifest.
+///
+/// # Errors
+///
+/// Rejects malformed binary XML and a component
+/// `android:process` that is not a non-empty string (Android
+/// could not start such a process either, and guessing one
+/// would leave a process without a guard). A manifest with
+/// no package identity (synthetic guard fixtures) simply
+/// excludes nothing: every declared process counts as
+/// secondary, which can only add a guard provider clone,
+/// never remove one.
+pub fn manifest_process_facts(bytes: &[u8]) -> Result<ManifestProcessFacts> {
+    let strings = inspect_binary_xml(bytes)?;
+    let package = crate::android_binary_xml::binary_xml_manifest_package(bytes).unwrap_or_default();
+    let mut facts = ManifestProcessFacts::default();
+    let mut offset = 8usize;
+    while offset < bytes.len() {
+        let item = chunk(bytes, offset)?;
+        if item.kind == ELEMENT_START {
+            let tag = &strings[usize32(bytes, offset + 20)?];
+            let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+            for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
+                let attr = first + n * 20;
+                let ns = u32_at(bytes, attr)?;
+                if ns == u32::MAX || strings.get(ns as usize).map(String::as_str) != Some(ANDROID) {
+                    continue;
+                }
+                let name = &strings[usize32(bytes, attr + 4)?];
+                if name == "directBootAware" && u32_at(bytes, attr + 16)? != 0 {
+                    facts.direct_boot_aware = true;
+                }
+                if name == "process" && PROCESS_COMPONENT_TAGS.contains(&tag.as_str()) {
+                    if u8_at(bytes, attr + 15)? != TYPE_STRING {
+                        return Err(reject(&format!(
+                            "android:process on <{tag}> is not a string; the guard cannot start in a process it cannot name"
+                        )));
+                    }
+                    let value = strings
+                        .get(usize32(bytes, attr + 16)?)
+                        .ok_or_else(|| reject("invalid android:process value"))?;
+                    if value.is_empty() {
+                        return Err(reject(&format!(
+                            "android:process on <{tag}> is empty; the guard cannot start in a process it cannot name"
+                        )));
+                    }
+                    if value != &package && !facts.secondary_processes.contains(value) {
+                        facts.secondary_processes.push(value.clone());
+                    }
+                }
+            }
+        }
+        offset += item.size;
+    }
+    Ok(facts)
+}
+
+/// Deterministic guard authority for one secondary process:
+/// `<base>.<proceso saneado>` (`:vpn` → `<base>.vpn`,
+/// `com.example:vpn` → `<base>.com.example_vpn`). Sanitizing
+/// can collide (`:a-b` vs `:a_b`); the caller disambiguates a
+/// collision with a hash suffix of the exact process value,
+/// so two processes never share an authority.
+fn guard_authority_for_process(base: &str, process: &str) -> String {
+    let mut sanitized: String = process
+        .trim_start_matches(':')
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "process".clone_into(&mut sanitized);
+    }
+    format!("{base}.{sanitized}")
+}
+
+/// FNV-1a 32-bit of the exact process value, only to
+/// disambiguate colliding sanitized authorities.
+fn process_authority_hash(process: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in process.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Inject the guard provider into the manifest: one
+/// `NexoraProvider` in the default process (as always) plus
+/// one clone per declared secondary process
+/// (`android:process` on a component), each `exported=false`,
+/// maximum `initOrder`, a unique deterministic authority and
+/// the exact `android:process` value, so `NativeShield.install`
+/// runs — and Maximum denies — in every process, `:vpn`
+/// included. The whole rewritten manifest is what `guard.v1`
+/// hashes (the guard inventory covers `AndroidManifest.xml`
+/// as one artifact), so every injected clone is inventoried
+/// exactly like the original provider; removing or editing
+/// one breaks the signed inventory.
+#[allow(clippy::too_many_lines)] // one manifest rewrite: audit, providers, rebuild
 pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec<u8>> {
+    let facts = manifest_process_facts(bytes)?;
+    if facts.secondary_processes.len() > MAX_SECONDARY_PROCESSES {
+        return Err(reject(&format!(
+            "manifest declares {} secondary processes; at most {MAX_SECONDARY_PROCESSES} guard providers are injected",
+            facts.secondary_processes.len()
+        )));
+    }
+    // One authority per secondary process, disambiguated on a
+    // sanitizing collision (never shared, never guessed).
+    let mut process_authorities: Vec<String> = Vec::new();
+    for process in &facts.secondary_processes {
+        let mut candidate = guard_authority_for_process(authority, process);
+        if candidate == authority || process_authorities.contains(&candidate) {
+            candidate = format!("{candidate}_{:08x}", process_authority_hash(process));
+        }
+        if process_authorities.contains(&candidate) {
+            return Err(reject(
+                "guard provider authority collision between processes",
+            ));
+        }
+        process_authorities.push(candidate);
+    }
     let mut strings = inspect_binary_xml(bytes)?;
-    if strings.iter().any(|s| s == PROVIDER || s == authority) {
+    if strings
+        .iter()
+        .any(|s| s == PROVIDER || s == authority || process_authorities.iter().any(|a| a == s))
+    {
         return Err(reject("guard provider namespace collision"));
     }
     let original_count = strings.len();
@@ -55,12 +218,12 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
         append(&mut strings, ANDROID)?
     };
     let class = append(&mut strings, PROVIDER)?;
-    let authority = append(&mut strings, authority)?;
+    let authority_index = append(&mut strings, authority)?;
     // New attribute-name slots prevent changing any existing resource-map binding.
     let attrs = [
         ("name", 0x0101_0003, TYPE_STRING, class),
         ("exported", 0x0101_0010, 0x12, 0),
-        ("authorities", 0x0101_0018, TYPE_STRING, authority),
+        ("authorities", 0x0101_0018, TYPE_STRING, authority_index),
         ("initOrder", 0x0101_001a, 0x10, 0x7fff_ffff),
     ];
     let mut attributes = Vec::new();
@@ -70,7 +233,42 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
         map[index as usize] = id;
         attributes.push((index, kind, value));
     }
-    let provider = provider_node(tag, namespace, &attributes)?;
+    let mut provider = provider_node(tag, namespace, &attributes)?;
+    // One clone per secondary process. The clone's
+    // `android:process` attribute reuses the manifest's own
+    // `process` name slot and its existing resource-map
+    // binding — the binding aapt2 wrote for the components
+    // that declared the process — so no resource id is ever
+    // guessed here; a manifest whose `process` slot carries
+    // no binding is refused (Android would not recognise the
+    // declared processes either). The process value reuses
+    // the exact pooled string the component declared.
+    if !facts.secondary_processes.is_empty() {
+        let process_name = strings
+            .iter()
+            .position(|value| value == "process")
+            .ok_or_else(|| reject("secondary processes declared without a process attribute"))?;
+        if map.get(process_name).copied().unwrap_or(0) == 0 {
+            return Err(reject(
+                "android:process carries no resource binding; the guard provider clone could not name its process",
+            ));
+        }
+        let process_name =
+            u32::try_from(process_name).map_err(|_| reject("string index overflow"))?;
+        for (process, process_authority) in facts
+            .secondary_processes
+            .iter()
+            .zip(process_authorities.iter())
+        {
+            let clone_authority = append(&mut strings, process_authority)?;
+            let process_value = intern(&mut strings, process)?;
+            let mut clone_attributes = attributes.clone();
+            clone_attributes[2].2 = clone_authority;
+            clone_attributes.push((process_name, TYPE_STRING, process_value));
+            provider.extend(provider_node(tag, namespace, &clone_attributes)?);
+        }
+        map.resize(strings.len(), 0);
+    }
     let mut output = bytes[..8].to_vec();
     output.extend(encode_pool(&strings)?);
     output.extend(encode_map(&map)?);
@@ -957,10 +1155,49 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
                 "existing provider initialization order is ambiguous",
             ));
         }
-        if name == "process" || (name == "directBootAware" && u32_at(bytes, attr + 16)? != 0) {
-            return Err(reject(
-                "guard startup requires a single default unlocked process",
-            ));
+        // Bloqueo 3 (multiproceso): `android:process` on a
+        // component (service/receiver/activity/…) is allowed
+        // — `inject_guard_provider` injects one guard
+        // provider clone per declared secondary process, so
+        // the guard starts (and Maximum denies, frida-server
+        // presence included) in that process too, `:vpn`
+        // included. Two declarations stay refused, each with
+        // its own exact reason and value:
+        // * `<application android:process>` renames the
+        //   default process for EVERY component, the stub
+        //   Application and the guard provider included; the
+        //   per-component clones cannot vouch for a renamed
+        //   default. Declare the process on the components
+        //   that need it instead.
+        // * an app `<provider android:process>`: a content
+        //   provider in a secondary process can be started
+        //   by the system or another app before any component
+        //   of that process runs, and Shield does not yet
+        //   vouch for app providers there.
+        if name == "process" && tag == "application" {
+            return Err(reject(&format!(
+                "android:process='{}' on <application> renames the default process for every component, the Shield stub Application and the guard provider included, and is not supported; declare android:process on the individual components (service, receiver, activity) instead",
+                attribute_string_value(bytes, attr, strings)
+            )));
+        }
+        if name == "process" && tag == "provider" {
+            return Err(reject(&format!(
+                "android:process='{}' on <provider> is not supported: a content provider in a secondary process can be started by the system or another app before any component of that process runs, and Shield does not yet vouch for app providers in secondary processes; declare android:process on service, receiver or activity components instead",
+                attribute_string_value(bytes, attr, strings)
+            )));
+        }
+        // `directBootAware="true"` stays refused, with its
+        // own honest reason: the component may start before
+        // the user unlocks the device, when only
+        // device-encrypted storage exists, and the guard's
+        // rewrap copies, placeholders and Keystore keys live
+        // in credential-encrypted storage — supporting it
+        // needs a separate direct-boot phase, not a weaker
+        // guard. `directBootAware="false"` is fine.
+        if name == "directBootAware" && u32_at(bytes, attr + 16)? != 0 {
+            return Err(reject(&format!(
+                "android:directBootAware='true' on <{tag}> is not supported: the component can start before the device is unlocked, when only device-encrypted storage is available, and the guard's rewrap copies, native placeholders and Keystore keys live in credential-encrypted storage; direct-boot startup needs a separate phase"
+            )));
         }
     }
     Ok(())
@@ -1817,6 +2054,211 @@ mod tests {
             !error.to_string().contains("appComponentFactory"),
             "backup rejection must not mention appComponentFactory: {error}"
         );
+    }
+
+    #[test]
+    fn audit_allows_component_processes_and_rejects_the_rest_separately() {
+        // Bloqueo 3 (multiproceso): android:process on a
+        // component is allowed (the guard provider is cloned
+        // into that process); on <application> and on an app
+        // <provider> it stays refused, each with its own
+        // reason and the exact value; directBootAware="true"
+        // is refused with its own honest reason and "false"
+        // passes. No shared block message anywhere.
+        let strings = vec![
+            ANDROID.to_owned(),           // 0
+            "service".to_owned(),         // 1
+            "receiver".to_owned(),        // 2
+            "activity".to_owned(),        // 3
+            "application".to_owned(),     // 4
+            "provider".to_owned(),        // 5
+            "process".to_owned(),         // 6
+            ":vpn".to_owned(),            // 7
+            "directBootAware".to_owned(), // 8
+        ];
+        let android = 0u32;
+        for tag in [1u32, 2, 3] {
+            let chunk = audit_start_chunk(tag, &[(android, 6, TYPE_STRING, 7)]);
+            assert!(
+                audit_process_contract(&chunk, 0, &strings).is_ok(),
+                "component process must be allowed for tag {}",
+                strings[tag as usize]
+            );
+        }
+        let application = audit_start_chunk(4, &[(android, 6, TYPE_STRING, 7)]);
+        let error = audit_process_contract(&application, 0, &strings)
+            .expect_err("application process must be refused");
+        assert!(
+            error.to_string().contains("android:process=':vpn'")
+                && error.to_string().contains("<application>")
+                && error.to_string().contains("renames the default process"),
+            "unexpected error: {error}"
+        );
+        let provider = audit_start_chunk(5, &[(android, 6, TYPE_STRING, 7)]);
+        let error = audit_process_contract(&provider, 0, &strings)
+            .expect_err("provider process must be refused");
+        assert!(
+            error.to_string().contains("android:process=':vpn'")
+                && error.to_string().contains("<provider>")
+                && !error.to_string().contains("renames the default process"),
+            "unexpected error: {error}"
+        );
+        // directBootAware: true refused on any tag with the
+        // pre-unlock reason, false allowed.
+        let aware = audit_start_chunk(1, &[(android, 8, 0x12, 1)]);
+        let error = audit_process_contract(&aware, 0, &strings)
+            .expect_err("directBootAware=true must be refused");
+        assert!(
+            error.to_string().contains("directBootAware")
+                && error.to_string().contains("before the device is unlocked")
+                && error.to_string().contains("credential-encrypted"),
+            "unexpected error: {error}"
+        );
+        let unaware = audit_start_chunk(1, &[(android, 8, 0x12, 0)]);
+        assert!(audit_process_contract(&unaware, 0, &strings).is_ok());
+        // A component with both a process and
+        // directBootAware="true" is refused for the
+        // direct-boot reason, not the process.
+        let both = audit_start_chunk(1, &[(android, 6, TYPE_STRING, 7), (android, 8, 0x12, 1)]);
+        let error = audit_process_contract(&both, 0, &strings)
+            .expect_err("directBootAware=true must be refused even with a process");
+        assert!(error.to_string().contains("directBootAware"), "{error}");
+    }
+
+    /// Multiprocess fixture manifest (Bloqueo 3): a
+    /// `VpnService` in `:vpn` and a receiver in `:sync`, stub
+    /// Application, compiled-XML shape with the resource-map
+    /// bindings aapt2 writes (`name`, and `process` bound to
+    /// its platform id in the fixture only — production code
+    /// reuses whatever binding the manifest carries and
+    /// never writes the id itself).
+    fn multiprocess_manifest() -> Vec<u8> {
+        // Pool indices: 0 android ns, 1 manifest, 2 package,
+        // 3 com.example.vpn, 4 application, 5 name, 6 stub,
+        // 7 service, 8 .VpnService, 9 process, 10 :vpn,
+        // 11 intent-filter, 12 action,
+        // 13 android.net.VpnService, 14 receiver,
+        // 15 .SyncReceiver, 16 :sync.
+        let strings = [
+            ANDROID,
+            "manifest",
+            "package",
+            "com.example.vpn",
+            "application",
+            "name",
+            STUB_APPLICATION_BINARY_NAME,
+            "service",
+            ".VpnService",
+            "process",
+            ":vpn",
+            "intent-filter",
+            "action",
+            "android.net.VpnService",
+            "receiver",
+            ".SyncReceiver",
+            ":sync",
+        ];
+        let mut map = vec![0u32; strings.len()];
+        map[5] = ATTR_NAME_ID;
+        map[9] = 0x0101_0011;
+        let mut body = hygiene_pool(&strings);
+        body.extend(encode_map(&map).expect("resource map"));
+        body.extend(hygiene_start(1, &[(u32::MAX, 2, 3, TYPE_STRING, 3)]));
+        body.extend(hygiene_start(4, &[(0, 5, 6, TYPE_STRING, 6)]));
+        body.extend(hygiene_start(
+            7,
+            &[(0, 5, 8, TYPE_STRING, 8), (0, 9, 10, TYPE_STRING, 10)],
+        ));
+        body.extend(hygiene_start(11, &[]));
+        body.extend(hygiene_start(12, &[(0, 5, 13, TYPE_STRING, 13)]));
+        body.extend(hygiene_end(12));
+        body.extend(hygiene_end(11));
+        body.extend(hygiene_end(7));
+        body.extend(hygiene_start(
+            14,
+            &[(0, 5, 15, TYPE_STRING, 15), (0, 9, 16, TYPE_STRING, 16)],
+        ));
+        body.extend(hygiene_end(14));
+        body.extend(hygiene_end(4));
+        body.extend(hygiene_end(1));
+        let mut out = Vec::new();
+        out.extend(3u16.to_le_bytes());
+        out.extend(8u16.to_le_bytes());
+        out.extend(
+            u32::try_from(body.len() + 8)
+                .expect("doc size")
+                .to_le_bytes(),
+        );
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn multiprocess_vpn_manifest_gets_one_guard_provider_per_process() {
+        // Bloqueo 3 fixture: VpnService in :vpn + receiver in
+        // :sync protect without rejection, and the output
+        // manifest carries the default-process provider plus
+        // one clone per secondary process, each with its
+        // exact android:process and a unique authority.
+        let manifest = multiprocess_manifest();
+        let facts = manifest_process_facts(&manifest).expect("process facts");
+        assert_eq!(
+            facts.secondary_processes,
+            vec![":vpn".to_owned(), ":sync".to_owned()]
+        );
+        assert!(!facts.direct_boot_aware);
+        let guarded = inject_guard_provider(&manifest, "com.example.vpn.nexora.guard")
+            .expect("multiprocess manifest must protect");
+        let providers: Vec<Vec<(String, String)>> = manifest_application_children(&guarded)
+            .into_iter()
+            .filter(|(tag, _)| tag == "provider")
+            .map(|(_, attrs)| attrs)
+            .collect();
+        assert_eq!(
+            providers.len(),
+            3,
+            "one provider per process: {providers:?}"
+        );
+        let attr = |attrs: &[(String, String)], name: &str| {
+            attrs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        for attrs in &providers {
+            assert_eq!(attr(attrs, "name").as_deref(), Some(PROVIDER));
+        }
+        let by_process: Vec<(Option<String>, Option<String>)> = providers
+            .iter()
+            .map(|attrs| (attr(attrs, "process"), attr(attrs, "authorities")))
+            .collect();
+        assert_eq!(
+            by_process,
+            vec![
+                (None, Some("com.example.vpn.nexora.guard".to_owned())),
+                (
+                    Some(":vpn".to_owned()),
+                    Some("com.example.vpn.nexora.guard.vpn".to_owned())
+                ),
+                (
+                    Some(":sync".to_owned()),
+                    Some("com.example.vpn.nexora.guard.sync".to_owned())
+                ),
+            ]
+        );
+        // The original components survive untouched.
+        let children = manifest_application_children(&guarded);
+        assert!(children
+            .iter()
+            .any(|(tag, attrs)| tag == "service"
+                && attr(attrs, "process").as_deref() == Some(":vpn")));
+        assert!(children
+            .iter()
+            .any(|(tag, attrs)| tag == "receiver"
+                && attr(attrs, "process").as_deref() == Some(":sync")));
+        // Injecting twice refuses (provider namespace already
+        // present), exactly like the single-process case.
+        assert!(inject_guard_provider(&guarded, "com.example.vpn.nexora.guard").is_err());
     }
 
     /// Phase F task 5: minimal compiled-XML builder for hygiene

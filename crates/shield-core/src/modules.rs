@@ -774,7 +774,7 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         kind: ModuleKind::Memory,
         name: "Hilo vigilante",
         description: "Dos hilos nativos que se vigilan entre sí revisan cada pocos segundos (5 s por defecto, configurable con m1-interval-seconds) si algo cambió en la app: depurador enganchado, librerías cargadas contra la lista firmada y huellas de Frida/Xposed. Si un vigilante se para, el otro lo nota y el siguiente uso protegido se degrada.",
-        limits: "Con root total un atacante puede parar ambos hilos: la doble vigilancia sube el coste, no lo hace imposible. Entre tick y tick hay una ventana ciega del tamaño del intervalo. El tick no tiene JNIEnv: algunas señales solo se ven en los puntos de uso.",
+        limits: "Con root total un atacante puede parar ambos hilos: la doble vigilancia sube el coste, no lo hace imposible. Entre tick y tick hay una ventana ciega del tamaño del intervalo. El tick no tiene JNIEnv: algunas señales solo se ven en los puntos de uso. En una app multiproceso los vigilantes corren en cada proceso declarado, con su coste por proceso.",
         cost: "Pequeño coste de CPU y de despertares cada pocos segundos (una lectura de /proc por tick).",
         requires: "El manifiesto guard.v1 vinculado. El intervalo se configura en el perfil (m1-interval-seconds, 1 a 300) y queda firmado en guard.v1.",
         incompatible_with: "Nada. Sin M1, la respuesta ante captura (M4) solo se dispara en los puntos de uso protegido, no en segundo plano.",
@@ -895,7 +895,7 @@ pub const MODULE_REGISTRY: [ModuleCard; 18] = [
         kind: ModuleKind::Attestation,
         name: "Reporte de amenazas",
         description: "La app registra qué señales saltaron y cuándo, anonimizado (tipo de amenaza, momento, versión de la app y huella anónima del dispositivo como hash; sin nombres, correos ni contenido de usuarios), para que el desarrollador vea los ataques en el panel. Apagado por defecto.",
-        limits: "El servidor y el panel son Fase 3 y aún no existen: hoy los eventos se encolan en el dispositivo (tope de 128, los repetidos se agrupan, el exceso descarta los más viejos contándolo) y quedan listos para enviar. La cola vive en el proceso: no sobrevive al cierre de la app, así que un cierre de M4 puede perder lo encolado si el envío previo no cabe en su límite de 2 segundos.",
+        limits: "El servidor y el panel son Fase 3 y aún no existen: hoy los eventos se encolan en el dispositivo (tope de 128, los repetidos se agrupan, el exceso descarta los más viejos contándolo) y quedan listos para enviar. La cola vive en el proceso: no sobrevive al cierre de la app, así que un cierre de M4 puede perder lo encolado si el envío previo no cabe en su límite de 2 segundos. En una app multiproceso (p. ej. un servicio VPN en :vpn) cada proceso tiene su propia cola: lo encolado en un proceso no lo ve otro.",
         cost: "Una llamada de red por envío cuando exista el servidor; en el dispositivo, una cola acotada en memoria.",
         requires: "El manifiesto guard.v1 vinculado para registrar; internet y el servidor de Fase 3 para enviar.",
         incompatible_with: "Nada. Con M4 (cierre): el reporte se intenta antes de cerrar, acotado a 2 segundos, o no se envía.",
@@ -2113,7 +2113,7 @@ impl SelectionIssue {
 /// of guessing. The Fase 3 server fills these from the uploaded
 /// APK's preflight before protecting; `resolve_modules` (the
 /// profile path) passes the default unknown context.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionValidationContext {
     /// Legacy `control-flow` toggle, when known. `None` uses
     /// the base profile's default (Maximum/Custom on,
@@ -2138,6 +2138,21 @@ pub struct SelectionValidationContext {
     /// number is configured (A1). The number itself never
     /// travels here; only whether it exists.
     pub cloud_project_configured: Option<bool>,
+    /// Bloqueo 3 (multiproceso): the secondary processes the
+    /// APK's manifest declares with `android:process` on a
+    /// component (`:vpn`, …), exact values, when known.
+    /// `Some(vec![])` is a known single-process app; `None`
+    /// is unknown. This fact comes from the APK manifest
+    /// (server preflight), never from the client: the JSON
+    /// request shape carries no such field.
+    pub declared_processes: Option<Vec<String>>,
+    /// Bloqueo 3: whether any manifest element declares
+    /// `android:directBootAware="true"`, when known. Also
+    /// a manifest fact, never a client claim. `Some(true)`
+    /// is an error: direct-boot startup is not supported
+    /// (pre-unlock, credential-encrypted storage is not
+    /// available to the guard).
+    pub direct_boot_aware: Option<bool>,
 }
 
 /// Compatibility validation (plan §2.3), Fase 2 Grupo 2 matrix:
@@ -2690,6 +2705,32 @@ pub(crate) fn validate_selection_collect(
                 ));
             }
         }
+    }
+    // Bloqueo 3 (multiproceso): declared secondary
+    // processes are supported — one guard provider clone
+    // per process, full decision in each (Maximum denies
+    // in :vpn exactly like in the main process) — and the
+    // honest costs are warned, never silent: verification
+    // runs (and costs) per process, and the A2 queue is
+    // per process. directBootAware stays an error.
+    if let Some(processes) = &context.declared_processes {
+        if !processes.is_empty() {
+            warnings.push(SelectionIssue::new(
+                "multiprocess_guard_per_process",
+                None,
+                format!(
+                    "the APK declares secondary processes ({}): supported with one guard provider per process and the full guard decision in each process (Maximum strictness included), at the cost of guard verification running per process and the a2 event queue living per process (queued events in one process are not visible to another)",
+                    processes.join(", ")
+                ),
+            ));
+        }
+    }
+    if context.direct_boot_aware == Some(true) {
+        errors.push(SelectionIssue::new(
+            "direct_boot_aware_unsupported",
+            None,
+            "the APK declares android:directBootAware=\"true\": not supported, because the component can start before the device is unlocked, when only device-encrypted storage is available, and the guard's rewrap copies, native placeholders and Keystore keys live in credential-encrypted storage; remove directBootAware or wait for a direct-boot phase".to_owned(),
+        ));
     }
     if resolved.enabled.is_empty() {
         warnings.push(SelectionIssue::new(

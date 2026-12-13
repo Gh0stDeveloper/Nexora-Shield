@@ -53,7 +53,12 @@ use std::str::FromStr;
 /// result). Independent of the catalog schema version; bump on
 /// any breaking change, additive fields included, so the
 /// native client pins the exact shape it was built against.
-pub const SELECTION_VALIDATION_SCHEMA_VERSION: u32 = 1;
+/// Schema 2 (Bloqueo 3, multiproceso): the matrix gains the
+/// multiprocess warning and the direct-boot error; the
+/// process facts behind them come from the APK manifest in
+/// server preflight, never from the client, so the request
+/// shape itself gains no field.
+pub const SELECTION_VALIDATION_SCHEMA_VERSION: u32 = 2;
 
 /// A selection to validate: preset, explicit choices, lists,
 /// mode, cached-verdict opt-in and the optional APK context.
@@ -144,6 +149,7 @@ pub const COMPATIBILITY_RULES: &[CompatibilityRule] = &[
     rule("o4_named_asset_cannot_seal", "error", &["o4"], "o4_named_list_and_known_contract_blocker", "Con lista nombrada, un bloqueo conocido del contrato O4 (minSdk menor que 28, librerías lib/, data-protection apagado, sin assets elegibles) rechaza antes de proteger: un asset nombrado nunca se entrega en claro."),
     rule("function_name_malformed", "error", &["o3", "v1"], "function_name_not_canonical_or_descriptor", "Un nombre de o3-functions/v1-functions no tiene forma de función (com.example.Clase.metodo o Lcom/example/Clase;.metodo): nunca casaría con un método."),
     rule("o3_v1_same_function", "error", &["o3", "v1"], "same_function_in_o3_and_v1_lists", "O3 y V1 no pueden cubrir la misma función: cada función lleva una de las dos, nunca ambas."),
+    rule("direct_boot_aware_unsupported", "error", &[], "manifest_direct_boot_aware_true", "El manifiesto declara android:directBootAware=\"true\": no se soporta, porque el componente puede arrancar antes de desbloquear el dispositivo, cuando solo hay almacenamiento cifrado por dispositivo y las copias rewrap, los placeholders nativos y las llaves del Keystore del guard viven en almacenamiento cifrado por credencial. Hay que quitar directBootAware o esperar a una fase direct-boot."),
     rule("interval_without_module", "warning", &["m1", "m2"], "interval_set_module_disabled", "El intervalo está configurado pero su módulo está apagado: no tiene efecto."),
     rule("m2_without_m1", "warning", &["m2", "m1"], "m2_enabled_m1_disabled", "Sin M1, M2 revisa en los puntos de uso protegido con su intervalo como throttle, no en segundo plano."),
     rule("m4_without_m1", "warning", &["m4", "m1"], "m4_enabled_m1_disabled", "Sin M1, la respuesta ante captura de M4 solo salta en los puntos de uso protegido, no en segundo plano."),
@@ -176,6 +182,7 @@ pub const COMPATIBILITY_RULES: &[CompatibilityRule] = &[
     rule("a2_queue_local_no_delivery", "warning", &["a2"], "a2_enabled_any_mode", "Los eventos de A2 se encolan en el proceso y no se entregan hasta que exista el servidor de la Fase 3; lo encolado no sobrevive al cierre."),
     rule("m4_close_a2_report_order", "warning", &["m4", "a2"], "m4_close_and_a2_enabled", "Con M4 en close y A2 activado, el reporte se intenta antes de borrar y cerrar, acotado a 2 segundos, o no se envía."),
     rule("module_will_not_apply_without_guard", "warning", &["r1", "r2", "r3", "r4", "r5", "r6", "r7", "m1", "m2", "m4", "a1", "a2"], "guard_bound_module_guard_not_bound", "El módulo exige el manifiesto guard.v1 vinculado; sin él queda registrado como no aplicado con ese motivo (R6 incluido: sin manifiesto firmado no hay contra qué re-verificar)."),
+    rule("multiprocess_guard_per_process", "warning", &["a2", "m1"], "manifest_declares_secondary_processes", "La app declara procesos secundarios (p. ej. un servicio VPN en :vpn): se soporta con un provider del guard por proceso y la decisión completa en cada uno (la estrictura de Maximum incluida, también en :vpn), con el coste de que la verificación del guard corre por proceso y la cola de eventos de A2 vive por proceso."),
     rule("empty_selection", "warning", &[], "no_module_enabled", "Ningún módulo seleccionado: el build no aplica ninguna protección de módulos (las etapas propias de la política base son otra cosa)."),
 ];
 
@@ -443,6 +450,11 @@ pub fn parse_selection_request_json(
             guard_bound: parsed.context.guard_bound,
             data_protection: parsed.context.data_protection,
             cloud_project_configured: parsed.context.cloud_project_configured,
+            // Process facts are manifest facts: the client
+            // request shape has no field for them, and the
+            // server fills them from the APK in preflight.
+            declared_processes: None,
+            direct_boot_aware: None,
         },
     })
 }
@@ -914,6 +926,8 @@ mod tests {
             "a2_queue_local_no_delivery",
             "m4_close_a2_report_order",
             "module_will_not_apply_without_guard",
+            "multiprocess_guard_per_process",
+            "direct_boot_aware_unsupported",
             "empty_selection",
         ]
         .into_iter()
@@ -930,15 +944,62 @@ mod tests {
     }
 
     #[test]
+    fn multiprocess_facts_warn_and_direct_boot_errors() {
+        // Bloqueo 3: declared secondary processes (a manifest
+        // fact, filled by server preflight) validate with the
+        // honest per-process warning naming them; a known
+        // single-process app is silent; directBootAware is
+        // an exact error. Unknown facts say nothing.
+        let mut multi = request(ProfileBase::Standard, &[], ValidationMode::Local);
+        multi.context.declared_processes = Some(vec![":vpn".to_owned(), ":sync".to_owned()]);
+        multi.context.direct_boot_aware = Some(false);
+        let result = validate_selection_request(&multi);
+        assert!(result.valid, "{:?}", result.errors);
+        let warning = result
+            .warnings
+            .iter()
+            .find(|w| w.code == "multiprocess_guard_per_process")
+            .unwrap_or_else(|| unreachable!());
+        assert!(warning.message.contains(":vpn") && warning.message.contains(":sync"));
+        assert!(warning.message.contains("per process"));
+        let mut single = request(ProfileBase::Standard, &[], ValidationMode::Local);
+        single.context.declared_processes = Some(Vec::new());
+        single.context.direct_boot_aware = Some(false);
+        let result = validate_selection_request(&single);
+        assert!(result.valid);
+        assert!(!codes(&result.warnings).contains(&"multiprocess_guard_per_process"));
+        let mut aware = request(ProfileBase::Standard, &[], ValidationMode::Local);
+        aware.context.direct_boot_aware = Some(true);
+        let result = validate_selection_request(&aware);
+        assert!(!result.valid);
+        assert!(codes(&result.errors).contains(&"direct_boot_aware_unsupported"));
+        assert!(result.errors[0].message.contains("directBootAware"));
+        // The client JSON shape carries no process fact: a
+        // client claiming one is a malformed request, and a
+        // parsed request starts with unknown facts.
+        let claimed = validate_selection_json(
+            r#"{"schema_version":2,"preset":"standard","context":{"declared_processes":[":vpn"]}}"#,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&claimed).unwrap_or_else(|_| unreachable!());
+        assert_eq!(value["valid"], false);
+        assert_eq!(value["errors"][0]["code"], "malformed_request");
+        let parsed = parse_selection_request_json(r#"{"schema_version":2,"preset":"standard"}"#)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(parsed.context.declared_processes, None);
+        assert_eq!(parsed.context.direct_boot_aware, None);
+    }
+
+    #[test]
     fn validation_json_contract_is_fixed_and_never_guesses() {
         let ok = validate_selection_json(
-            r#"{"schema_version":1,"preset":"custom","validation_mode":"mixed",
+            r#"{"schema_version":2,"preset":"custom","validation_mode":"mixed",
                 "cached_verdict_opt_in":true,
                 "modules":[{"id":"a1","enabled":true},{"id":"r2","enabled":true,"response":"degrade"}],
                 "context":{"cloud_project_configured":false}}"#,
         );
         let value: serde_json::Value = serde_json::from_str(&ok).unwrap_or_else(|_| unreachable!());
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(value["valid"], true);
         assert_eq!(value["resolved"]["preset"], "custom");
         assert_eq!(value["resolved"]["validation_mode"], "mixed");
@@ -954,7 +1015,7 @@ mod tests {
         assert!(warning_codes.contains(&"cached_verdict_complement_only"));
         // Invalid combination: resolved null, exact error code.
         let overlap = validate_selection_json(
-            r#"{"schema_version":1,"preset":"custom",
+            r#"{"schema_version":2,"preset":"custom",
                 "modules":[{"id":"o3","enabled":true},{"id":"v1","enabled":true}],
                 "o3_functions":["com.example.Lic.check"],
                 "v1_functions":["Lcom/example/Lic;.check"]}"#,
@@ -966,25 +1027,25 @@ mod tests {
         assert_eq!(value["errors"][0]["code"], "o3_v1_same_function");
         // Malformed requests: stable codes, never a guess.
         for (input, code) in [
-            (r#"{"schema_version":2}"#, "unsupported_schema_version"),
-            (r#"{"schema_version":1,"preset":"ultra"}"#, "unknown_preset"),
+            (r#"{"schema_version":1}"#, "unsupported_schema_version"),
+            (r#"{"schema_version":2,"preset":"ultra"}"#, "unknown_preset"),
             (
-                r#"{"schema_version":1,"validation_mode":"sometimes"}"#,
+                r#"{"schema_version":2,"validation_mode":"sometimes"}"#,
                 "unknown_validation_mode",
             ),
             (
-                r#"{"schema_version":1,"modules":[{"id":"z9","enabled":true}]}"#,
+                r#"{"schema_version":2,"modules":[{"id":"z9","enabled":true}]}"#,
                 "unknown_module",
             ),
             (
-                r#"{"schema_version":1,"modules":[{"id":"r1","enabled":true,"response":"explode"}]}"#,
+                r#"{"schema_version":2,"modules":[{"id":"r1","enabled":true,"response":"explode"}]}"#,
                 "unknown_response",
             ),
             (
-                r#"{"schema_version":1,"modules":[{"id":"r1","enabled":true},{"id":"r1","enabled":false}]}"#,
+                r#"{"schema_version":2,"modules":[{"id":"r1","enabled":true},{"id":"r1","enabled":false}]}"#,
                 "duplicate_module",
             ),
-            (r#"{"schema_version":1,"price":3}"#, "malformed_request"),
+            (r#"{"schema_version":2,"price":3}"#, "malformed_request"),
             ("not json", "malformed_request"),
         ] {
             let value: serde_json::Value = serde_json::from_str(&validate_selection_json(input))
@@ -1001,7 +1062,7 @@ mod tests {
         // protects from the structured request. Both paths must
         // agree on the request and on every malformed code.
         let parsed = parse_selection_request_json(
-            r#"{"schema_version":1,"preset":"custom","validation_mode":"mixed",
+            r#"{"schema_version":2,"preset":"custom","validation_mode":"mixed",
                 "cached_verdict_opt_in":true,
                 "modules":[{"id":"r2","enabled":true,"response":"degrade"}],
                 "v1_functions":["com.example.Lic.check"],
@@ -1026,8 +1087,8 @@ mod tests {
         assert!(choice.enabled);
         assert_eq!(choice.response, Some(ModuleResponse::Degrade));
         for (input, code) in [
-            (r#"{"schema_version":2}"#, "unsupported_schema_version"),
-            (r#"{"schema_version":1,"preset":"ultra"}"#, "unknown_preset"),
+            (r#"{"schema_version":1}"#, "unsupported_schema_version"),
+            (r#"{"schema_version":2,"preset":"ultra"}"#, "unknown_preset"),
             ("not json", "malformed_request"),
         ] {
             let issue = parse_selection_request_json(input)

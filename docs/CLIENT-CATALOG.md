@@ -42,7 +42,7 @@ Dos reglas que el catálogo nunca rompe:
 
 ## 2. Versionado
 
-`schema_version` (hoy `2`; la 2 añade `compatibility_rules`, la matriz de compatibilidad como datos, sección 10) identifica la forma exacta del
+`schema_version` (hoy `3`; la 2 añade `compatibility_rules`, la matriz de compatibilidad como datos, sección 10; la 3 añade a esa matriz el aviso multiproceso y el error direct-boot, Bloqueo 3) identifica la forma exacta del
 documento. Sube ante cualquier cambio incompatible (campo retirado
 o renombrado, string de enum cambiado, semántica cambiada) y
 también ante campos aditivos, para que el cliente nativo fije la
@@ -54,7 +54,7 @@ ortografía dentro de una versión.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "modules": [ … 18 tarjetas, en orden de registro … ],
   "presets": [ … standard, hardened, maximum, custom … ],
   "responses": [ … close, degrade, notify, log-only … ],
@@ -165,7 +165,7 @@ detección, pero en M4 degrada.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "modules": [
     {
       "id": "o1",
@@ -230,7 +230,8 @@ Criterio de severidad: `error` solo para lo que no se puede
 honrar tal como está escrito (O3 y V1 sobre la misma función,
 nombres de función o rutas de asset mal formados, intervalos
 fuera de rango incluido un 0 explícito, un asset nombrado que
-ya se sabe que no puede sellarse). Todo lo demás legítimo pero
+ya se sabe que no puede sellarse, `android:directBootAware="true"`
+en el manifiesto). Todo lo demás legítimo pero
 inerte o engañoso es `warning`: O3 sin lista fuera de Maximum,
 O4 sin verificar su contrato o con un bloqueo conocido,
 respuesta en módulo no configurable o apagado, respuesta suave
@@ -249,17 +250,31 @@ eso queda registrado nombrando el módulo.
 La evaluación exacta **no** vive en estos datos: varias reglas
 dependen de los defectos del preset, del contenido de las
 listas o de hechos del APK (minSdk, `lib/`, assets elegibles,
-guard vinculado, número de proyecto Cloud configurado). La
+guard vinculado, número de proyecto Cloud configurado, procesos
+declarados y `directBootAware` del manifiesto). La
 única fuente de verdad de la evaluación es la API de
 validación de la sección 11, en el servidor; la app muestra
 reglas y hallazgos, nunca su propio veredicto.
+
+Multiproceso (Bloqueo 3): una app que declara procesos
+secundarios con `android:process` en un componente (service,
+receiver, activity — p. ej. un servicio VPN en `:vpn`) se
+soporta con un provider del guard por proceso y la decisión
+completa en cada uno, la estrictura de Maximum incluida
+también en `:vpn`; la regla `multiprocess_guard_per_process`
+avisa del coste (verificación por proceso, cola de A2 por
+proceso). `android:process` en `<application>` o en un
+`<provider>` propio, y `android:directBootAware="true"`, se
+siguen rechazando al proteger con su motivo exacto (el
+direct-boot también como error de validación cuando el
+servidor lo lee del manifiesto en preflight).
 
 ## 11. API de validación de selección (JSON)
 
 La misma validación que el servidor de la Fase 3 usará para
 rechazar combinaciones inválidas **antes** de proteger, y que
 la app nativa consume como JSON versionado propio
-(`schema_version: 1`, independiente del catálogo). En Rust:
+(`schema_version: 2`, independiente del catálogo; la 2 añade a la matriz el aviso multiproceso y el error direct-boot). En Rust:
 `shield-core::validate_selection_request` /
 `validate_selection_json`.
 
@@ -268,7 +283,7 @@ adivina):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "preset": "custom",
   "validation_mode": "mixed",
   "cached_verdict_opt_in": false,
@@ -308,13 +323,17 @@ adivina):
   aún no se sabe y la validación lo dice donde importa (p. ej.
   el contrato de O4 queda "sin verificar"), nunca lo adivina.
   `cloud_project_configured` dice si el número existe; el
-  número en sí nunca viaja.
+  número en sí nunca viaja. Los hechos de proceso (procesos
+  secundarios declarados, `directBootAware`) **no** viajan en
+  la petición: los lee el servidor del manifiesto del APK en
+  preflight, nunca del cliente; un campo así en la petición
+  es `malformed_request`.
 
 Respuesta (forma fija):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "valid": true,
   "errors": [],
   "warnings": [

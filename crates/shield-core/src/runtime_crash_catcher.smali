@@ -23,8 +23,12 @@
 # all best-effort, all before the load). Before the process
 # dies it writes SYNCHRONOUSLY to
 # Android/data/dev.nexora.runtime/files/nexora-shield-crash.txt
-# the full error: stage, thread, exception type, message and
-# the complete stack trace. The file is separate from the
+# the full error: stage, process, pid, thread, exception
+# type, message and the complete stack trace. Bloqueo 3
+# (multiproceso): a secondary process writes its own file
+# (nexora-shield-crash-vpn.txt for :vpn) so processes never
+# overwrite each other's crash record; the main process
+# keeps the original name. The file is separate from the
 # keystore diagnostic file on purpose: the diagnostic writer
 # overwrites its file on a keystore failure, which could wipe
 # a crash section appended to it.
@@ -172,6 +176,27 @@
     invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
     move-result-object v0
     :have_stage
+    const-string v1, "\nprocess: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->crashProcessName()Ljava/lang/String;
+    move-result-object v1
+    if-eqz v1, :no_process
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    goto :have_process
+    :no_process
+    const-string v1, "unknown"
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    :have_process
+    const-string v1, "\npid: "
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v0
+    invoke-static {}, Landroid/os/Process;->myPid()I
+    move-result v1
+    invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
+    move-result-object v0
     const-string v1, "\nthread: "
     invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
     move-result-object v0
@@ -217,23 +242,86 @@
     return-void
 .end method
 
+# Bloqueo 3 (multiproceso): the crash file name carries
+# the process — nexora-shield-crash.txt in the main
+# process (unchanged), nexora-shield-crash-<suffix>.txt
+# in a secondary one (:vpn -> nexora-shield-crash-vpn.txt;
+# a global process name is used whole) — so two processes
+# crashing never overwrite each other's record. The
+# package argument (null when no Context yet) is how a
+# global process name is told apart from the main one.
+.method private static crashFileName(Ljava/lang/String;)Ljava/lang/String;
+    .registers 6
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->crashProcessName()Ljava/lang/String;
+    move-result-object v0
+    if-eqz v0, :default_name
+    const/16 v1, 0x3a
+    invoke-virtual {v0, v1}, Ljava/lang/String;->indexOf(I)I
+    move-result v1
+    if-gez v1, :colon_suffix
+    if-eqz p0, :default_name
+    invoke-virtual {v0, p0}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v1
+    if-nez v1, :default_name
+    goto :build_name
+    :colon_suffix
+    add-int/lit8 v1, v1, 0x1
+    invoke-virtual {v0, v1}, Ljava/lang/String;->substring(I)Ljava/lang/String;
+    move-result-object v0
+    :build_name
+    const/16 v1, 0x3a
+    const/16 v2, 0x5f
+    invoke-virtual {v0, v1, v2}, Ljava/lang/String;->replace(CC)Ljava/lang/String;
+    move-result-object v0
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
+    const-string v2, "nexora-shield-crash-"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    const-string v2, ".txt"
+    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    move-result-object v1
+    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+    :default_name
+    const-string v0, "nexora-shield-crash.txt"
+    return-object v0
+.end method
+
 .method private static crashFile()Ljava/io/File;
     .registers 5
     :try_file
     sget-object v0, Ldev/nexora/shield/CrashCatcher;->context:Landroid/content/Context;
     if-eqz v0, :no_context
+    invoke-virtual {v0}, Landroid/content/Context;->getPackageName()Ljava/lang/String;
+    move-result-object v3
     const/4 v1, 0x0
     invoke-virtual {v0, v1}, Landroid/content/Context;->getExternalFilesDir(Ljava/lang/String;)Ljava/io/File;
     move-result-object v0
     if-eqz v0, :no_context
+    invoke-static {v3}, Ldev/nexora/shield/CrashCatcher;->crashFileName(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
     new-instance v1, Ljava/io/File;
-    const-string v2, "nexora-shield-crash.txt"
     invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     return-object v1
     :no_context
-    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->crashPackageName()Ljava/lang/String;
+    invoke-static {}, Ldev/nexora/shield/CrashCatcher;->crashProcessName()Ljava/lang/String;
     move-result-object v0
     if-eqz v0, :done
+    # cmdline is the PROCESS name (com.example:vpn), not
+    # the package: the fallback path needs the package, so
+    # strip the :suffix before building Android/data/<pkg>.
+    const/16 v1, 0x3a
+    invoke-virtual {v0, v1}, Ljava/lang/String;->indexOf(I)I
+    move-result v1
+    if-ltz v1, :have_package
+    const/4 v2, 0x0
+    invoke-virtual {v0, v2, v1}, Ljava/lang/String;->substring(II)Ljava/lang/String;
+    move-result-object v0
+    :have_package
     invoke-static {}, Landroid/os/Environment;->getExternalStorageDirectory()Ljava/io/File;
     move-result-object v1
     if-eqz v1, :done
@@ -252,8 +340,9 @@
     new-instance v3, Ljava/io/File;
     invoke-direct {v3, v1, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     invoke-virtual {v3}, Ljava/io/File;->mkdirs()Z
+    invoke-static {v0}, Ldev/nexora/shield/CrashCatcher;->crashFileName(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v2
     new-instance v1, Ljava/io/File;
-    const-string v2, "nexora-shield-crash.txt"
     invoke-direct {v1, v3, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     return-object v1
     :done
@@ -268,7 +357,10 @@
     return-object v0
 .end method
 
-.method private static crashPackageName()Ljava/lang/String;
+# The process name from /proc/self/cmdline (com.example
+# in the main process, com.example:vpn in a secondary
+# one), or null when it cannot be read.
+.method private static crashProcessName()Ljava/lang/String;
     .registers 5
     :try_name
     new-instance v0, Ljava/io/FileInputStream;

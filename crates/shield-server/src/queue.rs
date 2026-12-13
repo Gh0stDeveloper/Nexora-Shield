@@ -32,13 +32,31 @@ use crate::online::{
 use crate::protector::{ProtectJob, Protector};
 use crate::signing::{resolve_signing, SigningOption};
 use nexora_shield_core::{
-    parse_selection_request_json, validate_selection_request, ModuleId, SelectionRequest,
+    manifest_process_facts, parse_selection_request_json, validate_selection_request,
+    ManifestProcessFacts, ModuleId, SelectionRequest,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Bloqueo 3 (multiproceso) preflight: the process facts
+/// of the uploaded APK, read from its own
+/// `AndroidManifest.xml`. `None` when the APK or manifest
+/// cannot be read — the facts stay unknown and the
+/// protector fails closed on the unreadable APK later;
+/// preflight never guesses a process list.
+fn preflight_process_facts(apk_path: &Path) -> Option<ManifestProcessFacts> {
+    let directory = nexora_shield_package::read_zip_directory(apk_path).ok()?;
+    let entry = directory
+        .entries
+        .iter()
+        .find(|entry| entry.name == "AndroidManifest.xml")?;
+    let manifest =
+        nexora_shield_package::read_decoded_entry(apk_path, entry, 16 * 1024 * 1024).ok()?;
+    manifest_process_facts(&manifest).ok()
+}
 
 /// What the authorization hook is asked about. Deliberately
 /// carries no price, plan or quota value: pricing is not
@@ -762,6 +780,18 @@ impl JobServer {
         let mut selection = pending.selection;
         selection.context.cloud_project_configured =
             Some(self.config.cloud_project_number.is_some());
+        // Bloqueo 3 (multiproceso): the process facts are
+        // read from the uploaded APK's own manifest in
+        // preflight, never from the client (the selection
+        // JSON has no field for them). A manifest that
+        // cannot be read here leaves the facts unknown and
+        // the protector fails closed on it later, exactly
+        // as before; a readable directBootAware manifest
+        // fails validation here with its exact error.
+        if let Some(facts) = preflight_process_facts(&dir.join("input.apk")) {
+            selection.context.declared_processes = Some(facts.secondary_processes);
+            selection.context.direct_boot_aware = Some(facts.direct_boot_aware);
+        }
         let validation = validate_selection_request(&selection);
         if !validation.valid {
             let errors: Vec<IssueRecord> =

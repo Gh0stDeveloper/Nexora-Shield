@@ -177,7 +177,7 @@ fn dir_contains_marker(dir: &Path, marker: &[u8]) -> bool {
 fn complete_job_with_fixture_reaches_ready_and_cleans_input() {
     let protector = FakeProtector::new(Behavior::Succeed);
     let (server, root) = server_with("complete", Arc::clone(&protector));
-    let job_id = submit_unsigned(&server, r#"{"schema_version":1,"preset":"standard"}"#);
+    let job_id = submit_unsigned(&server, r#"{"schema_version":2,"preset":"standard"}"#);
     let received = server.status(&job_id).unwrap();
     assert_eq!(received.state, JobState::Received);
     assert_eq!(received.signed, None, "never guessed before ready");
@@ -229,7 +229,7 @@ fn invalid_selection_is_rejected_without_protecting() {
     let (server, root) = server_with("invalid", Arc::clone(&protector));
     let job_id = submit_unsigned(
         &server,
-        r#"{"schema_version":1,"preset":"custom",
+        r#"{"schema_version":2,"preset":"custom",
             "modules":[{"id":"o3","enabled":true},{"id":"v1","enabled":true}],
             "o3_functions":["com.example.Lic.check"],
             "v1_functions":["com.example.Lic.check"]}"#,
@@ -261,7 +261,7 @@ fn client_keystore_is_not_retained_after_the_job() {
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ClientKeystore(Box::new(ClientKeystore::new(
                 b"KS-MARKER-keystore-bytes".to_vec(),
                 "upload".to_owned(),
@@ -336,7 +336,7 @@ fn client_keystore_refuses_non_tmpfs_storage() {
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ClientKeystore(Box::new(ClientKeystore::new(
                 b"KS-MARKER-keystore-bytes".to_vec(),
                 "upload".to_owned(),
@@ -364,7 +364,7 @@ fn cleanup_on_protect_failure_removes_everything() {
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ClientKeystore(Box::new(ClientKeystore::new(
                 b"KS-MARKER-keystore-bytes".to_vec(),
                 "upload".to_owned(),
@@ -408,7 +408,7 @@ fn size_limits_reject_exactly_at_submit() {
     let apk_error = server
         .submit(SubmitRequest {
             apk: vec![0_u8; 9],
-            selection_json: r#"{"schema_version":1}"#.to_owned(),
+            selection_json: r#"{"schema_version":2}"#.to_owned(),
             signing: SigningOption::Unsigned {
                 play_certificate_sha256: None,
             },
@@ -448,7 +448,7 @@ fn size_limits_reject_exactly_at_submit() {
     let keystore_error = server
         .submit(SubmitRequest {
             apk: vec![0_u8; 8],
-            selection_json: r#"{"schema_version":1}"#.to_owned(),
+            selection_json: r#"{"schema_version":2}"#.to_owned(),
             signing: SigningOption::ClientKeystore(Box::new(ClientKeystore::new(
                 vec![0_u8; 9],
                 "upload".to_owned(),
@@ -465,7 +465,7 @@ fn size_limits_reject_exactly_at_submit() {
     let _first = server
         .submit(SubmitRequest {
             apk: vec![0_u8; 8],
-            selection_json: r#"{"schema_version":1}"#.to_owned(),
+            selection_json: r#"{"schema_version":2}"#.to_owned(),
             signing: SigningOption::Unsigned {
                 play_certificate_sha256: None,
             },
@@ -476,7 +476,7 @@ fn size_limits_reject_exactly_at_submit() {
     let queue_error = server
         .submit(SubmitRequest {
             apk: vec![0_u8; 8],
-            selection_json: r#"{"schema_version":1}"#.to_owned(),
+            selection_json: r#"{"schema_version":2}"#.to_owned(),
             signing: SigningOption::Unsigned {
                 play_certificate_sha256: None,
             },
@@ -495,7 +495,7 @@ fn protector_certificate_option_needs_configuration() {
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ProtectorCertificate,
             client_ref: None,
             binding: None,
@@ -539,7 +539,7 @@ fn protector_certificate_option_signs_when_configured() {
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::ProtectorCertificate,
             client_ref: None,
             binding: None,
@@ -583,7 +583,7 @@ fn authorization_hook_denies_with_exact_reason_and_stores_nothing() {
     let error = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),
-            selection_json: r#"{"schema_version":1,"preset":"standard"}"#.to_owned(),
+            selection_json: r#"{"schema_version":2,"preset":"standard"}"#.to_owned(),
             signing: SigningOption::Unsigned {
                 play_certificate_sha256: None,
             },
@@ -605,7 +605,7 @@ fn result_expires_after_ttl_and_downloads_say_so() {
     let mut config = ServerConfig::new(root.clone());
     config.limits.result_ttl_seconds = 60;
     let server = JobServer::new(config, protector, Arc::new(AllowAllAuthorizer)).unwrap();
-    let job_id = submit_unsigned(&server, r#"{"schema_version":1,"preset":"standard"}"#);
+    let job_id = submit_unsigned(&server, r#"{"schema_version":2,"preset":"standard"}"#);
     assert!(server.process_next());
     assert!(server.download_apk(&job_id).is_ok());
     let updated = server.status(&job_id).unwrap().updated_at_unix;
@@ -637,14 +637,14 @@ fn api_surface_catalog_validate_submit_status_download() {
         &server,
         "POST",
         "/v1/validate-selection",
-        br#"{"schema_version":1,"preset":"standard"}"#,
+        br#"{"schema_version":2,"preset":"standard"}"#,
     );
     assert_eq!(valid.status, 200);
     let invalid = handle(
         &server,
         "POST",
         "/v1/validate-selection",
-        br#"{"schema_version":1,"preset":"ultra"}"#,
+        br#"{"schema_version":2,"preset":"ultra"}"#,
     );
     assert_eq!(invalid.status, 422);
     let invalid_value: serde_json::Value = serde_json::from_slice(&invalid.body).unwrap();
@@ -652,7 +652,7 @@ fn api_surface_catalog_validate_submit_status_download() {
 
     let envelope = serde_json::json!({
         "schema_version": 1,
-        "selection": {"schema_version": 1, "preset": "standard"},
+        "selection": {"schema_version": 2, "preset": "standard"},
         "signing": {"option": "unsigned"},
         "apk_base64": encode_base64(b"fake-apk-bytes"),
     });
@@ -705,7 +705,7 @@ fn api_submit_rejects_malformed_envelopes_exactly() {
         (
             serde_json::json!({
                 "schema_version": 2,
-                "selection": {"schema_version": 1},
+                "selection": {"schema_version": 2},
                 "signing": {"option": "unsigned"},
                 "apk_base64": encode_base64(b"apk"),
             })
@@ -715,7 +715,7 @@ fn api_submit_rejects_malformed_envelopes_exactly() {
         (
             serde_json::json!({
                 "schema_version": 1,
-                "selection": {"schema_version": 1},
+                "selection": {"schema_version": 2},
                 "signing": {"option": "unsigned", "keystore_password": "x"},
                 "apk_base64": encode_base64(b"apk"),
             })
@@ -725,7 +725,7 @@ fn api_submit_rejects_malformed_envelopes_exactly() {
         (
             serde_json::json!({
                 "schema_version": 1,
-                "selection": {"schema_version": 1},
+                "selection": {"schema_version": 2},
                 "signing": {"option": "magic"},
                 "apk_base64": encode_base64(b"apk"),
             })
@@ -735,7 +735,7 @@ fn api_submit_rejects_malformed_envelopes_exactly() {
         (
             serde_json::json!({
                 "schema_version": 1,
-                "selection": {"schema_version": 1},
+                "selection": {"schema_version": 2},
                 "signing": {"option": "unsigned"},
                 "apk_base64": "!!!not-base64!!!",
             })
@@ -786,7 +786,7 @@ fn http_transport_serves_a_full_job_on_loopback() {
 
     let envelope = serde_json::json!({
         "schema_version": 1,
-        "selection": {"schema_version": 1, "preset": "standard"},
+        "selection": {"schema_version": 2, "preset": "standard"},
         "signing": {"option": "unsigned"},
         "apk_base64": encode_base64(b"fake-apk-bytes"),
     })

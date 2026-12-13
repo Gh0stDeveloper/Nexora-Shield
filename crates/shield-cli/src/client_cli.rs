@@ -146,9 +146,9 @@ mod tests {
 
     #[test]
     fn selection_validity_reads_the_fixed_result_shape() {
-        let valid = validate_selection_json(r#"{"schema_version":1,"preset":"standard"}"#);
+        let valid = validate_selection_json(r#"{"schema_version":2,"preset":"standard"}"#);
         assert!(selection_is_valid(&valid), "{valid}");
-        let invalid = validate_selection_json(r#"{"schema_version":1,"preset":"ultra"}"#);
+        let invalid = validate_selection_json(r#"{"schema_version":2,"preset":"ultra"}"#);
         assert!(!selection_is_valid(&invalid), "{invalid}");
         let malformed = validate_selection_json("not json");
         assert!(!selection_is_valid(&malformed), "{malformed}");

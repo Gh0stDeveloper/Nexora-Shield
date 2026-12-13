@@ -1683,6 +1683,20 @@ pub fn packed_dex_loader_smali_for_profile(
 # so an activity recreation does not append a second PROBE
 # section in the same process.
 .field private static probeRan:Z
+
+# Bloqueo 3 (multiproceso): the inter-process lock that
+# serializes the shared-file section of loadPackedDex
+# (sweep, placeholders, attestation key, rewrap) across
+# every declared process. Held only during the load;
+# depth makes it reentrant for this process (a nested
+# loadPackedDex on the same thread must not try to lock
+# the same file twice — FileLock is per-JVM and the
+# second attempt would throw OverlappingFileLockException).
+.field private static processLock:Ljava/nio/channels/FileLock;
+
+.field private static processLockChannel:Ljava/nio/channels/FileChannel;
+
+.field private static processLockDepth:I
 ",
     );
     let _ = write!(
@@ -1691,7 +1705,12 @@ pub fn packed_dex_loader_smali_for_profile(
     );
     out.push_str(
         r#"
-.method public static loadPackedDex(Landroid/content/Context;)V
+# Bloqueo 3 (multiproceso): synchronized so concurrent
+# threads in this process serialize on the loader check
+# below (the second sees the installed loader and
+# returns); the FileLock inside serializes the shared
+# files against the app's other processes.
+.method public static synchronized loadPackedDex(Landroid/content/Context;)V
     .registers 12
     const-string v2, "NEXORA_LOAD:enter"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
@@ -1711,6 +1730,22 @@ pub fn packed_dex_loader_smali_for_profile(
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V
     const-string v2, "NEXORA_LOAD:loading"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    # Bloqueo 3 (multiproceso): take the inter-process lock
+    # BEFORE the sweep and hold it for the whole shared
+    # section — sweep, native placeholder preload, EC
+    # attestation key generation, the rewrapped load /
+    # first-boot rewrap (key generation included) and the
+    # installs — so two processes starting together (main
+    # + :vpn) cannot sweep each other's placeholders,
+    # race the rewrap key, or read/delete a half-written
+    # rewrap set. The evidence-mismatch delete in the
+    # rewrapped load therefore only ever runs under the
+    # lock, on a set no other process is writing: the
+    # mismatch it sees is real, never a torn read. A lock
+    # failure throws out of the load (fail-closed,
+    # recorded by the outer catch) instead of proceeding
+    # unlocked. Released on every exit below.
+    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->acquireProcessLock(Landroid/content/Context;)V
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->sweepStaleDexFiles(Landroid/content/Context;)V
     invoke-virtual {p0}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
     move-result-object v7
@@ -1782,6 +1817,7 @@ pub fn packed_dex_loader_smali_for_profile(
     if-eqz v10, :first_boot
     const-string v2, "NEXORA_LOAD:rewrapped"
     invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->releaseProcessLock()V
     return-void
     :first_boot
     const-string v2, "first-boot"
@@ -1807,14 +1843,87 @@ pub fn packed_dex_loader_smali_for_profile(
     out.push_str(
         "    invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->diagnosePlaceholderLibs(Landroid/content/Context;)V\n    const-string v2, \"NEXORA_LOAD:installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V\n    const-string v2, \"installed\"\n    invoke-static {v2}, Ldev/nexora/shield/PackedDexLoader;->noteStage(Ljava/lang/String;)V\n",
     );
-    out.push_str(r#"    :try_load_end
+    out.push_str(r#"    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->releaseProcessLock()V
+    :try_load_end
     .catch Ljava/lang/Throwable; {:try_load .. :try_load_end} :load_failed
     :done
     return-void
     :load_failed
     move-exception v0
     invoke-static {p0, v0}, Ldev/nexora/shield/PackedDexLoader;->recordLoadFailure(Landroid/content/Context;Ljava/lang/Throwable;)V
+    invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->releaseProcessLock()V
     throw v0
+.end method
+
+# Bloqueo 3 (multiproceso): the inter-process lock.
+# acquireProcessLock blocks on a FileLock over
+# getFilesDir()/nexora-shield-process.lock (credential-
+# encrypted storage, like the rewrap dir it protects) and
+# is reentrant for this process via the depth counter:
+# only the outermost acquire touches the file, only the
+# outermost release unlocks. It never swallows: a lock
+# that cannot be taken throws, and loadPackedDex fails
+# closed instead of racing the other processes unlocked.
+# releaseProcessLock never throws (best-effort unlock +
+# close, fields always cleared) so it can run on the
+# failure path without masking the original exception;
+# a process death releases the FileLock by itself.
+.method private static acquireProcessLock(Landroid/content/Context;)V
+    .registers 6
+    sget v0, Ldev/nexora/shield/PackedDexLoader;->processLockDepth:I
+    if-eqz v0, :acquire
+    add-int/lit8 v0, v0, 0x1
+    sput v0, Ldev/nexora/shield/PackedDexLoader;->processLockDepth:I
+    return-void
+    :acquire
+    invoke-virtual {p0}, Landroid/content/Context;->getFilesDir()Ljava/io/File;
+    move-result-object v0
+    new-instance v1, Ljava/io/File;
+    const-string v2, "nexora-shield-process.lock"
+    invoke-direct {v1, v0, v2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    new-instance v2, Ljava/io/FileOutputStream;
+    const/4 v3, 0x1
+    invoke-direct {v2, v1, v3}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;Z)V
+    invoke-virtual {v2}, Ljava/io/FileOutputStream;->getChannel()Ljava/nio/channels/FileChannel;
+    move-result-object v3
+    invoke-virtual {v3}, Ljava/nio/channels/FileChannel;->lock()Ljava/nio/channels/FileLock;
+    move-result-object v4
+    sput-object v4, Ldev/nexora/shield/PackedDexLoader;->processLock:Ljava/nio/channels/FileLock;
+    sput-object v3, Ldev/nexora/shield/PackedDexLoader;->processLockChannel:Ljava/nio/channels/FileChannel;
+    const/4 v0, 0x1
+    sput v0, Ldev/nexora/shield/PackedDexLoader;->processLockDepth:I
+    return-void
+.end method
+
+.method private static releaseProcessLock()V
+    .registers 2
+    sget v0, Ldev/nexora/shield/PackedDexLoader;->processLockDepth:I
+    if-lez v0, :done
+    add-int/lit8 v0, v0, -0x1
+    sput v0, Ldev/nexora/shield/PackedDexLoader;->processLockDepth:I
+    if-nez v0, :done
+    :try_release
+    sget-object v0, Ldev/nexora/shield/PackedDexLoader;->processLock:Ljava/nio/channels/FileLock;
+    if-eqz v0, :close_channel
+    invoke-virtual {v0}, Ljava/nio/channels/FileLock;->release()V
+    :close_channel
+    sget-object v0, Ldev/nexora/shield/PackedDexLoader;->processLockChannel:Ljava/nio/channels/FileChannel;
+    if-eqz v0, :clear_fields
+    invoke-virtual {v0}, Ljava/nio/channels/FileChannel;->close()V
+    :clear_fields
+    const/4 v0, 0x0
+    sput-object v0, Ldev/nexora/shield/PackedDexLoader;->processLock:Ljava/nio/channels/FileLock;
+    sput-object v0, Ldev/nexora/shield/PackedDexLoader;->processLockChannel:Ljava/nio/channels/FileChannel;
+    :try_release_end
+    .catch Ljava/lang/Throwable; {:try_release .. :try_release_end} :release_failed
+    return-void
+    :release_failed
+    const/4 v0, 0x0
+    sput-object v0, Ldev/nexora/shield/PackedDexLoader;->processLock:Ljava/nio/channels/FileLock;
+    sput-object v0, Ldev/nexora/shield/PackedDexLoader;->processLockChannel:Ljava/nio/channels/FileChannel;
+    return-void
+    :done
+    return-void
 .end method
 
 .method public static packedClassLoader()Ljava/lang/ClassLoader;
@@ -4032,8 +4141,14 @@ fn rewrap_loader_smali(
     return v0
 .end method
 
+# Bloqueo 3 (multiproceso): the copy is written to
+# "<name>.tmp" and renamed over "<name>" only once
+# complete, so no reader (another process, or this one
+# after a crash) ever sees a truncated copy where a
+# complete one stood; a failed write deletes only the
+# tmp file and leaves the previous copy untouched.
 .method private static writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V
-    .registers 10
+    .registers 12
     invoke-static {p0}, Ldev/nexora/shield/PackedDexLoader;->loadRewrapKey(Landroid/content/Context;)Ljavax/crypto/SecretKey;
     move-result-object v0
     if-eqz v0, :no_key
@@ -4059,25 +4174,38 @@ fn rewrap_loader_smali(
     move-result v5
     new-instance v5, Ljava/io/File;
     invoke-direct {v5, v4, p2}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    const-string v6, ".tmp"
+    invoke-virtual {p2, v6}, Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v6
+    new-instance v7, Ljava/io/File;
+    invoke-direct {v7, v4, v6}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     :try_write
     new-instance v4, Ljava/io/FileOutputStream;
-    invoke-direct {v4, v5}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    invoke-direct {v4, v7}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
     invoke-virtual {v4, v2}, Ljava/io/FileOutputStream;->write([B)V
     invoke-virtual {v4, v3}, Ljava/io/FileOutputStream;->write([B)V
     invoke-virtual {v4}, Ljava/io/FileOutputStream;->close()V
+    invoke-virtual {v7, v5}, Ljava/io/File;->renameTo(Ljava/io/File;)Z
+    move-result v4
+    if-nez v4, :renamed
+    new-instance v4, Ljava/lang/SecurityException;
+    const-string v6, "rewrapped copy rename failed"
+    invoke-direct {v4, v6}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v4
+    :renamed
     return-void
     :try_write_end
     .catch Ljava/lang/Throwable; {:try_write .. :try_write_end} :write_failed
     :write_failed
     move-exception v4
-    invoke-virtual {v5}, Ljava/io/File;->delete()Z
+    invoke-virtual {v7}, Ljava/io/File;->delete()Z
     # The delete result must NOT land in v4: v4 holds the caught
     # exception, and throwing after the delete result overwrote it
     # throws the boolean result instead (ART: "thrown value of
     # non-reference type Boolean", round 11 Paso 0 attempt 2).
     # v3 held the ciphertext (dead in the handler) and the result
-    # is discarded; the method declares 10 registers with 4
-    # parameters, so only v0-v5 are locals.
+    # is discarded; only the tmp file is deleted, never the
+    # previous complete copy at v5.
     move-result v3
     throw v4
     :no_key
@@ -4168,7 +4296,7 @@ fn rewrap_loader_smali(
 .end method
 
 .method private static writeMarkerFile(Landroid/content/Context;Ljava/lang/String;IZ[B)V
-    .registers 9
+    .registers 11
     new-instance v0, Ljava/lang/StringBuilder;
     invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
     const-string v1, "NEXORA_REWRAP:backing="
@@ -4216,10 +4344,24 @@ fn rewrap_loader_smali(
     new-instance v2, Ljava/io/File;
     const-string v3, "rewrap.complete"
     invoke-direct {v2, v1, v3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
+    # Bloqueo 3 (multiproceso): tmp + rename, like the
+    # copies — the marker is the completion signal another
+    # process reads, so it must never be observed torn.
+    new-instance v4, Ljava/io/File;
+    const-string v3, "rewrap.complete.tmp"
+    invoke-direct {v4, v1, v3}, Ljava/io/File;-><init>(Ljava/io/File;Ljava/lang/String;)V
     new-instance v1, Ljava/io/FileOutputStream;
-    invoke-direct {v1, v2}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
+    invoke-direct {v1, v4}, Ljava/io/FileOutputStream;-><init>(Ljava/io/File;)V
     invoke-virtual {v1, v0}, Ljava/io/FileOutputStream;->write([B)V
     invoke-virtual {v1}, Ljava/io/FileOutputStream;->close()V
+    invoke-virtual {v4, v2}, Ljava/io/File;->renameTo(Ljava/io/File;)Z
+    move-result v5
+    if-nez v5, :marker_renamed
+    new-instance v5, Ljava/lang/SecurityException;
+    const-string v3, "rewrap marker rename failed"
+    invoke-direct {v5, v3}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
+    throw v5
+    :marker_renamed
     return-void
 .end method
 "#,
@@ -5768,6 +5910,62 @@ mod tests {
             ),
             "the progress markers must go through logRewrap"
         );
+    }
+
+    #[test]
+    fn loader_serializes_shared_files_across_processes() {
+        // Bloqueo 3 (multiproceso): loadPackedDex is
+        // synchronized in-process and holds the inter-process
+        // FileLock from before the sweep until every exit
+        // (rewrapped return, installed fallthrough, failure
+        // rethrow), so main + :vpn starting together cannot
+        // sweep each other's placeholders, race the rewrap
+        // or attestation keys, or delete a rewrap set the
+        // other process is writing. Rewrap copies and the
+        // marker are written tmp + rename.
+        let loader = packed_dex_loader_smali(2, false);
+        assert!(
+            loader.contains(
+                ".method public static synchronized loadPackedDex(Landroid/content/Context;)V"
+            ),
+            "loadPackedDex must be synchronized"
+        );
+        let load = generated_method_body(&loader, "loadPackedDex")
+            .expect("loader must define loadPackedDex");
+        let acquire = load
+            .find("acquireProcessLock(Landroid/content/Context;)V")
+            .expect("load must acquire the process lock");
+        let sweep = load
+            .find("sweepStaleDexFiles(Landroid/content/Context;)V")
+            .expect("load must sweep");
+        assert!(acquire < sweep, "lock before the sweep");
+        assert_eq!(
+            load.matches("releaseProcessLock()V").count(),
+            3,
+            "release on rewrapped, installed and failure exits"
+        );
+        let acquire_body = generated_method_body(&loader, "acquireProcessLock")
+            .expect("loader must define acquireProcessLock");
+        assert!(
+            acquire_body.contains("nexora-shield-process.lock")
+                && acquire_body.contains("Ljava/nio/channels/FileChannel;->lock()")
+                && acquire_body.contains("processLockDepth"),
+            "FileLock over getFilesDir with a reentrancy depth"
+        );
+        let write = generated_method_body(&loader, "writeRewrappedBytes")
+            .expect("loader must define writeRewrappedBytes");
+        assert!(
+            write.contains("\".tmp\"") && write.contains("renameTo(Ljava/io/File;)Z"),
+            "rewrap copies are written tmp + rename"
+        );
+        let marker = generated_method_body(&loader, "writeMarkerFile")
+            .expect("loader must define writeMarkerFile");
+        assert!(
+            marker.contains("rewrap.complete.tmp") && marker.contains("renameTo(Ljava/io/File;)Z"),
+            "the marker is written tmp + rename"
+        );
+        assert_generated_smali_registers_fit(&loader, "loader-multiprocess");
+        assert_generated_smali_invoke_arity(&loader, "loader-multiprocess");
     }
 
     #[test]
@@ -7534,6 +7732,14 @@ mod tests {
         // without root), then chains to the previous handler.
         assert!(catcher.contains("getStackTraceString"));
         assert!(catcher.contains("\"nexora-shield-crash.txt\""));
+        // Bloqueo 3 (multiproceso): a secondary process
+        // writes its own crash file and the header names
+        // the process and pid, so records never overwrite
+        // each other.
+        assert!(catcher.contains("\"nexora-shield-crash-\""));
+        assert!(catcher.contains("crashFileName(Ljava/lang/String;)Ljava/lang/String;"));
+        assert!(catcher.contains("\"\\nprocess: \""));
+        assert!(catcher.contains("Landroid/os/Process;->myPid()I"));
         assert!(catcher.contains("getExternalFilesDir"));
         assert!(catcher.contains("FileOutputStream"));
         assert!(catcher.contains("sync()V"));

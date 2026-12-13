@@ -76,12 +76,34 @@ components and resource references are not reconstructed from text.
 UTF-8/UTF-16 pool tests compare the original nodes and indices after injection.
 
 Current guard eligibility requires the default Application and factory,
-a single default unlocked process, no custom backup/instrumentation startup,
+no custom backup/instrumentation startup,
 no ambiguous existing provider priority, and an unstyled manifest pool.
 Namespace collisions and unsupported early-entry contracts reject the build.
 Selected operations before provider initialization are deliberately refused.
 A custom Application/factory requires a separately verified early-entry binder;
 this increment does not silently claim that compatibility.
+
+Multiprocess (Bloqueo 3): `android:process` on a component
+(service, receiver, activity — a VpnService in `:vpn` included)
+is supported. The manifest writer injects one guard provider
+clone per declared secondary process (unique deterministic
+authority, `exported=false`, maximum `initOrder`, the exact
+process value), so the guard installs — and Maximum denies,
+frida-server presence included — in every process; the signed
+inventory hashes the whole rewritten manifest, clones included.
+`install`/`nStart` are idempotent per process, and the packed
+loader serializes its shared files (sweep, placeholders,
+attestation/rewrap keys, rewrap set) across processes with a
+FileLock, writing rewrap copies and the marker tmp + rename.
+Still refused, each with its own exact reason:
+`android:process` on `<application>` (renames the default
+process for everything, stub and guard included), an app
+`<provider android:process>`, and `android:directBootAware="true"`
+(pre-unlock startup has only device-encrypted storage; the
+guard's rewrap, placeholders and Keystore keys are
+credential-encrypted, so direct boot needs a separate phase).
+Honest costs: guard verification runs per process and the A2
+queue lives per process.
 
 Limits include 64 MiB per decoded entry, 256 MiB combined guarded payload,
 4 MiB signed-envelope encoding, 4,096 artifacts and 8,192 graph nodes.

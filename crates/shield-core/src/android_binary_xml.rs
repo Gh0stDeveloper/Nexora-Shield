@@ -9,6 +9,7 @@ pub(crate) use guard::{
     runtime_manifest_launcher_activities, runtime_manifest_version, set_app_component_factory,
     set_application_name, strip_manifest_hygiene_attributes,
 };
+pub use guard::{manifest_process_facts, ManifestProcessFacts};
 
 const XML_TREE: u16 = 0x0003;
 const STRING_POOL: u16 = 0x0001;

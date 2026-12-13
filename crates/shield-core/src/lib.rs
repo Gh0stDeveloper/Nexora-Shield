@@ -45,6 +45,7 @@ mod signing_cert;
 use core::fmt;
 use core::str::FromStr;
 
+pub use android_binary_xml::{manifest_process_facts, ManifestProcessFacts};
 pub use android_runtime::{
     foreign_native_libraries, plan_native_encryption, resolve_executor_runtime_selection,
     verify_foreign_libraries, AndroidAbi, AndroidRuntimePlan, AttestationWiring,
