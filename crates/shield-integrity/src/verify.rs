@@ -63,8 +63,40 @@ impl IntegrityVerifier {
         manifest: &IntegrityManifest,
         evidence: &IntegrityEvidence,
     ) -> Result<IntegrityVerdict> {
+        Self::verify_with(
+            manifest,
+            &evidence.certificate,
+            &evidence.package,
+            &mut |name| {
+                evidence
+                    .dex_files
+                    .get(name)
+                    .or_else(|| evidence.artifacts.get(name))
+                    .cloned()
+            },
+        )
+    }
+
+    /// Streaming form of `verify_all`: entry bytes are pulled one
+    /// at a time through `entry_bytes` (by manifest name: DEX unit
+    /// or artifact path) and dropped as soon as their checks are
+    /// recorded, so peak memory is the largest single entry, not
+    /// the whole guarded payload. The verdict — checks total,
+    /// passed, failures — is identical to `verify_all` over the
+    /// same bytes; `verify_all` is this function over an in-memory
+    /// evidence map. A name the closure cannot produce (`None`)
+    /// records the same missing-evidence failure as an absent map
+    /// entry. The closure may enforce its own per-entry and total
+    /// decoded budgets by returning `None` past them (the runtime
+    /// guard does exactly that), which fails closed as a mismatch.
+    pub fn verify_with(
+        manifest: &IntegrityManifest,
+        certificate: &CertificateObservation,
+        package: &PackageObservation,
+        entry_bytes: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<IntegrityVerdict> {
         manifest.validate()?;
-        let results = collect_results(manifest, evidence)?;
+        let results = collect_results(manifest, certificate, package, entry_bytes)?;
         verdict_for_nodes(
             manifest,
             manifest.graph.nodes.iter().map(|node| node.id),
@@ -84,14 +116,27 @@ impl IntegrityVerifier {
             .ok_or_else(|| {
                 IntegrityError::InvalidDistribution(format!("unknown check_id {check_id}"))
             })?;
-        let results = collect_results(manifest, evidence)?;
+        let results = collect_results(
+            manifest,
+            &evidence.certificate,
+            &evidence.package,
+            &mut |name| {
+                evidence
+                    .dex_files
+                    .get(name)
+                    .or_else(|| evidence.artifacts.get(name))
+                    .cloned()
+            },
+        )?;
         verdict_for_nodes(manifest, node_ids.iter().copied(), &results)
     }
 }
 
 fn collect_results(
     manifest: &IntegrityManifest,
-    evidence: &IntegrityEvidence,
+    certificate_observation: &CertificateObservation,
+    package_observation: &PackageObservation,
+    entry_bytes: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> Result<BTreeMap<Sha256Digest, NodeResult>> {
     let mut results = BTreeMap::new();
 
@@ -99,7 +144,7 @@ fn collect_results(
         .graph
         .by_label("signing-certificate")
         .ok_or_else(|| IntegrityError::InvalidGraph("certificate node is missing".into()))?;
-    let certificate = manifest.certificate.verify(&evidence.certificate);
+    let certificate = manifest.certificate.verify(certificate_observation);
     results.insert(
         certificate_node.id,
         NodeResult {
@@ -118,7 +163,7 @@ fn collect_results(
         .graph
         .by_label(&package_label)
         .ok_or_else(|| IntegrityError::InvalidGraph("package node is missing".into()))?;
-    let package = manifest.package.verify(&evidence.package);
+    let package = manifest.package.verify(package_observation);
     results.insert(
         package_node.id,
         NodeResult {
@@ -135,7 +180,7 @@ fn collect_results(
             .by_label(&file_label)
             .ok_or_else(|| IntegrityError::InvalidGraph(format!("missing node '{file_label}'")))?;
 
-        let Some(bytes) = evidence.dex_files.get(&dex.name) else {
+        let Some(bytes) = entry_bytes(&dex.name) else {
             results.insert(
                 file_node.id,
                 NodeResult {
@@ -161,7 +206,7 @@ fn collect_results(
             continue;
         };
 
-        let checks = dex.verify(bytes)?;
+        let checks = dex.verify(&bytes)?;
         for check in checks {
             let label = if check.label == "file" {
                 file_label.clone()
@@ -188,7 +233,7 @@ fn collect_results(
     }
 
     for artifact in &manifest.artifacts {
-        collect_artifact_result(manifest, evidence, artifact, &mut results)?;
+        collect_artifact_result(manifest, entry_bytes, artifact, &mut results)?;
     }
 
     if results.len() != manifest.graph.nodes.len() {
@@ -211,7 +256,7 @@ fn collect_results(
 
 fn collect_artifact_result(
     manifest: &IntegrityManifest,
-    evidence: &IntegrityEvidence,
+    entry_bytes: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
     artifact: &ArtifactIntegrity,
     results: &mut BTreeMap<Sha256Digest, NodeResult>,
 ) -> Result<()> {
@@ -225,7 +270,7 @@ fn collect_artifact_result(
         .by_label(&label)
         .ok_or_else(|| IntegrityError::InvalidGraph(format!("missing node '{label}'")))?;
 
-    let Some(bytes) = evidence.artifacts.get(&artifact.path) else {
+    let Some(bytes) = entry_bytes(&artifact.path) else {
         results.insert(
             node.id,
             NodeResult {
@@ -237,7 +282,7 @@ fn collect_artifact_result(
         return Ok(());
     };
 
-    let check = artifact.verify(bytes)?;
+    let check = artifact.verify(&bytes)?;
     results.insert(
         node.id,
         NodeResult {

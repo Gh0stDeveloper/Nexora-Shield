@@ -141,8 +141,8 @@ fn clean_apk_reverifies_clean_and_records_startup_evidence() {
     let guard = RuntimeApkGuard::verify(
         &fixture.apk_path,
         &fixture.image,
-        fixture.certificate.clone(),
-        fixture.package.clone(),
+        &fixture.certificate,
+        &fixture.package,
     )
     .expect("startup guard verifies");
     assert_eq!(guard.r6_response, Some(ModuleResponse::Close));
@@ -160,8 +160,8 @@ fn clean_apk_reverifies_clean_and_records_startup_evidence() {
     let evidence = reverify(
         &fixture.apk_path,
         &fixture.image,
-        fixture.certificate.clone(),
-        fixture.package.clone(),
+        &fixture.certificate,
+        &fixture.package,
         ModuleResponse::Close,
     );
     assert_eq!(evidence.check, R6Check::Reverify);
@@ -188,8 +188,8 @@ fn tampered_artifact_fails_reverification_with_recorded_failure() {
     let evidence = reverify(
         &fixture.apk_path,
         &fixture.image,
-        fixture.certificate.clone(),
-        fixture.package.clone(),
+        &fixture.certificate,
+        &fixture.package,
         ModuleResponse::Notify,
     );
     assert_eq!(evidence.check, R6Check::Reverify);
@@ -216,8 +216,8 @@ fn guard_signed_by_wrong_key_fails_reverification() {
     let evidence = reverify(
         &fixture.apk_path,
         &fixture.image,
-        fixture.certificate.clone(),
-        fixture.package.clone(),
+        &fixture.certificate,
+        &fixture.package,
         ModuleResponse::Close,
     );
     assert!(!evidence.clean, "evidence: {evidence:?}");
@@ -244,8 +244,8 @@ fn manifest_without_r6_exposes_no_live_verification() {
     let guard = RuntimeApkGuard::verify(
         &fixture.apk_path,
         &fixture.image,
-        fixture.certificate.clone(),
-        fixture.package.clone(),
+        &fixture.certificate,
+        &fixture.package,
     )
     .expect("startup guard verifies");
     assert_eq!(guard.r6_response, None);
@@ -451,4 +451,119 @@ fn put_u32(output: &mut [u8], offset: usize, value: u32) {
 
 fn put_u16(output: &mut [u8], offset: usize, value: u16) {
     output[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Regression: a guarded entry larger than 64 MiB must verify.
+///
+/// A native container asset aggregates every sealed library of one
+/// ABI into a single entry — `GhostNexoraVPN` 1.0.84's arm64-v8a
+/// libraries total ~83.5 MiB (each library individually under the
+/// 64 MiB single-library bound). `RuntimeApkGuard::verify` capped
+/// every entry read at 64 MiB, so a Maximum-protected build of
+/// that APK failed its own integrity graph after signing ("signed
+/// final APK failed its actual integrity graph"), and the same
+/// check would have failed at startup on device. The per-entry
+/// cap is now the shared guard budget; the decoded total and
+/// every digest are still verified, as the tampered case proves.
+#[test]
+fn guarded_entry_larger_than_64_mib_verifies_and_tampering_still_fails() {
+    let key = SigningKey::from_bytes(&[71; 32]);
+    // Just past the old 64 MiB entry cap.
+    let container: Vec<u8> = vec![0x5a; 64 * 1024 * 1024 + 12_345];
+
+    let clean = large_entry_fixture("large-entry-clean", &container, &container, &key);
+    let guard = RuntimeApkGuard::verify(
+        &clean.apk_path,
+        &clean.image,
+        &clean.certificate,
+        &clean.package,
+    )
+    .expect("guard with a >64 MiB container entry verifies");
+    assert!(guard.checks_verified > 0);
+
+    let mut tampered = container.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let tampered_fixture = large_entry_fixture("large-entry-tampered", &container, &tampered, &key);
+    assert!(
+        RuntimeApkGuard::verify(
+            &tampered_fixture.apk_path,
+            &tampered_fixture.image,
+            &tampered_fixture.certificate,
+            &tampered_fixture.package,
+        )
+        .is_err(),
+        "a tampered >64 MiB entry must still fail the integrity graph"
+    );
+}
+
+/// Like `fixture`, but the single artifact is a native-container
+/// entry: the manifest hashes `manifest_bytes`, the APK ships
+/// `shipped_bytes` (tamper by passing different bytes).
+fn large_entry_fixture(
+    name: &str,
+    manifest_bytes: &[u8],
+    shipped_bytes: &[u8],
+    guard_key: &SigningKey,
+) -> Fixture {
+    const CONTAINER: &str = "assets/nexora-shield/native/native-arm64-v8a.dat";
+    let dex_bytes = build_test_dex("Ldev/nexora/integrity/Main;", "run");
+    let certificate_binding =
+        CertificateBinding::new(CertificatePolicy::ExactCurrent, [signer()], [])
+            .expect("certificate binding");
+    let package_binding = PackageBinding::new(APP_ID, 42, None).expect("package binding");
+    let dex = DexIntegrity::build("classes.dex", &dex_bytes, DEFAULT_DEX_CHUNK_BYTES)
+        .expect("DEX integrity");
+    let container_integrity =
+        ArtifactIntegrity::build(CONTAINER, ArtifactKind::Resource, manifest_bytes)
+            .expect("container integrity");
+    let manifest = IntegrityManifest::build(IntegrityManifestInput {
+        build_id: BUILD_ID.into(),
+        certificate: certificate_binding,
+        package: package_binding,
+        dex_files: vec![dex],
+        artifacts: vec![container_integrity],
+        distribution: DistributionConfig::new(b"r6-distribution-seed".to_vec(), 5, 2),
+        response_policy: ResponsePolicy::default(),
+        applied_modules: Vec::new(),
+        validation_mode: ValidationMode::Local,
+        signed_libraries: Vec::new(),
+        watchdog_interval_seconds: 0,
+        region_interval_seconds: 0,
+    })
+    .expect("integrity manifest");
+    let runtime_policy = serde_json::to_vec(&PolicySpec::default()).expect("runtime policy");
+    let payload = ApkGuardPayload {
+        schema: 1,
+        manifest,
+        runtime_policy: runtime_policy.clone(),
+    };
+    let guard_bytes = SignedApkGuard::sign(&payload, guard_key).expect("sign guard");
+
+    let pinned = SigningKey::from_bytes(&[71; 32]);
+    let binding = serde_json::to_vec(&(&signer(), 42_u64, &runtime_policy)).expect("binding");
+    let image = RuntimeImage {
+        schema: 2,
+        application_id: APP_ID.to_owned(),
+        build_id: BUILD_ID.to_owned(),
+        entries: Vec::new(),
+        guard_key: Some(pinned.verifying_key().to_bytes()),
+        guard_binding: Some(Sha256Digest::of(&binding).0),
+    };
+
+    let apk = stored_zip(&[
+        (apk_guard_path().as_str(), &guard_bytes),
+        ("classes.dex", &dex_bytes),
+        (CONTAINER, shipped_bytes),
+    ]);
+    let apk_path =
+        std::env::temp_dir().join(format!("nexora-r6-{name}-{}.apk", std::process::id()));
+    std::fs::write(&apk_path, apk).expect("write fixture APK");
+
+    Fixture {
+        apk_path,
+        image,
+        certificate: CertificateObservation::new([signer()], []).expect("certificate observation"),
+        package: PackageObservation::new(APP_ID, 42, None).expect("package observation"),
+    }
 }

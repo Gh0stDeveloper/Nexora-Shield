@@ -787,10 +787,13 @@ impl JobServer {
         // cannot be read here leaves the facts unknown and
         // the protector fails closed on it later, exactly
         // as before; a readable directBootAware manifest
-        // fails validation here with its exact error.
+        // validates with the neutralization warning naming
+        // each component (the protector rewrites the
+        // attribute to "false"; nothing starts pre-unlock).
         if let Some(facts) = preflight_process_facts(&dir.join("input.apk")) {
             selection.context.declared_processes = Some(facts.secondary_processes);
             selection.context.direct_boot_aware = Some(facts.direct_boot_aware);
+            selection.context.direct_boot_components = Some(facts.direct_boot_components);
         }
         let validation = validate_selection_request(&selection);
         if !validation.valid {

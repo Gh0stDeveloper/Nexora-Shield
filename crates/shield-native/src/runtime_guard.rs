@@ -6,8 +6,8 @@ use crate::obfuscated_messages::{
 use crate::{RuntimeError, RuntimeImage};
 use nexora_shield_integrity::ArtifactKind;
 use nexora_shield_integrity::{
-    apk_guard_path, CertificateObservation, IntegrityEvidence, IntegrityVerifier, ModuleResponse,
-    PackageObservation, Sha256Digest, SignedApkGuard, ValidationMode, MAX_APK_GUARD_BYTES,
+    apk_guard_path, CertificateObservation, IntegrityVerifier, ModuleResponse, PackageObservation,
+    Sha256Digest, SignedApkGuard, ValidationMode, MAX_APK_GUARD_BYTES, MAX_GUARD_DECODED_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
@@ -15,7 +15,7 @@ use nexora_shield_rasp::{
     HookInjectionObservation, ModuleObservation, ModuleOutcome, PolicySpec, RaspModule,
     RaspModuleConfig, ResponseDecision, RiskAssessment, SignalSet,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 #[derive(Debug)]
 pub struct RuntimeApkGuard {
@@ -63,8 +63,8 @@ impl RuntimeApkGuard {
     pub fn verify(
         path: &Path,
         image: &RuntimeImage,
-        certificate: CertificateObservation,
-        package: PackageObservation,
+        certificate: &CertificateObservation,
+        package: &PackageObservation,
     ) -> Result<Self, RuntimeError> {
         let public = image
             .guard_key
@@ -98,15 +98,32 @@ impl RuntimeApkGuard {
         {
             return Err(failed());
         }
+        // Inventory first, from names alone: the APK must carry
+        // exactly the guarded entries (plus the guard entry and
+        // legacy signature entries) — no extra, no missing, no
+        // duplicate. Only then are bytes pulled, one entry at a
+        // time through `verify_with`, and dropped after each
+        // check: peak memory is the largest single entry, never
+        // the whole guarded payload held at once as the old
+        // evidence map did. The total is the shared guard budget
+        // (`MAX_GUARD_DECODED_BYTES`, a work bound — see its
+        // definition); past it the closure starves the verifier,
+        // which fails closed as a mismatch.
+        //
+        // The per-entry read cap is that same budget, NOT the
+        // 64 MiB single-library bound: a native container asset
+        // aggregates every sealed library of one ABI into one
+        // entry (GhostNexoraVPN 1.0.84: ~83.5 MiB for arm64-v8a,
+        // ~79.7 MiB for armeabi-v7a, each library individually
+        // under 64 MiB), so a 64 MiB entry cap made every such
+        // APK fail its own integrity graph after signing — and
+        // would have failed the same check at startup on device.
+        // The budget still bounds the work: entries are pulled
+        // one at a time, their decoded total must stay within
+        // `MAX_GUARD_DECODED_BYTES`, and every entry's digest is
+        // verified exactly as before.
         let expected = payload.inventory();
         let mut observed = std::collections::BTreeSet::new();
-        let mut total = 0usize;
-        let mut evidence = IntegrityEvidence {
-            certificate,
-            package,
-            dex_files: BTreeMap::new(),
-            artifacts: BTreeMap::new(),
-        };
         for entry in &directory.entries {
             if entry.name == guard_path || is_legacy_signature_entry(&entry.name) {
                 continue;
@@ -114,21 +131,27 @@ impl RuntimeApkGuard {
             if !expected.contains(entry.name.as_str()) || !observed.insert(entry.name.as_str()) {
                 return Err(failed());
             }
-            let bytes = read_decoded_entry(path, entry, 64 * 1024 * 1024).map_err(|_| failed())?;
-            total = total.checked_add(bytes.len()).ok_or_else(failed)?;
-            if total > 256 * 1024 * 1024 {
-                return Err(failed());
-            }
-            if manifest.dex_files.iter().any(|dex| dex.name == entry.name) {
-                evidence.dex_files.insert(entry.name.clone(), bytes);
-            } else {
-                evidence.artifacts.insert(entry.name.clone(), bytes);
-            }
         }
         if observed != expected {
             return Err(failed());
         }
-        let verdict = IntegrityVerifier::verify_all(manifest, &evidence).map_err(|_| failed())?;
+        let by_name: std::collections::BTreeMap<&str, &nexora_shield_package::ZipEntry> = directory
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry))
+            .collect();
+        let mut total: u64 = 0;
+        let verdict = IntegrityVerifier::verify_with(manifest, certificate, package, &mut |name| {
+            let entry = by_name.get(name).copied()?;
+            let entry_cap = usize::try_from(MAX_GUARD_DECODED_BYTES).unwrap_or(usize::MAX);
+            let bytes = read_decoded_entry(path, entry, entry_cap).ok()?;
+            total = total.checked_add(u64::try_from(bytes.len()).ok()?)?;
+            if total > MAX_GUARD_DECODED_BYTES {
+                return None;
+            }
+            Some(bytes)
+        })
+        .map_err(|_| failed())?;
         if !verdict.clean || verdict.checks_passed != verdict.checks_total {
             return Err(failed());
         }

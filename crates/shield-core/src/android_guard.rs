@@ -7,6 +7,7 @@ use nexora_shield_integrity::{
     apk_guard_path, ApkGuardPayload, ArtifactIntegrity, ArtifactKind, CertificateBinding,
     CertificatePolicy, DexIntegrity, DistributionConfig, IntegrityManifest, IntegrityManifestInput,
     PackageBinding, ResponsePolicy, Sha256Digest, SignedApkGuard, DEFAULT_DEX_CHUNK_BYTES,
+    MAX_GUARD_DECODED_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{CompiledPolicy, PolicyMode, PolicySpec};
@@ -303,31 +304,42 @@ impl AndroidRuntimePlan {
             .iter()
             .map(|e| e.name.as_str())
             .collect::<BTreeSet<_>>();
-        let mut payloads = Vec::new();
-        for entry in &directory.entries {
-            if is_legacy_signature_entry(&entry.name) || deletions.contains(&entry.name) {
-                continue;
-            }
-            let bytes = if let Some(bytes) = replacements.get(&entry.name) {
-                bytes.clone()
-            } else {
-                read_decoded_entry(&source, entry, 64 * 1024 * 1024)?
-            };
-            payloads.push((entry.name.clone(), bytes));
-        }
         if additions
             .keys()
             .any(|name| original_names.contains(name.as_str()))
         {
             return Err(refuse("guard addition collision"));
         }
-        payloads.extend(
-            additions
-                .iter()
-                .map(|(name, bytes)| (name.clone(), bytes.clone())),
-        );
-        let signed_libraries = signed_library_names(&payloads)?;
-        let (dex_files, artifacts) = guard_artifacts(payloads)?;
+        // Stream the guarded payload one entry at a time: hash,
+        // record, drop. The old code materialised every payload
+        // (cloning replacements and additions on top of the copies
+        // staging already holds), so peak memory grew with the
+        // whole decoded APK and the budget had to double as a
+        // memory cap. Now the budget counts exactly what enters
+        // the final APK under the guard — surviving source entries
+        // at their staged (replacement) size, plus additions
+        // (runtime library per shipped ABI, helper/stub DEX,
+        // packed assets, native containers) — and nothing else:
+        // deleted entries, legacy signature entries and the guard
+        // entry itself (added below, never self-hashed) do not
+        // count. See `MAX_GUARD_DECODED_BYTES` for why the total
+        // is a work bound, not a memory bound.
+        let mut guard_payload = GuardPayload::new(MAX_GUARD_DECODED_BYTES);
+        for entry in &directory.entries {
+            if is_legacy_signature_entry(&entry.name) || deletions.contains(&entry.name) {
+                continue;
+            }
+            if let Some(bytes) = replacements.get(&entry.name) {
+                guard_payload.feed(&entry.name, bytes)?;
+            } else {
+                let bytes = read_decoded_entry(&source, entry, 64 * 1024 * 1024)?;
+                guard_payload.feed(&entry.name, &bytes)?;
+            }
+        }
+        for (name, bytes) in additions.iter() {
+            guard_payload.feed(name, bytes)?;
+        }
+        let (dex_files, artifacts, signed_libraries) = guard_payload.finish();
         let mut manifest = IntegrityManifest::build(IntegrityManifestInput {
             build_id: self.image.build_id.clone(),
             certificate: CertificateBinding::new(
@@ -388,54 +400,43 @@ impl AndroidRuntimePlan {
     }
 }
 
-/// Fase 1 Grupo 2 (R3): the signed native-library basenames
-/// for the guard manifest, from the exact payloads the guard
-/// covers: every plaintext `lib/<abi>/*.so` entry (the runtime
-/// library included) plus, for each native container asset,
-/// every sealed entry's SONAME and entry basename — a sealed
-/// library loads under its SONAME (memfd registration / code
-/// cache file), so both names are signed. A container that
-/// does not parse refuses the guard: signing a library list
-/// that silently omits sealed libraries would make R3
-/// false-positive on the app's own code.
-fn signed_library_names(payloads: &[(String, Vec<u8>)]) -> Result<Vec<String>> {
-    let mut names = BTreeSet::new();
-    for (name, bytes) in payloads {
-        if name.starts_with("lib/") && name.to_ascii_lowercase().ends_with(".so") {
-            if let Some(base) = name.rsplit('/').next() {
-                names.insert(base.to_owned());
-            }
-        }
-        if crate::native_container::is_native_container_asset(name) {
-            let directory = crate::native_container::parse_native_container(bytes)
-                .map_err(|_| refuse("native container directory does not parse for guard"))?;
-            for entry in directory.entries {
-                names.insert(entry.soname);
-                if let Some(base) = entry.entry.rsplit('/').next() {
-                    names.insert(base.to_owned());
-                }
-            }
-        }
-    }
-    Ok(names.into_iter().collect())
+/// Streaming accumulator for the guarded payload: feed each
+/// final entry's bytes once, keep only digests. Peak memory is
+/// the largest single entry fed (source entries are capped at
+/// 64 MiB decoded by the caller; replacements/additions are
+/// already resident in staging and are borrowed, not cloned)
+/// plus the digest lists.
+struct GuardPayload {
+    limit: u64,
+    total: u64,
+    dex_files: Vec<DexIntegrity>,
+    artifacts: Vec<ArtifactIntegrity>,
+    signed_libraries: BTreeSet<String>,
 }
 
-fn guard_artifacts(
-    payloads: Vec<(String, Vec<u8>)>,
-) -> Result<(Vec<DexIntegrity>, Vec<ArtifactIntegrity>)> {
-    let mut dex_files = Vec::new();
-    let mut artifacts = Vec::new();
-    let mut total = 0usize;
-    for (name, bytes) in payloads {
-        total = total
-            .checked_add(bytes.len())
+impl GuardPayload {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            total: 0,
+            dex_files: Vec::new(),
+            artifacts: Vec::new(),
+            signed_libraries: BTreeSet::new(),
+        }
+    }
+
+    fn feed(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.total = self
+            .total
+            .checked_add(u64::try_from(bytes.len()).map_err(|_| refuse("guard budget overflow"))?)
             .ok_or_else(|| refuse("guard budget overflow"))?;
-        if total > 256 * 1024 * 1024 {
+        if self.total > self.limit {
             return Err(refuse("guard decoded APK budget exceeded"));
         }
-        if canonical_dex_index(&name).is_some() {
-            dex_files.push(
-                DexIntegrity::build(name, &bytes, DEFAULT_DEX_CHUNK_BYTES)
+        self.collect_signed_library_names(name, bytes)?;
+        if canonical_dex_index(name).is_some() {
+            self.dex_files.push(
+                DexIntegrity::build(name, bytes, DEFAULT_DEX_CHUNK_BYTES)
                     .map_err(|_| refuse("invalid guard DEX"))?,
             );
         } else {
@@ -444,13 +445,51 @@ fn guard_artifacts(
             } else {
                 ArtifactKind::Resource
             };
-            artifacts.push(
-                ArtifactIntegrity::build(name, kind, &bytes)
+            self.artifacts.push(
+                ArtifactIntegrity::build(name, kind, bytes)
                     .map_err(|_| refuse("unsupported guard artifact"))?,
             );
         }
+        Ok(())
     }
-    Ok((dex_files, artifacts))
+
+    /// Fase 1 Grupo 2 (R3): the signed native-library basenames
+    /// for the guard manifest, collected from the exact payloads
+    /// the guard covers: every plaintext `lib/<abi>/*.so` entry
+    /// (the runtime library included) plus, for each native
+    /// container asset, every sealed entry's SONAME and entry
+    /// basename — a sealed library loads under its SONAME (memfd
+    /// registration / code cache file), so both names are
+    /// signed. A container that does not parse refuses the
+    /// guard: signing a library list that silently omits sealed
+    /// libraries would make R3 false-positive on the app's own
+    /// code.
+    fn collect_signed_library_names(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if name.starts_with("lib/") && name.to_ascii_lowercase().ends_with(".so") {
+            if let Some(base) = name.rsplit('/').next() {
+                self.signed_libraries.insert(base.to_owned());
+            }
+        }
+        if crate::native_container::is_native_container_asset(name) {
+            let directory = crate::native_container::parse_native_container(bytes)
+                .map_err(|_| refuse("native container directory does not parse for guard"))?;
+            for entry in directory.entries {
+                self.signed_libraries.insert(entry.soname);
+                if let Some(base) = entry.entry.rsplit('/').next() {
+                    self.signed_libraries.insert(base.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> (Vec<DexIntegrity>, Vec<ArtifactIntegrity>, Vec<String>) {
+        (
+            self.dex_files,
+            self.artifacts,
+            self.signed_libraries.into_iter().collect(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -481,6 +520,43 @@ mod tests {
         assert!(!SigningKey::from_bytes(&first).verifying_key().is_weak());
         assert!(!SigningKey::from_bytes(&second).verifying_key().is_weak());
         Ok(())
+    }
+
+    #[test]
+    fn guard_payload_counts_only_what_enters_and_streams() -> Result<()> {
+        // Budget is over the entries actually fed (the final
+        // APK's guarded payload): three 100-byte entries fit a
+        // 300-byte limit exactly, the next byte refuses. Deleted
+        // and legacy-signature entries never reach `feed` (see
+        // `add_guard`), so they cannot consume budget.
+        let mut payload = GuardPayload::new(300);
+        payload.feed("assets/a.bin", &[1u8; 100])?;
+        payload.feed("lib/arm64-v8a/libfoo.so", &[2u8; 100])?;
+        payload.feed("lib/arm64-v8a/libnexora_runtime.so", &[3u8; 100])?;
+        let error = payload
+            .feed("assets/b.bin", &[4u8; 1])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("guard decoded APK budget exceeded"));
+        let (dex_files, artifacts, signed_libraries) = payload.finish();
+        assert_eq!(dex_files.len(), 0);
+        assert_eq!(artifacts.len(), 3);
+        // Signed library names come from the same streamed pass.
+        assert_eq!(
+            signed_libraries,
+            vec!["libfoo.so".to_owned(), "libnexora_runtime.so".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guard_budget_covers_large_legitimate_apks() {
+        // The 290 MiB multi-ABI VPN from the multiprocess report
+        // must fit with headroom; the cap is a work bound now
+        // that both sides stream (see MAX_GUARD_DECODED_BYTES).
+        const { assert!(MAX_GUARD_DECODED_BYTES > 290 * 1024 * 1024) };
+        assert_eq!(MAX_GUARD_DECODED_BYTES, 1024 * 1024 * 1024);
     }
 
     #[test]

@@ -66,18 +66,33 @@ use std::{
 /// exact file name per ABI.
 pub(crate) const RUNTIME_LIBRARY_FILE_NAME: &str = "libnexora_runtime.so";
 
-/// Android ABIs the production executor can ship a native runtime for.
+/// Android ABIs the protector can ship a native runtime for.
 ///
-/// ABI POLICY (round 5): the executor builds one `.so` per ABI
-/// present in the input APK (`executor_abis`), fingerprint-verified
-/// against the frozen runtime image. Any `lib/<abi>/` entry outside
-/// this set is REJECTED with a specific reason — the executor never
-/// silently drops an ABI the app ships, and never ships a `.so` for an
-/// ABI the app does not use. An input with no `lib/` entries at all gets
-/// all four ABIs (the app could run on any of them; this matches the integrated
-/// lane, which always builds all four). A host x86-64 `.so` is never a
-/// substitute: the native build only runs the NDK cross compilers, and
-/// fails closed when they are unavailable (see `NativeToolchain`).
+/// ABI POLICY (round 5, narrowed to present-ABIs-only): the
+/// runtime library is built and injected ONLY for the ABIs
+/// really present in the input APK — a `lib/<abi>/` directory
+/// carrying at least one `.so` (`executor_abis` /
+/// `abis_in_names`) — fingerprint-verified against the frozen
+/// runtime image. A bare `lib/<abi>/` directory entry or a
+/// non-`.so` file under it is not an ABI presence and injects
+/// nothing. Both lanes follow the same rule (executor and
+/// integrated): no lane builds or ships a `.so` for an ABI the
+/// app does not use, so a single-ABI app no longer grows three
+/// dead runtime libraries (size, guard budget, build time).
+/// An input with no native libraries at all gets exactly one
+/// ABI, `AndroidAbi::DEFAULT_WHEN_NO_NATIVE` (arm64-v8a): the
+/// guard still needs a native runtime to load, and arm64-v8a
+/// is the ABI of effectively every current Android device —
+/// the honest trade-off is that such an app, previously
+/// installable everywhere, now only runs where arm64-v8a code
+/// runs (no armeabi-v7a-only or `x86_64` emulator run); shipping
+/// four runtimes "just in case" is what this policy removes.
+/// A `lib/<abi>/*.so` for an ABI outside this set is REJECTED
+/// with a specific reason — the protector never silently drops
+/// an ABI the app ships. A host x86-64 `.so` is never a
+/// substitute: the native build only runs the NDK cross
+/// compilers for the ABIs being shipped, and fails closed when
+/// they are unavailable (see `NativeToolchain`).
 ///
 /// `AndroidAbi` is the single source of truth for the supported set:
 /// the eligibility gate (`check_o1_eligibility`), the ABI inventory
@@ -95,7 +110,14 @@ pub enum AndroidAbi {
 
 impl AndroidAbi {
     /// All supported ABIs, in the deterministic build order.
+    /// The supported set only — never the shipped set: what
+    /// ships is the input APK's present ABIs (see the policy on
+    /// `AndroidAbi`).
     pub const ALL: [Self; 4] = [Self::Arm64, Self::ArmV7, Self::X86_64, Self::X86];
+
+    /// The single ABI injected when the input APK carries no
+    /// native libraries at all (see the policy on `AndroidAbi`).
+    pub const DEFAULT_WHEN_NO_NATIVE: Self = Self::Arm64;
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -688,20 +710,20 @@ impl AndroidRuntimePlan {
         )
     }
 
-    /// ABIs the executor must ship a native runtime for, from the input
-    /// APK's own `lib/` inventory. Any ABI outside
-    /// `{arm64-v8a, armeabi-v7a, x86_64, x86}` is rejected with a specific reason; an input
-    /// with no `lib/` entries gets all four ABIs (see `AndroidAbi`).
+    /// ABIs the protector must ship a native runtime for, from
+    /// the input APK's own `lib/<abi>/*.so` inventory — only the
+    /// ABIs really present, or exactly
+    /// `AndroidAbi::DEFAULT_WHEN_NO_NATIVE` when the input
+    /// carries no native libraries (see `AndroidAbi`). Both
+    /// lanes resolve through here, so build, staging and final
+    /// verification can never disagree on the shipped set. Any
+    /// `.so` ABI outside `{arm64-v8a, armeabi-v7a, x86_64, x86}`
+    /// is rejected with a specific reason.
     /// # Errors
     /// Rejects an input ABI without a matching runtime.
     pub fn executor_abis(&self) -> Result<BTreeSet<AndroidAbi>> {
         let directory = read_zip_directory(&self.snapshot.path())?;
-        let abis = abis_in_names(directory.entries.iter().map(|entry| entry.name.as_str()))?;
-        if abis.is_empty() {
-            Ok(AndroidAbi::ALL.into_iter().collect())
-        } else {
-            Ok(abis)
-        }
+        resolve_input_abis(directory.entries.iter().map(|entry| entry.name.as_str()))
     }
 
     /// Pre-check every hook injection site before staging starts.
@@ -744,9 +766,8 @@ impl AndroidRuntimePlan {
         validate_hook_site_names(&names, self.guard.is_some(), abis, helper_dex.as_deref())
     }
 
-    /// Executor staging: `stage_in_transaction` with the ABI policy of
-    /// the input APK instead of the integrated lane's fixed four-ABI
-    /// set, plus the hook-site pre-check. All other guarantees are the
+    /// Executor staging: `stage_in_transaction` plus the
+    /// hook-site pre-check. All other guarantees are the
     /// same: verified smali round-trip, exact-payload rebuild, staged
     /// APK re-verification, and removal of the destination on failure.
     /// # Errors
@@ -760,7 +781,7 @@ impl AndroidRuntimePlan {
     ) -> Result<RuntimeStageEvidence> {
         let abis = self.executor_abis()?;
         self.validate_executor_hook_sites(&abis)?;
-        self.stage_inner(destination, tools, native_directory, Some(&abis))
+        self.stage_inner(destination, tools, native_directory, &abis)
     }
 
     /// Executor asset protection: validates every resource path first —
@@ -1282,14 +1303,17 @@ impl AndroidRuntimePlan {
         tools: &SmaliTools,
         native_directory: &Path,
     ) -> Result<RuntimeStageEvidence> {
-        // Integrated lane: fixed four-ABI set, no executor pre-checks.
-        // Byte-identical behaviour to the pre-executor code.
-        self.stage_inner(destination, tools, native_directory, None)
+        // Integrated lane: same present-ABIs-only policy as the
+        // executor (derived from this plan's input snapshot),
+        // just without the executor hook-site pre-checks.
+        let abis = self.executor_abis()?;
+        self.stage_inner(destination, tools, native_directory, &abis)
     }
 
-    /// Shared staging core. `abis == None` is the integrated lane
-    /// (all four ABIs, always); `Some(set)` is the executor (per-input ABIs).
-    /// Everything else — destination isolation, smali round-trip, guard,
+    /// Shared staging core. `abis` is the shipped set from
+    /// `executor_abis` (present ABIs only, or the documented
+    /// default); both lanes pass exactly that set. Everything
+    /// else — destination isolation, smali round-trip, guard,
     /// exact-payload verification — is identical for both lanes.
     #[allow(clippy::too_many_lines)]
     fn stage_inner(
@@ -1297,7 +1321,7 @@ impl AndroidRuntimePlan {
         destination: &Path,
         tools: &SmaliTools,
         native_directory: &Path,
-        abis: Option<&BTreeSet<AndroidAbi>>,
+        abis: &BTreeSet<AndroidAbi>,
     ) -> Result<RuntimeStageEvidence> {
         let normalized = crate::production::normalized_destination(destination)?;
         if fs::symlink_metadata(destination).is_ok()
@@ -2396,8 +2420,8 @@ fn protect_binding(
 
 type RuntimePayloads = BTreeMap<String, Vec<u8>>;
 
-/// Load and fingerprint-check the native runtime libraries for `abis`
-/// (`None` = the integrated lane's fixed four-ABI set). Each library
+/// Load and fingerprint-check the native runtime libraries for
+/// `abis` — exactly the shipped set, never a superset. Each library
 /// must carry the frozen runtime commitment marker exactly once,
 /// carry no static JNI exports and expose `JNI_OnLoad` (round 11
 /// Fase C tarea 2: the natives are registered with
@@ -2410,16 +2434,12 @@ type RuntimePayloads = BTreeMap<String, Vec<u8>>;
 fn native_inputs_for(
     native_directory: &Path,
     fingerprint: &str,
-    abis: Option<&BTreeSet<AndroidAbi>>,
+    abis: &BTreeSet<AndroidAbi>,
 ) -> Result<(RuntimePayloads, BTreeMap<String, String>)> {
     let marker = format!("NEXORA_RUNTIME_V1:{fingerprint}");
     let mut additions = BTreeMap::new();
     let mut native_hashes = BTreeMap::new();
-    let wanted: BTreeSet<AndroidAbi> = match abis {
-        Some(set) => set.clone(),
-        None => AndroidAbi::ALL.into_iter().collect(),
-    };
-    for abi in wanted {
+    for abi in abis.iter().copied() {
         let name = abi.library_entry();
         let path = native_directory
             .join(abi.name())
@@ -2457,26 +2477,60 @@ fn native_inputs_for(
     Ok((additions, native_hashes))
 }
 
-/// ABIs present in an APK entry inventory, from `lib/<abi>/` prefixes.
-/// A `lib/<abi>/` entry outside `{arm64-v8a, armeabi-v7a, x86_64, x86}`
-/// is refused with a specific reason; a bare `lib/` directory entry carries no ABI.
+/// Whether an APK entry name is a real native library under
+/// `lib/<abi>/`: a `.so` file (extension case-insensitive, as
+/// the foreign-library inventory treats it) with a non-empty
+/// file name below the ABI directory. Bare directory entries
+/// (`lib/`, `lib/arm64-v8a/`) and non-`.so` files are not ABI
+/// presences. Returns the ABI directory name.
+pub(crate) fn native_library_abi(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("lib/")?;
+    let (abi, file) = rest.split_once('/')?;
+    if abi.is_empty() || file.is_empty() || file.ends_with('/') {
+        return None;
+    }
+    let base = file.rsplit('/').next().unwrap_or("");
+    // `.so` alone is an extension with no library name.
+    if base.len() <= 3 || !base.to_ascii_lowercase().ends_with(".so") {
+        return None;
+    }
+    Some(abi)
+}
+
+/// ABIs really present in an APK entry inventory: the
+/// `lib/<abi>/` directories carrying at least one `.so` (see
+/// `native_library_abi`). A `.so` under an ABI outside
+/// `{arm64-v8a, armeabi-v7a, x86_64, x86}` is refused with a
+/// specific reason; non-`.so` entries under `lib/` carry no ABI
+/// and are ignored, whatever directory they sit in.
 fn abis_in_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<BTreeSet<AndroidAbi>> {
     let mut abis = BTreeSet::new();
     for name in names {
-        if let Some(rest) = name.strip_prefix("lib/") {
-            let abi = rest.split('/').next().unwrap_or("");
-            if abi.is_empty() {
-                continue;
-            }
-            let abi = AndroidAbi::from_name(abi).ok_or_else(|| {
-                refuse(&format!(
-                    "input APK contains ABI '{abi}' without a matching runtime; supported ABIs are arm64-v8a, armeabi-v7a, x86_64 and x86"
-                ))
-            })?;
-            abis.insert(abi);
-        }
+        let Some(abi) = native_library_abi(name) else {
+            continue;
+        };
+        let abi = AndroidAbi::from_name(abi).ok_or_else(|| {
+            refuse(&format!(
+                "input APK contains ABI '{abi}' without a matching runtime; supported ABIs are arm64-v8a, armeabi-v7a, x86_64 and x86"
+            ))
+        })?;
+        abis.insert(abi);
     }
     Ok(abis)
+}
+
+/// The shipped ABI set for an input inventory: the present ABIs,
+/// or exactly `AndroidAbi::DEFAULT_WHEN_NO_NATIVE` when the
+/// input carries no native libraries (see the policy on
+/// `AndroidAbi`). Pure over entry names so the policy is
+/// unit-testable without an APK fixture.
+fn resolve_input_abis<'a>(names: impl Iterator<Item = &'a str>) -> Result<BTreeSet<AndroidAbi>> {
+    let abis = abis_in_names(names)?;
+    if abis.is_empty() {
+        Ok(BTreeSet::from([AndroidAbi::DEFAULT_WHEN_NO_NATIVE]))
+    } else {
+        Ok(abis)
+    }
 }
 
 /// One third-party native library carried through the protection
@@ -2547,7 +2601,7 @@ pub struct ForeignNativeLibrary {
 /// Inventory every foreign native library in an APK, validating each
 /// one structurally (see `validate_foreign_library_bytes`).
 ///
-/// A `lib/<abi>/` entry for an ABI outside `AndroidAbi::from_name`
+/// A `lib/<abi>/*.so` for an ABI outside `AndroidAbi::from_name`
 /// is refused with a specific reason — the passthrough never silently
 /// drops an ABI the app ships. The Shield runtime library itself is
 /// not foreign (it is built and added by staging) and is skipped
@@ -2566,11 +2620,16 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
     let directory = read_zip_directory(path)?;
     let mut libraries = Vec::new();
     for entry in &directory.entries {
-        let Some(rest) = entry.name.strip_prefix("lib/") else {
-            continue;
-        };
-        let abi_name = rest.split('/').next().filter(|abi| !abi.is_empty());
-        let Some(abi_name) = abi_name else {
+        // Only a real `lib/<abi>/*.so` is a foreign library (see
+        // `native_library_abi`): bare directory entries and
+        // non-`.so` files under `lib/` are ignored, whatever
+        // directory they sit in — they are not an ABI presence
+        // and Android never loads them. The extension match is
+        // case-insensitive on purpose: the Android linker loads
+        // `libfoo.so`, and a `LIBFOO.SO` entry must be
+        // inventoried and validated like one, never silently
+        // skipped as "not a library".
+        let Some(abi_name) = native_library_abi(&entry.name) else {
             continue;
         };
         let abi = AndroidAbi::from_name(abi_name).ok_or_else(|| {
@@ -2578,18 +2637,6 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
                 "input APK contains ABI '{abi_name}' without a matching runtime; supported ABIs are arm64-v8a, armeabi-v7a, x86_64 and x86"
             ))
         })?;
-        // The extension match is case-insensitive on purpose: the
-        // Android linker loads `libfoo.so`, and a `LIBFOO.SO` entry
-        // must be inventoried and validated like one, never silently
-        // skipped as "not a library".
-        let is_shared_object = entry
-            .name
-            .rsplit('.')
-            .next()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("so"));
-        if !is_shared_object {
-            continue;
-        }
         if entry
             .name
             .rsplit('/')
@@ -3797,9 +3844,80 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(error.contains("input APK contains ABI 'mips' without a matching runtime"));
-        // No lib/ entries at all: the empty set (the caller expands it
-        // to all four ABIs; see `executor_abis`).
+        // No native libraries at all: the empty present set
+        // (`resolve_input_abis` applies the documented default).
         assert!(abis_in_names(["classes.dex"].into_iter())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shipped_abis_are_only_the_present_ones() -> Result<()> {
+        // Solo arm64: one runtime library ships, not four.
+        assert_eq!(
+            resolve_input_abis(
+                [
+                    "AndroidManifest.xml",
+                    "classes.dex",
+                    "lib/arm64-v8a/libfoo.so",
+                    "lib/arm64-v8a/libbar.so",
+                ]
+                .into_iter()
+            )?,
+            BTreeSet::from([AndroidAbi::Arm64])
+        );
+        // arm64 + x86_64: exactly those two.
+        assert_eq!(
+            resolve_input_abis(["lib/arm64-v8a/libfoo.so", "lib/x86_64/libfoo.so"].into_iter())?,
+            BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::X86_64])
+        );
+        // Sin nativas: the documented default, arm64-v8a alone.
+        assert_eq!(
+            resolve_input_abis(["AndroidManifest.xml", "classes.dex"].into_iter())?,
+            BTreeSet::from([AndroidAbi::Arm64])
+        );
+        assert_eq!(AndroidAbi::DEFAULT_WHEN_NO_NATIVE, AndroidAbi::Arm64);
+        // 3 ABI (the GhostNexoraVPN shape): all three present
+        // ABIs ship, x86 does not.
+        assert_eq!(
+            resolve_input_abis(
+                [
+                    "lib/arm64-v8a/libxray.so",
+                    "lib/armeabi-v7a/libxray.so",
+                    "lib/x86_64/libxray.so",
+                ]
+                .into_iter()
+            )?,
+            BTreeSet::from([AndroidAbi::Arm64, AndroidAbi::ArmV7, AndroidAbi::X86_64])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn abi_presence_requires_a_real_so() -> Result<()> {
+        // Directory entries and non-.so files under lib/<abi>/
+        // are not an ABI presence: they inject nothing, and an
+        // unsupported directory name without a .so rejects
+        // nothing either.
+        assert_eq!(
+            resolve_input_abis(
+                [
+                    "lib/",
+                    "lib/arm64-v8a/",
+                    "lib/x86_64/readme.txt",
+                    "lib/mips/notes.txt",
+                    "classes.dex",
+                ]
+                .into_iter()
+            )?,
+            BTreeSet::from([AndroidAbi::Arm64])
+        );
+        // A real .so under an unsupported ABI still refuses.
+        assert!(resolve_input_abis(["lib/mips/libfoo.so"].into_iter()).is_err());
+        // Extension case does not hide a library.
+        assert_eq!(
+            resolve_input_abis(["lib/x86_64/LIBFOO.SO"].into_iter())?,
+            BTreeSet::from([AndroidAbi::X86_64])
+        );
         Ok(())
     }
 

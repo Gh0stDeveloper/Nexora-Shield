@@ -132,7 +132,7 @@ Prints the versioned client catalog JSON to stdout, or writes it to <file> \
 fn print_client_validate_help() {
     println!(
         "USAGE:\n  nexora-shield client-validate [request.json|-]\n\n\
-Reads a selection request JSON (schema_version 1; stdin when the file is '-' \
+Reads a selection request JSON (schema_version 3; stdin when the file is '-' \
 or omitted), prints the validation result JSON to stdout and exits 0 when \
 the selection is valid, 2 when it is invalid (errors and warnings are in \
 the JSON), 1 on usage or I/O error."
@@ -146,9 +146,9 @@ mod tests {
 
     #[test]
     fn selection_validity_reads_the_fixed_result_shape() {
-        let valid = validate_selection_json(r#"{"schema_version":2,"preset":"standard"}"#);
+        let valid = validate_selection_json(r#"{"schema_version":3,"preset":"standard"}"#);
         assert!(selection_is_valid(&valid), "{valid}");
-        let invalid = validate_selection_json(r#"{"schema_version":2,"preset":"ultra"}"#);
+        let invalid = validate_selection_json(r#"{"schema_version":3,"preset":"ultra"}"#);
         assert!(!selection_is_valid(&invalid), "{invalid}");
         let malformed = validate_selection_json("not json");
         assert!(!selection_is_valid(&malformed), "{malformed}");

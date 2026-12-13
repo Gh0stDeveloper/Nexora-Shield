@@ -200,6 +200,23 @@ pub fn assess_method(
         if decode_sites == 0 && !config.opaque_predicates {
             return skipped("no planned string site in this method", 0, 0);
         }
+        // The linear path expands every planned `const-string` site
+        // inline, so a method carrying hundreds of sites (a big
+        // `<clinit>` string table, say) grows far past the
+        // branch-offset limit even though its original body is
+        // small. Refuse it here, before the string plan is rebuilt
+        // against the rewrite set: refusing only after emission
+        // (`rewrite_method`'s post-check) would leave the method
+        // untouched while its literals are already encoded in the
+        // plan, and verification then fails the whole DEX with
+        // "encoded string is still loaded by a const-string".
+        if estimated_new_size(code, None, plan, config) > u64::from(MAX_FLATTENED_INSNS) {
+            return skipped(
+                "rewritten method would exceed the branch-offset limit",
+                0,
+                decode_sites,
+            );
+        }
         return no_reason(0, decode_sites);
     }
     let Ok(cfg) = ControlFlowGraph::build(code) else {
@@ -215,7 +232,9 @@ pub fn assess_method(
     if cfg.blocks.len() < 2 && decode_sites == 0 && !config.opaque_predicates {
         return skipped("single basic block with no string site to decode", 1, 0);
     }
-    if estimated_new_size(code, &cfg, plan, config) > MAX_FLATTENED_INSNS {
+    if estimated_new_size(code, Some(cfg.blocks.len()), plan, config)
+        > u64::from(MAX_FLATTENED_INSNS)
+    {
         return skipped(
             "rewritten method would exceed the branch-offset limit",
             cfg.blocks.len(),
@@ -307,22 +326,68 @@ fn count_decode_sites(code: &CodeItem, plan: &StringObfuscationPlan) -> usize {
         .count()
 }
 
+/// Proven upper bound on the emitted size, in code units, of
+/// rewriting `code` under `config`/`plan`. `blocks` is the
+/// control-flow block count for the flattened path, `None` for the
+/// linear path.
+///
+/// This bound is load-bearing, not advisory: `assess_method` is the
+/// last refusal point before the string plan is rebuilt against the
+/// rewrite set, so a method it calls rewritable must actually emit
+/// within `MAX_FLATTENED_INSNS`. If emission could exceed the limit
+/// anyway, `rewrite_method` would return no code for a method whose
+/// literals the plan already encoded, leaving encoded strings loaded
+/// by untouched `const-string` sites. Every term below therefore
+/// over-counts:
+///
+/// * the original body at full `insns_size` (terminators the
+///   flattened path replaces, and the `const-string` widths the
+///   decode expansion replaces, are counted anyway);
+/// * entry moves: at most one two-unit move per parameter slot,
+///   plus the opaque sequence when enabled;
+/// * decode expansion per planned site at the indirect
+///   `new-array` width (`22 + 8 * chars`; the direct width is
+///   `12 + 8 * chars` — see `Emitter::decode_width`);
+/// * linear path: short gotos widen to three units, at most two
+///   extra units each;
+/// * flattened path: the eight-unit dispatcher prologue, at most
+///   ten stub units per block (a conditional terminator emits its
+///   own width plus two five-unit state stubs; goto/fall-through
+///   terminators add at most five), and the packed-switch payload
+///   (`4 + 2 * blocks`, plus at most one alignment nop).
+///
+/// Saturating arithmetic: a pathological DEX must read as "too
+/// large", never wrap around to "small".
 fn estimated_new_size(
     code: &CodeItem,
-    cfg: &ControlFlowGraph,
+    blocks: Option<usize>,
     plan: &StringObfuscationPlan,
     config: &FlowConfig,
-) -> u32 {
-    // Conservative upper bound: prologue + payload + per-block stubs +
-    // worst-case decode expansion for every planned site, plus the
-    // entry moves that restore the parameters (at most one move of two
-    // units per parameter slot).
-    let mut size = code.insns_size + 6 + 4 + 2 * cfg.blocks.len() as u32;
-    if config.opaque_predicates {
-        size += OPAQUE_SEQUENCE_LEN;
+) -> u64 {
+    let mut size = u64::from(code.insns_size)
+        .saturating_add(2 * u64::from(code.ins_size))
+        .saturating_add(if config.opaque_predicates {
+            u64::from(OPAQUE_SEQUENCE_LEN)
+        } else {
+            0
+        });
+    if let Some(blocks) = blocks {
+        let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+        size = size
+            .saturating_add(13)
+            .saturating_add(blocks.saturating_mul(12));
+    } else {
+        let widened_gotos = code
+            .instructions
+            .iter()
+            .filter(|instruction| matches!(instruction.opcode, 0x28 | 0x29))
+            .count();
+        size = size.saturating_add(
+            u64::try_from(widened_gotos)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2),
+        );
     }
-    size += 5 * cfg.blocks.len() as u32;
-    size += 2 * u32::from(code.ins_size);
     if config.decode_strings {
         for instruction in &code.instructions {
             if !matches!(instruction.opcode, 0x1a | 0x1b) {
@@ -334,7 +399,8 @@ fn estimated_new_size(
             let Some(encoded) = plan.encodings.get(&index) else {
                 continue;
             };
-            size += 8 * encoded.encoded.encode_utf16().count() as u32 + 22;
+            let chars = u64::try_from(encoded.encoded.encode_utf16().count()).unwrap_or(u64::MAX);
+            size = size.saturating_add(chars.saturating_mul(8).saturating_add(22));
         }
     }
     size

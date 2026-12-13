@@ -101,19 +101,12 @@ pub(super) fn final_guard(
     cert: Sha256Digest,
     version: u64,
     mode: PolicyMode,
+    expected_abis: &BTreeSet<AndroidAbi>,
     packing: Option<&PackingSchedule>,
 ) -> Result<usize> {
-    // Integrated lane: fixed four-ABI set (`AndroidAbi::ALL`, the same
-    // set `compile` builds). Byte-identical behaviour.
-    final_guard_for_abis(
-        apk,
-        image,
-        cert,
-        version,
-        mode,
-        &AndroidAbi::ALL.into_iter().collect(),
-        packing,
-    )
+    // Integrated lane: the same present-ABIs-only set `compile`
+    // built and staging injected (`executor_abis`).
+    final_guard_for_abis(apk, image, cert, version, mode, expected_abis, packing)
 }
 
 /// Final verification over the SIGNED final APK (never the unsigned
@@ -145,15 +138,12 @@ pub fn final_guard_for_abis(
     expected_abis: &BTreeSet<AndroidAbi>,
     packing: Option<&PackingSchedule>,
 ) -> Result<usize> {
-    let guard = RuntimeApkGuard::verify(
-        apk,
-        image,
-        CertificateObservation::new([cert], [])
-            .map_err(|_| refuse("invalid final signer observation"))?,
-        PackageObservation::new(&image.application_id, version, None)
-            .map_err(|_| refuse("invalid final package observation"))?,
-    )
-    .map_err(|_| refuse("signed final APK failed its actual integrity graph"))?;
+    let certificate = CertificateObservation::new([cert], [])
+        .map_err(|_| refuse("invalid final signer observation"))?;
+    let package = PackageObservation::new(&image.application_id, version, None)
+        .map_err(|_| refuse("invalid final package observation"))?;
+    let guard = RuntimeApkGuard::verify(apk, image, &certificate, &package)
+        .map_err(|_| refuse("signed final APK failed its actual integrity graph"))?;
     let normal = guard.evaluate(
         &DebugObservation::default(),
         &EmulatorObservation::default(),

@@ -42,7 +42,7 @@ Dos reglas que el catálogo nunca rompe:
 
 ## 2. Versionado
 
-`schema_version` (hoy `3`; la 2 añade `compatibility_rules`, la matriz de compatibilidad como datos, sección 10; la 3 añade a esa matriz el aviso multiproceso y el error direct-boot, Bloqueo 3) identifica la forma exacta del
+`schema_version` (hoy `4`; la 2 añade `compatibility_rules`, la matriz de compatibilidad como datos, sección 10; la 3 añade a esa matriz el aviso multiproceso y el error direct-boot, Bloqueo 3; la 4 convierte ese error en el aviso `direct_boot_aware_neutralized`) identifica la forma exacta del
 documento. Sube ante cualquier cambio incompatible (campo retirado
 o renombrado, string de enum cambiado, semántica cambiada) y
 también ante campos aditivos, para que el cliente nativo fije la
@@ -54,7 +54,7 @@ ortografía dentro de una versión.
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "modules": [ … 18 tarjetas, en orden de registro … ],
   "presets": [ … standard, hardened, maximum, custom … ],
   "responses": [ … close, degrade, notify, log-only … ],
@@ -165,7 +165,7 @@ detección, pero en M4 degrada.
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "modules": [
     {
       "id": "o1",
@@ -230,8 +230,7 @@ Criterio de severidad: `error` solo para lo que no se puede
 honrar tal como está escrito (O3 y V1 sobre la misma función,
 nombres de función o rutas de asset mal formados, intervalos
 fuera de rango incluido un 0 explícito, un asset nombrado que
-ya se sabe que no puede sellarse, `android:directBootAware="true"`
-en el manifiesto). Todo lo demás legítimo pero
+ya se sabe que no puede sellarse). Todo lo demás legítimo pero
 inerte o engañoso es `warning`: O3 sin lista fuera de Maximum,
 O4 sin verificar su contrato o con un bloqueo conocido,
 respuesta en módulo no configurable o apagado, respuesta suave
@@ -239,7 +238,8 @@ bajo Maximum (se sobrescribe a `close`), modo mixed/online sin
 A1, A2 encolando en local hasta la Fase 3, opt-in de veredicto
 en caché sin A1 o en local, R7 previniendo con cualquier
 respuesta, M3 desactivado con el borrado incondicional,
-selección vacía, módulos que exigen guard vinculado sin él.
+selección vacía, módulos que exigen guard vinculado sin él,
+`android:directBootAware="true"` neutralizado a `"false"`.
 
 Desactivar un módulo del preset — también bajo Maximum — es
 `warning`, no `error`: cada método es opción del usuario y
@@ -264,17 +264,46 @@ completa en cada uno, la estrictura de Maximum incluida
 también en `:vpn`; la regla `multiprocess_guard_per_process`
 avisa del coste (verificación por proceso, cola de A2 por
 proceso). `android:process` en `<application>` o en un
-`<provider>` propio, y `android:directBootAware="true"`, se
-siguen rechazando al proteger con su motivo exacto (el
-direct-boot también como error de validación cuando el
-servidor lo lee del manifiesto en preflight).
+`<provider>` propio se sigue rechazando al proteger con su
+motivo exacto.
+
+Direct boot: `android:directBootAware="true"` booleano ya no
+rechaza el build ni se permite tal cual: el protector lo
+reescribe a `"false"` en el manifiesto protegido (que
+`guard.v1` hashea entero, así que restaurarlo rompe el
+inventario firmado). Permitirlo haría arrancar código de la
+app antes del desbloqueo, antes que el guard —que no es
+direct-boot aware y se difiere hasta el desbloqueo— y con
+solo almacenamiento cifrado por dispositivo, cuando las
+copias rewrap, los placeholders nativos y las llaves del
+Keystore del guard viven en almacenamiento cifrado por
+credencial: o el loader falla o el código corre sin decisión
+de integridad/RASP, un debilitamiento de Maximum. Un guard
+direct-boot aware no lo arregla (su material es CE; solo
+podría matar el proceso, rompiendo el componente igual y con
+riesgo de bucle de crashes). La neutralización es el
+equivalente fail-closed declarativo: nada arranca antes del
+desbloqueo y todo arranca normal después, con el guard ya
+instalado y Maximum intacto en cada proceso. La regla
+`direct_boot_aware_neutralized` avisa nombrando cada
+componente afectado (el servidor los lee del manifiesto en
+preflight): los servicios de librería que solo declaran el
+atributo y se enlazan bajo demanda (descubrimiento de
+componentes de ML Kit, invalidación multi-instancia de Room)
+funcionan igual tras el desbloqueo; una app que de verdad
+necesita trabajar antes del desbloqueo
+(`LOCKED_BOOT_COMPLETED`, una alarma/VPN direct-boot) no lo
+obtiene de un build protegido. Una codificación no booleana
+del atributo (p. ej. una referencia `@bool/…`) sí se rechaza
+al proteger: no se puede voltear sin adivinar qué resolvería
+Android.
 
 ## 11. API de validación de selección (JSON)
 
 La misma validación que el servidor de la Fase 3 usará para
 rechazar combinaciones inválidas **antes** de proteger, y que
 la app nativa consume como JSON versionado propio
-(`schema_version: 2`, independiente del catálogo; la 2 añade a la matriz el aviso multiproceso y el error direct-boot). En Rust:
+(`schema_version: 3`, independiente del catálogo; la 2 añade a la matriz el aviso multiproceso y el error direct-boot; la 3 convierte ese error en el aviso de neutralización). En Rust:
 `shield-core::validate_selection_request` /
 `validate_selection_json`.
 
@@ -283,7 +312,7 @@ adivina):
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "preset": "custom",
   "validation_mode": "mixed",
   "cached_verdict_opt_in": false,
@@ -333,7 +362,7 @@ Respuesta (forma fija):
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "valid": true,
   "errors": [],
   "warnings": [

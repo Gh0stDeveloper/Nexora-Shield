@@ -389,7 +389,7 @@ fn build_rich_evidence(
 /// The executor refuses an input the O1 lane cannot protect, with the
 /// specific reason, before any transform work starts:
 ///
-/// * a `lib/<abi>/` entry for an ABI outside
+/// * a `lib/<abi>/*.so` for an ABI outside
 ///   `{arm64-v8a, armeabi-v7a, x86_64, x86}` (the executor never ships a
 ///   runtime for another ABI — the allowed set is `AndroidAbi::ALL`,
 ///   resolved through `AndroidAbi::from_name`);
@@ -436,13 +436,14 @@ pub fn check_o1_eligibility(
 ) -> Result<()> {
     let directory = read_zip_directory(input)?;
     for entry in &directory.entries {
-        if let Some(rest) = entry.name.strip_prefix("lib/") {
-            if let Some(abi) = rest.split('/').next().filter(|abi| !abi.is_empty()) {
-                if AndroidAbi::from_name(abi).is_none() {
-                    return Err(CoreError::InvalidRequest(format!(
-                        "input APK contains native libraries (.so) for ABI '{abi}' without a matching runtime; the O1 lane ships arm64-v8a, armeabi-v7a, x86_64 and x86"
-                    )));
-                }
+        // Only a real `lib/<abi>/*.so` is an ABI presence (see
+        // `AndroidAbi` policy): directory entries and non-`.so`
+        // files under `lib/` inject nothing and reject nothing.
+        if let Some(abi) = crate::android_runtime::native_library_abi(&entry.name) {
+            if AndroidAbi::from_name(abi).is_none() {
+                return Err(CoreError::InvalidRequest(format!(
+                    "input APK contains native libraries (.so) for ABI '{abi}' without a matching runtime; the O1 lane ships arm64-v8a, armeabi-v7a, x86_64 and x86"
+                )));
             }
         }
     }
@@ -519,7 +520,8 @@ pub struct TransformedDex {
 /// A built native runtime: the library directory plus its evidence.
 ///
 /// The directory holds `<abi>/libnexora_runtime.so` for each ABI the
-/// runtime stages (the four supported ABIs) — the layout
+/// runtime stages (only the input APK's present ABIs, or the
+/// documented arm64-v8a default) — the layout
 /// `integrated::compile_for_executor` produces under `jniLibs/`. The
 /// evidence records the SHA-256 of each library file, so the orchestrator
 /// can verify the files on disk and cross-check them against the runtime

@@ -197,10 +197,10 @@ const STUB_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 const PACKED_DAT_DIR: &str = "assets/nexora-shield/packed/";
 /// The runtime `.so`, present on every lane today (see header note).
 const RUNTIME_SO: &str = "lib/arm64-v8a/libnexora_runtime.so";
-/// Every ABI the native build ships when the input carries no `.so`
-/// of its own (the profile fixture): the executor builds ALL of
-/// them, so the runtime `.so` lands once per ABI.
-const ALL_ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
+/// The ABI the native build ships when the input carries no `.so`
+/// of its own (the profile fixture): exactly the documented
+/// arm64-v8a default, one runtime `.so`.
+const ALL_ABIS: [&str; 1] = ["arm64-v8a"];
 /// Generous per-entry decode budget.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -733,8 +733,8 @@ fn profile_e2e_standard_unpacked_lane() {
     // because the registered executor builds/binds them for every
     // profile. This is NOT the task's "DEX-only, no runtime .so"
     // profile — that profile does not exist yet. The profile fixture
-    // carries no `.so` of its own, so the executor builds ALL FOUR
-    // ABIs. If this assertion ever fails because the executor
+    // carries no `.so` of its own, so the executor builds only
+    // the arm64-v8a default. If this assertion ever fails because the executor
     // learned to skip the native build per profile, update the pin
     // and celebrate in REPORT-D.
     for abi in ALL_ABIS {

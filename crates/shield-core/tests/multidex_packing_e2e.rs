@@ -43,7 +43,7 @@
 //!    (`key_share` / `share_a` / `share_b` / `root_key`) occurs in
 //!    ANY decoded entry of the protected APK — stub DEX, every
 //!    runtime `.so` (all 4 ABIs: the input ships no `.so`, so the
-//!    executor ships `AndroidAbi::ALL`), every `.dat`, the guard
+//!    executor ships only the arm64-v8a default), every `.dat`, the guard
 //!    asset and the manifest.
 //!
 //! NOTE on what this e2e does NOT assert: the unpacked DEX units
@@ -136,9 +136,10 @@ const DEX_UNITS: [(&str, &str, &[&str], &[&str]); 3] = [
     ),
 ];
 const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
-/// ABIs the runtime ships when the input has no native libraries
-/// (`AndroidRuntimePlan::executor_abis` returns `AndroidAbi::ALL`).
-const RUNTIME_ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
+/// ABIs the runtime ships when the input has no native libraries:
+/// exactly the documented arm64-v8a default
+/// (`AndroidAbi::DEFAULT_WHEN_NO_NATIVE`).
+const RUNTIME_ABIS: [&str; 1] = ["arm64-v8a"];
 const KEY_MARKERS: [&[u8]; 4] = [b"key_share", b"share_a", b"share_b", b"root_key"];
 /// Generous per-entry decode budget for the sweeps.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;

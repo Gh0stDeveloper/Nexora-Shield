@@ -711,3 +711,54 @@ fn grupo3_watchdog_interval_round_trip_and_backward_compat() {
     assert!(!plain_json.contains("region_interval_seconds"));
     assert_eq!(parsed.region_interval_seconds, 0);
 }
+
+#[test]
+fn verify_with_streaming_matches_verify_all_and_pulls_one_entry_at_a_time() {
+    let (manifest, evidence) = manifest_and_evidence();
+    let expected = IntegrityVerifier::verify_all(&manifest, &evidence).expect("verify_all");
+    assert!(expected.clean);
+
+    // The streaming closure serves each entry from the same bytes
+    // and records the pull order: every guarded entry exactly
+    // once, nothing else, so the runtime can decode-and-drop one
+    // entry at a time instead of holding the whole payload.
+    let mut pulled: Vec<String> = Vec::new();
+    let streamed = IntegrityVerifier::verify_with(
+        &manifest,
+        &evidence.certificate,
+        &evidence.package,
+        &mut |name| {
+            pulled.push(name.to_owned());
+            evidence
+                .dex_files
+                .get(name)
+                .or_else(|| evidence.artifacts.get(name))
+                .cloned()
+        },
+    )
+    .expect("verify_with");
+    assert_eq!(streamed, expected);
+    pulled.sort();
+    assert_eq!(
+        pulled,
+        vec![
+            "assets/config.json".to_owned(),
+            "classes.dex".to_owned(),
+            "lib/arm64-v8a/libnexora.so".to_owned(),
+        ]
+    );
+
+    // A closure that cannot produce an entry (missing, or past
+    // its decoded budget) fails closed with the same verdict
+    // shape as missing evidence, never a clean pass.
+    let starved = IntegrityVerifier::verify_with(
+        &manifest,
+        &evidence.certificate,
+        &evidence.package,
+        &mut |_| None,
+    )
+    .expect("verify_with starved");
+    assert!(!starved.clean);
+    assert_eq!(starved.checks_total, expected.checks_total);
+    assert!(starved.checks_passed < starved.checks_total);
+}

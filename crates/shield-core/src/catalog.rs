@@ -44,8 +44,13 @@ use serde::Serialize;
 /// selection matrix as declarative data. Schema 3 (Bloqueo
 /// 3, multiproceso) adds the multiprocess warning and the
 /// direct-boot error to that matrix and states the
-/// per-process limits on the A2/M1 cards.
-pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 3;
+/// per-process limits on the A2/M1 cards. Schema 4: the
+/// direct-boot error becomes the
+/// `direct_boot_aware_neutralized` warning (boolean
+/// `directBootAware="true"` is rewritten to `"false"` in
+/// the guarded manifest; the components start after
+/// unlock, named in the warning).
+pub const CLIENT_CATALOG_SCHEMA_VERSION: u32 = 4;
 
 /// The whole catalog document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

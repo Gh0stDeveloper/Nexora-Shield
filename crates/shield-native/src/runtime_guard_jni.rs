@@ -350,8 +350,8 @@ fn r6_check(active: &ActiveGuard) -> Result<()> {
     let evidence = reverify(
         Path::new(&active.apk_path),
         image()?,
-        active.certificate.clone(),
-        active.package.clone(),
+        &active.certificate,
+        &active.package,
         response,
     );
     let clean = evidence.clean;
@@ -1142,12 +1142,7 @@ fn collect_and_verify(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Act
     let device_fingerprint =
         android_id(env, context).and_then(|id| anonymous_device_fingerprint(&id, &application_id));
     let package = PackageObservation::new(package, version, None).map_err(|_| failed())?;
-    let guard = RuntimeApkGuard::verify(
-        Path::new(&path),
-        image()?,
-        certificate.clone(),
-        package.clone(),
-    )?;
+    let guard = RuntimeApkGuard::verify(Path::new(&path), image()?, &certificate, &package)?;
     let fingerprint = build_field(env, "FINGERPRINT")?.to_ascii_lowercase();
     let model = build_field(env, "MODEL")?.to_ascii_lowercase();
     let hardware = build_field(env, "HARDWARE")?.to_ascii_lowercase();

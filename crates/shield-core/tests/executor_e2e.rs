@@ -33,10 +33,10 @@
 //! exactly the two `NativeShield` runtime references the rewritten
 //! stubs call (`string`, `run`), and its string table holds the two
 //! short literals encoded (plaintext absent) with the over-long
-//! literal skipped and still present; `lib/<abi>/libnexora_runtime.so` is
-//! present for all four supported ABIs (arm64-v8a, armeabi-v7a, `x86_64`,
-//! x86), each a real ELF for its machine with the runtime commitment
-//! marker; no `key_share` / `share_a` / `share_b` / `root_key` bytes
+//! literal skipped and still present; `lib/arm64-v8a/libnexora_runtime.so`
+//! is present (the fixture carries no native libraries, so only the
+//! documented arm64-v8a default ships), a real ELF for its machine with
+//! the runtime commitment marker; no `key_share` / `share_a` / `share_b` / `root_key` bytes
 //! occur in any decoded entry.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -336,35 +336,34 @@ fn executor_e2e_fixture_full_cycle() {
     .expect("decode packed classes.dat");
     assert_packed_dat(&packed, &input_set);
 
-    // 3. The discreet native library is present for every supported
-    // ABI (round 5: four ABIs), each a real ELF for its machine.
-    // The fixture has no `lib/` entries, so the executor builds the
-    // full set (`AndroidAbi::ALL`).
-    for (abi, machine) in [
-        ("arm64-v8a", 183u16),
-        ("armeabi-v7a", 40u16),
-        ("x86_64", 62u16),
-        ("x86", 3u16),
-    ] {
+    // 3. The discreet native library is present only for the
+    // shipped ABI set. The fixture has no native libraries, so
+    // exactly the documented arm64-v8a default ships.
+    for abi in ["armeabi-v7a", "x86_64", "x86"] {
         let name = format!("lib/{abi}/libnexora_runtime.so");
-        let bytes = read_decoded_entry(&output, entry(&name), MAX_DECODED_ENTRY_BYTES)
-            .unwrap_or_else(|error| panic!("decode {name}: {error}"));
         assert!(
-            bytes.len() > 20 && bytes[..4] == [0x7f, b'E', b'L', b'F'],
-            "{name} is not an ELF file"
-        );
-        assert_eq!(
-            u16::from_le_bytes([bytes[18], bytes[19]]),
-            machine,
-            "{name} has the wrong ELF e_machine"
-        );
-        assert!(
-            bytes
-                .windows(b"NEXORA_RUNTIME_V1:".len())
-                .any(|window| window == b"NEXORA_RUNTIME_V1:"),
-            "{name} carries no runtime commitment marker"
+            zip.entries.iter().all(|e| e.name != name),
+            "{name} shipped for an ABI the input does not carry"
         );
     }
+    let name = "lib/arm64-v8a/libnexora_runtime.so";
+    let bytes = read_decoded_entry(&output, entry(name), MAX_DECODED_ENTRY_BYTES)
+        .unwrap_or_else(|error| panic!("decode {name}: {error}"));
+    assert!(
+        bytes.len() > 20 && bytes[..4] == [0x7f, b'E', b'L', b'F'],
+        "{name} is not an ELF file"
+    );
+    assert_eq!(
+        u16::from_le_bytes([bytes[18], bytes[19]]),
+        183u16,
+        "{name} has the wrong ELF e_machine"
+    );
+    assert!(
+        bytes
+            .windows(b"NEXORA_RUNTIME_V1:".len())
+            .any(|window| window == b"NEXORA_RUNTIME_V1:"),
+        "{name} carries no runtime commitment marker"
+    );
 
     // 4. Option B: no key material anywhere in the output.
     assert_no_key_material(&output);

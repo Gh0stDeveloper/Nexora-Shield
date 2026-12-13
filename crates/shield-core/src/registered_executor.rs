@@ -1407,12 +1407,15 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
 
     fn build_native(&self, plan: &AndroidRuntimePlan, work: &Path) -> Result<NativeBuild> {
         let native_source = self.native_source()?;
+        // Present-ABIs-only: resolve the shipped set first so the
+        // toolchain probe and the build only require/build those.
+        let abis: Vec<AndroidAbi> = plan.executor_abis()?.into_iter().collect();
         let toolchain = NativeToolchain::probe(
             self.material.ndk_directory.clone(),
             native_source,
             work.join("native-cache"),
+            &abis,
         )?;
-        let abis: Vec<AndroidAbi> = plan.executor_abis()?.into_iter().collect();
         let built = crate::compile_for_executor(plan.image(), &toolchain, work, &abis)?;
         // Verify every built library against the frozen runtime image
         // (ELF machine, commitment marker, JNI exports) — the

@@ -97,15 +97,38 @@ attestation/rewrap keys, rewrap set) across processes with a
 FileLock, writing rewrap copies and the marker tmp + rename.
 Still refused, each with its own exact reason:
 `android:process` on `<application>` (renames the default
-process for everything, stub and guard included), an app
-`<provider android:process>`, and `android:directBootAware="true"`
-(pre-unlock startup has only device-encrypted storage; the
-guard's rewrap, placeholders and Keystore keys are
-credential-encrypted, so direct boot needs a separate phase).
-Honest costs: guard verification runs per process and the A2
-queue lives per process.
+process for everything, stub and guard included) and an app
+`<provider android:process>`. Boolean
+`android:directBootAware="true"` is neutralized to `"false"`
+in the rewritten (signed) manifest, with a validation
+warning naming each component: allowing pre-unlock startup
+would run app code before the guard — the guard provider is
+not direct-boot aware and is deferred until unlock — with
+only device-encrypted storage available, while the guard's
+rewrap copies, native placeholders and Keystore keys are
+credential-encrypted, so it would either crash in the
+loader or execute with no integrity/RASP decision taken; a
+direct-boot-aware guard could only kill the process (its
+material is credential-encrypted), breaking the component
+anyway. Neutralization is the declarative fail-closed
+equivalent: nothing starts before unlock, everything starts
+normally after it with Maximum intact in every process.
+Honest costs: guard verification runs per process, the A2
+queue lives per process, and an app that genuinely needs
+pre-unlock work does not get it from a protected build
+(library services bound on demand, e.g. ML Kit discovery
+and Room invalidation, work unchanged after unlock). A
+non-boolean `directBootAware` encoding (e.g. a `@bool/…`
+reference) still refuses: it cannot be flipped without
+guessing what Android would resolve.
 
-Limits include 64 MiB per decoded entry, 256 MiB combined guarded payload,
+Limits include 64 MiB per decoded entry and 1 GiB combined guarded
+payload (`MAX_GUARD_DECODED_BYTES`: a work bound, not a memory bound —
+builder and runtime verifier both stream one entry at a time, so peak
+guard memory is the largest single entry plus the digest manifest; the
+budget counts only what enters the final APK under the guard, and the
+runtime library is injected only for the ABIs really present in the
+input, arm64-v8a alone when it carries no native libraries),
 4 MiB signed-envelope encoding, 4,096 artifacts and 8,192 graph nodes.
 Runtime evidence is limited to the single APK, not APK splits or memory pages.
 

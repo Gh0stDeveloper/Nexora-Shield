@@ -141,17 +141,21 @@ impl NativeToolchain {
     ///
     /// `ndk_directory` overrides the environment; otherwise
     /// `ANDROID_NDK_HOME` is used. The probe is read-only: it checks
-    /// the pinned NDK revision, the presence of both cross compilers,
-    /// and the native source layout, and fails closed with a specific
-    /// reason when anything is missing. The pinned cargo/rustc versions
-    /// are enforced later, at compile time, by `compiler_versions`.
+    /// the pinned NDK revision, the presence of the cross compilers
+    /// for `abis` — exactly the ABIs being shipped, never the whole
+    /// supported set — and the native source layout, and fails
+    /// closed with a specific reason when anything is missing. The
+    /// pinned cargo/rustc versions are enforced later, at compile
+    /// time, by `compiler_versions`.
     /// # Errors
     /// Rejects a missing NDK, a wrong NDK revision, a missing cross
-    /// compiler, or a native source that is not a Shield workspace.
+    /// compiler for a shipped ABI, or a native source that is not a
+    /// Shield workspace.
     pub fn probe(
         ndk_directory: Option<PathBuf>,
         native_source: PathBuf,
         native_cache: PathBuf,
+        abis: &[AndroidAbi],
     ) -> Result<Self> {
         let ndk_directory = match ndk_directory {
             Some(path) => path,
@@ -180,7 +184,7 @@ impl NativeToolchain {
         };
         let inputs = toolchain.inputs();
         let _ = validated_source(&inputs)?;
-        for abi in AndroidAbi::ALL {
+        for abi in abis {
             let compiler = inputs
                 .ndk_directory
                 .join("toolchains/llvm/prebuilt/linux-x86_64/bin")
@@ -220,7 +224,13 @@ pub(super) fn compile(
     image: &RuntimeImage,
     config: &Path,
     work: &Path,
+    abis: &[AndroidAbi],
 ) -> Result<NativeBuild> {
+    if abis.is_empty() {
+        return Err(refuse(
+            "native shield requires at least one ABI; an empty ABI set builds no runtime library",
+        ));
+    }
     let inputs = NativeBuildInputs {
         ndk_directory: &tools.ndk_directory,
         cargo: &tools.cargo,
@@ -233,7 +243,7 @@ pub(super) fn compile(
         image,
         config,
         work,
-        &AndroidAbi::ALL,
+        abis,
         "integrated",
         LibraryLayout::Integrated,
     )
@@ -343,8 +353,9 @@ fn compile_with(
     // the tool output by design, so the run used to die with the
     // opaque "native compilation failed; private tool diagnostics
     // withheld". Phase O run 47420269174 died exactly that way: CI
-    // installed only the two 64-bit targets while the executor builds
-    // all four ABIs. The check inspects the same pinned toolchain
+    // installed only the two 64-bit targets while the run shipped
+    // 32-bit ABIs too. Only the shipped ABIs' targets are required.
+    // The check inspects the same pinned toolchain
     // the build will use (`RUSTUP_TOOLCHAIN=1.99.1`, as in
     // `compiler_versions` and `build_abi`), so it cannot pass here
     // and fail in the build, or vice versa.
@@ -587,7 +598,7 @@ fn check_android_targets_installed(
         .collect::<Vec<_>>()
         .join(" ");
     Err(refuse(&format!(
-        "Rust target(s) {names} not installed for the pinned toolchain 1.99.1; install them with `rustup target add {install}` — the production executor builds all four Android ABIs (arm64-v8a, armeabi-v7a, x86_64, x86)"
+        "Rust target(s) {names} not installed for the pinned toolchain 1.99.1; install them with `rustup target add {install}` — the protector builds the runtime only for the input APK's present ABIs"
     )))
 }
 
@@ -1027,6 +1038,7 @@ mod tests {
             Some(ndk),
             workspace_source(),
             std::env::temp_dir().join("nexora-shield-test-cache"),
+            &[AndroidAbi::Arm64],
         )
         .err()
         .map(|e| e.to_string())
@@ -1042,11 +1054,42 @@ mod tests {
             Some(ndk),
             workspace_source(),
             std::env::temp_dir().join("nexora-shield-test-cache"),
+            &[AndroidAbi::Arm64],
         )
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
         assert!(error.contains("pinned Android cross compiler for arm64-v8a is unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_requires_only_the_shipped_abis_compilers() -> Result<()> {
+        // Present-ABIs-only: an NDK tree carrying just the
+        // arm64-v8a cross compiler probes clean for an arm64-only
+        // shipment, and still refuses a shipment that needs x86_64.
+        let (_work, ndk) = ndk_dir_with("27.3.13750724")?;
+        let bin = ndk.join("toolchains/llvm/prebuilt/linux-x86_64/bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("aarch64-linux-android24-clang"), [])?;
+        let cache = std::env::temp_dir().join("nexora-shield-test-cache");
+        assert!(NativeToolchain::probe(
+            Some(ndk.clone()),
+            workspace_source(),
+            cache.clone(),
+            &[AndroidAbi::Arm64],
+        )
+        .is_ok());
+        let error = NativeToolchain::probe(
+            Some(ndk),
+            workspace_source(),
+            cache,
+            &[AndroidAbi::Arm64, AndroidAbi::X86_64],
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(error.contains("pinned Android cross compiler for x86_64 is unavailable"));
         Ok(())
     }
 
@@ -1101,7 +1144,7 @@ mod tests {
     #[test]
     fn missing_android_targets_reports_only_absent_targets() -> Result<()> {
         // Phase O run 47420269174: CI installed only the two 64-bit
-        // targets while the executor builds all four ABIs.
+        // targets while the run shipped 32-bit ABIs too.
         let work = Workspace::create(&std::env::temp_dir())?;
         let sysroot = fake_sysroot_with(&work, &["aarch64-linux-android", "x86_64-linux-android"])?;
         assert_eq!(

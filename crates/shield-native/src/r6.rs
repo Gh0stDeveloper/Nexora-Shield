@@ -158,8 +158,8 @@ pub fn startup_evidence(guard: &RuntimeApkGuard, response: ModuleResponse) -> R6
 pub fn reverify(
     path: &Path,
     image: &RuntimeImage,
-    certificate: CertificateObservation,
-    package: PackageObservation,
+    certificate: &CertificateObservation,
+    package: &PackageObservation,
     response: ModuleResponse,
 ) -> R6Evidence {
     match RuntimeApkGuard::verify(path, image, certificate, package) {

@@ -15,12 +15,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = zeroize::Zeroizing::new(fs::read(&args[1])?);
     let image: RuntimeImage = serde_json::from_slice(&bytes)?;
     let signer = fs::read_to_string(&args[2])?.parse::<Sha256Digest>()?;
-    let guard = RuntimeApkGuard::verify(
-        &PathBuf::from(&args[0]),
-        &image,
-        CertificateObservation::new([signer], [])?,
-        PackageObservation::new(&args[3], args[4].parse()?, None)?,
-    )?;
+    let certificate = CertificateObservation::new([signer], [])?;
+    let package = PackageObservation::new(&args[3], args[4].parse()?, None)?;
+    let guard = RuntimeApkGuard::verify(&PathBuf::from(&args[0]), &image, &certificate, &package)?;
     let normal = guard.evaluate(
         &DebugObservation::default(),
         &EmulatorObservation::default(),

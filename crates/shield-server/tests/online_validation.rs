@@ -518,7 +518,7 @@ fn registry_binding_ownership_and_alert_resolution() {
 #[test]
 fn protect_job_binds_package_only_on_ready() {
     let server = make_server("protect-bind", OnlineServices::default(), None);
-    let selection = r#"{"schema_version":2,"preset":"custom","validation_mode":"mixed","modules":[{"id":"a1","enabled":true},{"id":"a2","enabled":true}]}"#;
+    let selection = r#"{"schema_version":3,"preset":"custom","validation_mode":"mixed","modules":[{"id":"a1","enabled":true},{"id":"a2","enabled":true}]}"#;
     let job_id = server
         .submit(SubmitRequest {
             apk: b"fake-apk-bytes".to_vec(),

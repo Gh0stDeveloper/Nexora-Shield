@@ -17,6 +17,34 @@ const APK_GUARD_PATH_OBFUSCATED: &[u8] = &[
 const APK_GUARD_PATH_SEED: u64 = 0x5eed_0000_0000_000c;
 pub const MAX_APK_GUARD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Total decoded bytes the APK guard covers (every guarded entry of
+/// the final APK: DEX units, artifacts, the injected runtime
+/// library per shipped ABI, native containers, assets — never the
+/// guard entry itself, legacy signature entries, or entries the
+/// staging deletes).
+///
+/// This is a work bound, not a memory bound. Both sides stream:
+/// the builder hashes one entry at a time and drops its bytes
+/// before the next (`android_guard`), and the runtime verifier
+/// pulls one entry at a time through
+/// `IntegrityVerifier::verify_with` and drops it after its check.
+/// Peak guard memory on either side is therefore the largest
+/// single entry plus the digest manifest — independent of this
+/// total. (Builder source entries are separately capped at
+/// 64 MiB decoded; staging additions such as a native container
+/// are already resident and borrowed, and the runtime reads one
+/// entry at a time under this same total.)
+/// The former 256 MiB cap dated from when both sides held every
+/// payload in RAM at once; it rejected legitimate large APKs
+/// (a 290 MiB multi-ABI VPN) whose per-entry sizes were all
+/// ordinary. 1 GiB decoded still bounds hashing work and
+/// zip-bomb expansion at protect and at startup, while covering
+/// large legitimate apps. It does NOT bound other stages:
+/// staging still holds its additions/replacements resident, and
+/// a single source entry over 64 MiB decoded still refuses at
+/// build time.
+pub const MAX_GUARD_DECODED_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// The signed guard entry path, decoded at runtime. This replaces the
 /// former `APK_GUARD_PATH: &str` constant (task 3): a `&str` constant
 /// would keep the literal in the `.so` `.rodata`, and the guard path

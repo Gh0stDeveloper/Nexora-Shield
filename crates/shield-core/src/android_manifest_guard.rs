@@ -9,6 +9,11 @@ use crate::packer::{
 
 const PROVIDER: &str = "dev.nexora.shield.NexoraProvider";
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+/// Binary-XML typed value type of a boolean attribute
+/// (`Res_value::TYPE_INT_BOOLEAN`); aapt2 compiles
+/// `android:directBootAware="true"` to this type with data
+/// `0xffff_ffff`, `"false"` with data `0`.
+const TYPE_BOOLEAN: u8 = 0x12;
 /// Android resource id of `android:name` (`android.R.attr.name`).
 const ATTR_NAME_ID: u32 = 0x0101_0003;
 /// Android resource id of `android:appComponentFactory`
@@ -22,7 +27,7 @@ const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 /// multiproceso): the secondary processes components declare
 /// with `android:process` (activity/activity-alias/service/
 /// receiver, distinct, declaration order, the package's own
-/// default process excluded) and whether any element declares
+/// default process excluded) and the elements that declare
 /// `android:directBootAware="true"`. The Fase 2 validation
 /// context carries these facts (the Fase 3 server fills them
 /// from the uploaded APK's manifest in preflight, never from
@@ -30,12 +35,46 @@ const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 /// provider clone per secondary process so the guard starts
 /// in every process the app declares — a `:vpn` `VpnService`
 /// process included, with the same Maximum strictness there.
+///
+/// Direct boot is supported by neutralization, never by
+/// running unguarded before unlock: `inject_guard_provider`
+/// rewrites every boolean `directBootAware="true"` to
+/// `"false"` in the guarded manifest (which `guard.v1`
+/// hashes whole, so flipping it back breaks the signed
+/// inventory). Allowing the component to start pre-unlock
+/// would run app code — the stub loader and the original
+/// `Application` included — while only device-encrypted
+/// storage exists: the guard provider (not direct-boot
+/// aware) is deferred until unlock, and the guard's rewrap
+/// copies, native placeholders and Keystore keys live in
+/// credential-encrypted storage, so the start would either
+/// crash in the loader or execute with no integrity/RASP
+/// decision taken — a Maximum weakening. Making the guard
+/// itself direct-boot aware cannot fix that (its material
+/// is credential-encrypted; it could only kill the process,
+/// breaking the component anyway, with crash-loop risk).
+/// Neutralizing is the fail-closed equivalent done
+/// declaratively: nothing starts before unlock, everything
+/// starts normally after it. The honest cost, warned by
+/// validation naming each component below: an app that
+/// genuinely needs pre-unlock work (`LOCKED_BOOT_COMPLETED`,
+/// a direct-boot alarm/VPN) does not get it from a
+/// protected build; library services that merely declare
+/// the attribute (ML Kit component discovery, Room
+/// multi-instance invalidation) are bound on demand and
+/// work unchanged after unlock.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManifestProcessFacts {
     /// Secondary `android:process` values, exact as declared.
     pub secondary_processes: Vec<String>,
     /// Any element declares `android:directBootAware="true"`.
     pub direct_boot_aware: bool,
+    /// The elements declaring `directBootAware="true"`, as
+    /// `<tag> <android:name>` (name resolved against the
+    /// package when relative; `<tag>` alone when unnamed),
+    /// declaration order — exactly what neutralization turns
+    /// off, so validation can name them in its warning.
+    pub direct_boot_components: Vec<String>,
 }
 
 /// Component tags whose `android:process` declares a process
@@ -73,6 +112,8 @@ pub fn manifest_process_facts(bytes: &[u8]) -> Result<ManifestProcessFacts> {
         if item.kind == ELEMENT_START {
             let tag = &strings[usize32(bytes, offset + 20)?];
             let first = offset + 16 + usize::from(u16_at(bytes, offset + 24)?);
+            let mut component_name: Option<&str> = None;
+            let mut direct_boot = false;
             for n in 0..usize::from(u16_at(bytes, offset + 28)?) {
                 let attr = first + n * 20;
                 let ns = u32_at(bytes, attr)?;
@@ -80,8 +121,11 @@ pub fn manifest_process_facts(bytes: &[u8]) -> Result<ManifestProcessFacts> {
                     continue;
                 }
                 let name = &strings[usize32(bytes, attr + 4)?];
+                if name == "name" && u8_at(bytes, attr + 15)? == TYPE_STRING {
+                    component_name = strings.get(usize32(bytes, attr + 16)?).map(String::as_str);
+                }
                 if name == "directBootAware" && u32_at(bytes, attr + 16)? != 0 {
-                    facts.direct_boot_aware = true;
+                    direct_boot = true;
                 }
                 if name == "process" && PROCESS_COMPONENT_TAGS.contains(&tag.as_str()) {
                     if u8_at(bytes, attr + 15)? != TYPE_STRING {
@@ -101,6 +145,16 @@ pub fn manifest_process_facts(bytes: &[u8]) -> Result<ManifestProcessFacts> {
                         facts.secondary_processes.push(value.clone());
                     }
                 }
+            }
+            if direct_boot {
+                facts.direct_boot_aware = true;
+                facts.direct_boot_components.push(match component_name {
+                    Some(name) if !package.is_empty() => {
+                        format!("<{tag}> {}", resolve_delegate_binary_name(&package, name))
+                    }
+                    Some(name) => format!("<{tag}> {name}"),
+                    None => format!("<{tag}>"),
+                });
             }
         }
         offset += item.size;
@@ -155,6 +209,17 @@ fn process_authority_hash(process: &str) -> u32 {
 /// as one artifact), so every injected clone is inventoried
 /// exactly like the original provider; removing or editing
 /// one breaks the signed inventory.
+///
+/// Every boolean `android:directBootAware="true"` is
+/// neutralized to `"false"` in the rewritten manifest (see
+/// [`ManifestProcessFacts`] for why running pre-unlock is
+/// refused by construction rather than allowed unguarded,
+/// and validation for the warning that names each affected
+/// component). The flip is inside the hashed manifest, so
+/// restoring `"true"` after the fact breaks the inventory.
+/// A non-boolean encoding (e.g. a `@bool/…` reference) fails
+/// closed in the audit: it cannot be flipped in place
+/// without guessing what Android would resolve.
 #[allow(clippy::too_many_lines)] // one manifest rewrite: audit, providers, rebuild
 pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec<u8>> {
     let facts = manifest_process_facts(bytes)?;
@@ -296,7 +361,18 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
                 inserted += 1;
             }
         }
-        output.extend_from_slice(&bytes[at..at + item.size]);
+        if item.kind == ELEMENT_START {
+            // Neutralize direct boot in the copy that ships:
+            // the audit above has already refused any
+            // non-boolean encoding, so a boolean `"true"`
+            // flips to `"false"` in place and nothing else
+            // in the chunk moves.
+            let mut node = bytes[at..at + item.size].to_vec();
+            neutralize_direct_boot_aware(&mut node, &strings)?;
+            output.extend_from_slice(&node);
+        } else {
+            output.extend_from_slice(&bytes[at..at + item.size]);
+        }
     }
     if applications != 1 || inserted != 1 || !stack.is_empty() {
         return Err(reject("ambiguous application element"));
@@ -307,7 +383,43 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
     if result[..original_count] != strings[..original_count] {
         return Err(reject("manifest string identity changed"));
     }
+    // The shipped manifest must carry no direct-boot
+    // component at all — verified on the exact output
+    // bytes, never assumed from the flip above.
+    if manifest_process_facts(&output)?.direct_boot_aware {
+        return Err(reject(
+            "directBootAware neutralization did not take; refusing to ship a manifest that can start before unlock",
+        ));
+    }
     Ok(output)
+}
+
+/// Flip every boolean `android:directBootAware="true"` in
+/// one `ELEMENT_START` chunk (offsets relative to the chunk)
+/// to `"false"` in place. Only the typed data word changes;
+/// the attribute, its name slot and its resource binding
+/// stay exactly as aapt2 wrote them. A non-boolean encoding
+/// is refused by `audit_process_contract` before this runs,
+/// and refused again here so the flip can never guess.
+fn neutralize_direct_boot_aware(node: &mut [u8], strings: &[String]) -> Result<()> {
+    let first = 16 + usize::from(u16_at(node, 24)?);
+    for n in 0..usize::from(u16_at(node, 28)?) {
+        let attr = first + n * 20;
+        let ns = u32_at(node, attr)?;
+        if ns == u32::MAX || strings.get(ns as usize).map(String::as_str) != Some(ANDROID) {
+            continue;
+        }
+        if strings[usize32(node, attr + 4)?] != "directBootAware" {
+            continue;
+        }
+        if u8_at(node, attr + 15)? != TYPE_BOOLEAN {
+            return Err(reject(
+                "android:directBootAware is not a boolean; it cannot be neutralized without guessing what Android would resolve",
+            ));
+        }
+        node[attr + 16..attr + 20].copy_from_slice(&0u32.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// Read the `<application>` element's `android:name` attribute, if any.
@@ -1186,17 +1298,24 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
                 attribute_string_value(bytes, attr, strings)
             )));
         }
-        // `directBootAware="true"` stays refused, with its
-        // own honest reason: the component may start before
-        // the user unlocks the device, when only
-        // device-encrypted storage exists, and the guard's
-        // rewrap copies, placeholders and Keystore keys live
-        // in credential-encrypted storage — supporting it
-        // needs a separate direct-boot phase, not a weaker
-        // guard. `directBootAware="false"` is fine.
-        if name == "directBootAware" && u32_at(bytes, attr + 16)? != 0 {
+        // `directBootAware="true"` is neutralized, not
+        // allowed and not refused: the writer flips the
+        // boolean to `"false"` in the shipped (signed)
+        // manifest, so the component cannot start before
+        // unlock — when only device-encrypted storage
+        // exists and the guard's rewrap copies, placeholders
+        // and Keystore keys (credential-encrypted) are
+        // unavailable — and starts normally after unlock
+        // with the guard already installed. Validation
+        // warns naming the component; Maximum is not
+        // softened in any process. What stays refused is a
+        // non-boolean encoding (a `@bool/…` reference, a
+        // string): flipping it in place would guess what
+        // Android resolves, so it fails closed with its own
+        // exact reason.
+        if name == "directBootAware" && u8_at(bytes, attr + 15)? != TYPE_BOOLEAN {
             return Err(reject(&format!(
-                "android:directBootAware='true' on <{tag}> is not supported: the component can start before the device is unlocked, when only device-encrypted storage is available, and the guard's rewrap copies, native placeholders and Keystore keys live in credential-encrypted storage; direct-boot startup needs a separate phase"
+                "android:directBootAware on <{tag}> is not a boolean; it cannot be neutralized to 'false' without guessing what Android would resolve, and a component that can start before the device is unlocked cannot run before the guard (credential-encrypted storage is unavailable then); declare it as a literal boolean"
             )));
         }
     }
@@ -2062,9 +2181,12 @@ mod tests {
         // component is allowed (the guard provider is cloned
         // into that process); on <application> and on an app
         // <provider> it stays refused, each with its own
-        // reason and the exact value; directBootAware="true"
-        // is refused with its own honest reason and "false"
-        // passes. No shared block message anywhere.
+        // reason and the exact value; boolean
+        // directBootAware passes the audit (the writer
+        // neutralizes "true" to "false" in the shipped
+        // manifest) while a non-boolean encoding is refused
+        // with its own honest reason. No shared block
+        // message anywhere.
         let strings = vec![
             ANDROID.to_owned(),           // 0
             "service".to_owned(),         // 1
@@ -2103,26 +2225,36 @@ mod tests {
                 && !error.to_string().contains("renames the default process"),
             "unexpected error: {error}"
         );
-        // directBootAware: true refused on any tag with the
-        // pre-unlock reason, false allowed.
-        let aware = audit_start_chunk(1, &[(android, 8, 0x12, 1)]);
-        let error = audit_process_contract(&aware, 0, &strings)
-            .expect_err("directBootAware=true must be refused");
+        // directBootAware: a boolean passes on any tag
+        // ("true" is neutralized by the writer, "false" is
+        // already safe); a non-boolean encoding (here a
+        // reference, type 0x01) is refused fail-closed with
+        // the pre-unlock reason, never flipped by guessing.
+        let aware = audit_start_chunk(1, &[(android, 8, TYPE_BOOLEAN, u32::MAX)]);
+        assert!(audit_process_contract(&aware, 0, &strings).is_ok());
+        let unaware = audit_start_chunk(1, &[(android, 8, TYPE_BOOLEAN, 0)]);
+        assert!(audit_process_contract(&unaware, 0, &strings).is_ok());
+        let reference = audit_start_chunk(1, &[(android, 8, 0x01, 0x7f01_0001)]);
+        let error = audit_process_contract(&reference, 0, &strings)
+            .expect_err("non-boolean directBootAware must be refused");
         assert!(
             error.to_string().contains("directBootAware")
+                && error.to_string().contains("not a boolean")
                 && error.to_string().contains("before the device is unlocked")
                 && error.to_string().contains("credential-encrypted"),
             "unexpected error: {error}"
         );
-        let unaware = audit_start_chunk(1, &[(android, 8, 0x12, 0)]);
-        assert!(audit_process_contract(&unaware, 0, &strings).is_ok());
-        // A component with both a process and
-        // directBootAware="true" is refused for the
-        // direct-boot reason, not the process.
-        let both = audit_start_chunk(1, &[(android, 6, TYPE_STRING, 7), (android, 8, 0x12, 1)]);
-        let error = audit_process_contract(&both, 0, &strings)
-            .expect_err("directBootAware=true must be refused even with a process");
-        assert!(error.to_string().contains("directBootAware"), "{error}");
+        // A component with both a process and boolean
+        // directBootAware="true" passes: the clone covers
+        // its process and the flip covers direct boot.
+        let both = audit_start_chunk(
+            1,
+            &[
+                (android, 6, TYPE_STRING, 7),
+                (android, 8, TYPE_BOOLEAN, u32::MAX),
+            ],
+        );
+        assert!(audit_process_contract(&both, 0, &strings).is_ok());
     }
 
     /// Multiprocess fixture manifest (Bloqueo 3): a
@@ -2207,6 +2339,7 @@ mod tests {
             vec![":vpn".to_owned(), ":sync".to_owned()]
         );
         assert!(!facts.direct_boot_aware);
+        assert_eq!(facts.direct_boot_components, Vec::<String>::new());
         let guarded = inject_guard_provider(&manifest, "com.example.vpn.nexora.guard")
             .expect("multiprocess manifest must protect");
         let providers: Vec<Vec<(String, String)>> = manifest_application_children(&guarded)
@@ -2259,6 +2392,140 @@ mod tests {
         // Injecting twice refuses (provider namespace already
         // present), exactly like the single-process case.
         assert!(inject_guard_provider(&guarded, "com.example.vpn.nexora.guard").is_err());
+    }
+
+    /// Direct-boot fixture manifest: the `GhostNexoraVPN`
+    /// 1.0.84 shape — a `VpnService` in `:vpn` plus two
+    /// library services in the main process declaring
+    /// `directBootAware="true"` (ML Kit component discovery
+    /// and Room multi-instance invalidation, as their library
+    /// manifests declare them) — optionally with the
+    /// attribute on `<application>` itself (the default for
+    /// every component).
+    fn direct_boot_manifest(application_aware: bool) -> Vec<u8> {
+        // Pool indices: 0 android ns, 1 manifest, 2 package,
+        // 3 com.example.vpn, 4 application, 5 name, 6 stub,
+        // 7 service, 8 .VpnService, 9 process, 10 :vpn,
+        // 11 directBootAware,
+        // 12 com.google.mlkit.common.internal.MlKitComponentDiscoveryService,
+        // 13 androidx.room.MultiInstanceInvalidationService.
+        let strings = [
+            ANDROID,
+            "manifest",
+            "package",
+            "com.example.vpn",
+            "application",
+            "name",
+            STUB_APPLICATION_BINARY_NAME,
+            "service",
+            ".VpnService",
+            "process",
+            ":vpn",
+            "directBootAware",
+            "com.google.mlkit.common.internal.MlKitComponentDiscoveryService",
+            "androidx.room.MultiInstanceInvalidationService",
+        ];
+        let mut map = vec![0u32; strings.len()];
+        map[5] = ATTR_NAME_ID;
+        map[9] = 0x0101_0011;
+        // Fixture-only binding (production reuses whatever
+        // binding the manifest carries, never writes an id).
+        map[11] = 0x0101_ffff;
+        let mut body = hygiene_pool(&strings);
+        body.extend(encode_map(&map).expect("resource map"));
+        body.extend(hygiene_start(1, &[(u32::MAX, 2, 3, TYPE_STRING, 3)]));
+        let mut application_attrs = vec![(0, 5, 6, TYPE_STRING, 6)];
+        if application_aware {
+            application_attrs.push((0, 11, u32::MAX, TYPE_BOOLEAN, u32::MAX));
+        }
+        body.extend(hygiene_start(4, &application_attrs));
+        body.extend(hygiene_start(
+            7,
+            &[(0, 5, 8, TYPE_STRING, 8), (0, 9, 10, TYPE_STRING, 10)],
+        ));
+        body.extend(hygiene_end(7));
+        for service in [12u32, 13] {
+            body.extend(hygiene_start(
+                7,
+                &[
+                    (0, 5, service, TYPE_STRING, service),
+                    (0, 11, u32::MAX, TYPE_BOOLEAN, u32::MAX),
+                ],
+            ));
+            body.extend(hygiene_end(7));
+        }
+        body.extend(hygiene_end(4));
+        body.extend(hygiene_end(1));
+        let mut out = Vec::new();
+        out.extend(3u16.to_le_bytes());
+        out.extend(8u16.to_le_bytes());
+        out.extend(
+            u32::try_from(body.len() + 8)
+                .expect("doc size")
+                .to_le_bytes(),
+        );
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn direct_boot_library_services_are_neutralized_not_refused() {
+        // The 1.0.84 blocker: boolean directBootAware="true"
+        // on library services no longer rejects the build.
+        // The facts name both components (what validation
+        // warns about), the guarded manifest flips both to
+        // "false" — nothing can start before unlock, the
+        // guard included — the services themselves survive,
+        // and the :vpn guard clone is still injected with
+        // Maximum strictness untouched.
+        for application_aware in [false, true] {
+            let manifest = direct_boot_manifest(application_aware);
+            let facts = manifest_process_facts(&manifest).expect("process facts");
+            assert!(facts.direct_boot_aware);
+            assert_eq!(facts.secondary_processes, vec![":vpn".to_owned()]);
+            let expected_components = if application_aware {
+                vec![
+                    format!("<application> {STUB_APPLICATION_BINARY_NAME}"),
+                    "<service> com.google.mlkit.common.internal.MlKitComponentDiscoveryService"
+                        .to_owned(),
+                    "<service> androidx.room.MultiInstanceInvalidationService".to_owned(),
+                ]
+            } else {
+                vec![
+                    "<service> com.google.mlkit.common.internal.MlKitComponentDiscoveryService"
+                        .to_owned(),
+                    "<service> androidx.room.MultiInstanceInvalidationService".to_owned(),
+                ]
+            };
+            assert_eq!(facts.direct_boot_components, expected_components);
+            let guarded = inject_guard_provider(&manifest, "com.example.vpn.nexora.guard")
+                .expect("directBootAware library services must protect");
+            let shipped = manifest_process_facts(&guarded).expect("shipped facts");
+            assert!(
+                !shipped.direct_boot_aware,
+                "no component may start pre-unlock"
+            );
+            assert_eq!(shipped.direct_boot_components, Vec::<String>::new());
+            assert_eq!(shipped.secondary_processes, vec![":vpn".to_owned()]);
+            // The library services and both guard providers
+            // (default + :vpn clone) survive; no provider is
+            // direct-boot aware.
+            let children = manifest_application_children(&guarded);
+            let names: Vec<&str> = children
+                .iter()
+                .filter_map(|(_, attrs)| {
+                    attrs
+                        .iter()
+                        .find(|(key, _)| key == "name")
+                        .map(|(_, value)| value.as_str())
+                })
+                .collect();
+            assert!(
+                names.contains(&"com.google.mlkit.common.internal.MlKitComponentDiscoveryService")
+            );
+            assert!(names.contains(&"androidx.room.MultiInstanceInvalidationService"));
+            assert_eq!(names.iter().filter(|name| **name == PROVIDER).count(), 2);
+        }
     }
 
     /// Phase F task 5: minimal compiled-XML builder for hygiene

@@ -45,7 +45,10 @@ Límites honestos del Grupo 1, sin fingir:
 - `guard.v1` sigue siendo el manifiesto firmado en texto plano;
   no se cifra. Bloqueo 3 (multiproceso VPN soportado con un
   provider del guard por proceso, sin bajar la estrictura de
-  Maximum; `directBootAware` sigue rechazado), passthrough
+  Maximum; `directBootAware="true"` booleano se neutraliza a
+  `"false"` en el manifiesto protegido, con aviso que nombra
+  cada componente — nada arranca antes del desbloqueo y
+  Maximum no se baja), passthrough
   nativo API 24–25, cifrado .so API 26+, STRONG para gating y
   Maximum estricto quedan intactos: el servidor no toca el
   runtime, solo lee los hechos de proceso del manifiesto del
@@ -168,7 +171,7 @@ acotado por los límites—:
 ```json
 {
   "schema_version": 1,
-  "selection": { "schema_version": 2, "preset": "standard" },
+  "selection": { "schema_version": 3, "preset": "standard" },
   "signing": { "option": "unsigned" },
   "apk_base64": "…",
   "client_ref": null,
@@ -389,6 +392,7 @@ la Fase 3.
 - Sin cliente real de Google ni proveedor de correo (arriba);
   sin precios horneados; `guard.v1` sigue manifiesto firmado
   en texto plano; Bloqueo 3 (multiproceso con guard por
-  proceso, `directBootAware` rechazado), passthrough API
+  proceso, `directBootAware` neutralizado a `"false"` con
+  aviso por componente), passthrough API
   24–25, cifrado .so API 26+, STRONG y Maximum estricto
   intactos.

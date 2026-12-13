@@ -65,14 +65,7 @@ pub fn protect_integrated_apk(
     validate_policy(context.policy())?;
     let _ = context.inspect_dex()?;
     let smali = SmaliTools::new(&config.tools.java, &config.tools.smali_directory)?;
-    let Material {
-        graph_key,
-        seed,
-        mode,
-        retrace_key,
-        certificate,
-        rasp,
-    } = capture_material(&config)?;
+    let material = capture_material(&config)?;
     let snapshot = InputSnapshot::capture(context.input(), context.input_sha256())?;
     let mut frozen = request.clone();
     frozen.input = snapshot.path();
@@ -82,27 +75,26 @@ pub fn protect_integrated_apk(
     let version = manifest_version(&frozen.input)?;
     let work = Workspace::create(request.output.parent().unwrap_or_else(|| Path::new(".")))?;
     let transformed = work.path.join("transformed.apk");
-    let rewrite = rewrite_configuration(&config, &seed, &mode, context.input_sha256())?;
+    let rewrite = rewrite_configuration(
+        &config,
+        &material.seed,
+        &material.mode,
+        context.input_sha256(),
+    )?;
     let (dex, records) = frozen_context.stage_dex_for_engine(&transformed, &rewrite)?;
     if dex.skipped_cross_dex_rename_units != 0 || (config.dex.rename && records.is_empty()) {
         return Err(refuse("selected DEX renaming did not execute completely"));
     }
     frozen.input = transformed;
-    let runtime_context = ProductionBuildContext::prepare_with_selection(
+    let (plan, image) = prepare_bound_plan(
         &frozen,
         &overrides,
-        &config.runtime_policy()?,
+        &config,
+        &material,
+        &selections,
+        &work.path,
     )?;
-    let identity = BuildIdentity::new(&config.application_id, &config.build_id)
-        .map_err(|_| refuse("invalid integrated build identity"))?;
-    let mut plan = runtime_context.prepare_runtime_resolved(identity, &seed, mode, &selections)?;
-    if !config.assets.is_empty() {
-        plan = plan.with_protected_assets(&config.assets)?;
-    }
-    let plan = plan.bind_apk_guard(&graph_key, certificate.0, rasp)?;
-    let image = work.path.join("runtime.nshield-private");
-    plan.write_native_configuration(&image)?;
-    let mut native = native::compile(&config.tools, plan.image(), &image, &work.path)?;
+    let (abis, mut native) = compile_present_abi_native(&plan, &config, &image, &work.path)?;
     let unsigned = work.path.join("runtime.apk");
     let runtime = plan.stage_in_transaction(&unsigned, &smali, &native.directory)?;
     verify_selected_controls(&runtime)?;
@@ -110,15 +102,24 @@ pub fn protect_integrated_apk(
         request,
         &unsigned,
         &work.path,
-        certificate,
+        material.certificate,
         &mut native.versions,
     )?;
-    let checks = verify::final_guard(&signed, plan.image(), certificate, version, rasp, None)?;
+    let expected_abis = abis.iter().copied().collect();
+    let checks = verify::final_guard(
+        &signed,
+        plan.image(),
+        material.certificate,
+        version,
+        material.rasp,
+        &expected_abis,
+        None,
+    )?;
     let output = verify_apk_structure(&signed)?;
     let map_path = write_retrace(
         &config,
         &work.path,
-        retrace_key.as_deref(),
+        material.retrace_key.as_deref(),
         plan.image(),
         &output.sha256,
         records,
@@ -153,6 +154,48 @@ pub fn protect_integrated_apk(
         protected_resources: runtime.protected_resources,
         virtualized_methods: runtime.virtualized_methods,
     })
+}
+fn prepare_bound_plan(
+    frozen: &ProtectionRequest,
+    overrides: &crate::ProductionOverrides,
+    config: &IntegratedConfig,
+    material: &Material,
+    selections: &[Selection],
+    work: &Path,
+) -> Result<(crate::AndroidRuntimePlan, PathBuf)> {
+    let runtime_context = ProductionBuildContext::prepare_with_selection(
+        frozen,
+        overrides,
+        &config.runtime_policy()?,
+    )?;
+    let identity = BuildIdentity::new(&config.application_id, &config.build_id)
+        .map_err(|_| refuse("invalid integrated build identity"))?;
+    let mut plan = runtime_context.prepare_runtime_resolved(
+        identity,
+        &material.seed,
+        material.mode.clone(),
+        selections,
+    )?;
+    if !config.assets.is_empty() {
+        plan = plan.with_protected_assets(&config.assets)?;
+    }
+    let plan = plan.bind_apk_guard(&material.graph_key, material.certificate.0, material.rasp)?;
+    let image = work.join("runtime.nshield-private");
+    plan.write_native_configuration(&image)?;
+    Ok((plan, image))
+}
+/// Present-ABIs-only, same policy as the executor: build and
+/// inject the runtime only for the ABIs really present in the
+/// input (arm64-v8a alone when it carries no natives).
+fn compile_present_abi_native(
+    plan: &crate::AndroidRuntimePlan,
+    config: &IntegratedConfig,
+    image: &Path,
+    work: &Path,
+) -> Result<(Vec<crate::AndroidAbi>, NativeBuild)> {
+    let abis: Vec<crate::AndroidAbi> = plan.executor_abis()?.into_iter().collect();
+    let native = native::compile(&config.tools, plan.image(), image, work, &abis)?;
+    Ok((abis, native))
 }
 fn frozen_runtime_selection(
     source: &Path,

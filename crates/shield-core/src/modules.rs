@@ -2149,10 +2149,18 @@ pub struct SelectionValidationContext {
     /// Bloqueo 3: whether any manifest element declares
     /// `android:directBootAware="true"`, when known. Also
     /// a manifest fact, never a client claim. `Some(true)`
-    /// is an error: direct-boot startup is not supported
-    /// (pre-unlock, credential-encrypted storage is not
-    /// available to the guard).
+    /// is a warning, not an error: the protector
+    /// neutralizes the attribute to `"false"` in the
+    /// guarded manifest (pre-unlock startup would run app
+    /// code before the guard, with credential-encrypted
+    /// storage unavailable), so those components start
+    /// after unlock instead of before it.
     pub direct_boot_aware: Option<bool>,
+    /// The elements declaring `directBootAware="true"`
+    /// (`<tag> <name>`), when known, so the neutralization
+    /// warning names exactly what stops starting before
+    /// unlock. Same manifest-fact provenance as above.
+    pub direct_boot_components: Option<Vec<String>>,
 }
 
 /// Compatibility validation (plan §2.3), Fase 2 Grupo 2 matrix:
@@ -2712,7 +2720,16 @@ pub(crate) fn validate_selection_collect(
     // in :vpn exactly like in the main process) — and the
     // honest costs are warned, never silent: verification
     // runs (and costs) per process, and the A2 queue is
-    // per process. directBootAware stays an error.
+    // per process. directBootAware is neutralized to
+    // "false" in the guarded manifest and warned by name:
+    // allowing pre-unlock startup would run app code
+    // before the guard with only device-encrypted storage
+    // (the guard's rewrap, placeholders and Keystore keys
+    // are credential-encrypted), and a direct-boot guard
+    // could only kill the process; neutralization is the
+    // fail-closed equivalent, at the honest cost that a
+    // component which genuinely needs pre-unlock work
+    // does not get it from a protected build.
     if let Some(processes) = &context.declared_processes {
         if !processes.is_empty() {
             warnings.push(SelectionIssue::new(
@@ -2726,10 +2743,19 @@ pub(crate) fn validate_selection_collect(
         }
     }
     if context.direct_boot_aware == Some(true) {
-        errors.push(SelectionIssue::new(
-            "direct_boot_aware_unsupported",
+        let components = context
+            .direct_boot_components
+            .as_ref()
+            .filter(|components| !components.is_empty())
+            .map_or_else(String::new, |components| {
+                format!(" ({})", components.join(", "))
+            });
+        warnings.push(SelectionIssue::new(
+            "direct_boot_aware_neutralized",
             None,
-            "the APK declares android:directBootAware=\"true\": not supported, because the component can start before the device is unlocked, when only device-encrypted storage is available, and the guard's rewrap copies, native placeholders and Keystore keys live in credential-encrypted storage; remove directBootAware or wait for a direct-boot phase".to_owned(),
+            format!(
+                "the APK declares android:directBootAware=\"true\"{components}: the protector rewrites it to \"false\" in the protected manifest, because a component starting before the device is unlocked would run before the guard, when only device-encrypted storage is available and the guard's rewrap copies, native placeholders and Keystore keys live in credential-encrypted storage; those components will start after unlock instead of before it (library services bound on demand, such as ML Kit discovery or Room invalidation, work unchanged then), and an app that genuinely needs pre-unlock work does not get it from a protected build"
+            ),
         ));
     }
     if resolved.enabled.is_empty() {
