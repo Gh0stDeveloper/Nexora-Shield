@@ -1278,10 +1278,27 @@ impl ProductionExecutor for OrdinaryProductionExecutor {
         // the environment, never from the repo, and a malformed
         // environment value fails the run closed here.
         let cloud_project_number = self.material.cloud_project_number()?;
+        // Fase 3 Grupo 3 (defect fix): the install wiring
+        // follows module A1's selection (or the legacy
+        // control), not the legacy control alone — A1
+        // selected no longer enables that control, whose
+        // build-time provider gate refused every A1-selected
+        // run. STRONG gating follows the documented rule
+        // (Maximum/Hardened require STRONG when attestation
+        // runs) but only once a Cloud project number is
+        // configured: without it A1 records not-applied, and
+        // gating the decryptor on evidence that cannot
+        // arrive would brick the delivered APK instead of
+        // recording the honest not-applied reason.
+        let attestation_wiring_enabled = context.policy().enabled(ProductionControl::Attestation)
+            || context.selectors().modules().attestation_wiring_enabled;
+        let strong_gate = attestation_wiring_enabled
+            && context.policy().profile != crate::ProtectionProfile::Standard
+            && cloud_project_number != 0;
         plan = plan.with_attestation_for_executor(
-            context.policy().enabled(ProductionControl::Attestation),
+            attestation_wiring_enabled,
             cloud_project_number,
-            context.policy().requires_strong_attestation(),
+            strong_gate,
         )?;
         // Round 11 Fase D, tarea 4: bind the cached-verdict
         // wiring into the image — the opt-in flag, the server

@@ -1,4 +1,4 @@
-# Servidor (Fase 3: Grupo 1 núcleo + Grupo 2 validación en línea)
+# Servidor (Fase 3: Grupo 1 núcleo + Grupo 2 validación en línea + Grupo 3 cierre)
 
 ## 1. Qué es y qué no es
 
@@ -336,7 +336,37 @@ presentes), huellas anónimas distintas, primera/última
 ocurrencia— y la página más reciente de alertas, sin
 identificadores estables ni campos libres. Dueño sin
 paquetes: `404 unknown_owner`; paquete ajeno:
-`404 unknown_package`. La vista previa HTML es del Grupo 3.
+`404 unknown_package`. La vista previa HTML para el teléfono
+del operador se generó en el Grupo 3 desde la evidencia de la
+prueba extremo a extremo local; es vista previa, no el panel
+real (sin despliegue, sin TLS/auth, almacén en memoria).
+
+### Defecto corregido en el Grupo 3 (A1 seleccionado)
+
+La prueba extremo a extremo local del Grupo 3 encontró un
+defecto real: seleccionar el módulo A1 encendía el control
+legacy `attestation`, cuya puerta de proveedor en tiempo de
+build (`NO_ATTESTATION_PROVIDER`, ningún proveedor se enchufa
+en el lane de producción) rechazaba **toda** corrida de
+proteger con A1 seleccionado, sin producir APK. Eso
+contradecía el contrato de la Fase 2 (A1 sin número de
+proyecto Cloud registra no-aplicado con su motivo exacto y el
+build se entrega) y hacía imposible ligar un paquete con A1
+seleccionado en un trabajo real. Corrección: A1 seleccionado
+ata el cableado de instalación Play Integrity
+(`attestation_wiring_enabled`) pero no enciende el control
+legacy, que sigue solo el toggle explícito del perfil
+(`attestation: true` corre la etapa legacy y ata el cableado
+sin seleccionar A1; `attestation: false` rechaza el cableado
+y A1 registra no-aplicado con ese motivo). El gating STRONG
+sigue la regla documentada (Maximum/Hardened exigen STRONG
+cuando la atestación corre) solo con número de proyecto
+configurado: sin él A1 registra no-aplicado y cerrar el
+descifrador sobre evidencia que no puede llegar dejaría el
+APK entregado inutilizable en vez de honesto. Test de
+regresión: `fase1_a1_and_legacy_attestation_coherence`
+actualizado; evidencia extremo a extremo en el reporte de
+la Fase 3.
 
 ### Límites honestos del Grupo 2
 

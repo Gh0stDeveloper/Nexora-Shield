@@ -1218,6 +1218,20 @@ pub struct ResolvedModuleSelection {
     /// `warnings` in both resolution paths, so the two can
     /// never disagree.
     pub warning_issues: Vec<SelectionIssue>,
+    /// Fase 3 Grupo 3 (defect fix): whether the Play Integrity
+    /// install wiring is bound into the runtime image. This
+    /// follows module A1's selection — NOT the legacy
+    /// `attestation` production control, whose build-time
+    /// provider gate (`NO_ATTESTATION_PROVIDER`) used to make
+    /// every A1-selected protect run fail before producing an
+    /// APK, contradicting the Fase 2 contract (A1 without a
+    /// Cloud project number records not-applied with its exact
+    /// reason and the build ships). Defaults to A1 selected;
+    /// a profile file's explicit `attestation: true/false`
+    /// overrides it in `UserProfile::resolve` (false refuses
+    /// the wiring and A1 records not applied with that reason;
+    /// true binds the legacy wiring without selecting A1).
+    pub attestation_wiring_enabled: bool,
 }
 
 impl ResolvedModuleSelection {
@@ -1987,6 +2001,7 @@ pub fn resolve_modules(
     }
     let mut resolved = ResolvedModuleSelection {
         base,
+        attestation_wiring_enabled: enabled.contains(&ModuleId::A1),
         enabled,
         responses,
         o3_functions: sorted_unique(&selection.o3_functions),
@@ -2048,6 +2063,7 @@ pub(crate) fn resolve_modules_with_context(
     }
     let mut resolved = ResolvedModuleSelection {
         base,
+        attestation_wiring_enabled: enabled.contains(&ModuleId::A1),
         enabled,
         responses,
         o3_functions: sorted_unique(&selection.o3_functions),

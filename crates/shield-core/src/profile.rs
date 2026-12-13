@@ -117,10 +117,19 @@ impl core::fmt::Display for ProfileBase {
 ///   crack all builds.
 /// * `attestation` — the legacy attestation control: ask a remote
 ///   attestation service to confirm the device and app are genuine
-///   before sensitive work runs. Grupo 6 (A1): selecting module
-///   `a1` turns this control on unless it is explicitly `false`
-///   (then A1 records not applied with that reason); this control
-///   alone does not select A1, exactly as `vm` does not select V1.
+///   before sensitive work runs. Grupo 6 (A1), corrected in Fase 3
+///   Grupo 3: selecting module `a1` binds the Play Integrity
+///   install wiring (see
+///   `ResolvedModuleSelection::attestation_wiring_enabled`) but
+///   does NOT turn this legacy control on — its build-time
+///   provider gate made every A1-selected run fail with no APK,
+///   contradicting the Fase 2 contract (A1 without a Cloud
+///   project number records not-applied and the build ships).
+///   Explicit `attestation: false` refuses the wiring (A1
+///   records not applied with that reason); explicit
+///   `attestation: true` runs the legacy stage and binds the
+///   wiring without selecting A1, exactly as `vm` does not
+///   select V1.
 /// * `require-hardware-keystore` — round 10 phase B: the first boot
 ///   refuses fail-closed when the device cannot provide hardware
 ///   Keystore (TEE or `StrongBox`). Omitted means the base default
@@ -241,15 +250,28 @@ impl UserProfile {
         // (preset defaults + explicit `modules:` overrides,
         // validated here so an incompatible selection fails at
         // resolve time with an exact error, before any build work
-        // starts). Grupo 6 (A1) needs it before the policy: A1
-        // selected turns the legacy `attestation` control on
-        // unless the profile explicitly refused it. The
-        // validation mode defaults to `local` (current behaviour).
+        // starts). The validation mode defaults to `local`
+        // (current behaviour).
         let validation_mode = self.validation_mode.unwrap_or_default();
         let mut modules = resolve_modules(self.base, &self.modules, validation_mode)?;
-        let attestation = self
-            .attestation
-            .or_else(|| modules.is_enabled(crate::ModuleId::A1).then_some(true));
+        // Fase 3 Grupo 3 (defect fix): module A1 no longer turns
+        // the legacy `attestation` control on. That coupling made
+        // the executor's build-time provider gate refuse every
+        // A1-selected protect run (no provider is ever attached
+        // in the production lane), so a selection the Fase 2 API
+        // validates — with the warning that A1 records
+        // not-applied without a Cloud project number — could
+        // never produce an APK, and a Fase 3 job could never
+        // bind a package with A1 selected. The legacy control
+        // now follows only the profile's explicit toggle; the
+        // Play Integrity install wiring follows A1's selection
+        // unless the profile explicitly refused it
+        // (`attestation: false`) or explicitly asked for the
+        // legacy wiring (`attestation: true`).
+        let attestation = self.attestation;
+        if let Some(explicit) = self.attestation {
+            modules.attestation_wiring_enabled = explicit;
+        }
         let mut overrides = ProductionOverrides::default();
         let selections = [
             (
@@ -322,8 +344,10 @@ impl UserProfile {
         }
         // Grupo 6 (A1) coherence between the legacy
         // `attestation` toggle and module A1 — same two-path
-        // rule as vm/V1, never silently conflated:
-        // * `attestation: false` with A1 selected: the control
+        // rule as vm/V1, never silently conflated (Fase 3
+        // Grupo 3: A1 alone binds the install wiring, never
+        // the legacy stage):
+        // * `attestation: false` with A1 selected: the wiring
         //   stays off and A1 records not applied with that
         //   exact reason.
         // * `attestation: true` with A1 explicitly off: the
@@ -1164,10 +1188,15 @@ mod tests {
         assert!(marked.modules.v1_marked_mode());
     }
 
-    /// Grupo 6 (A1): selecting A1 wires the legacy
-    /// attestation control on; explicit contradictions warn
-    /// with the exact semantics (attestation: false records
-    /// A1 not applied; attestation: true alone never applies
+    /// Grupo 6 (A1), corrected in Fase 3 Grupo 3: selecting
+    /// A1 binds the Play Integrity install wiring but does
+    /// NOT turn the legacy attestation control on (its
+    /// build-time provider gate refused every A1-selected
+    /// protect run with no APK — the defect the Fase 3
+    /// end-to-end run found). Explicit contradictions warn
+    /// with the exact semantics (attestation: false refuses
+    /// the wiring and records A1 not applied; attestation:
+    /// true alone runs the legacy stage and never applies
     /// A1).
     #[test]
     fn fase1_a1_and_legacy_attestation_coherence() {
@@ -1178,10 +1207,14 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!());
         assert!(selected.modules.is_enabled(crate::ModuleId::A1));
         assert!(
-            selected
+            !selected
                 .policy
                 .enabled(crate::ProductionControl::Attestation),
-            "selecting a1 turns the attestation control on"
+            "selecting a1 must not turn the legacy attestation control on"
+        );
+        assert!(
+            selected.modules.attestation_wiring_enabled,
+            "selecting a1 binds the Play Integrity install wiring"
         );
         let refused = parse_user_profile(
             "profile: custom\nvalidation: mixed\nprotections:\n  attestation: false\nmodules:\n  a1: true\n",
@@ -1192,6 +1225,10 @@ mod tests {
         assert!(!refused
             .policy
             .enabled(crate::ProductionControl::Attestation));
+        assert!(
+            !refused.modules.attestation_wiring_enabled,
+            "attestation: false refuses the install wiring"
+        );
         assert!(
             refused
                 .modules
@@ -1210,6 +1247,10 @@ mod tests {
         assert!(legacy_only
             .policy
             .enabled(crate::ProductionControl::Attestation));
+        assert!(
+            legacy_only.modules.attestation_wiring_enabled,
+            "attestation: true binds the legacy install wiring"
+        );
         assert!(!legacy_only.modules.is_enabled(crate::ModuleId::A1));
         assert!(
             legacy_only
