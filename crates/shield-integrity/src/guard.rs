@@ -1,9 +1,37 @@
 //! Detached, signed APK graph: never hash the envelope into itself.
+//!
+//! Two envelope forms exist:
+//!
+//! * legacy — signed plaintext JSON (`SignedApkGuard::sign` /
+//!   `verify`). Anyone listing the APK could read the manifest:
+//!   package, build id, applied modules, every guarded entry name
+//!   and digest. Kept only so already-shipped builds keep opening.
+//! * encrypted — sign-then-encrypt (`sign_encrypted` /
+//!   `verify_encrypted`): the exact legacy signed bytes sealed with
+//!   XChaCha20-Poly1305 (`nexora_shield_crypto::seal_envelope`,
+//!   `KeyDomain::Guard`) under a schedule whose root is locally
+//!   derived or server-delivered. The stored file is version byte +
+//!   nonce + ciphertext: no JSON, no names, no module list. The
+//!   Ed25519 signature is still verified after decryption, so
+//!   leaking the encryption root alone never lets anyone forge a
+//!   guard, and tampering fails at the AEAD tag before any parsing.
+//!
+//! Which form a runtime accepts is an explicit policy
+//! (`GuardEnvelopePolicy`), never a silent fallback: a build that
+//! opted into encryption must reject a plaintext guard even if its
+//! signature is valid (downgrade), and an encrypted guard presented
+//! without a schedule fails closed instead of being treated as
+//! legacy. Maximum/new builds should use `EncryptedOnly`; that
+//! wiring lives in the core/native callers, not here.
 use crate::{hash::Sha256Digest, IntegrityError, IntegrityManifest, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use nexora_shield_crypto::{deobfuscate_seeded, deobfuscate_seeded_str};
+use nexora_shield_crypto::{
+    deobfuscate_seeded, deobfuscate_seeded_str, opaque_asset_path, open_envelope, seal_envelope,
+    BuildIdentity, KeyDomain, KeySchedule, OpaqueAssetKind, SEALED_ENVELOPE_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use zeroize::Zeroizing;
 
 /// Path of the signed guard entry inside a protected APK,
 /// seeded-keystream-obfuscated (round 11 Fase C tarea 3, re-keyed
@@ -55,6 +83,20 @@ pub fn apk_guard_path() -> String {
     deobfuscate_seeded_str(APK_GUARD_PATH_OBFUSCATED, APK_GUARD_PATH_SEED)
 }
 
+/// The opaque per-build guard entry path (`assets/<32 hex chars>`):
+/// reveals neither that the file is a guard nor which protector
+/// wrote it, and changes every build. Builder and runtime derive it
+/// independently from local build material (see
+/// `nexora_shield_crypto::derive_asset_name_key` — deliberately not
+/// from a server-delivered root, so the guard can be located, and
+/// fail closed, before any server contact). New builds ship the
+/// guard here; [`apk_guard_path`] remains only to open legacy
+/// builds.
+#[must_use]
+pub fn apk_guard_path_opaque(name_key: &Zeroizing<[u8; 32]>, identity: &BuildIdentity) -> String {
+    opaque_asset_path(name_key, identity, OpaqueAssetKind::Guard)
+}
+
 /// Domain separator of the guard message (`DOMAIN` below),
 /// seeded-keystream-obfuscated (task 3, re-keyed Fase A H5). The
 /// decoded bytes keep the trailing NUL byte the original literal
@@ -75,7 +117,18 @@ pub struct ApkGuardPayload {
 }
 
 impl ApkGuardPayload {
+    /// Validate against the legacy guard path. Opaque-name builds
+    /// use [`Self::validate_with_guard_path`] with the derived path.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_guard_path(&apk_guard_path())
+    }
+
+    /// Validate, treating `guard_path` as this build's guard entry:
+    /// the guard must never guard itself, under either its opaque
+    /// name or the legacy revealing name (a manifest listing the
+    /// legacy path in an opaque build is a downgrade artifact and
+    /// fails closed).
+    pub fn validate_with_guard_path(&self, guard_path: &str) -> Result<()> {
         if self.schema != 1
             || self.runtime_policy.is_empty()
             || self.runtime_policy.len() > 16 * 1024
@@ -90,9 +143,10 @@ impl ApkGuardPayload {
         }
         self.manifest.validate()?;
         let names = self.inventory();
-        let guard_path = apk_guard_path();
+        let legacy_guard_path = apk_guard_path();
         if names.len() != self.manifest.dex_files.len() + self.manifest.artifacts.len()
-            || names.contains(guard_path.as_str())
+            || names.contains(guard_path)
+            || names.contains(legacy_guard_path.as_str())
             || self.manifest.dex_files.is_empty()
             || self.manifest.certificate.allowed_current.len() != 1
             || !self.manifest.certificate.allowed_lineage.is_empty()
@@ -134,9 +188,39 @@ impl std::fmt::Debug for SignedApkGuard {
     }
 }
 
+/// Which guard envelope forms a runtime accepts. Explicit at every
+/// call site so accepting plaintext is a decision, never a default
+/// that survives unnoticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardEnvelopePolicy {
+    /// Only the AEAD-encrypted envelope. A signed plaintext guard —
+    /// even a validly signed one — is rejected (no downgrade). This
+    /// is the policy new/Maximum builds must wire.
+    EncryptedOnly,
+    /// Encrypted, plus legacy signed plaintext for already-shipped
+    /// builds. Migration only.
+    AllowLegacyPlaintext,
+}
+
+/// Internal logical id of the guard envelope. Neutral on purpose:
+/// it feeds key derivation only and is never stored, but the
+/// shipped library should not spell out what it opens.
+const GUARD_LOGICAL_ID: &str = "unit-9";
+
 impl SignedApkGuard {
+    /// Legacy signed-plaintext envelope. New builds use
+    /// [`Self::sign_encrypted`]; this remains to reproduce/open
+    /// already-shipped guards.
     pub fn sign(payload: &ApkGuardPayload, key: &SigningKey) -> Result<Vec<u8>> {
-        payload.validate()?;
+        Self::sign_with_guard_path(payload, key, &apk_guard_path())
+    }
+
+    fn sign_with_guard_path(
+        payload: &ApkGuardPayload,
+        key: &SigningKey,
+        guard_path: &str,
+    ) -> Result<Vec<u8>> {
+        payload.validate_with_guard_path(guard_path)?;
         let payload = serde_json::to_vec(payload)?;
         let envelope = Self {
             signature: key.sign(&message(&payload)?).to_bytes().to_vec(),
@@ -149,7 +233,36 @@ impl SignedApkGuard {
         Ok(encoded)
     }
 
+    /// Sign-then-encrypt: the signed envelope sealed with real AEAD
+    /// under `schedule` (root locally derived or server-delivered).
+    /// `guard_path` is this build's guard entry name — the opaque
+    /// derived path for new builds — and is validated against the
+    /// manifest inventory exactly as in the legacy form.
+    pub fn sign_encrypted(
+        payload: &ApkGuardPayload,
+        key: &SigningKey,
+        schedule: &KeySchedule,
+        guard_path: &str,
+    ) -> Result<Vec<u8>> {
+        let signed = Self::sign_with_guard_path(payload, key, guard_path)?;
+        let sealed = seal_envelope(schedule, KeyDomain::Guard, GUARD_LOGICAL_ID, &signed)
+            .map_err(|_| invalid())?;
+        if sealed.len() > MAX_APK_GUARD_BYTES {
+            return Err(invalid());
+        }
+        Ok(sealed)
+    }
+
+    /// Legacy signed-plaintext verification.
     pub fn verify(bytes: &[u8], pinned_key: &[u8; 32]) -> Result<ApkGuardPayload> {
+        Self::verify_with_guard_path(bytes, pinned_key, &apk_guard_path())
+    }
+
+    fn verify_with_guard_path(
+        bytes: &[u8],
+        pinned_key: &[u8; 32],
+        guard_path: &str,
+    ) -> Result<ApkGuardPayload> {
         if bytes.len() > MAX_APK_GUARD_BYTES {
             return Err(invalid());
         }
@@ -161,9 +274,62 @@ impl SignedApkGuard {
             .map_err(|_| invalid())?;
         let payload: ApkGuardPayload =
             serde_json::from_slice(&envelope.payload).map_err(|_| invalid())?;
-        payload.validate()?;
+        payload.validate_with_guard_path(guard_path)?;
         Ok(payload)
     }
+
+    /// Open an encrypted guard: AEAD-open first (any tamper, wrong
+    /// root or wrong build identity fails before parsing), then the
+    /// full legacy signature + payload validation on the recovered
+    /// signed bytes.
+    pub fn verify_encrypted(
+        bytes: &[u8],
+        pinned_key: &[u8; 32],
+        schedule: &KeySchedule,
+        guard_path: &str,
+    ) -> Result<ApkGuardPayload> {
+        if bytes.len() > MAX_APK_GUARD_BYTES || !is_encrypted_guard(bytes) {
+            return Err(invalid());
+        }
+        let signed = Zeroizing::new(
+            open_envelope(schedule, KeyDomain::Guard, GUARD_LOGICAL_ID, bytes)
+                .map_err(|_| invalid())?,
+        );
+        Self::verify_with_guard_path(&signed, pinned_key, guard_path)
+    }
+
+    /// Verify under an explicit [`GuardEnvelopePolicy`]. Encrypted
+    /// bytes without a `schedule` fail closed; plaintext bytes under
+    /// `EncryptedOnly` fail closed even when validly signed. There
+    /// is no path where a failed encrypted open retries as
+    /// plaintext.
+    pub fn verify_with_policy(
+        bytes: &[u8],
+        pinned_key: &[u8; 32],
+        schedule: Option<&KeySchedule>,
+        guard_path: &str,
+        policy: GuardEnvelopePolicy,
+    ) -> Result<ApkGuardPayload> {
+        if is_encrypted_guard(bytes) {
+            let schedule = schedule.ok_or_else(invalid)?;
+            return Self::verify_encrypted(bytes, pinned_key, schedule, guard_path);
+        }
+        match policy {
+            GuardEnvelopePolicy::EncryptedOnly => Err(invalid()),
+            GuardEnvelopePolicy::AllowLegacyPlaintext => {
+                Self::verify_with_guard_path(bytes, pinned_key, guard_path)
+            }
+        }
+    }
+}
+
+/// Whether `bytes` carry the encrypted-envelope version byte. The
+/// legacy form is JSON and starts with `{`; anything else that is
+/// not the encrypted version is rejected by whichever verifier the
+/// policy routes it to.
+#[must_use]
+pub fn is_encrypted_guard(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&SEALED_ENVELOPE_VERSION)
 }
 
 fn message(payload: &[u8]) -> Result<Vec<u8>> {

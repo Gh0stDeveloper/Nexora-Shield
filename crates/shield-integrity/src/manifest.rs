@@ -26,8 +26,11 @@ pub const INTEGRITY_MANIFEST_SCHEMA: u32 = 1;
 ///
 /// Fase 1 has NO server (Fase 3): `Online` and `Mixed` only record
 /// the mode and the client hooks here. Local behaviour does not
-/// change, and no server key delivery is designed or implemented
-/// in this scaffold (Pedro: that is planned later).
+/// change. The crypto contract for a server-delivered root now
+/// exists (`nexora_shield_crypto::sealed::wrap_delivered_root`,
+/// `KeySchedule::from_delivered_root`, encrypted guard envelope in
+/// `guard.rs`); the server transport/attestation that delivers it
+/// is separate work, not implemented in this crate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationMode {
@@ -189,12 +192,14 @@ pub struct IntegrityManifest {
     pub response_policy: ResponsePolicy,
     /// Fase 1, plan §2.5: the Fase 1 modules applied to this build,
     /// sorted by id, each with its module version and configured
-    /// response. Empty for a pre-Fase-1 build. `guard.v1` stays a
-    /// signed plaintext manifest by design: it carries digests,
-    /// sizes, policy and this module list — no keys, no code, no
-    /// app strings — and tampering is still detected by the
-    /// signature. Encrypting it is Pedro's open decision, not done
-    /// here.
+    /// response. Empty for a pre-Fase-1 build. Pedro decided the
+    /// guard is encrypted, not signed plaintext: this manifest
+    /// (digests, sizes, policy, module list, entry names) now ships
+    /// inside the AEAD-sealed envelope
+    /// (`SignedApkGuard::sign_encrypted`) under an opaque per-build
+    /// filename, so a listing of the APK reveals none of it. The
+    /// signed-plaintext form remains only to open already-shipped
+    /// builds, gated by `GuardEnvelopePolicy`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_modules: Vec<AppliedModule>,
     /// Fase 1, plan addendum §8: the validation mode chosen for

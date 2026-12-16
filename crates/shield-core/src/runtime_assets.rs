@@ -2,7 +2,8 @@ use super::AndroidRuntimePlan;
 use crate::{
     packer::{
         pack_dex, packed_asset_file_name, packed_asset_name, packed_dex_loader_smali_for_profile,
-        stub_application_smali, PackedDexAsset, PackedDexDelivery, PackerError, PackingSchedule,
+        packed_dex_loader_smali_opaque, stub_application_smali, LoaderAssetNames, PackedDexAsset,
+        PackedDexDelivery, PackerError, PackingSchedule,
     },
     runtime_smali::refuse,
     CoreError, Result,
@@ -18,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const O4_MAX_ASSET_BYTES: u64 = 1024 * 1024;
 
 /// Pack one DEX unit for Option B delivery: the packed bytes go to
-/// `assets/nexora-shield/packed/<stem>.dat` and are loaded by the
+/// an opaque `assets/<32 hex>` asset in production (legacy
+/// `assets/nexora-shield/packed/<stem>.dat` only without a name
+/// key) and are loaded by the
 /// generated stub Application through the runtime-chosen loader
 /// (`InMemoryDexClassLoader` on API 26+, the on-disk loader on API
 /// 24–25; round 10 phase E).
@@ -44,11 +47,28 @@ pub fn pack_dex_asset(
     dex_bytes: &[u8],
     packing: Option<&PackingSchedule>,
 ) -> Result<(String, Vec<u8>)> {
-    let asset = packed_asset_name(dex_name).map_err(|error| match error {
+    let legacy_asset = packed_asset_name(dex_name).map_err(|error| match error {
         PackerError::TooLarge | PackerError::Corrupt(_) | PackerError::BadName => {
             CoreError::InvalidRequest(error.to_string())
         }
     })?;
+    // Opaque production naming: `assets/<32 hex>` per canonical
+    // unit index. The token doubles as the v2 logical unit id
+    // (file name of the asset path), so the stub, the host
+    // verifiers and the native open all derive the same id from
+    // the asset name itself — no `classes*.dat` anywhere.
+    let asset = match packing.and_then(|packing| {
+        let stem = dex_name.strip_suffix(".dex")?;
+        let index = if stem == "classes" {
+            0
+        } else {
+            stem.strip_prefix("classes")?.parse::<u32>().ok()? - 1
+        };
+        packing.packed_asset_path_opaque(index)
+    }) {
+        Some(opaque) => opaque,
+        None => legacy_asset,
+    };
     let packed = match packing {
         Some(packing) => {
             let unit_name = packed_asset_file_name(&asset);
@@ -149,11 +169,46 @@ impl AndroidRuntimePlan {
             // Round 11 keystore diagnostic: bake the run profile
             // into the loader stub so the on-device diagnostic
             // file can name the profile that produced the APK.
-            loader_smali: packed_dex_loader_smali_for_profile(
-                units.len(),
-                require_hardware_keystore,
-                packing.map_or("unknown", |schedule| schedule.loader_profile.as_str()),
-            ),
+            loader_smali: match packing.filter(|schedule| schedule.opaque_asset_names()) {
+                Some(schedule) => {
+                    let unit_tokens = (0..units.len())
+                        .map(|index| {
+                            let path = schedule
+                                .packed_asset_path_opaque(u32::try_from(index).unwrap_or(u32::MAX))
+                                .ok_or_else(|| refuse("opaque packed asset name missing"))?;
+                            Ok::<String, CoreError>(
+                                path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let native_tokens = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]
+                        .iter()
+                        .map(|abi| {
+                            let path = schedule
+                                .native_container_path_opaque(abi)
+                                .ok_or_else(|| refuse("opaque native container name missing"))?;
+                            Ok::<(String, String), CoreError>((
+                                (*abi).to_owned(),
+                                path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    packed_dex_loader_smali_opaque(
+                        units.len(),
+                        require_hardware_keystore,
+                        schedule.loader_profile.as_str(),
+                        &LoaderAssetNames {
+                            unit_tokens,
+                            native_tokens,
+                        },
+                    )
+                }
+                None => packed_dex_loader_smali_for_profile(
+                    units.len(),
+                    require_hardware_keystore,
+                    packing.map_or("unknown", |schedule| schedule.loader_profile.as_str()),
+                ),
+            },
         })
     }
 }

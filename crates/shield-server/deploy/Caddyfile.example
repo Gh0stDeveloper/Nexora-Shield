@@ -1,0 +1,27 @@
+# Nexora Shield server behind Caddy (automatic HTTPS).
+# Replace the domain with the operator's decision; this
+# file is a template, not a deployment.
+shield.example.com {
+	# Job submissions carry base64 APKs (default cap 128 MiB
+	# APK -> ~171 MiB body). Keep proxy cap above server cap.
+	request_body {
+		max_size 200MB
+	}
+	# Per-client rate limit at the proxy edge (the server
+	# also limits per peer, but behind a proxy its peer is
+	# Caddy; identity-keyed limits still apply inside).
+	# Requires caddy-ratelimit module; remove if unavailable
+	# and rely on server limits + fail2ban-style tooling.
+	# rate_limit {
+	# 	zone shield { key {remote_host} events 600 window 1m }
+	# }
+	reverse_proxy 127.0.0.1:8787 {
+		header_up X-Forwarded-Proto {scheme}
+		# Protecting is heavy; a job submit is just an
+		# upload, downloads can be large.
+		transport http {
+			read_timeout 120s
+			write_timeout 120s
+		}
+	}
+}

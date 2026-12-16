@@ -728,6 +728,18 @@ impl OrdinaryProductionExecutor {
         } else {
             None
         };
+        // Opaque asset names for this run: name key from the same
+        // constants + identity, derived before the constants are
+        // zeroed. Packed units and native containers ship as
+        // `assets/<32 hex>`; the guard derives the same key in
+        // `add_guard` (and the runtime re-derives it to locate the
+        // guard), so all three surfaces agree per build.
+        let asset_name_key =
+            nexora_shield_crypto::derive_asset_name_key(&constants, schedule.identity()).map_err(
+                |error| {
+                    CoreError::InvalidRequest(format!("asset name key derivation failed: {error}"))
+                },
+            )?;
         constants.zeroize();
         Ok(PackingSchedule {
             schedule,
@@ -741,6 +753,7 @@ impl OrdinaryProductionExecutor {
             loader_profile: context.policy().profile,
             require_hardware_keystore: context.policy().require_hardware_keystore(),
             strong_gate,
+            asset_name_key: Some(asset_name_key),
         })
     }
 

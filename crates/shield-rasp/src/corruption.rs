@@ -137,11 +137,30 @@ impl CorruptionGate {
 /// integrity failures, weak smells) never count towards corruption.
 fn family_of(code: &str) -> Option<&'static str> {
     match code {
-        "hook.frida_agent_present" => Some("frida-maps"),
-        "hook.frida_default_port_listening" => Some("frida-port"),
+        // Behavioral vectors share the family of the fact they
+        // observe, so one renamed server seen through several
+        // channels still counts once: protocol/shell/root
+        // listeners are the listening-server fact, temp staging /
+        // instrumentation process / unix socket are the
+        // server-presence fact, agent threads and temp/deleted/
+        // memfd mappings are the injected-code fact.
+        "hook.frida_agent_present"
+        | "hook.instrumentation_thread_present"
+        | "hook.glib_thread_pair_present"
+        | "hook.temp_library_mapped"
+        | "hook.deleted_executable_mapping"
+        | "hook.memfd_executable_mapping" => Some("frida-maps"),
+        "hook.frida_default_port_listening"
+        | "hook.frida_protocol_listening"
+        | "hook.shell_owned_listener"
+        | "hook.root_owned_loopback_listener" => Some("frida-port"),
+        "hook.temp_executable_present"
+        | "hook.instrumentation_process_present"
+        | "hook.instrumentation_unix_socket"
+        | "hook.temp_fd_open"
+        | "hook.frida_server_present" => Some("frida-server"),
         "debug.tracer_present" | "debug.self_ptrace_blocked" => Some("tracer"),
         "hook.writable_executable_mapping" => Some("rwx-mapping"),
-        "hook.frida_server_present" => Some("frida-server"),
         "hook.xposed_framework_present" | "hook.xposed_artifact_present" => Some("xposed"),
         "hook.injected_library_present" => Some("injected-library"),
         "hook.substrate_present" => Some("substrate"),

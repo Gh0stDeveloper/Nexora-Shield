@@ -37,6 +37,26 @@ pub struct ServerLimits {
     pub max_alerts_stored: usize,
     /// Largest Play Integrity token accepted, in bytes.
     pub max_integrity_token_bytes: usize,
+    /// Rate limit: all routes, per peer IP, per minute.
+    /// Applied before auth so credential guessing is
+    /// throttled too. Behind a reverse proxy the peer is
+    /// the proxy; the proxy must apply its own per-client
+    /// limit (deploy bundle does) and this stays a blunt
+    /// ceiling.
+    pub max_requests_per_minute_per_ip: u32,
+    /// Rate limit: job submissions, per peer IP, per
+    /// minute. Protecting is the heavy operation.
+    pub max_job_submits_per_minute_per_ip: u32,
+    /// Rate limit: attestation + threat-report + key
+    /// delivery (device routes), per peer IP, per minute.
+    pub max_device_requests_per_minute_per_ip: u32,
+    /// Rate limit: key deliveries per package+device, per
+    /// hour (inside the key service, identity-keyed, so it
+    /// holds behind a proxy too).
+    pub max_key_deliveries_per_hour_per_device: u32,
+    /// How long a delivered per-device key stays valid
+    /// before the client must re-fetch, in seconds.
+    pub key_delivery_ttl_seconds: u64,
 }
 
 impl Default for ServerLimits {
@@ -54,6 +74,11 @@ impl Default for ServerLimits {
             max_threat_events_per_batch: 128,
             max_alerts_stored: 100_000,
             max_integrity_token_bytes: 16 * 1024,
+            max_requests_per_minute_per_ip: 600,
+            max_job_submits_per_minute_per_ip: 10,
+            max_device_requests_per_minute_per_ip: 120,
+            max_key_deliveries_per_hour_per_device: 20,
+            key_delivery_ttl_seconds: 7 * 24 * 60 * 60,
         }
     }
 }
@@ -112,6 +137,31 @@ pub struct ServerConfig {
     /// itself is never logged or returned by the API (only
     /// whether one is configured).
     pub cloud_project_number: Option<u64>,
+    /// Persist queue records, the package registry, alerts
+    /// and the key registry to `<work_root>/state/` (atomic
+    /// snapshot, 0600) and restore them at startup. Default
+    /// true. Pending job payloads are never persisted:
+    /// client keystore material stays memory-only, so a job
+    /// that was queued/running across a restart fails
+    /// exactly as `server_restarted` instead of resuming
+    /// under a broken custody promise.
+    pub persistence: bool,
+    /// Environment variable holding the operator bearer
+    /// token(s) (comma-separated for rotation). Only the
+    /// variable *name* lives here; the value is read once
+    /// at startup and only its hash is kept.
+    pub operator_token_env: Option<String>,
+    /// Environment variable holding the device bearer
+    /// token(s), likewise.
+    pub device_token_env: Option<String>,
+    /// Refuse unauthenticated requests even on loopback.
+    /// Implied whenever any token is configured; exposing
+    /// beyond loopback requires tokens regardless.
+    pub require_auth: bool,
+    /// Environment variable holding the base64 32-byte
+    /// key-encryption key for server-delivered app keys.
+    /// `None` leaves key delivery `not_configured` exactly.
+    pub key_master_env: Option<String>,
 }
 
 impl ServerConfig {
@@ -127,6 +177,11 @@ impl ServerConfig {
             zipalign: None,
             apksigner: None,
             cloud_project_number: None,
+            persistence: true,
+            operator_token_env: None,
+            device_token_env: None,
+            require_auth: false,
+            key_master_env: None,
         }
     }
 
@@ -152,6 +207,7 @@ impl ServerConfig {
     /// incomplete. Whether the protector keystore file and
     /// password variables exist is checked per job, so a
     /// server without option B still serves A and C.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<()> {
         if !self.work_root.is_absolute() {
             return Err(ServerError::invalid_config(format!(
@@ -190,6 +246,43 @@ impl ServerConfig {
             if value == 0 {
                 return Err(ServerError::invalid_config(format!(
                     "limit {name} must be greater than zero"
+                )));
+            }
+        }
+        for (name, value) in [
+            (
+                "max_requests_per_minute_per_ip",
+                u64::from(limits.max_requests_per_minute_per_ip),
+            ),
+            (
+                "max_job_submits_per_minute_per_ip",
+                u64::from(limits.max_job_submits_per_minute_per_ip),
+            ),
+            (
+                "max_device_requests_per_minute_per_ip",
+                u64::from(limits.max_device_requests_per_minute_per_ip),
+            ),
+            (
+                "max_key_deliveries_per_hour_per_device",
+                u64::from(limits.max_key_deliveries_per_hour_per_device),
+            ),
+            ("key_delivery_ttl_seconds", limits.key_delivery_ttl_seconds),
+            ("result_ttl_seconds", limits.result_ttl_seconds),
+        ] {
+            if value == 0 {
+                return Err(ServerError::invalid_config(format!(
+                    "limit {name} must be greater than zero"
+                )));
+            }
+        }
+        for (name, env) in [
+            ("operator_token_env", &self.operator_token_env),
+            ("device_token_env", &self.device_token_env),
+            ("key_master_env", &self.key_master_env),
+        ] {
+            if env.as_deref().is_some_and(str::is_empty) {
+                return Err(ServerError::invalid_config(format!(
+                    "{name} must name an environment variable, not be empty"
                 )));
             }
         }

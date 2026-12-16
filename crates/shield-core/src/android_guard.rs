@@ -1,14 +1,18 @@
 use super::{AndroidRuntimePlan, RuntimePayloads};
 use crate::{runtime_smali::refuse, Result};
 use ed25519_dalek::SigningKey;
-use nexora_shield_crypto::hex_lower;
+use nexora_shield_crypto::{
+    derive_asset_name_key, derive_content_root, derive_content_root_gated, hex_lower,
+    BuildIdentity, ContentKeyGate, KeySchedule,
+};
 use nexora_shield_dex::canonical_dex_index;
 use nexora_shield_integrity::{
-    apk_guard_path, ApkGuardPayload, ArtifactIntegrity, ArtifactKind, CertificateBinding,
-    CertificatePolicy, DexIntegrity, DistributionConfig, IntegrityManifest, IntegrityManifestInput,
-    PackageBinding, ResponsePolicy, Sha256Digest, SignedApkGuard, DEFAULT_DEX_CHUNK_BYTES,
-    MAX_GUARD_DECODED_BYTES,
+    apk_guard_path, apk_guard_path_opaque, ApkGuardPayload, ArtifactIntegrity, ArtifactKind,
+    CertificateBinding, CertificatePolicy, DexIntegrity, DistributionConfig, IntegrityManifest,
+    IntegrityManifestInput, PackageBinding, ResponsePolicy, Sha256Digest, SignedApkGuard,
+    DEFAULT_DEX_CHUNK_BYTES, MAX_GUARD_DECODED_BYTES,
 };
+use nexora_shield_native::RuntimeEntryKind;
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{CompiledPolicy, PolicyMode, PolicySpec};
 use std::collections::BTreeSet;
@@ -148,6 +152,46 @@ impl AndroidRuntimePlan {
             serde_json::to_vec(&policy).map_err(|_| refuse("invalid policy encoding"))?;
         let binding = serde_json::to_vec(&(Sha256Digest(certificate), version, &policy_bytes))
             .map_err(|_| refuse("invalid guard binding"))?;
+        // Encrypted, not obfuscated (Pedro): a guard-bound build
+        // must never ship String/IntVm image entries in the legacy
+        // schema-2 XOR form. The packing lane already sealed them
+        // under the content schedule (`with_content_packing_for_executor`);
+        // every other lane seals here, at guard bind — before the
+        // native build in both executor and integrated lanes, so
+        // the sealed fingerprint is the one the `.so` carries. The
+        // schedule mirrors the runtime reveal derivation exactly:
+        // signer certificate + per-build constants + build
+        // identity, STRONG-gated iff this plan's attestation wiring
+        // requires the gate (the runtime derives gated only with
+        // verified evidence, as in the packing lane). `build.rs`
+        // refuses a guard-bound schema-2 string image, so a missed
+        // seal fails the build instead of shipping XOR.
+        if self.image.entries.iter().any(|entry| {
+            matches!(
+                entry.kind,
+                RuntimeEntryKind::String | RuntimeEntryKind::IntVm
+            ) && !entry.is_sealed()
+        }) {
+            let identity = BuildIdentity::new(&self.image.application_id, &self.image.build_id)
+                .map_err(|_| refuse("invalid runtime build identity"))?;
+            let constants = zeroize::Zeroizing::new(self.derivation_build_constants()?);
+            let gate = if self
+                .attestation_wiring
+                .as_ref()
+                .is_some_and(|wiring| wiring.strong_gate)
+            {
+                ContentKeyGate::StrongGate
+            } else {
+                ContentKeyGate::Ungated
+            };
+            let root = derive_content_root_gated(&certificate, &constants, &identity, gate)
+                .map_err(|_| refuse("runtime image seal root derivation failed"))?;
+            let schedule = KeySchedule::new(root.as_ref(), identity)
+                .map_err(|_| refuse("runtime image seal schedule failed"))?;
+            self.image
+                .seal_entries(&schedule)
+                .map_err(|_| refuse("runtime image sealing failed at guard bind"))?;
+        }
         self.image.guard_key = Some(key.verifying_key().to_bytes());
         self.image.guard_binding = Some(Sha256Digest::of(&binding).0);
         self.guard = Some(GuardBuild {
@@ -266,6 +310,7 @@ impl AndroidRuntimePlan {
         &self.module_application
     }
 
+    #[allow(clippy::too_many_lines)] // one coherent guard construction
     pub(super) fn add_guard(
         &self,
         replacements: &mut RuntimePayloads,
@@ -277,8 +322,22 @@ impl AndroidRuntimePlan {
         };
         let source = self.snapshot.path();
         let directory = read_zip_directory(&source)?;
-        let guard_path = apk_guard_path();
-        if directory.entries.iter().any(|e| e.name == guard_path) {
+        // Opaque per-build guard name (`assets/<32 hex>`): the
+        // listing must not announce which file is the guard. The
+        // name key derives from local build material (per-build
+        // constants + build identity) — the same recipe the
+        // runtime uses to locate it before any server contact.
+        let identity = BuildIdentity::new(&self.image.application_id, &self.image.build_id)
+            .map_err(|_| refuse("invalid runtime build identity"))?;
+        let constants = zeroize::Zeroizing::new(self.derivation_build_constants()?);
+        let name_key = derive_asset_name_key(&constants, &identity)
+            .map_err(|_| refuse("guard asset name derivation failed"))?;
+        let guard_path = apk_guard_path_opaque(&name_key, &identity);
+        if directory
+            .entries
+            .iter()
+            .any(|e| e.name == guard_path || e.name == apk_guard_path())
+        {
             return Err(refuse("APK guard entry already exists"));
         }
         let entry = directory
@@ -391,11 +450,28 @@ impl AndroidRuntimePlan {
             runtime_policy: serde_json::to_vec(&guard.policy)
                 .map_err(|_| refuse("RASP policy encoding failed"))?,
         };
-        let signed = SignedApkGuard::sign(&payload, &guard.key)
+        // Sign-then-encrypt: the shipped guard is an AEAD envelope
+        // (XChaCha20-Poly1305, `KeyDomain::Guard`), never signed
+        // plaintext JSON. The schedule derives UNGATED from the
+        // bound signer certificate + per-build constants + build
+        // identity — the guard carries the validation mode that
+        // decides whether STRONG evidence is required, so its own
+        // open cannot be gated on that evidence (the runtime
+        // mirrors this derivation and enforces `EncryptedOnly`).
+        let root = derive_content_root(&guard.certificate, &constants, &identity)
+            .map_err(|_| refuse("APK guard seal root derivation failed"))?;
+        let schedule = KeySchedule::new(root.as_ref(), identity)
+            .map_err(|_| refuse("APK guard seal schedule failed"))?;
+        let signed = SignedApkGuard::sign_encrypted(&payload, &guard.key, &schedule, &guard_path)
             .map_err(|_| refuse("APK graph signing failed"))?;
-        SignedApkGuard::verify(&signed, &guard.key.verifying_key().to_bytes())
-            .map_err(|_| refuse("APK graph signature verification failed"))?;
-        additions.insert(apk_guard_path(), signed);
+        SignedApkGuard::verify_encrypted(
+            &signed,
+            &guard.key.verifying_key().to_bytes(),
+            &schedule,
+            &guard_path,
+        )
+        .map_err(|_| refuse("APK graph signature verification failed"))?;
+        additions.insert(guard_path, signed);
         Ok(())
     }
 }
@@ -470,7 +546,13 @@ impl GuardPayload {
                 self.signed_libraries.insert(base.to_owned());
             }
         }
-        if crate::native_container::is_native_container_asset(name) {
+        // Opaque container names carry no marker: detect the
+        // container by its header magic (section kind + section
+        // magic), with the legacy revealing name still recognised
+        // for hand-built fixtures.
+        if crate::native_container::is_native_container_bytes(bytes)
+            || crate::native_container::is_native_container_asset(name)
+        {
             let directory = crate::native_container::parse_native_container(bytes)
                 .map_err(|_| refuse("native container directory does not parse for guard"))?;
             for entry in directory.entries {

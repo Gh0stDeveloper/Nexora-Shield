@@ -9,8 +9,14 @@
 //! # Container format (`.dat` v2 extension, NO v3)
 //!
 //! One container asset per ABI that carries at least one selected
-//! (protected) library: `assets/nexora-shield/native/native-<abi>.dat`
-//! (under the same `assets/nexora-shield/` root as the packed DEX units, in their own `native/` directory — the packed-DEX directory sweep expects exactly the `classes*.dat` set). The container
+//! (protected) library. Production name: opaque `assets/<32 hex>`
+//! (`native_container_asset_name_opaque`); the legacy revealing
+//! `assets/nexora-shield/native/native-<abi>.dat` remains only for
+//! hand-built/test packings. Detection is by header magic
+//! (`is_native_container_bytes`), never by name. Honest limit:
+//! the directory below is still cleartext (entry/SONAME/digests)
+//! inside the opaque-named asset — sealing it is a format change
+//! (native loader + host verify) not yet done. The container
 //! reuses the `.dat` v2 magic and version — there is no format v3 —
 //! and adds a native-library section on top:
 //!
@@ -130,7 +136,10 @@ use crate::packer::{
     fnv1a32, PACKER_HEADER_LEN_V2, PACKER_HEADER_LEN_V2_WB, PACKER_MAGIC_V2, PACKER_NONCE_LEN_V2,
     PACKER_SALT_LEN_V2, PACKER_TAG_LEN_V2, PACKER_VERSION_V2,
 };
-use nexora_shield_crypto::{open_aead, seal_aead, sha256, KeyDomain, KeySchedule, WhiteBoxTables};
+use nexora_shield_crypto::{
+    opaque_asset_path, open_aead, seal_aead, sha256, BuildIdentity, KeyDomain, KeySchedule,
+    OpaqueAssetKind, WhiteBoxTables,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
@@ -164,6 +173,54 @@ pub const NATIVE_CONTAINER_ASSET_DIR: &str = "assets/nexora-shield/native";
 #[must_use]
 pub fn native_container_asset_name(abi: &str) -> String {
     format!("{NATIVE_CONTAINER_ASSET_DIR}/native-{abi}.dat")
+}
+
+/// Fixed ABI slot for opaque container naming. The slot is part
+/// of the name derivation only; it never appears in the name.
+/// Order matches `AndroidAbi::ALL` (`arm64`, `armv7`, `x86_64`, `x86`).
+#[must_use]
+pub fn native_container_abi_slot(abi: &str) -> Option<u32> {
+    match abi {
+        "arm64-v8a" => Some(0),
+        "armeabi-v7a" => Some(1),
+        "x86_64" => Some(2),
+        "x86" => Some(3),
+        _ => None,
+    }
+}
+
+/// Opaque per-build asset path of the native container for one
+/// ABI (`assets/<32 hex>`): reveals neither that the file holds
+/// native libraries nor which ABI it serves. The generated stub
+/// carries the per-ABI token table (it opens by device ABI); the
+/// builder and host verifiers derive the same names from the
+/// asset-name key + build identity.
+#[must_use]
+pub fn native_container_asset_name_opaque(
+    name_key: &Zeroizing<[u8; 32]>,
+    identity: &BuildIdentity,
+    abi: &str,
+) -> Option<String> {
+    let slot = native_container_abi_slot(abi)?;
+    Some(opaque_asset_path(
+        name_key,
+        identity,
+        OpaqueAssetKind::NativeContainer(slot),
+    ))
+}
+
+/// Whether `bytes` carry a native-container header (v2 magic +
+/// version + native section kind + section magic). Opaque names
+/// carry no marker, so content is the detection: a packed DEX
+/// unit shares the v2 magic but its byte 9 is a salt byte and it
+/// has no section magic at 10..18.
+#[must_use]
+pub fn is_native_container_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= CONTAINER_HEADER_PREFIX_LEN
+        && &bytes[..8] == PACKER_MAGIC_V2
+        && bytes[8] == PACKER_VERSION_V2
+        && bytes[9] == NATIVE_SECTION_KIND
+        && &bytes[10..18] == NATIVE_SECTION_MAGIC
 }
 
 /// Whether an APK entry name is a native container asset

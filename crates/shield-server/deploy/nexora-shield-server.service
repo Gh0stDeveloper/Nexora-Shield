@@ -1,0 +1,45 @@
+[Unit]
+Description=Nexora Shield server (protect/sign API, online validation, server-delivered keys)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexora-shield
+Group=nexora-shield
+# Secrets live ONLY in this file (0600, root-owned):
+#   NEXORA_OPERATOR_TOKEN=...   (gen-token)
+#   NEXORA_DEVICE_TOKEN=...     (gen-token)
+#   NEXORA_KEY_MASTER=...       (gen-master-key)
+#   plus protector keystore passwords if option B is used.
+EnvironmentFile=/etc/nexora-shield/server.env
+# Mode A (recommended): TLS reverse proxy in front,
+# plaintext loopback hop only.
+ExecStart=/usr/local/bin/nexora-shield-server \
+  --work-root /var/lib/nexora-shield \
+  --bind 127.0.0.1:8787 \
+  --behind-reverse-proxy \
+  --operator-token-env NEXORA_OPERATOR_TOKEN \
+  --device-token-env NEXORA_DEVICE_TOKEN \
+  --key-master-env NEXORA_KEY_MASTER
+# Mode B (native TLS, no proxy): replace ExecStart with
+#   --bind 0.0.0.0:8443 --tls-cert /etc/nexora-shield/fullchain.pem \
+#   --tls-key /etc/nexora-shield/privkey.pem (and drop
+#   --behind-reverse-proxy). Binary must be built with
+#   --features tls.
+Restart=on-failure
+RestartSec=5
+# Hardening. Protecting APKs runs zipalign/apksigner and
+# writes under the work root + tmpfs only.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nexora-shield
+# Client keystore custody uses tmpfs (/dev/shm) and is
+# verified at runtime; swap must be OFF on the host for
+# the memory-only custody promise to hold (docs/SERVER.md).
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

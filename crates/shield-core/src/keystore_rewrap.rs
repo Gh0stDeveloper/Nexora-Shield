@@ -90,10 +90,14 @@ pub const REWRAP_DIR_NAME: &str = "nexora-shield-rewrap";
 /// presence is what makes the loader trust the copies; its
 /// content is the first-boot evidence line.
 pub const REWRAP_MARKER_FILE: &str = "rewrap.complete";
-/// Re-sealed copy of the revealed runtime image.
-pub const REWRAP_IMAGE_FILE: &str = "runtime-image.rw";
-/// Suffix of a re-sealed DEX copy (`classes.dat` →
-/// `classes.rw`).
+/// Re-sealed copy of the revealed runtime image. Neutral name:
+/// on-device file names must not announce their contents (the
+/// marker/dir names stay for upgrade cleanup — see
+/// `packer::rewrap_loader_smali`).
+pub const REWRAP_IMAGE_FILE: &str = "f0";
+/// Legacy suffix of a re-sealed DEX copy (`classes.dat` →
+/// `classes.rw`), kept only to recognise pre-opaque sets. New
+/// sets store each unit under its opaque unit token (no suffix).
 pub const REWRAP_FILE_SUFFIX: &str = ".rw";
 /// Length of the AES/GCM IV the stub prepends to every re-sealed
 /// copy (12 bytes, `Cipher.getIV()`).
@@ -231,16 +235,24 @@ pub const fn require_hardware_keystore_for(profile: ProtectionProfile) -> bool {
     )
 }
 
-/// Re-sealed file name for a boot unit stem (`classes.dat` →
-/// `classes.rw`). Returns `None` for a stem that is not a
-/// canonical `.dat` name.
+/// Re-sealed file name for a boot unit stem: the opaque unit
+/// token itself (`assets/<32 hex>` units re-seal under their
+/// token), or — for a legacy `classes*.dat` stem — the stem
+/// without the revealing suffix. `None` for anything else.
 #[must_use]
 pub fn rewrapped_file_name(unit_stem: &str) -> Option<String> {
+    if unit_stem.len() == 32
+        && unit_stem
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Some(unit_stem.to_owned());
+    }
     let stem = unit_stem.strip_suffix(".dat")?;
     if stem.is_empty() {
         return None;
     }
-    Some(format!("{stem}{REWRAP_FILE_SUFFIX}"))
+    Some(stem.to_owned())
 }
 
 /// First-boot evidence: the backing obtained, the alias and
@@ -792,13 +804,25 @@ impl RewrapStore {
         // the marker) fails instead of loading short.
         let mut dex = BTreeMap::new();
         for name in self.files.keys().cloned().collect::<Vec<_>>() {
-            let Some(stem) = name.strip_suffix(REWRAP_FILE_SUFFIX) else {
-                continue;
-            };
-            if stem == "runtime-image" {
+            if name == REWRAP_MARKER_FILE || name == REWRAP_IMAGE_FILE {
                 continue;
             }
-            let boot_stem = format!("{stem}.dat");
+            // Opaque token names are the boot stem; a legacy
+            // stem name maps back to its `.dat` boot stem. A
+            // pre-opaque `.rw` file is not a unit of this set:
+            // it makes the count mismatch below and the §4.4
+            // recovery wipes it.
+            let boot_stem = if name.len() == 32
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                name.clone()
+            } else if name.ends_with(REWRAP_FILE_SUFFIX) {
+                continue;
+            } else {
+                format!("{name}.dat")
+            };
             let sealed = self
                 .files
                 .get(&name)
@@ -1017,7 +1041,7 @@ mod tests {
     fn tampered_rewrapped_copy_recovers_from_boot_copies() {
         let mut store = store(RewrapBacking::Tee);
         store.load(false).expect("first boot");
-        store.corrupt_file("classes.rw");
+        store.corrupt_file("classes");
         let recovered = store.load(false).expect("tampered copy recovers");
         assert!(recovered.evidence.recovered);
         assert_eq!(recovered.dex, boot_units());
@@ -1084,16 +1108,21 @@ mod tests {
 
     #[test]
     fn rewrapped_file_names_follow_the_boot_stems() {
+        // Opaque unit token: stored under itself, no suffix.
+        let token = "0123456789abcdef0123456789abcdef";
+        assert_eq!(rewrapped_file_name(token).as_deref(), Some(token));
+        // Legacy stems lose the revealing suffix.
         assert_eq!(
             rewrapped_file_name("classes.dat").as_deref(),
-            Some("classes.rw")
+            Some("classes")
         );
         assert_eq!(
             rewrapped_file_name("classes2.dat").as_deref(),
-            Some("classes2.rw")
+            Some("classes2")
         );
         assert_eq!(rewrapped_file_name("other.txt"), None);
         assert_eq!(rewrapped_file_name("classes"), None);
+        assert_eq!(REWRAP_IMAGE_FILE, "f0");
     }
 
     #[test]
@@ -1210,7 +1239,7 @@ mod tests {
         let body = seal_aead(&key, &nonce, &old_aad, b"dex\n035\0first unit").unwrap();
         let mut sealed = nonce.to_vec();
         sealed.extend_from_slice(&body);
-        store.files.insert("classes.rw".to_owned(), sealed);
+        store.files.insert("classes".to_owned(), sealed);
         // And a pre-D4 marker (no evidence fields at all).
         let marker = "NEXORA_REWRAP:backing=tee;alias=nexora-shield-rewrap-v1;version=1;units=2;require_hardware=false";
         store

@@ -6,7 +6,20 @@ import struct
 import zipfile
 import zlib
 
-GUARD_PATH = 'assets/nexora-shield/guard.v1'
+import re
+
+# The guard ships under an opaque per-build name
+# (`assets/<32 hex>`) as an AEAD envelope, never signed plaintext
+# JSON at a revealing path. In this guard-only staged APK it is
+# the only opaque-shaped asset.
+_OPAQUE_ASSET = re.compile(r'^assets/[0-9a-f]{32}$')
+
+
+def guard_path(source):
+    matches = [n for n in source.namelist() if _OPAQUE_ASSET.match(n)]
+    if len(matches) != 1:
+        raise RuntimeError(f'expected exactly one opaque guard asset, found {matches}')
+    return matches[0]
 
 def build_cases(root, staged, image):
     if image.get('guard_key') is None:
@@ -24,10 +37,13 @@ def build_cases(root, staged, image):
                 for path, data in (additions or {}).items():
                     out.writestr(path, data)
             cases[name] = destination
-        envelope = json.loads(source.read(GUARD_PATH))
-        envelope['signature'][0] ^= 1
-        variant('guard-signature', {GUARD_PATH: json.dumps(envelope).encode()})
-        variant('guard-missing', removed=[GUARD_PATH])
+        guard = guard_path(source)
+        envelope = bytearray(source.read(guard))
+        if envelope[:1] == b'{':
+            raise RuntimeError('guard ships as plaintext JSON; encrypted envelope required')
+        envelope[-1] ^= 1
+        variant('guard-signature', {guard: bytes(envelope)})
+        variant('guard-missing', removed=[guard])
         resource = bytearray(source.read('assets/guard-probe.bin'))
         resource[0] ^= 1
         variant('resource-tampered', {'assets/guard-probe.bin': resource})

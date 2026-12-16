@@ -1,13 +1,17 @@
 //! APK-byte evidence and real policy execution shared with the Android JNI adapter.
-use crate::content_decrypt::poison_content_derivation;
+use crate::content_decrypt::{build_constants, poison_content_derivation};
 use crate::obfuscated_messages::{
     MSG_APK_GUARD_IS_NOT_CONFIGURED, MSG_APK_INTEGRITY_VERIFICATION_FAILED,
 };
 use crate::{RuntimeError, RuntimeImage};
+use nexora_shield_crypto::{
+    derive_asset_name_key, derive_content_root, BuildIdentity, KeySchedule,
+};
 use nexora_shield_integrity::ArtifactKind;
 use nexora_shield_integrity::{
-    apk_guard_path, CertificateObservation, IntegrityVerifier, ModuleResponse, PackageObservation,
-    Sha256Digest, SignedApkGuard, ValidationMode, MAX_APK_GUARD_BYTES, MAX_GUARD_DECODED_BYTES,
+    apk_guard_path_opaque, CertificateObservation, GuardEnvelopePolicy, IntegrityVerifier,
+    ModuleResponse, PackageObservation, Sha256Digest, SignedApkGuard, ValidationMode,
+    MAX_APK_GUARD_BYTES, MAX_GUARD_DECODED_BYTES,
 };
 use nexora_shield_package::{is_legacy_signature_entry, read_decoded_entry, read_zip_directory};
 use nexora_shield_rasp::{
@@ -60,6 +64,7 @@ pub struct RuntimeApkGuard {
 }
 
 impl RuntimeApkGuard {
+    #[allow(clippy::too_many_lines)] // one coherent startup verification
     pub fn verify(
         path: &Path,
         image: &RuntimeImage,
@@ -70,7 +75,27 @@ impl RuntimeApkGuard {
             .guard_key
             .as_ref()
             .ok_or(RuntimeError::obfuscated(MSG_APK_GUARD_IS_NOT_CONFIGURED))?;
-        let guard_path = apk_guard_path();
+        // Opaque name + encrypted envelope (Pedro: no revealing
+        // filenames, guard encrypted, never obfuscation). The name
+        // key derives from local build material only (per-build
+        // constants + build identity), so the guard can be located
+        // — and fail closed — before any server contact. The
+        // envelope schedule derives UNGATED from the observed
+        // signer certificate + the same constants: the guard
+        // carries the validation mode / applied modules that decide
+        // whether STRONG evidence is even required, so gating its
+        // own open on that evidence would deadlock. Domain
+        // separation (`KeyDomain::Guard`) keeps this key distinct
+        // from every content key. Policy is `EncryptedOnly`: a
+        // legacy signed-plaintext guard (downgrade) or a legacy
+        // revealing entry name fails closed — the inventory check
+        // below also rejects the legacy path as an unexpected
+        // entry. There is no plaintext fallback.
+        let identity =
+            BuildIdentity::new(&image.application_id, &image.build_id).map_err(|_| failed())?;
+        let constants = build_constants(image)?;
+        let name_key = derive_asset_name_key(&constants, &identity).map_err(|_| failed())?;
+        let guard_path = apk_guard_path_opaque(&name_key, &identity);
         let directory = read_zip_directory(path).map_err(|_| failed())?;
         let entry = directory
             .entries
@@ -78,7 +103,30 @@ impl RuntimeApkGuard {
             .find(|e| e.name == guard_path)
             .ok_or_else(failed)?;
         let bytes = read_decoded_entry(path, entry, MAX_APK_GUARD_BYTES).map_err(|_| failed())?;
-        let payload = SignedApkGuard::verify(&bytes, public).map_err(|_| failed())?;
+        // Try each observed current signer (normally exactly one;
+        // the exact-current check below still rejects anything
+        // else): a re-signed APK derives the wrong root and the
+        // AEAD tag fails before any parsing.
+        let mut payload = None;
+        for cert in &certificate.current {
+            let Ok(root) = derive_content_root(&cert.0, &constants, &identity) else {
+                continue;
+            };
+            let Ok(schedule) = KeySchedule::new(root.as_ref(), identity.clone()) else {
+                continue;
+            };
+            if let Ok(opened) = SignedApkGuard::verify_with_policy(
+                &bytes,
+                public,
+                Some(&schedule),
+                &guard_path,
+                GuardEnvelopePolicy::EncryptedOnly,
+            ) {
+                payload = Some(opened);
+                break;
+            }
+        }
+        let payload = payload.ok_or_else(failed)?;
         let manifest = &payload.manifest;
         let cert = manifest
             .certificate

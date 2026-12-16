@@ -32,11 +32,17 @@
 //!   provide it. Definitive/Critical; it shares the `tracer`
 //!   evidence family with `TracerPid` in the corruption gate.
 //!
-//! Honest limits: a Frida build renamed to an innocuous library name, a
-//! tracer that hides `TracerPid`, or an agent listening on a non-default
-//! port evades these checks. Detection is evidence, not a guarantee —
-//! under root + Frida, memory can always be observed.
+//! Renamed servers/agents and custom ports are covered by the
+//! behavioral vectors in [`crate::behavior`] (temp staging, D-Bus
+//! protocol probe, instrumentation threads, deleted/memfd/temp
+//! mappings, shell/root-owned listeners), which
+//! [`evaluate_frida`] also runs. Honest limits remain: a Frida
+//! build patched to rename its threads and protocol greeting, or
+//! a tracer that hides `TracerPid` from a rooted kernel, evades
+//! parts of this. Detection is evidence, not a guarantee — under
+//! root + Frida, memory can always be observed.
 
+use crate::behavior::{evaluate_behavioral, ProcessObservation, TempArtifact};
 use crate::container::{VirtualContainerEvaluator, VirtualContainerObservation};
 use crate::debug::{DebugEvaluator, DebugObservation};
 use crate::hook::{HookInjectionEvaluator, HookInjectionObservation};
@@ -52,6 +58,10 @@ use crate::xposed::{XposedEvaluator, XposedObservation};
 /// Default Frida server port (27042), as it appears in `/proc/net/tcp`
 /// (hex `69A2`).
 pub const FRIDA_DEFAULT_PORT: u16 = 27042;
+
+/// Frida's secondary/cluster port (27043), also checked as a
+/// default-port listener.
+pub const FRIDA_CLUSTER_PORT: u16 = 27043;
 
 /// Substrings (lower-cased) identifying Frida agent/gadget mappings.
 pub const FRIDA_MAP_MARKERS: &[&str] = &[
@@ -96,6 +106,28 @@ pub struct FridaObservation {
     /// path (collector probe, Fase 1 Grupo 2 R2). Same
     /// no-evidence semantics as `frida_server_present`.
     pub xposed_artifact_present: bool,
+    /// Entries probed in `/data/local/tmp` (behavioral vector,
+    /// `crate::behavior`). Empty when the directory is not
+    /// listable by the app — the usual case on retail Android —
+    /// which is no evidence, never clean proof.
+    pub temp_artifacts: Vec<TempArtifact>,
+    /// Own-process thread names (`/proc/self/task/*/comm`).
+    pub thread_names: Vec<String>,
+    /// Own-process open-fd targets (`/proc/self/fd/*` links).
+    pub fd_targets: Vec<String>,
+    /// Contents of `/proc/net/unix` (or empty when unreadable).
+    pub unix_sockets_text: String,
+    /// Visible processes probed by the collector (usually only
+    /// the app's own on modern Android).
+    pub processes: Vec<ProcessObservation>,
+    /// Loopback ports where the collector's D-Bus `AUTH` probe
+    /// was answered `REJECTED` — a Frida-protocol listener on
+    /// whatever port it chose.
+    pub dbus_listener_ports: Vec<u16>,
+    /// Library basenames signed in `guard.v1`, exempting the
+    /// app's own sealed `memfd:` libraries from the behavioral
+    /// memfd vector.
+    pub signed_libraries: Vec<String>,
 }
 
 /// Read the current process's procfs observations on a Linux host. Returns
@@ -163,7 +195,8 @@ pub fn detect_frida_port(tcp_text: &str, tcp6_text: &str) -> bool {
             let Ok(port) = u16::from_str_radix(port_hex, 16) else {
                 return false;
             };
-            port == FRIDA_DEFAULT_PORT && fields.get(3) == Some(&"0A")
+            (port == FRIDA_DEFAULT_PORT || port == FRIDA_CLUSTER_PORT)
+                && fields.get(3) == Some(&"0A")
         })
     })
 }
@@ -313,6 +346,13 @@ pub fn evaluate_frida(observation: &FridaObservation) -> SignalSet {
             SignalSource::LinuxProcfs,
             "an Xposed/LSPosed artifact is present on the device",
         ));
+    }
+
+    // Behavioral coverage: renamed server/agent, custom port,
+    // temp staging, instrumentation threads/fds/processes,
+    // deleted/memfd mappings, shell/root-owned listeners.
+    for signal in evaluate_behavioral(observation, &observation.signed_libraries) {
+        signals.push(signal);
     }
 
     // Phase-D coverage: self-ptrace failed (collector-supplied).

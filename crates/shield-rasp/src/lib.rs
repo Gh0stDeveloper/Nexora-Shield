@@ -15,6 +15,7 @@
     clippy::struct_excessive_bools
 )]
 
+mod behavior;
 mod container;
 mod corruption;
 mod debug;
@@ -33,6 +34,11 @@ mod risk;
 mod signal;
 mod xposed;
 
+pub use behavior::{
+    evaluate_behavioral, is_active_temp_artifact, is_dbus_auth_rejection, parse_listening_sockets,
+    ListeningSocket, ProcessObservation, TempArtifact, ANON_EXEC_RECORD_THRESHOLD,
+    INSTRUMENTATION_THREAD_PREFIXES, SHELL_UID, TEMP_STAGING_PREFIXES,
+};
 pub use container::{
     VirtualContainerEvaluator, VirtualContainerObservation, CONTAINER_MAP_MARKERS,
 };
@@ -43,7 +49,7 @@ pub use frida::{
     detect_frida_in_maps, detect_frida_port, detect_jdwp_agent_in_maps,
     detect_writable_executable_mapping, evaluate_frida, evaluate_tamper,
     may_continue_sensitive_work, parse_tracer_pid, read_procfs_observation, FridaObservation,
-    FRIDA_DEFAULT_PORT, FRIDA_MAP_MARKERS, JDWP_MAP_MARKER,
+    FRIDA_CLUSTER_PORT, FRIDA_DEFAULT_PORT, FRIDA_MAP_MARKERS, JDWP_MAP_MARKER,
 };
 pub use hook::{HookInjectionEvaluator, HookInjectionObservation};
 pub use instrumentation::{InstrumentationEvaluator, InstrumentationObservation};

@@ -32,15 +32,19 @@
 //! shipping a half-sealed image.
 //!
 //! String entries are the one exception to "plaintext in the shipped
-//! library": their bytes are stored obfuscated in the `runtime-{slot}.bin`
-//! (keyless digest-pad XOR, `nexora_shield_crypto::obscure_entry_bytes`)
-//! because the final verification sweep fails the build if a protected
-//! string is recoverable from the final APK. The generated `image()`
-//! reveals each String entry before anything validates it, so the
-//! runtime still sees the real plaintext and its digest still verifies.
-//! Other entry kinds ship as before: VM programs already carry a
-//! per-build opcode permutation, constants are typed numeric values,
-//! and resource entries carry binding metadata, not secrets.
+//! library": in a schema-2 image their bytes are stored obfuscated
+//! in the `runtime-{slot}.bin` (keyless digest-pad XOR,
+//! `nexora_shield_crypto::obscure_entry_bytes`). That legacy form is
+//! only for images with NO guard bound (hand-built/test images):
+//! production seals String/IntVm entries at packing or guard bind
+//! (schema 3, real AEAD), and this script now REFUSES a guard-bound
+//! schema-2 String/IntVm entry instead of shipping XOR — encrypted,
+//! not obfuscated, with no silent fallback. The generated `image()`
+//! reveals each legacy String entry before anything validates it, so
+//! the runtime still sees the real plaintext and its digest still
+//! verifies. Other entry kinds ship as before: VM programs already
+//! carry a per-build opcode permutation, constants are typed numeric
+//! values, and resource entries carry binding metadata, not secrets.
 //!
 //! Schema 1 (key shares) is retired: a schema-1 document is rejected
 //! with an explicit error telling the operator to rebuild the image with
@@ -199,6 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             schema,
             entry,
             &mut seen_slots,
+            guard_key != "None",
         )?;
     }
     writeln!(
@@ -224,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// sealed `Constant`/`Resource` entry, fails the build: the schema
 /// names the contract, and a half-sealed image ships neither
 /// secrecy nor an honest schema.
+#[allow(clippy::too_many_arguments)] // one entry's full build context
 fn append_entry(
     source: &mut String,
     out_dir: &std::path::Path,
@@ -232,6 +238,7 @@ fn append_entry(
     schema: u64,
     entry: &Value,
     seen_slots: &mut std::collections::BTreeSet<u32>,
+    guard_bound: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let slot = entry["slot"]
         .as_u64()
@@ -301,6 +308,16 @@ fn append_entry(
         }
     } else if ciphertext.is_some() || nonce.is_some() {
         return Err("schema 2 entries carry no sealed bytes".into());
+    }
+    if schema == 2 && guard_bound && sealable {
+        // A guard-bound build seals String/IntVm entries at
+        // packing or guard bind (schema 3). Reaching here means
+        // the seal was missed: fail the build rather than ship
+        // keyless XOR obfuscation in a production library.
+        return Err(
+            "guard-bound runtime image carries unsealed string/VM entries; seal the image (schema 3) instead of shipping XOR obfuscation"
+                .into(),
+        );
     }
     // Clear entry (schema 2, or schema-3 Constant/Resource):
     // verify the integrity digest before emitting anything.

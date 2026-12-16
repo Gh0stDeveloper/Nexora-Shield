@@ -1,9 +1,10 @@
 //! Round 11 Fase 1, Grupo 1 (R6): live integrity re-verification
 //! against a real signed `guard.v1` fixture.
 //!
-//! The fixture is a hand-rolled stored-entry ZIP carrying
-//! `assets/nexora-shield/guard.v1` (signed with a test Ed25519
-//! key), a real DEX, and one resource artifact — exactly what
+//! The fixture is a hand-rolled stored-entry ZIP carrying the
+//! opaque-named (`assets/<32 hex>`), AEAD-encrypted guard envelope
+//! (sign-then-encrypt, exactly as production builds it), a real
+//! DEX, and one resource artifact — exactly what
 //! `RuntimeApkGuard::verify` checks at startup and what R6
 //! re-runs during use. A clean APK re-verifies clean; a tampered
 //! artifact or a guard signed by the wrong key fails the
@@ -18,15 +19,21 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use ed25519_dalek::SigningKey;
+use nexora_shield_crypto::{
+    derive_asset_name_key, derive_content_root, is_opaque_asset_path, BuildIdentity, ConstantValue,
+    KeySchedule,
+};
 use nexora_shield_dex::{refresh_integrity, DEX_ENDIAN_CONSTANT, DEX_HEADER_SIZE};
 use nexora_shield_integrity::{
-    apk_guard_path, ApkGuardPayload, AppliedModule, ArtifactIntegrity, ArtifactKind,
-    CertificateBinding, CertificateObservation, CertificatePolicy, DexIntegrity,
+    apk_guard_path, apk_guard_path_opaque, ApkGuardPayload, AppliedModule, ArtifactIntegrity,
+    ArtifactKind, CertificateBinding, CertificateObservation, CertificatePolicy, DexIntegrity,
     DistributionConfig, IntegrityManifest, IntegrityManifestInput, ModuleResponse, PackageBinding,
     PackageObservation, ResponsePolicy, Sha256Digest, SignedApkGuard, ValidationMode,
     DEFAULT_DEX_CHUNK_BYTES,
 };
-use nexora_shield_native::{reverify, startup_evidence, R6Check, RuntimeApkGuard, RuntimeImage};
+use nexora_shield_native::{
+    build_constants, reverify, startup_evidence, R6Check, RuntimeApkGuard, RuntimeImage,
+};
 use nexora_shield_package::crc32_ieee;
 use nexora_shield_rasp::PolicySpec;
 use std::path::PathBuf;
@@ -63,6 +70,29 @@ fn fixture(
     resource: &[u8],
     guard_key: &SigningKey,
 ) -> Fixture {
+    fixture_inner(name, applied, resource, guard_key, false)
+}
+
+/// Same fixture, but the guard ships in the legacy form: signed
+/// plaintext JSON at the revealing legacy path. Production never
+/// builds this; the runtime must reject it (no downgrade).
+fn fixture_legacy_guard(name: &str, guard_key: &SigningKey) -> Fixture {
+    fixture_inner(
+        name,
+        r6_applied(ModuleResponse::Close),
+        RESOURCE,
+        guard_key,
+        true,
+    )
+}
+
+fn fixture_inner(
+    name: &str,
+    applied: Vec<AppliedModule>,
+    resource: &[u8],
+    guard_key: &SigningKey,
+    legacy_guard: bool,
+) -> Fixture {
     let dex_bytes = build_test_dex("Ldev/nexora/integrity/Main;", "run");
     let certificate_binding =
         CertificateBinding::new(CertificatePolicy::ExactCurrent, [signer()], [])
@@ -94,21 +124,18 @@ fn fixture(
         manifest,
         runtime_policy: runtime_policy.clone(),
     };
-    let guard_bytes = SignedApkGuard::sign(&payload, guard_key).expect("sign guard");
-
-    let pinned = SigningKey::from_bytes(&[71; 32]);
-    let binding = serde_json::to_vec(&(&signer(), 42_u64, &runtime_policy)).expect("binding");
-    let image = RuntimeImage {
-        schema: 2,
-        application_id: APP_ID.to_owned(),
-        build_id: BUILD_ID.to_owned(),
-        entries: Vec::new(),
-        guard_key: Some(pinned.verifying_key().to_bytes()),
-        guard_binding: Some(Sha256Digest::of(&binding).0),
+    let image = fixture_image(&runtime_policy);
+    let (guard_path, guard_bytes) = if legacy_guard {
+        (
+            apk_guard_path(),
+            SignedApkGuard::sign(&payload, guard_key).expect("legacy sign"),
+        )
+    } else {
+        sealed_guard(&payload, guard_key, &image)
     };
 
     let apk = stored_zip(&[
-        (apk_guard_path().as_str(), &guard_bytes),
+        (guard_path.as_str(), &guard_bytes),
         ("classes.dex", &dex_bytes),
         ("assets/config.json", resource),
     ]);
@@ -122,6 +149,56 @@ fn fixture(
         certificate: CertificateObservation::new([signer()], []).expect("certificate observation"),
         package: PackageObservation::new(APP_ID, 42, None).expect("package observation"),
     }
+}
+
+/// Seal the guard exactly as production does: opaque per-build
+/// entry name + sign-then-encrypt under the ungated root derived
+/// from the signer digest + per-build constants + build identity.
+/// Returns `(guard_path, guard_bytes)`.
+fn sealed_guard(
+    payload: &ApkGuardPayload,
+    guard_key: &SigningKey,
+    image: &RuntimeImage,
+) -> (String, Vec<u8>) {
+    let identity = BuildIdentity::new(APP_ID, BUILD_ID).expect("identity");
+    let constants = build_constants(image).expect("build constants");
+    let name_key = derive_asset_name_key(&constants, &identity).expect("name key");
+    let guard_path = apk_guard_path_opaque(&name_key, &identity);
+    assert!(
+        is_opaque_asset_path(&guard_path),
+        "guard path must be opaque: {guard_path}"
+    );
+    assert_ne!(guard_path, apk_guard_path());
+    let root = derive_content_root(&signer().0, &constants, &identity).expect("root");
+    let schedule = KeySchedule::new(root.as_ref(), identity).expect("schedule");
+    let bytes = SignedApkGuard::sign_encrypted(payload, guard_key, &schedule, &guard_path)
+        .expect("seal guard");
+    assert_ne!(
+        bytes.first(),
+        Some(&b'{'),
+        "guard must not ship as plaintext JSON"
+    );
+    (guard_path, bytes)
+}
+
+fn fixture_image(runtime_policy: &[u8]) -> RuntimeImage {
+    let pinned = SigningKey::from_bytes(&[71; 32]);
+    let binding = serde_json::to_vec(&(&signer(), 42_u64, runtime_policy)).expect("binding");
+    let mut image = RuntimeImage {
+        schema: 2,
+        application_id: APP_ID.to_owned(),
+        build_id: BUILD_ID.to_owned(),
+        entries: Vec::new(),
+        guard_key: Some(pinned.verifying_key().to_bytes()),
+        guard_binding: Some(Sha256Digest::of(&binding).0),
+    };
+    // Production images always carry entries (diversity/attestation
+    // constant slots); `build_constants` validates the image, so the
+    // fixture carries one constant entry like a real build.
+    image
+        .protect_constant(0, &ConstantValue::I64(1))
+        .expect("constant entry");
+    image
 }
 
 fn r6_applied(response: ModuleResponse) -> Vec<AppliedModule> {
@@ -538,21 +615,11 @@ fn large_entry_fixture(
         manifest,
         runtime_policy: runtime_policy.clone(),
     };
-    let guard_bytes = SignedApkGuard::sign(&payload, guard_key).expect("sign guard");
-
-    let pinned = SigningKey::from_bytes(&[71; 32]);
-    let binding = serde_json::to_vec(&(&signer(), 42_u64, &runtime_policy)).expect("binding");
-    let image = RuntimeImage {
-        schema: 2,
-        application_id: APP_ID.to_owned(),
-        build_id: BUILD_ID.to_owned(),
-        entries: Vec::new(),
-        guard_key: Some(pinned.verifying_key().to_bytes()),
-        guard_binding: Some(Sha256Digest::of(&binding).0),
-    };
+    let image = fixture_image(&runtime_policy);
+    let (guard_path, guard_bytes) = sealed_guard(&payload, guard_key, &image);
 
     let apk = stored_zip(&[
-        (apk_guard_path().as_str(), &guard_bytes),
+        (guard_path.as_str(), &guard_bytes),
         ("classes.dex", &dex_bytes),
         (CONTAINER, shipped_bytes),
     ]);
@@ -566,4 +633,31 @@ fn large_entry_fixture(
         certificate: CertificateObservation::new([signer()], []).expect("certificate observation"),
         package: PackageObservation::new(APP_ID, 42, None).expect("package observation"),
     }
+}
+
+#[test]
+fn legacy_plaintext_guard_is_rejected_no_downgrade() {
+    // A validly signed plaintext guard at the legacy revealing
+    // path must fail startup verification: EncryptedOnly, opaque
+    // name, no fallback.
+    let key = SigningKey::from_bytes(&[71; 32]);
+    let fixture = fixture_legacy_guard("legacy-guard", &key);
+    assert!(
+        RuntimeApkGuard::verify(
+            &fixture.apk_path,
+            &fixture.image,
+            &fixture.certificate,
+            &fixture.package,
+        )
+        .is_err(),
+        "legacy plaintext guard must be rejected"
+    );
+    let evidence = reverify(
+        &fixture.apk_path,
+        &fixture.image,
+        &fixture.certificate,
+        &fixture.package,
+        ModuleResponse::Close,
+    );
+    assert!(!evidence.clean);
 }

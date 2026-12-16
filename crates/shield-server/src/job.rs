@@ -68,6 +68,21 @@ impl JobState {
         }
     }
 
+    /// Parse the stable contract string (persistence
+    /// restore). `None` for anything else.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "received" => Some(Self::Received),
+            "validating" => Some(Self::Validating),
+            "protecting" => Some(Self::Protecting),
+            "signing" => Some(Self::Signing),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
     /// Whether no further transition will happen.
     #[must_use]
     pub const fn is_terminal(self) -> bool {

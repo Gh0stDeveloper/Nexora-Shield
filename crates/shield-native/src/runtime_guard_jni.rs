@@ -26,18 +26,21 @@ use nexora_shield_integrity::{
     CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest, ValidationMode,
 };
 use nexora_shield_rasp::{
-    DebugObservation, EmulatorObservation, FridaObservation, HookInjectionObservation,
-    ModuleEvidence, ModuleObservation, PolicyMode, RiskLevel, FRIDA_SERVER_PATHS,
-    XPOSED_ARTIFACT_PATHS,
+    is_dbus_auth_rejection, parse_listening_sockets, DebugObservation, EmulatorObservation,
+    FridaObservation, HookInjectionObservation, ModuleEvidence, ModuleObservation, PolicyMode,
+    ProcessObservation, RaspModule, RiskLevel, TempArtifact, FRIDA_CLUSTER_PORT,
+    FRIDA_DEFAULT_PORT, FRIDA_SERVER_PATHS, XPOSED_ARTIFACT_PATHS,
 };
 use std::{
-    io::Read,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 struct ActiveGuard {
@@ -1287,26 +1290,69 @@ fn collect_observation(
     // corruption gate (Frida maps/port, rwx mappings, Xposed /
     // Substrate, virtual containers, JDWP agent). The TCP tables
     // are read fail-open at collection — a missing table is no
-    // evidence, never clean proof. Self-ptrace is not attempted
-    // here: it needs a forked child to be safe, and the native
-    // collector does not provide it yet, so the field stays false
-    // (no evidence) until that collector exists.
+    // evidence, never clean proof.
+    let tcp_text = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    let tcp6_text = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    // Behavioral anti-Frida collection (renamed server/agent,
+    // custom port), gated on the module selection so builds
+    // without R1/R2 pay nothing and observe nothing: R2 gathers
+    // temp artifacts, agent threads, fds, unix sockets, visible
+    // processes and the D-Bus protocol probe; R1 runs the
+    // forked ptrace double-attach (skipped when TracerPid
+    // already proves a tracer).
+    let r2_enabled = active.guard.rasp_modules.is_enabled(RaspModule::R2);
+    let r1_enabled = active.guard.rasp_modules.is_enabled(RaspModule::R1);
     let procfs = FridaObservation {
         maps_text: maps,
         status_text: status,
-        tcp_text: std::fs::read_to_string("/proc/net/tcp").unwrap_or_default(),
-        tcp6_text: std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+        dbus_listener_ports: if r2_enabled {
+            collect_dbus_listener_ports(&tcp_text, &tcp6_text)
+        } else {
+            Vec::new()
+        },
+        tcp_text,
+        tcp6_text,
         application_id: active.application_id.clone(),
-        self_ptrace_failed: false,
+        self_ptrace_failed: r1_enabled && tracer == 0 && collect_self_ptrace_failed(),
         // Grupo 2 (R2) collector probes: known Frida-server /
         // Xposed-artifact paths. A failed probe (permission,
         // hidden path) is no evidence, never clean proof.
-        frida_server_present: FRIDA_SERVER_PATHS
-            .iter()
-            .any(|path| Path::new(path).exists()),
-        xposed_artifact_present: XPOSED_ARTIFACT_PATHS
-            .iter()
-            .any(|path| Path::new(path).exists()),
+        frida_server_present: r2_enabled
+            && FRIDA_SERVER_PATHS
+                .iter()
+                .any(|path| Path::new(path).exists()),
+        xposed_artifact_present: r2_enabled
+            && XPOSED_ARTIFACT_PATHS
+                .iter()
+                .any(|path| Path::new(path).exists()),
+        temp_artifacts: if r2_enabled {
+            collect_temp_artifacts()
+        } else {
+            Vec::new()
+        },
+        thread_names: if r2_enabled {
+            collect_thread_names()
+        } else {
+            Vec::new()
+        },
+        fd_targets: if r2_enabled {
+            collect_fd_targets()
+        } else {
+            Vec::new()
+        },
+        unix_sockets_text: if r2_enabled {
+            std::fs::read_to_string("/proc/self/net/unix")
+                .or_else(|_| std::fs::read_to_string("/proc/net/unix"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+        processes: if r2_enabled {
+            collect_processes()
+        } else {
+            Vec::new()
+        },
+        signed_libraries: active.guard.signed_libraries.clone(),
     };
     Ok(ModuleObservation {
         debug,
@@ -1317,6 +1363,335 @@ fn collect_observation(
         signed_libraries: active.guard.signed_libraries.clone(),
         ..ModuleObservation::default()
     })
+}
+
+/// Behavioral anti-Frida collector (R2): everything here is
+/// fail-open at collection — a permission error or missing file
+/// is no evidence, never clean proof, and never a boot failure.
+/// Classification lives in `nexora_shield_rasp::behavior`; this
+/// layer only gathers raw observations. Expensive probes (the
+/// loopback connect sweep, the ptrace double-attach) are cached
+/// for [`BEHAVIOR_CACHE_TTL`] so protected calls and watchdog
+/// ticks do not repeat them.
+const BEHAVIOR_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn collect_temp_artifacts() -> Vec<TempArtifact> {
+    fn probe(path: &Path, name: String, out: &mut Vec<TempArtifact>) {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        let elf_magic = if metadata.is_file() {
+            std::fs::File::open(path)
+                .and_then(|mut file| {
+                    let mut magic = [0_u8; 4];
+                    file.read_exact(&mut magic).map(|()| magic)
+                })
+                .is_ok_and(|magic| magic == *b"\x7fELF")
+        } else {
+            false
+        };
+        out.push(TempArtifact {
+            name,
+            is_dir: metadata.is_dir(),
+            executable: metadata.permissions().mode() & 0o111 != 0,
+            elf_magic,
+        });
+    }
+
+    let mut artifacts = Vec::new();
+    // Usually not listable by apps (execute-only): then this is
+    // empty and the other behavioral channels carry the check.
+    let Ok(entries) = std::fs::read_dir("/data/local/tmp") else {
+        return artifacts;
+    };
+    for entry in entries.flatten().take(256) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        probe(&path, name.clone(), &mut artifacts);
+        if is_dir {
+            // One level down: Frida extracts its agent under a
+            // staging directory (re.frida.server/…), and a renamed
+            // staging dir is still caught by its contents.
+            if let Ok(children) = std::fs::read_dir(&path) {
+                for child in children.flatten().take(64) {
+                    if artifacts.len() >= 512 {
+                        return artifacts;
+                    }
+                    let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
+                    probe(&child.path(), child_name, &mut artifacts);
+                }
+            }
+        }
+    }
+    artifacts
+}
+
+fn collect_thread_names() -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten().take(512) {
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                names.push(comm.trim().to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn collect_fd_targets() -> Vec<String> {
+    let mut targets = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten().take(1024) {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                targets.push(target.to_string_lossy().into_owned());
+            }
+        }
+    }
+    targets
+}
+
+fn collect_processes() -> Vec<ProcessObservation> {
+    let own_pid = std::process::id().to_string();
+    let mut processes = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return processes;
+    };
+    for entry in entries.flatten() {
+        if processes.len() >= 256 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == own_pid || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        // On modern Android other processes are hidden: these
+        // reads simply fail and the entry is skipped.
+        let exe_path = std::fs::read_link(entry.path().join("exe"))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cmdline = std::fs::read(entry.path().join("cmdline"))
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).replace('\0', " ")
+            })
+            .unwrap_or_default();
+        if !exe_path.is_empty() || !cmdline.trim().is_empty() {
+            processes.push(ProcessObservation { exe_path, cmdline });
+        }
+    }
+    processes
+}
+
+/// Ports where a loopback listener answered the D-Bus `AUTH`
+/// greeting with `REJECTED` — the Frida protocol on any port.
+/// Candidates are the listeners in the TCP tables (when
+/// readable), the known Frida ports, and every open high
+/// loopback port found by a connect sweep (the tables are often
+/// unreadable/filtered for apps, and a renamed server chooses
+/// its own port). The sweep only connects; the `AUTH` line is
+/// sent solely to ports that accepted a connection, and a
+/// merely open port is never evidence. Cached for
+/// [`BEHAVIOR_CACHE_TTL`].
+fn collect_dbus_listener_ports(tcp_text: &str, tcp6_text: &str) -> Vec<u16> {
+    static CACHE: Mutex<Option<(Instant, Vec<u16>)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, ports)) = &*cache {
+        if at.elapsed() < BEHAVIOR_CACHE_TTL {
+            return ports.clone();
+        }
+    }
+    let mut candidates: std::collections::BTreeSet<u16> =
+        parse_listening_sockets(tcp_text, tcp6_text)
+            .into_iter()
+            .filter(|socket| socket.loopback_or_any)
+            .map(|socket| socket.port)
+            .collect();
+    candidates.insert(FRIDA_DEFAULT_PORT);
+    candidates.insert(FRIDA_CLUSTER_PORT);
+    candidates.extend(sweep_open_loopback_ports());
+    let confirmed: Vec<u16> = candidates
+        .into_iter()
+        .take(128)
+        .filter(|port| dbus_auth_probe(*port))
+        .collect();
+    *cache = Some((Instant::now(), confirmed.clone()));
+    confirmed
+}
+
+/// Connect-only sweep of high loopback ports, parallelised so a
+/// refused port costs one syscall. Returns ports that accepted.
+fn sweep_open_loopback_ports() -> Vec<u16> {
+    const FIRST: u32 = 1024;
+    const LAST: u32 = 65535;
+    const WORKERS: u32 = 24;
+    let chunk = (LAST - FIRST + 1).div_ceil(WORKERS);
+    let mut handles = Vec::new();
+    for worker in 0..WORKERS {
+        let start = FIRST + worker * chunk;
+        let end = (start + chunk - 1).min(LAST);
+        if start > end {
+            break;
+        }
+        match std::thread::Builder::new()
+            .name("nexora-rasp-sweep".to_owned())
+            .spawn(move || {
+                let mut open = Vec::new();
+                for port in start..=end {
+                    let Ok(port) = u16::try_from(port) else {
+                        continue;
+                    };
+                    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    if TcpStream::connect_timeout(&address, Duration::from_millis(30)).is_ok() {
+                        open.push(port);
+                    }
+                }
+                open
+            }) {
+            Ok(handle) => handles.push(handle),
+            // Thread creation refused: fall back to the table /
+            // known-port candidates only.
+            Err(_) => break,
+        }
+    }
+    let mut open = Vec::new();
+    for handle in handles {
+        if let Ok(mut ports) = handle.join() {
+            open.append(&mut ports);
+        }
+    }
+    open
+}
+
+/// Send the D-Bus `AUTH` greeting Frida's server speaks and
+/// check for its `REJECTED` answer. Any error is no evidence.
+fn dbus_auth_probe(port: u16) -> bool {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(150)) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(150));
+    if stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+        || stream.write_all(b"\0AUTH\r\n").is_err()
+    {
+        return false;
+    }
+    let mut response = [0_u8; 128];
+    match stream.read(&mut response) {
+        Ok(read) => is_dbus_auth_rejection(&response[..read]),
+        Err(_) => false,
+    }
+}
+
+/// Ptrace double-attach collector (R1): a forked child tries to
+/// `PTRACE_ATTACH` this process. Success (then immediate detach)
+/// means nothing was tracing us; `EPERM` means a tracer already
+/// holds the process — including one hiding `TracerPid`. This
+/// is the collector the `self_ptrace_failed` observation always
+/// waited for. Cached for [`BEHAVIOR_CACHE_TTL`]; every
+/// inconclusive outcome (fork refused, Yama scope restricting
+/// child→parent attach, non-dumpable process, seccomp) is no
+/// evidence, never a signal, so a clean phone cannot be denied
+/// by the probe itself.
+fn collect_self_ptrace_failed() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, failed)) = &*cache {
+        if at.elapsed() < BEHAVIOR_CACHE_TTL {
+            return *failed;
+        }
+    }
+    let failed = ptrace_double_attach_traced();
+    *cache = Some((Instant::now(), failed));
+    failed
+}
+
+#[allow(unsafe_code)]
+fn ptrace_double_attach_traced() -> bool {
+    // Yama scope >= 1 forbids child→parent attach even when
+    // clean; a non-dumpable process likewise refuses. Both are
+    // inconclusive, so do not even fork.
+    if let Ok(scope) = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        if scope.trim().parse::<i32>().is_ok_and(|scope| scope >= 1) {
+            return false;
+        }
+    }
+    // PR_GET_DUMPABLE = 3.
+    if unsafe { libc_prctl(3) } == 0 {
+        return false;
+    }
+    let parent = unsafe { libc_getpid() };
+    let child = unsafe { libc_fork() };
+    if child < 0 {
+        return false;
+    }
+    if child == 0 {
+        // Child: async-signal-safe calls only. The alarm bounds
+        // the attach so the parent can never stay stopped if
+        // this child dies mid-probe (tracer death auto-detaches).
+        unsafe {
+            libc_alarm(3);
+            // PTRACE_ATTACH = 16, PTRACE_DETACH = 17.
+            if libc_ptrace(16, parent, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                libc_ptrace(17, parent, std::ptr::null_mut(), std::ptr::null_mut());
+                libc_exit_process(0);
+            }
+            let errno = *libc_errno_location();
+            // EPERM = already traced; anything else inconclusive.
+            libc_exit_process(if errno == 1 { 1 } else { 2 });
+        }
+    }
+    let mut status: i32 = 0;
+    loop {
+        let waited = unsafe { libc_waitpid(child, &raw mut status, 0) };
+        if waited == child {
+            break;
+        }
+        // EINTR = 4: retry; any other failure is inconclusive.
+        if waited < 0 && unsafe { *libc_errno_location() } != 4 {
+            return false;
+        }
+    }
+    // WIFEXITED(status) && WEXITSTATUS(status) == 1, spelled
+    // as the wait-status bit layout it decodes.
+    #[allow(clippy::verbose_bit_mask)]
+    {
+        status & 0x7f == 0 && (status >> 8) & 0xff == 1
+    }
+}
+
+#[allow(unsafe_code)]
+extern "C" {
+    #[link_name = "fork"]
+    fn libc_fork() -> i32;
+    #[link_name = "getpid"]
+    fn libc_getpid() -> i32;
+    #[link_name = "alarm"]
+    fn libc_alarm(seconds: u32) -> u32;
+    #[link_name = "_exit"]
+    fn libc_exit_process(status: i32) -> !;
+    #[link_name = "ptrace"]
+    fn libc_ptrace(
+        request: i32,
+        pid: i32,
+        addr: *mut std::ffi::c_void,
+        data: *mut std::ffi::c_void,
+    ) -> i64;
+    #[link_name = "waitpid"]
+    fn libc_waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    #[link_name = "prctl"]
+    fn libc_prctl(option: i32, ...) -> i32;
+    // bionic exposes __errno(); glibc __errno_location().
+    #[cfg(target_os = "android")]
+    #[link_name = "__errno"]
+    fn libc_errno_location() -> *mut i32;
+    #[cfg(not(target_os = "android"))]
+    #[link_name = "__errno_location"]
+    fn libc_errno_location() -> *mut i32;
 }
 
 /// Evaluate one observation under the guard's module
@@ -1507,4 +1882,62 @@ fn observe_signer(
         return Err(failed());
     }
     CertificateObservation::new([Sha256Digest::of(&der)], []).map_err(|_| failed())
+}
+
+#[cfg(test)]
+mod behavior_collector_tests {
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn dbus_probe_confirms_rejecting_listener_only() {
+        // Fake Frida-protocol server on a custom port.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut greeting = [0_u8; 16];
+                let _ = stream.read(&mut greeting);
+                let _ = stream.write_all(b"REJECTED EXTERNAL\r\n");
+            }
+        });
+        assert!(dbus_auth_probe(port));
+        server.join().expect("server thread");
+
+        // A listener speaking something else is not evidence.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut greeting = [0_u8; 16];
+                let _ = stream.read(&mut greeting);
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        assert!(!dbus_auth_probe(port));
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn sweep_finds_open_loopback_port() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        if port >= 1024 {
+            assert!(sweep_open_loopback_ports().contains(&port));
+        }
+        drop(listener);
+    }
+
+    #[test]
+    fn ptrace_double_attach_clean_process_is_not_traced() {
+        // The test process is not traced (unless run under a
+        // debugger, in which case this correctly reports true
+        // and the assertion is skipped by construction).
+        if std::fs::read_to_string("/proc/self/status")
+            .is_ok_and(|status| status.contains("TracerPid:\t0"))
+        {
+            assert!(!ptrace_double_attach_traced());
+        }
+    }
 }

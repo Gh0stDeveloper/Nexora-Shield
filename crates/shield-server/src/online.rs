@@ -735,6 +735,121 @@ impl OnlineRegistry {
     }
 }
 
+impl OnlineRegistry {
+    /// Snapshot bindings + alerts for persistence
+    /// ([`crate::persist`]).
+    #[must_use]
+    pub fn export_state(
+        &self,
+    ) -> (
+        Vec<crate::persist::PersistedBinding>,
+        Vec<crate::persist::PersistedAlert>,
+        u64,
+    ) {
+        let inner = self.lock();
+        let bindings = inner
+            .bindings
+            .values()
+            .map(|binding| crate::persist::PersistedBinding {
+                package_name: binding.package_name.clone(),
+                owner_email: binding.owner_email.clone(),
+                validation_mode: binding.validation_mode.as_str().to_owned(),
+                a1_selected: binding.a1_selected,
+                a2_selected: binding.a2_selected,
+                email_verification_status: binding.email_verification.status.to_owned(),
+                email_verification_reason: binding.email_verification.reason.clone(),
+                source_job_id: binding.source_job_id.clone(),
+                created_at_unix: binding.created_at_unix,
+                updated_at_unix: binding.updated_at_unix,
+            })
+            .collect();
+        let alerts = inner
+            .alerts
+            .iter()
+            .map(|alert| crate::persist::PersistedAlert {
+                alert_id: alert.alert_id,
+                package_name: alert.package_name.clone(),
+                owner_email: alert.owner_email.clone(),
+                received_at_unix: alert.received_at_unix,
+                kind: alert.event.kind.clone(),
+                occurred_at_unix_ms: alert.event.occurred_at_unix_ms,
+                app_version_code: alert.event.app_version_code,
+                device_fingerprint: alert.event.device_fingerprint.clone(),
+                occurrences: alert.event.occurrences,
+            })
+            .collect();
+        (bindings, alerts, inner.next_alert_id)
+    }
+
+    /// Restore a persisted snapshot at startup. Unknown
+    /// enum strings refuse exactly (corrupt state must not
+    /// silently become a different registry).
+    ///
+    /// # Errors
+    /// Exact corrupt-state reason.
+    pub fn import_state(
+        &self,
+        bindings: Vec<crate::persist::PersistedBinding>,
+        alerts: Vec<crate::persist::PersistedAlert>,
+        next_alert_id: u64,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        for binding in bindings {
+            let status: &'static str = match binding.email_verification_status.as_str() {
+                "verified" => "verified",
+                "unverified" => "unverified",
+                other => {
+                    return Err(ServerError::invalid_config(format!(
+                        "persisted binding for {} has unknown email verification status '{other}'",
+                        binding.package_name
+                    )))
+                }
+            };
+            inner.bindings.insert(
+                binding.package_name.clone(),
+                PackageBinding {
+                    package_name: binding.package_name,
+                    owner_email: binding.owner_email,
+                    validation_mode: OnlineValidationMode::parse(&binding.validation_mode)
+                        .map_err(|error| {
+                            ServerError::invalid_config(format!(
+                                "persisted state is corrupt: {}",
+                                error.message
+                            ))
+                        })?,
+                    a1_selected: binding.a1_selected,
+                    a2_selected: binding.a2_selected,
+                    email_verification: EmailVerification {
+                        status,
+                        reason: binding.email_verification_reason,
+                    },
+                    source_job_id: binding.source_job_id,
+                    created_at_unix: binding.created_at_unix,
+                    updated_at_unix: binding.updated_at_unix,
+                },
+            );
+        }
+        inner.alerts = alerts
+            .into_iter()
+            .map(|alert| StoredAlert {
+                alert_id: alert.alert_id,
+                package_name: alert.package_name,
+                owner_email: alert.owner_email,
+                received_at_unix: alert.received_at_unix,
+                event: ThreatEventRecord {
+                    kind: alert.kind,
+                    occurred_at_unix_ms: alert.occurred_at_unix_ms,
+                    app_version_code: alert.app_version_code,
+                    device_fingerprint: alert.device_fingerprint,
+                    occurrences: alert.occurrences,
+                },
+            })
+            .collect();
+        inner.next_alert_id = next_alert_id;
+        Ok(())
+    }
+}
+
 fn unknown_package(package_name: &str) -> ServerError {
     ServerError::new(
         "unknown_package",

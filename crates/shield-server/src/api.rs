@@ -36,7 +36,9 @@
 //! `{schema_version, error:{code, message}}` with stable
 //! codes. No price or plan field exists anywhere.
 
+use crate::auth::{AuthIdentity, AuthScope};
 use crate::error::ServerError;
+use crate::keys::KeyDeliveryRequest;
 use crate::online::{
     BindRequest, OnlineValidationMode, PackageBindingRequest, ThreatEventRecord, THREAT_KINDS,
 };
@@ -58,6 +60,22 @@ pub struct ApiResponse {
     pub content_type: &'static str,
     /// Body bytes.
     pub body: Vec<u8>,
+    /// Extra response headers (`Retry-After`,
+    /// `WWW-Authenticate`), name/value pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Who is asking, as resolved by the transport. The
+/// transport verifies the bearer token and rate-limits by
+/// peer; routing enforces the scope per route.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    /// Authenticated identity, when a valid token was
+    /// presented.
+    pub identity: Option<AuthIdentity>,
+    /// Peer IP as text (rate-limit key / audit), when the
+    /// transport knows it.
+    pub peer: Option<String>,
 }
 
 impl ApiResponse {
@@ -66,6 +84,7 @@ impl ApiResponse {
             status,
             content_type: "application/json",
             body: body.into_bytes(),
+            headers: Vec::new(),
         }
     }
 
@@ -84,24 +103,106 @@ impl ApiResponse {
     }
 }
 
-/// Route one API request. Never panics on client input;
-/// every refusal is an exact coded error.
+/// Route one API request from a trusted in-process
+/// caller (embedders, tests): equivalent to an operator
+/// identity. Network callers must go through
+/// [`handle_request`] with the transport-resolved
+/// context — that is where auth is enforced.
 #[must_use]
 pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiResponse {
+    handle_request(
+        server,
+        &RequestContext {
+            identity: Some(AuthIdentity {
+                scope: AuthScope::Operator,
+            }),
+            peer: None,
+        },
+        method,
+        path,
+        body,
+    )
+}
+
+/// Scope a route requires; `None` is public (health,
+/// catalog). Unknown routes require operator so an
+/// unauthenticated caller learns nothing about the
+/// surface beyond the public routes.
+fn required_scope(method: &str, path: &str) -> Option<AuthScope> {
+    match (method, path) {
+        ("GET", "/v1/health" | "/v1/catalog") => None,
+        ("POST", "/v1/attestation/verify" | "/v1/threat-reports" | "/v1/keys/deliver") => {
+            Some(AuthScope::Device)
+        }
+        _ => Some(AuthScope::Operator),
+    }
+}
+
+/// Route one API request with transport context: scope
+/// enforcement first (401 `unauthorized` when auth is
+/// required and no valid token was presented, 403
+/// `forbidden_scope` when the token's scope is too weak),
+/// then the route itself. On a loopback dev server with
+/// no tokens configured and auth not required,
+/// unauthenticated requests pass — the transport refuses
+/// to expose that configuration beyond loopback.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn handle_request(
+    server: &JobServer,
+    context: &RequestContext,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> ApiResponse {
     let (path, query) = match path.split_once('?') {
         Some((path, query)) => (path, query),
         None => (path, ""),
     };
+    if let Some(required) = required_scope(method, path) {
+        match context.identity {
+            None if server.authenticator().auth_required() => {
+                let mut response = ApiResponse::error(&ServerError::new(
+                    "unauthorized",
+                    401,
+                    "a valid bearer token is required for this route".into(),
+                ));
+                response
+                    .headers
+                    .push(("WWW-Authenticate".into(), "Bearer".into()));
+                return response;
+            }
+            Some(identity) if !identity.scope.allows(required) => {
+                return ApiResponse::error(&ServerError::new(
+                    "forbidden_scope",
+                    403,
+                    format!(
+                        "a {} token cannot use this route; it requires the {} scope",
+                        identity.scope.as_str(),
+                        required.as_str()
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
     match (method, path) {
         ("GET", "/v1/health") => ApiResponse::json(
             200,
             format!(
-                "{{\n  \"schema_version\": {SERVER_API_SCHEMA_VERSION},\n  \"status\": \"ok\"\n}}\n"
+                "{{\n  \"schema_version\": {SERVER_API_SCHEMA_VERSION},\n  \"status\": \"ok\",\n  \"auth_required\": {},\n  \"key_delivery_configured\": {},\n  \"persistence\": \"{}\"\n}}\n",
+                server.authenticator().auth_required(),
+                server.keys().is_configured(),
+                server.persistence_status()
             ),
         ),
         ("GET", "/v1/catalog") => ApiResponse::json(200, client_catalog_json()),
         ("POST", "/v1/validate-selection") => validate_selection(server, body),
         ("POST", "/v1/packages/bind") => bind_package(server, body),
+        ("POST", "/v1/keys/apps") => register_key_app(server, body),
+        ("POST", "/v1/keys/deliver") => deliver_key(server, body),
+        ("POST", "/v1/keys/devices/revoke") => key_device(server, body, true),
+        ("POST", "/v1/keys/devices/unrevoke") => key_device(server, body, false),
         ("POST", "/v1/attestation/verify") => verify_attestation(server, body),
         ("POST", "/v1/threat-reports") => threat_reports(server, body),
         ("GET", "/v1/packages") => owner_packages(server, query),
@@ -119,6 +220,38 @@ pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiR
                 ))
             } else {
                 submit_job(server, body)
+            }
+        }
+        ("GET", _) if path.starts_with("/v1/keys/apps/") => {
+            let package = &path["/v1/keys/apps/".len()..];
+            if package.is_empty() || package.contains('/') {
+                ApiResponse::error(&ServerError::new(
+                    "unknown_route",
+                    404,
+                    format!("no such route: {method} {path}"),
+                ))
+            } else {
+                match server.keys().app_record(package) {
+                    Ok(record) => ApiResponse::json(200, key_app_json(&record)),
+                    Err(error) => ApiResponse::error(&error),
+                }
+            }
+        }
+        ("POST", _) if path.starts_with("/v1/keys/apps/") => {
+            let rest = &path["/v1/keys/apps/".len()..];
+            if let Some(package) = rest.strip_suffix("/rotate") {
+                match server.rotate_key_app(package) {
+                    Ok(record) => ApiResponse::json(200, key_app_json(&record)),
+                    Err(error) => ApiResponse::error(&error),
+                }
+            } else if let Some(package) = rest.strip_suffix("/revoke-version") {
+                revoke_key_version(server, package, body)
+            } else {
+                ApiResponse::error(&ServerError::new(
+                    "unknown_route",
+                    404,
+                    format!("no such route: {method} {path}"),
+                ))
             }
         }
         ("GET", _) if path.starts_with("/v1/packages/") => {
@@ -146,6 +279,7 @@ pub fn handle(server: &JobServer, method: &str, path: &str, body: &[u8]) -> ApiR
                     status: 200,
                     content_type: "application/vnd.android.package-archive",
                     body: apk,
+                    headers: Vec::new(),
                 },
                 Err(error) => ApiResponse::error(&error),
             },
@@ -210,8 +344,13 @@ fn is_known_path(path: &str) -> bool {
             | "/v1/attestation/verify"
             | "/v1/threat-reports"
             | "/v1/alerts"
+            | "/v1/keys/apps"
+            | "/v1/keys/deliver"
+            | "/v1/keys/devices/revoke"
+            | "/v1/keys/devices/unrevoke"
     ) || job_route(path).is_some()
         || path.starts_with("/v1/packages/")
+        || path.starts_with("/v1/keys/apps/")
 }
 
 fn validate_selection(server: &JobServer, body: &[u8]) -> ApiResponse {
@@ -1029,5 +1168,214 @@ fn alert_panel(server: &JobServer, query: &str) -> ApiResponse {
     {
         Ok(panel) => ApiResponse::json(200, panel.to_json()),
         Err(error) => ApiResponse::error(&error),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Server-delivered keys surface. Registration/rotation/
+// revocation are operator routes; delivery is a device
+// route additionally gated by the app's attestation
+// policy inside JobServer::deliver_key. No response here
+// ever contains plaintext key material: app documents
+// carry policy + version metadata only, deliveries carry
+// the wrapped per-device key.
+// ---------------------------------------------------------------------
+
+fn key_app_json(record: &crate::keys::AppKeyRecord) -> String {
+    let versions: Vec<serde_json::Value> = record
+        .versions
+        .iter()
+        .map(|version| {
+            serde_json::json!({
+                "version": version.version,
+                "created_at_unix": version.created_at_unix,
+                "revoked": version.revoked,
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "schema_version": SERVER_API_SCHEMA_VERSION,
+        "package_name": record.package_name,
+        "attestation_required": record.attestation_required,
+        "require_strong": record.require_strong,
+        "active_key_version": record.active_version().map(|version| version.version),
+        "versions": versions,
+        "created_at_unix": record.created_at_unix,
+        "updated_at_unix": record.updated_at_unix,
+    });
+    let mut text = serde_json::to_string_pretty(&document)
+        .unwrap_or_else(|_| unreachable!("key app serialization cannot fail"));
+    text.push('\n');
+    text
+}
+
+fn optional_bool_default(
+    value: &serde_json::Value,
+    field: &str,
+    what: &str,
+    default: bool,
+) -> Result<bool, ServerError> {
+    match value.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ServerError::malformed(format!(
+            "{what} field '{field}' must be a boolean"
+        ))),
+    }
+}
+
+fn register_key_app(server: &JobServer, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<crate::keys::AppKeyRecord, ServerError> {
+        let value = parse_online_body(body, "key app registration")?;
+        check_keys(
+            &value,
+            &[
+                "schema_version",
+                "package_name",
+                "attestation_required",
+                "require_strong",
+            ],
+            "key app registration",
+            false,
+        )?;
+        server.register_key_app(
+            required_str(&value, "package_name", "key app registration")?,
+            optional_bool_default(&value, "attestation_required", "key app registration", true)?,
+            optional_bool(&value, "require_strong", "key app registration")?,
+        )
+    })();
+    match parsed {
+        Ok(record) => ApiResponse::json(200, key_app_json(&record)),
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn revoke_key_version(server: &JobServer, package: &str, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<crate::keys::AppKeyRecord, ServerError> {
+        let value = parse_online_body(body, "key version revocation")?;
+        check_keys(
+            &value,
+            &["schema_version", "version"],
+            "key version revocation",
+            false,
+        )?;
+        let version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| {
+                ServerError::malformed(
+                    "key version revocation requires integer field 'version'".into(),
+                )
+            })?;
+        server.revoke_key_version(package, version)
+    })();
+    match parsed {
+        Ok(record) => ApiResponse::json(200, key_app_json(&record)),
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn key_device(server: &JobServer, body: &[u8], revoke: bool) -> ApiResponse {
+    let what = if revoke {
+        "key device revocation"
+    } else {
+        "key device unrevocation"
+    };
+    let parsed = (|| -> Result<(String, String), ServerError> {
+        let value = parse_online_body(body, what)?;
+        check_keys(
+            &value,
+            &["schema_version", "package_name", "device_id"],
+            what,
+            false,
+        )?;
+        let package_name = required_str(&value, "package_name", what)?.to_owned();
+        let device_id = required_str(&value, "device_id", what)?.to_owned();
+        if revoke {
+            server.revoke_key_device(&package_name, &device_id)?;
+        } else {
+            server.unrevoke_key_device(&package_name, &device_id)?;
+        }
+        Ok((package_name, device_id))
+    })();
+    match parsed {
+        Ok((package_name, device_id)) => {
+            let document = serde_json::json!({
+                "schema_version": SERVER_API_SCHEMA_VERSION,
+                "package_name": package_name,
+                "device_id": device_id,
+                "revoked": revoke,
+            });
+            let mut text = serde_json::to_string_pretty(&document)
+                .unwrap_or_else(|_| unreachable!("key device serialization cannot fail"));
+            text.push('\n');
+            ApiResponse::json(200, text)
+        }
+        Err(error) => ApiResponse::error(&error),
+    }
+}
+
+fn deliver_key(server: &JobServer, body: &[u8]) -> ApiResponse {
+    let parsed = (|| -> Result<crate::keys::KeyDelivery, ServerError> {
+        let value = parse_online_body(body, "key delivery")?;
+        check_keys(
+            &value,
+            &[
+                "schema_version",
+                "package_name",
+                "device_id",
+                "device_public_key_base64",
+                "client_nonce_base64",
+                "integrity_token",
+            ],
+            "key delivery",
+            false,
+        )?;
+        let integrity_token = match value.get("integrity_token") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(token)) => Some(token.as_str()),
+            Some(_) => {
+                return Err(ServerError::malformed(
+                    "key delivery field 'integrity_token' must be a string or null".into(),
+                ))
+            }
+        };
+        server.deliver_key(
+            &KeyDeliveryRequest {
+                package_name: required_str(&value, "package_name", "key delivery")?.to_owned(),
+                device_id: required_str(&value, "device_id", "key delivery")?.to_owned(),
+                device_public_key_base64: required_str(
+                    &value,
+                    "device_public_key_base64",
+                    "key delivery",
+                )?
+                .to_owned(),
+                client_nonce_base64: required_str(&value, "client_nonce_base64", "key delivery")?
+                    .to_owned(),
+            },
+            integrity_token,
+        )
+    })();
+    match parsed {
+        Ok(delivery) => ApiResponse::json(200, delivery.to_json()),
+        Err(error) => {
+            let mut response = ApiResponse::error(&error);
+            if error.code == "rate_limited" {
+                // Message carries the exact retry seconds;
+                // the header mirrors it for HTTP clients.
+                if let Some(seconds) = error
+                    .message
+                    .rsplit("retry after ")
+                    .next()
+                    .and_then(|tail| tail.split_whitespace().next())
+                {
+                    response
+                        .headers
+                        .push(("Retry-After".into(), seconds.to_owned()));
+                }
+            }
+            response
+        }
     }
 }

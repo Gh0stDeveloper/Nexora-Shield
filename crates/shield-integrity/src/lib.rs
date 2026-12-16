@@ -34,8 +34,9 @@ pub use distributed::{CheckAssignment, DistributionPlan};
 pub use error::{IntegrityError, Result};
 pub use graph::{IntegrityEdge, IntegrityGraph, IntegrityNode, IntegrityNodeKind};
 pub use guard::{
-    apk_guard_path, certificate_sha256, verify_certificate_hash, ApkGuardPayload,
-    CertificateHashBinding, SignedApkGuard, MAX_APK_GUARD_BYTES, MAX_GUARD_DECODED_BYTES,
+    apk_guard_path, apk_guard_path_opaque, certificate_sha256, is_encrypted_guard,
+    verify_certificate_hash, ApkGuardPayload, CertificateHashBinding, GuardEnvelopePolicy,
+    SignedApkGuard, MAX_APK_GUARD_BYTES, MAX_GUARD_DECODED_BYTES,
 };
 pub use hash::{hex_lower, Sha256Digest, SHA256_LEN};
 pub use identity::{

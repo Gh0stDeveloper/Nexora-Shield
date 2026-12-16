@@ -1,4 +1,10 @@
-//! Keyless obfuscation for stored String entries (option B).
+//! LEGACY keyless obfuscation for stored String entries (option B).
+//!
+//! Pedro's O1 direction supersedes this: new builds seal entries
+//! with real AEAD (`crate::sealed::seal_string_entry`, root locally
+//! derived or server-delivered) and must not write this form. This
+//! module stays only so already-shipped keyless images keep
+//! opening; the sealed path never falls back to it.
 //!
 //! The shipped `.so` must not contain protected strings in plaintext:
 //! the final verification sweep (`verify_payloads`) fails the build if

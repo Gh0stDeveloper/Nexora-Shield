@@ -7,6 +7,14 @@
 //! AEAD (`seal_aead`/`open_aead`) is available for callers that own
 //! their own header format (round 10 phase A: `.dat` v2, sealed
 //! runtime-image entries).
+//!
+//! O1 direction (Pedro): protected entries are really encrypted,
+//! not obfuscated — `sealed` is that path (per-entry XChaCha20-
+//! Poly1305, no magic, no obfuscation fallback, root locally
+//! derived or server-delivered), and `opaque_name` derives
+//! per-build asset names that reveal neither guard nor DEX units.
+//! `entry_obfuscation` remains only so already-shipped keyless
+//! images keep opening; new builds must not seal with it.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -29,9 +37,11 @@ mod hkdf;
 mod key;
 mod metadata;
 mod obfuscated;
+mod opaque_name;
 mod resource;
 mod retrace;
 mod runtime;
+mod sealed;
 mod sensitivity;
 mod whitebox;
 
@@ -56,6 +66,10 @@ pub use metadata::{
     PrivateDataProtectionMetadata, ProtectedConstantRecord, PRIVATE_METADATA_SCHEMA,
 };
 pub use obfuscated::{deobfuscate_seeded, deobfuscate_seeded_str, ObfuscatedStr};
+pub use opaque_name::{
+    derive_asset_name_key, is_opaque_asset_path, opaque_asset_path, OpaqueAssetKind,
+    OPAQUE_NAME_BYTES, OPAQUE_NAME_HEX_LEN,
+};
 pub use resource::{
     build_resource_bundle, normalize_resource_path, ProtectedResourceRecord, ResourceBundle,
     ResourceBundleBuild, ResourceDecision, ResourceInput, ResourceSelector,
@@ -65,6 +79,10 @@ pub use retrace::{
     MAX_RETRACE_RECORDS, RETRACE_SCHEMA,
 };
 pub use runtime::{CachePolicy, DecryptRuntime, SensitiveBytes, SensitiveString};
+pub use sealed::{
+    open_envelope, open_string_entry, seal_envelope, seal_string_entry, unwrap_delivered_root,
+    wrap_delivered_root, SEALED_ENVELOPE_HEADER_LEN, SEALED_ENVELOPE_VERSION,
+};
 pub use sensitivity::{
     protect_string, ProtectedString, ProtectedStringRecord, Sensitivity, SensitivityDecision,
     StringCandidate, StringContext, StringSensitivityModel,

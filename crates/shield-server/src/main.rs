@@ -1,14 +1,20 @@
 //! `nexora-shield-server` — thin binary over the server
 //! core library (Fase 3 Grupo 1).
 //!
-//! Loopback only, no TLS/auth yet (see `docs/SERVER.md`):
-//! this binary exists so the core can be run and tested
-//! end to end locally, not as a deployment. Nothing here
-//! deploys anywhere; where and how the server eventually
-//! runs is a later, explicit decision.
+//! Exposure is explicit and fail-closed: plaintext
+//! loopback (development), plaintext loopback behind a
+//! TLS reverse proxy (`--behind-reverse-proxy`), or
+//! native rustls TLS (`--tls-cert/--tls-key`, `tls`
+//! feature). Anything beyond loopback requires an
+//! operator auth token. Running this binary is not a
+//! deployment decision: where/domain stays the
+//! operator's explicit call (see `docs/SERVER.md` and
+//! the prepared bundle in `deploy/`).
 
+use nexora_shield_server::api::encode_base64;
 use nexora_shield_server::config::{ProtectorSigningConfig, ServerConfig};
-use nexora_shield_server::http::{bind_loopback, serve};
+use nexora_shield_server::http::{bind_checked, serve, serve_reverse_proxy, TransportSecurity};
+use nexora_shield_server::keys::os_random;
 use nexora_shield_server::{AllowAllAuthorizer, JobServer, ProductionProtector};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,6 +33,16 @@ fn main() {
 #[allow(clippy::too_many_lines)]
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Secret minting helpers: print one fresh 256-bit
+    // secret for the operator to place in the environment
+    // file. Nothing is stored anywhere by this command.
+    if args.first().map(String::as_str) == Some("gen-token")
+        || args.first().map(String::as_str) == Some("gen-master-key")
+    {
+        let secret = os_random::<32>().map_err(|error| error.to_string())?;
+        println!("{}", encode_base64(&secret));
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return Ok(());
@@ -44,6 +60,14 @@ fn run() -> Result<(), String> {
     let mut apksigner: Option<PathBuf> = None;
     let mut max_apk_mib: Option<usize> = None;
     let mut cloud_project_number: Option<u64> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut behind_reverse_proxy = false;
+    let mut operator_token_env: Option<String> = None;
+    let mut device_token_env: Option<String> = None;
+    let mut require_auth = false;
+    let mut key_master_env: Option<String> = None;
+    let mut no_persistence = false;
 
     let mut index = 0;
     while index < args.len() {
@@ -106,6 +130,38 @@ fn run() -> Result<(), String> {
                 })?);
                 index += 2;
             }
+            "--tls-cert" => {
+                tls_cert = Some(PathBuf::from(value(index, "--tls-cert")?));
+                index += 2;
+            }
+            "--tls-key" => {
+                tls_key = Some(PathBuf::from(value(index, "--tls-key")?));
+                index += 2;
+            }
+            "--behind-reverse-proxy" => {
+                behind_reverse_proxy = true;
+                index += 1;
+            }
+            "--operator-token-env" => {
+                operator_token_env = Some(value(index, "--operator-token-env")?);
+                index += 2;
+            }
+            "--device-token-env" => {
+                device_token_env = Some(value(index, "--device-token-env")?);
+                index += 2;
+            }
+            "--require-auth" => {
+                require_auth = true;
+                index += 1;
+            }
+            "--key-master-env" => {
+                key_master_env = Some(value(index, "--key-master-env")?);
+                index += 2;
+            }
+            "--no-persistence" => {
+                no_persistence = true;
+                index += 1;
+            }
             option => return Err(format!("unknown option '{option}' (see --help)")),
         }
     }
@@ -121,6 +177,11 @@ fn run() -> Result<(), String> {
         config.limits.max_apk_bytes = mib.saturating_mul(1024 * 1024);
     }
     config.cloud_project_number = cloud_project_number;
+    config.operator_token_env = operator_token_env;
+    config.device_token_env = device_token_env;
+    config.require_auth = require_auth;
+    config.key_master_env = key_master_env;
+    config.persistence = !no_persistence;
     if let Some(number) = cloud_project_number {
         // Wire the same number into the protect pipeline's
         // existing slot-4100 environment contract, so the
@@ -161,11 +222,39 @@ fn run() -> Result<(), String> {
         JobServer::new(config, protector, Arc::new(AllowAllAuthorizer))
             .map_err(|error| error.to_string())?,
     );
-    let listener = bind_loopback(bind).map_err(|error| error.to_string())?;
+    let security = match (&tls_cert, &tls_key, behind_reverse_proxy) {
+        (Some(_), Some(_), false) => TransportSecurity::NativeTls,
+        (None, None, true) => TransportSecurity::ReverseProxy,
+        (None, None, false) => TransportSecurity::PlainLoopback,
+        (Some(_), Some(_), true) => {
+            return Err(
+                "--tls-cert/--tls-key and --behind-reverse-proxy are mutually exclusive: pick native TLS or a TLS reverse proxy"
+                    .into(),
+            )
+        }
+        _ => return Err("--tls-cert and --tls-key must be given together".into()),
+    };
+    #[cfg(not(feature = "tls"))]
+    if security == TransportSecurity::NativeTls {
+        return Err(
+            "this binary was built without the `tls` feature: rebuild with `--features tls` for native TLS, or use --behind-reverse-proxy"
+                .into(),
+        );
+    }
+    let listener =
+        bind_checked(bind, security, server.authenticator()).map_err(|error| error.to_string())?;
     let local = listener
         .local_addr()
         .map_err(|error| format!("bound address could not be read: {error}"))?;
-    println!("nexora-shield-server listening on http://{local} (loopback only)");
+    println!(
+        "nexora-shield-server listening on {}://{local} ({})",
+        if security == TransportSecurity::NativeTls {
+            "https"
+        } else {
+            "http"
+        },
+        security.as_str()
+    );
     println!(
         "work root: {} | tmpfs root: {} | max APK: {} bytes",
         server.config().work_root.display(),
@@ -188,16 +277,57 @@ fn run() -> Result<(), String> {
             "not configured (no cloud project number; a1 records not-applied, never invented)"
         }
     );
-    println!("no TLS or transport authentication yet: do not expose beyond loopback");
+    println!(
+        "auth: {} | key delivery: {} | persistence: {}",
+        if server.authenticator().auth_required() {
+            "bearer token required"
+        } else {
+            "NOT required (loopback development only)"
+        },
+        if server.keys().is_configured() {
+            "configured"
+        } else {
+            "not configured (key endpoints answer 503 exactly)"
+        },
+        server.persistence_status()
+    );
     let _worker = server.start_worker();
-    serve(&listener, &server).map_err(|error| error.to_string())
+    match security {
+        TransportSecurity::PlainLoopback => {
+            serve(&listener, &server).map_err(|error| error.to_string())
+        }
+        TransportSecurity::ReverseProxy => {
+            serve_reverse_proxy(&listener, &server).map_err(|error| error.to_string())
+        }
+        TransportSecurity::NativeTls => {
+            #[cfg(feature = "tls")]
+            {
+                let tls_config = nexora_shield_server::http::load_tls_config(
+                    tls_cert
+                        .as_deref()
+                        .unwrap_or_else(|| std::path::Path::new("")),
+                    tls_key
+                        .as_deref()
+                        .unwrap_or_else(|| std::path::Path::new("")),
+                )
+                .map_err(|error| error.to_string())?;
+                nexora_shield_server::http::serve_tls(&listener, &server, tls_config)
+                    .map_err(|error| error.to_string())
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                Err("native TLS requires the `tls` feature".into())
+            }
+        }
+    }
 }
 
 fn print_help() {
     println!(
         "USAGE:\n  nexora-shield-server --work-root <dir> [options]\n\n\
 Options:\n\
-  --bind <ip:port>              Loopback bind address (default 127.0.0.1:8787)\n\
+  --bind <ip:port>              Bind address (default 127.0.0.1:8787;\n\
+                                non-loopback requires native TLS)\n\
   --work-root <dir>             Job files root (required, absolute, not under /tmp)\n\
   --tmpfs-root <dir>            RAM-backed dir for client keystore custody (default /dev/shm)\n\
   --max-apk-mib <n>             Largest input APK in MiB (default 128)\n\
@@ -208,7 +338,23 @@ Options:\n\
   --protector-ks-pass-env <var> Env var holding the option B keystore password\n\
   --protector-key-pass-env <var> Env var holding the option B key password\n\
   --cloud-project-number <n>    Google Cloud project number for A1 (operator's;\n\
-                                without it A1 records not-applied, never invented)\n\n\
-Loopback only: no TLS or transport authentication yet (docs/SERVER.md)."
+                                without it A1 records not-applied, never invented)\n\
+  --tls-cert <file>             TLS certificate chain PEM (with --tls-key;\n\
+                                native rustls TLS, needs the tls feature)\n\
+  --tls-key <file>              TLS private key PEM\n\
+  --behind-reverse-proxy        Plaintext loopback behind a TLS proxy\n\
+  --operator-token-env <var>    Env var with operator bearer token(s)\n\
+  --device-token-env <var>      Env var with device bearer token(s)\n\
+  --require-auth                Refuse unauthenticated requests (implied\n\
+                                when any token is configured)\n\
+  --key-master-env <var>        Env var with base64 32-byte key-encryption\n\
+                                key for server-delivered app keys\n\
+  --no-persistence              In-memory only (default: atomic snapshot\n\
+                                under <work-root>/state)\n\n\
+Commands:\n\
+  gen-token                     Print a fresh 256-bit auth token\n\
+  gen-master-key                Print a fresh 256-bit key-encryption key\n\n\
+Plaintext is loopback-only; beyond loopback requires TLS + operator token\n\
+(docs/SERVER.md)."
     );
 }

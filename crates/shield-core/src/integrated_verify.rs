@@ -180,7 +180,7 @@ pub fn final_guard_for_abis(
     if traced.effective_response != expected {
         return Err(refuse("final RASP response differs from selected mode"));
     }
-    verify_payloads(apk, image, expected_abis, packing)?;
+    verify_payloads(apk, image, expected_abis, packing, Some(cert))?;
     Ok(guard.checks_verified)
 }
 /// Canonical packed-`.dat` load order for a protected APK built from
@@ -224,7 +224,14 @@ pub fn verify_packed_dex_assets(
     expected_dex_count: usize,
     packing: Option<&PackingSchedule>,
 ) -> Result<Vec<String>> {
-    let expected = packed_load_order(expected_dex_count);
+    // Opaque production names derive from the run's asset-name
+    // key; legacy/hand-built packings keep the canonical names.
+    let expected: Vec<String> = match packing.filter(|schedule| schedule.opaque_asset_names()) {
+        Some(schedule) => (0..expected_dex_count)
+            .filter_map(|index| schedule.packed_asset_path_opaque(u32::try_from(index).ok()?))
+            .collect(),
+        None => packed_load_order(expected_dex_count),
+    };
     if expected.len() != expected_dex_count {
         return Err(refuse(
             "packed DEX load order cannot be built for the frozen plan",
@@ -247,8 +254,19 @@ pub fn verify_packed_dex_assets(
             visible_dex.join(",")
         )));
     }
+    // Missing: expected names (opaque or legacy) must be present
+    // as entries. Unexpected: any legacy packed-directory entry
+    // outside the expected set — on an opaque run that is a
+    // revealing leftover and fails closed. Extra opaque-shaped
+    // entries cannot be told apart from the guard/container here;
+    // the guard graph inventory pins the exact entry set.
+    let present: BTreeSet<&str> = directory
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
     for asset in &expected {
-        if !packed_in_apk_order.contains(asset) {
+        if !present.contains(asset.as_str()) {
             return Err(refuse(&format!(
                 "packed DEX asset {asset} is missing from the protected APK"
             )));
@@ -349,6 +367,7 @@ fn verify_payloads(
     image: &RuntimeImage,
     expected_abis: &BTreeSet<AndroidAbi>,
     packing: Option<&PackingSchedule>,
+    certificate: Option<Sha256Digest>,
 ) -> Result<()> {
     let directory = read_zip_directory(apk)?;
     // Round 10 phase C — the string probes need plaintext: open
@@ -360,7 +379,7 @@ fn verify_payloads(
     // is no key to open it with, and guessing is not verification.
     // The reveal verifies every sealed digest, so the sweep probes
     // the exact plaintext the `.so` will serve at runtime.
-    let revealed = reveal_image_for_sweep(image, packing)?;
+    let revealed = reveal_image_for_sweep(image, packing, certificate)?;
     let strings = revealed
         .entries
         .iter()
@@ -377,8 +396,34 @@ fn verify_payloads(
     // final APK — which also catches a shipped v1/plaintext `.dat`,
     // whose packed bytes would still contain the plaintext.
     let mut probes: Vec<Vec<u8>> = Vec::new();
+    // Packed units: legacy directory entries, plus — on an
+    // opaque-named run — the contiguous DexUnit tokens present
+    // in the APK (the count is not threaded here; canonical
+    // units are contiguous from index 0, and the exact set is
+    // pinned by `verify_packed_dex_assets` + the guard graph).
+    let mut packed_names: BTreeSet<String> = directory
+        .entries
+        .iter()
+        .filter(|entry| entry.name.starts_with(&format!("{PACKED_DEX_ASSET_DIR}/")))
+        .map(|entry| entry.name.clone())
+        .collect();
+    if let Some(schedule) = packing.filter(|schedule| schedule.opaque_asset_names()) {
+        let present: BTreeSet<&str> = directory
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        for index in 0..64_u32 {
+            match schedule.packed_asset_path_opaque(index) {
+                Some(name) if present.contains(name.as_str()) => {
+                    packed_names.insert(name);
+                }
+                _ => break,
+            }
+        }
+    }
     for entry in &directory.entries {
-        if !entry.name.starts_with(&format!("{PACKED_DEX_ASSET_DIR}/")) {
+        if !packed_names.contains(&entry.name) {
             continue;
         }
         let packed = read_decoded_entry(apk, entry, 64 * 1024 * 1024)?;
@@ -398,7 +443,9 @@ fn verify_payloads(
         // container can exceed the single-library 64 MiB bound;
         // give containers a larger host-read cap. The probe scan
         // still runs over the full decoded bytes.
-        let cap = if crate::native_container::is_native_container_asset(&e.name) {
+        let cap = if crate::native_container::is_native_container_asset(&e.name)
+            || nexora_shield_crypto::is_opaque_asset_path(&e.name)
+        {
             512 * 1024 * 1024
         } else {
             64 * 1024 * 1024
@@ -449,22 +496,60 @@ fn verify_payloads(
 fn reveal_image_for_sweep(
     image: &RuntimeImage,
     packing: Option<&PackingSchedule>,
+    certificate: Option<Sha256Digest>,
 ) -> Result<RuntimeImage> {
     if !image.entries.iter().any(RuntimeEntry::is_sealed) {
         return Ok(image.clone());
     }
-    let packing = packing.ok_or_else(|| {
+    if let Some(packing) = packing {
+        let mut revealed = image.clone();
+        revealed
+            .reveal_sealed_entries(&packing.schedule)
+            .map_err(|error| {
+                refuse(&format!(
+                    "sealed runtime image does not open for the final sweep: {error}"
+                ))
+            })?;
+        return Ok(revealed);
+    }
+    // No packing schedule: the image was sealed at guard bind
+    // (non-packed lane). Host-side reveal re-derives the schedule
+    // from the bound signer certificate + the image's own
+    // per-build constants — the same recipe the runtime uses.
+    // Both gate forms are tried host-side (the gate is a runtime
+    // evidence requirement, not a host secret); a wrong/absent
+    // certificate fails closed.
+    let certificate = certificate.ok_or_else(|| {
         refuse("sealed runtime image without a packing schedule for the final sweep")
     })?;
-    let mut revealed = image.clone();
-    revealed
-        .reveal_sealed_entries(&packing.schedule)
-        .map_err(|error| {
-            refuse(&format!(
-                "sealed runtime image does not open for the final sweep: {error}"
-            ))
-        })?;
-    Ok(revealed)
+    let identity = nexora_shield_crypto::BuildIdentity::new(&image.application_id, &image.build_id)
+        .map_err(|_| refuse("sealed runtime image identity is invalid for the final sweep"))?;
+    let constants = nexora_shield_native::build_constants(image)
+        .map_err(|_| refuse("sealed runtime image constants are invalid for the final sweep"))?;
+    for gate in [
+        nexora_shield_crypto::ContentKeyGate::Ungated,
+        nexora_shield_crypto::ContentKeyGate::StrongGate,
+    ] {
+        let Ok(root) = nexora_shield_crypto::derive_content_root_gated(
+            &certificate.0,
+            &constants,
+            &identity,
+            gate,
+        ) else {
+            continue;
+        };
+        let Ok(schedule) = nexora_shield_crypto::KeySchedule::new(root.as_ref(), identity.clone())
+        else {
+            continue;
+        };
+        let mut revealed = image.clone();
+        if revealed.reveal_sealed_entries(&schedule).is_ok() {
+            return Ok(revealed);
+        }
+    }
+    Err(refuse(
+        "sealed runtime image does not open for the final sweep",
+    ))
 }
 fn string_encodings(value: &str) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
     let units = zeroize::Zeroizing::new(value.encode_utf16().collect::<Vec<_>>());
@@ -1070,6 +1155,7 @@ mod packed_tests {
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
             strong_gate: false,
+            asset_name_key: None,
         }
     }
 
@@ -1203,7 +1289,7 @@ mod packed_tests {
             .collect();
         let apk = directory.join("protected.apk");
         write_stored_zip(&apk, &refs);
-        verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing))
+        verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing), None)
             .expect("sealed v2 .dat must leave no recoverable plaintext");
         let _ = fs::remove_dir_all(&directory);
     }
@@ -1230,7 +1316,7 @@ mod packed_tests {
             .collect();
         let apk = directory.join("protected.apk");
         write_stored_zip(&apk, &refs);
-        let error = verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing))
+        let error = verify_payloads(&apk, &sweep_image(), &BTreeSet::new(), Some(&packing), None)
             .expect_err("a leaked DEX plaintext must fail closed");
         assert!(
             error
@@ -1281,6 +1367,7 @@ mod packed_tests {
             &sealed_sweep_image(&packing),
             &BTreeSet::new(),
             Some(&packing),
+            None,
         )
         .expect("sealed image sweep must pass when nothing leaks");
         let _ = fs::remove_dir_all(&directory);
@@ -1313,6 +1400,7 @@ mod packed_tests {
             &sealed_sweep_image(&packing),
             &BTreeSet::new(),
             Some(&packing),
+            None,
         )
         .expect_err("a leaked protected string must fail closed");
         assert!(
@@ -1347,8 +1435,14 @@ mod packed_tests {
             .collect();
         let apk = directory.join("protected.apk");
         write_stored_zip(&apk, &refs);
-        let error = verify_payloads(&apk, &sealed_sweep_image(&packing), &BTreeSet::new(), None)
-            .expect_err("a sealed image without a schedule must fail closed");
+        let error = verify_payloads(
+            &apk,
+            &sealed_sweep_image(&packing),
+            &BTreeSet::new(),
+            None,
+            None,
+        )
+        .expect_err("a sealed image without a schedule must fail closed");
         assert!(
             error.to_string().contains("without a packing schedule"),
             "unexpected error: {error}"

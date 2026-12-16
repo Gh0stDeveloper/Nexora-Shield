@@ -32,29 +32,51 @@
 //! nothing; identity/recovery/transfer stay open decisions
 //! with a documented reversible default.
 //!
-//! What this still is not: no deployment, no TLS or
-//! transport authentication (loopback bind only), no
-//! persistence (queue, registry and alerts are in memory)
-//! or multi-worker queue, no real Google HTTPS client or
-//! mail provider plugged in. `docs/SERVER.md` states each
-//! limit exactly instead of faking it.
+//! Deploy-hardening group adds: scoped bearer-token auth
+//! ([`auth`]), per-IP/per-device rate limits
+//! ([`ratelimit`]), atomic snapshot persistence of queue
+//! records/registry/alerts/key registry ([`persist`],
+//! pending payloads and keystore custody stay
+//! memory-only), server-delivered per-app/per-device
+//! wrapped keys gated by attestation policy ([`keys`]),
+//! and a transport that serves plaintext on loopback
+//! only, loopback behind a reverse proxy, or native TLS
+//! (rustls, `tls` feature) beyond loopback — never
+//! plaintext off loopback.
+//!
+//! What this still is not: no actual deployment (where/
+//! domain is the operator's explicit decision; the deploy
+//! bundle under `crates/shield-server/deploy/` is
+//! prepared, not run), no multi-worker/multi-process
+//! queue, no real Google HTTPS client or mail provider
+//! plugged in. `docs/SERVER.md` states each limit exactly
+//! instead of faking it.
 
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod http;
 pub mod job;
+pub mod keys;
 pub mod online;
+pub mod persist;
 pub mod protector;
 pub mod queue;
+pub mod ratelimit;
 pub mod signing;
 
-pub use api::{handle, ApiResponse, SERVER_API_SCHEMA_VERSION};
+pub use api::{handle, handle_request, ApiResponse, RequestContext, SERVER_API_SCHEMA_VERSION};
+pub use auth::{AuthIdentity, AuthScope, Authenticator};
 pub use config::{ProtectorSigningConfig, ServerConfig, ServerLimits};
 pub use error::{Result, ServerError};
 pub use job::{JobFailure, JobState, JobStatus, JOB_STATUS_SCHEMA_VERSION};
+pub use keys::{
+    unwrap_delivered_key, x25519_public_key, AppKeyRecord, KeyDelivery, KeyDeliveryRequest,
+    KeyService, DEVICE_KEY_DERIVATION, KEY_DELIVERY_ALGORITHM, NO_KEY_MASTER_REASON,
+};
 pub use online::{
     AlertPanel, AttestationAnswer, BindRequest, EmailVerification, EmailVerifier,
     GoogleIntegrityVerifier, GoogleVerdict, GoogleVerdictKind, GoogleVerifyError,

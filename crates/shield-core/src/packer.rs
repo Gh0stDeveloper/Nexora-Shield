@@ -135,8 +135,10 @@
 //! decrypting (the plaintext digests are re-verified on device in
 //! Fase B task 4).
 //!
-//! The packed DEX is delivered as an asset (`assets/nexora-shield/packed/
-//! <stem>.dat`) and is loaded by the generated stub Application through
+//! The packed DEX is delivered as an asset (production: opaque
+//! `assets/<32 hex>` per unit, token = logical unit id; legacy
+//! `assets/nexora-shield/packed/<stem>.dat` only for hand-built/test
+//! packings) and is loaded by the generated stub Application through
 //! one of two loaders, chosen **at runtime** from `Build.VERSION.SDK_INT`
 //! (round 10 phase E, PLAN §7.1): `dalvik.system.InMemoryDexClassLoader`
 //! (API 26+) — the DEX bytes never touch disk — or, on API 24–25,
@@ -157,8 +159,8 @@
 
 use crate::ProtectionProfile;
 use nexora_shield_crypto::{
-    open_aead, seal_aead, sha256, unwrap_wrapped_content_key, KeyDomain, KeySchedule,
-    WhiteBoxTables,
+    opaque_asset_path, open_aead, seal_aead, sha256, unwrap_wrapped_content_key, KeyDomain,
+    KeySchedule, OpaqueAssetKind, WhiteBoxTables,
 };
 use std::fmt;
 use std::fmt::Write as _;
@@ -857,6 +859,17 @@ pub struct PackingSchedule {
     /// same bit as Constant slot 4102, and the runtime derives
     /// gated only when it holds verified STRONG evidence.
     pub strong_gate: bool,
+    /// Per-build asset-name key (`derive_asset_name_key` over the
+    /// same constants + identity that fed the content root): packed
+    /// DEX units and native containers ship under opaque
+    /// `assets/<32 hex>` names derived from it, and the generated
+    /// stub carries the tokens. `Some` on every production run
+    /// (the executor resolves it with the schedule); `None` only
+    /// in hand-built test packings, which keep the legacy
+    /// revealing names so their fixtures stay readable — the
+    /// evidence line records which form shipped, never silently.
+    /// Never serialized, never logged, zeroized on drop.
+    pub asset_name_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl PartialEq for PackingSchedule {
@@ -877,6 +890,9 @@ impl PartialEq for PackingSchedule {
             // comparing 221,184 B of table bytes would prove nothing
             // the binding does not already prove.
             && self.white_box_tables.is_some() == other.white_box_tables.is_some()
+            // Name key compared by presence only, like the tables:
+            // it is a deterministic function of the binding above.
+            && self.asset_name_key.is_some() == other.asset_name_key.is_some()
     }
 }
 
@@ -913,6 +929,37 @@ impl PackingSchedule {
         }
     }
 
+    /// Whether this run ships opaque asset names.
+    #[must_use]
+    pub fn opaque_asset_names(&self) -> bool {
+        self.asset_name_key.is_some()
+    }
+
+    /// Opaque asset path for packed DEX unit `index` (0-based, in
+    /// canonical load order), or `None` on a legacy-named packing.
+    #[must_use]
+    pub fn packed_asset_path_opaque(&self, index: u32) -> Option<String> {
+        self.asset_name_key.as_ref().map(|key| {
+            opaque_asset_path(
+                key,
+                self.schedule.identity(),
+                OpaqueAssetKind::DexUnit(index),
+            )
+        })
+    }
+
+    /// Opaque asset path for the native container of `abi`, or
+    /// `None` on a legacy-named packing / unknown ABI.
+    #[must_use]
+    pub fn native_container_path_opaque(&self, abi: &str) -> Option<String> {
+        let key = self.asset_name_key.as_ref()?;
+        crate::native_container::native_container_asset_name_opaque(
+            key,
+            self.schedule.identity(),
+            abi,
+        )
+    }
+
     /// Whether this schedule emits `.dat` v2 units with the
     /// white-box-wrapped key field.
     #[must_use]
@@ -933,7 +980,7 @@ impl PackingSchedule {
     #[must_use]
     pub fn evidence_line(&self) -> String {
         format!(
-            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} strong_gate={} rewrap_alias={} rewrap_version={} whitebox={}",
+            "encryption requested=true applied=v2 format={} constants_source={} sealed_image_entries={} {} {} min_sdk={} profile={} require_hardware_keystore={} strong_gate={} rewrap_alias={} rewrap_version={} whitebox={} opaque_asset_names={}",
             self.format,
             self.constants_source,
             self.sealed_image_entries,
@@ -949,7 +996,8 @@ impl PackingSchedule {
                 "wrapped"
             } else {
                 "legacy"
-            }
+            },
+            self.opaque_asset_names()
         )
     }
 }
@@ -1591,6 +1639,52 @@ pub fn packed_dex_loader_smali(dex_count: usize, require_hardware_keystore: bool
 /// profile that produced the APK. `profile_label` must be a plain
 /// token (`standard`, `hardened`, `maximum`, `unknown`): it is
 /// interpolated verbatim into a Smali string literal.
+/// Opaque asset tokens baked into the generated loader stub for
+/// one build: packed-unit tokens in canonical load order (the
+/// token is both the `assets/`-relative open name and the v2
+/// logical unit id, so the stub DEX carries no `classes*.dat`
+/// string) and the per-ABI native-container tokens the preload
+/// branch table selects by device ABI. Tokens are the file-name
+/// part of `assets/<32 hex>` paths derived by
+/// `PackingSchedule::packed_asset_path_opaque` /
+/// `native_container_path_opaque`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderAssetNames {
+    /// Packed DEX unit tokens, canonical load order.
+    pub unit_tokens: Vec<String>,
+    /// `(abi, token)` native-container table.
+    pub native_tokens: Vec<(String, String)>,
+}
+
+/// Generate the packed DEX loader Smali for an opaque-named build
+/// (production): every asset open, unit id, native-container
+/// selection and rewrap file name uses the per-build tokens —
+/// no `nexora-shield/packed/…`, `classes*.dat`, `native-<abi>.dat`
+/// or `classes*.rw` string reaches the stub DEX.
+/// # Panics
+/// Panics if `names.unit_tokens` does not hold exactly
+/// `dex_count` tokens (a builder bug; shipping a stub that opens
+/// the wrong asset would brick the app, so fail at build time).
+#[must_use]
+pub fn packed_dex_loader_smali_opaque(
+    dex_count: usize,
+    require_hardware_keystore: bool,
+    profile_label: &str,
+    names: &LoaderAssetNames,
+) -> String {
+    assert_eq!(
+        names.unit_tokens.len(),
+        dex_count,
+        "opaque loader needs one unit token per DEX unit"
+    );
+    packed_dex_loader_smali_inner(
+        dex_count,
+        require_hardware_keystore,
+        profile_label,
+        Some(names),
+    )
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
 pub fn packed_dex_loader_smali_for_profile(
@@ -1598,21 +1692,36 @@ pub fn packed_dex_loader_smali_for_profile(
     require_hardware_keystore: bool,
     profile_label: &str,
 ) -> String {
+    packed_dex_loader_smali_inner(dex_count, require_hardware_keystore, profile_label, None)
+}
+
+#[allow(clippy::too_many_lines)] // Generated Smali text: one long string literal.
+fn packed_dex_loader_smali_inner(
+    dex_count: usize,
+    require_hardware_keystore: bool,
+    profile_label: &str,
+    opaque: Option<&LoaderAssetNames>,
+) -> String {
     // Canonical asset stem, mirroring `packed_asset_name` +
     // `canonical_dex_name` (`classes.dat`, `classes2.dat`, …); the
     // loader opens it relative to `assets/`, so the `assets/`
     // prefix of the ZIP entry name is not part of the open path.
     // The stem is also the v2 logical unit id (the `.dat` file
     // name the native open derives the per-unit key with).
-    let stems: Vec<String> = (1..=dex_count)
-        .map(|index| {
-            if index == 1 {
-                "classes.dat".to_owned()
-            } else {
-                format!("classes{index}.dat")
-            }
-        })
-        .collect();
+    let stems: Vec<String> = match opaque {
+        // Opaque build: the token is the open name (relative to
+        // `assets/`) and the v2 logical unit id in one.
+        Some(names) => names.unit_tokens.clone(),
+        None => (1..=dex_count)
+            .map(|index| {
+                if index == 1 {
+                    "classes.dat".to_owned()
+                } else {
+                    format!("classes{index}.dat")
+                }
+            })
+            .collect(),
+    };
     // Round 10 phase B: the first boot opens every unit into a
     // `byte[][]` (v9) WITHOUT installing yet, then `rewrapFirstBoot`
     // re-seals the units plus the revealed runtime image under the
@@ -1624,9 +1733,14 @@ pub fn packed_dex_loader_smali_for_profile(
     let mut opens = String::new();
     for (position, stem) in stems.iter().enumerate() {
         let index = position + 1;
+        let open_path = if opaque.is_some() {
+            stem.clone()
+        } else {
+            format!("nexora-shield/packed/{stem}")
+        };
         let _ = write!(
             &mut opens,
-            "    const-string v1, \"nexora-shield/packed/{stem}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :opened_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :opened_{index}\n    const v5, 0x{position:x}\n    aput-object v4, v9, v5\n"
+            "    const-string v1, \"{open_path}\"\n    invoke-virtual {{v0, v1}}, Landroid/content/res/AssetManager;->open(Ljava/lang/String;)Ljava/io/InputStream;\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->readAll(Ljava/io/InputStream;)[B\n    move-result-object v4\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->isPackedDexV2([B)Z\n    move-result v5\n    if-eqz v5, :v1_{index}\n    const-string v6, \"{stem}\"\n    invoke-static {{v8, v4, v6}}, Ldev/nexora/shield/PackedDexLoader;->openPackedDexV2([[B[BLjava/lang/String;)[B\n    move-result-object v4\n    goto :opened_{index}\n    :v1_{index}\n    invoke-static {{v4}}, Ldev/nexora/shield/PackedDexLoader;->unpack([B)[B\n    move-result-object v4\n    :opened_{index}\n    const v5, 0x{position:x}\n    aput-object v4, v9, v5\n"
         );
     }
     let mut installs = String::new();
@@ -1940,7 +2054,7 @@ pub fn packed_dex_loader_smali_for_profile(
 # UNEXPECTED_FAILURE and the runtime case fails. A present but
 # corrupt asset still throws out of loadPackedDex (fail-closed);
 # only a missing asset is "nothing to load". The probe opens and
-# closes the first unit's asset (classes.dat is always unit 1)
+# closes the first unit's asset (unit 1 is always present)
 # and swallows any failure as false.
 .method public static hasPackedDex(Landroid/content/Context;)Z
     .registers 4
@@ -1963,7 +2077,7 @@ pub fn packed_dex_loader_smali_for_profile(
 # Round 11 Fase B task 2: preload the encrypted foreign native
 # libraries of THIS device's ABI. The device ABI is
 # Build.SUPPORTED_ABIS[0] (falling back to Build.CPU_ABI); only
-# that ABI's container asset (nexora-shield/native/native-<abi>.dat)
+# that ABI's container asset (opaque token per ABI in production)
 # is opened — other ABIs' containers are never touched. A missing
 # asset (FileNotFoundException) means nothing is sealed for this
 # ABI: return silently. Any other failure propagates (fail-closed).
@@ -3389,7 +3503,45 @@ pub fn packed_dex_loader_smali_for_profile(
         require_hardware_keystore,
         dex_count,
         profile_label,
+        opaque.map(|names| names.unit_tokens.as_slice()),
     ));
+    if let Some(names) = opaque {
+        // Template literals that name assets: swap in the tokens.
+        // Each replacement is asserted — if the template drifts,
+        // the build fails here instead of shipping a stub that
+        // opens a revealing (or missing) asset name.
+        let probe = "const-string v1, \"nexora-shield/packed/classes.dat\"";
+        assert!(out.contains(probe), "hasPackedDex probe literal drifted");
+        out = out.replace(
+            probe,
+            &format!("const-string v1, \"{}\"", names.unit_tokens[0]),
+        );
+        // Native preload: the legacy form builds
+        // `nexora-shield/native/native-<abi>.dat` from the device
+        // ABI string. The opaque form is a branch table over the
+        // known ABIs; an unknown ABI seals nothing for this
+        // device and returns silently, exactly like a missing
+        // legacy asset did.
+        let legacy_block = "    new-instance v1, Ljava/lang/StringBuilder;\n    invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V\n    const-string v2, \"nexora-shield/native/native-\"\n    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v1\n    invoke-virtual {v1, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v1\n    const-string v2, \".dat\"\n    invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;\n    move-result-object v1\n    invoke-virtual {v1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;\n    move-result-object v1\n";
+        assert!(
+            out.contains(legacy_block),
+            "preloadNativeLibraries name block drifted"
+        );
+        let mut table = String::new();
+        for (slot, (abi, token)) in names.native_tokens.iter().enumerate() {
+            let _ = write!(
+                &mut table,
+                "    const-string v2, \"{abi}\"\n    invoke-virtual {{v0, v2}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n    move-result v2\n    if-eqz v2, :abi_slot_{slot}\n    const-string v1, \"{token}\"\n    goto :have_container_asset\n    :abi_slot_{slot}\n"
+            );
+        }
+        // Unknown ABI: return directly (nothing sealed for this
+        // device). No goto to `:no_abi`/`:missing_asset`: those
+        // labels are reached by a conditional/catch, and a label
+        // reached by two branch kinds breaks the Smali round-trip
+        // check (see the loader template notes).
+        table.push_str("    return-void\n    :have_container_asset\n");
+        out = out.replace(legacy_block, &table);
+    }
     out
 }
 
@@ -3426,7 +3578,28 @@ fn rewrap_loader_smali(
     require_hardware_keystore: bool,
     dex_count: usize,
     profile_label: &str,
+    unit_tokens: Option<&[String]>,
 ) -> String {
+    // Rewrap file names: opaque builds store each re-sealed unit
+    // under its unit token and the image under `f0` — no
+    // `classes*.rw` / `runtime-image.rw` on device. The marker
+    // file name and directory deliberately stay: an upgraded app
+    // finds the old marker, fails to open the renamed set, and
+    // the §4.4 recovery wipes the whole directory (old revealing
+    // names included) before re-sealing from the boot copies.
+    // Renaming the marker/dir instead would orphan the old set.
+    let image_file = if unit_tokens.is_some() {
+        "f0"
+    } else {
+        "runtime-image.rw"
+    };
+    let unit_file = |index: usize| -> String {
+        match unit_tokens {
+            Some(tokens) => tokens[index - 1].clone(),
+            None if index == 1 => "classes.rw".to_owned(),
+            None => format!("classes{index}.rw"),
+        }
+    };
     let require = if require_hardware_keystore {
         "0x1"
     } else {
@@ -3464,18 +3637,14 @@ fn rewrap_loader_smali(
     invoke-static {p0, v3}, Ldev/nexora/shield/PackedDexLoader;->markerEvidenceMatches(Landroid/content/Context;[B)Z
     move-result v4
     if-eqz v4, :evidence_mismatch
-    const-string v1, "runtime-image.rw"
+    const-string v1, "__REWRAP_IMAGE_FILE__"
     invoke-static {p0, v1, v3}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B
     move-result-object v1
     invoke-static {v1}, Ldev/nexora/shield/NativeShield;->importRevealedImage([B)V
 "#,
     );
     for index in 1..=dex_count {
-        let name = if index == 1 {
-            "classes.rw".to_owned()
-        } else {
-            format!("classes{index}.rw")
-        };
+        let name = unit_file(index);
         let _ = write!(
             &mut out,
             "    const-string v1, \"{name}\"\n    invoke-static {{p0, v1, v3}}, Ldev/nexora/shield/PackedDexLoader;->openRewrappedBytes(Landroid/content/Context;Ljava/lang/String;[B)[B\n    move-result-object v1\n    invoke-static {{v1, p1, p0}}, Ldev/nexora/shield/PackedDexLoader;->installDexForSdk([BLjava/lang/ClassLoader;Landroid/content/Context;)Ljava/lang/ClassLoader;\n    move-result-object p1\n"
@@ -4440,20 +4609,16 @@ fn rewrap_loader_smali(
     return-void
     :have_key
     :try_rewrap
-    const-string v2, "runtime-image.rw"
+    const-string v2, "{image_file}"
     invoke-static {{p0, v0, v2, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V
 "#,
     );
     for index in 1..=dex_count {
-        let stem = if index == 1 {
-            "classes".to_owned()
-        } else {
-            format!("classes{index}")
-        };
+        let name = unit_file(index);
         let position = index - 1;
         let _ = write!(
             &mut out,
-            "    const v3, 0x{position:x}\n    aget-object v4, p1, v3\n    const-string v5, \"{stem}.rw\"\n    invoke-static {{p0, v4, v5, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V\n"
+            "    const v3, 0x{position:x}\n    aget-object v4, p1, v3\n    const-string v5, \"{name}\"\n    invoke-static {{p0, v4, v5, v7}}, Ldev/nexora/shield/PackedDexLoader;->writeRewrappedBytes(Landroid/content/Context;[BLjava/lang/String;[B)V\n"
         );
     }
     let _ = write!(
@@ -4936,7 +5101,7 @@ fn rewrap_loader_smali(
 .end method
 "#,
     );
-    out
+    out.replace("__REWRAP_IMAGE_FILE__", image_file)
 }
 
 #[cfg(test)]
@@ -5368,6 +5533,7 @@ mod tests {
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
             strong_gate: false,
+            asset_name_key: None,
         };
         assert!(with_tables.white_box_wrapped());
         assert!(
@@ -5405,6 +5571,7 @@ mod tests {
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
             strong_gate: false,
+            asset_name_key: None,
         };
         assert!(!without_tables.white_box_wrapped());
         assert!(
@@ -5576,6 +5743,68 @@ mod tests {
             Some("classes2.dex")
         );
         assert_eq!(dex_name_from_asset("assets/other.dat"), None);
+    }
+
+    #[test]
+    fn opaque_loader_smali_carries_no_revealing_asset_names() {
+        // Production naming: tokens only. The stub DEX must not
+        // contain the packed/native directory names, `classes*.dat`
+        // unit ids, `native-<abi>.dat` construction or `*.rw`
+        // rewrap names.
+        let names = LoaderAssetNames {
+            unit_tokens: vec![
+                "0123456789abcdef0123456789abcdef".to_owned(),
+                "fedcba9876543210fedcba9876543210".to_owned(),
+            ],
+            native_tokens: vec![
+                (
+                    "arm64-v8a".to_owned(),
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                ),
+                (
+                    "armeabi-v7a".to_owned(),
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                ),
+                (
+                    "x86_64".to_owned(),
+                    "cccccccccccccccccccccccccccccccc".to_owned(),
+                ),
+                (
+                    "x86".to_owned(),
+                    "dddddddddddddddddddddddddddddddd".to_owned(),
+                ),
+            ],
+        };
+        let loader = packed_dex_loader_smali_opaque(2, true, "maximum", &names);
+        for revealing in [
+            "nexora-shield/packed",
+            "nexora-shield/native",
+            "classes.dat",
+            "classes2.dat",
+            "native-",
+            ".dat\"",
+            "classes.rw",
+            "classes2.rw",
+            "runtime-image.rw",
+        ] {
+            assert!(
+                !loader.contains(revealing),
+                "opaque loader leaks {revealing}"
+            );
+        }
+        // Opens, unit ids, probe, ABI table and rewrap names all
+        // use the tokens (image under `f0`).
+        for token in [
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "dddddddddddddddddddddddddddddddd",
+            "\"f0\"",
+        ] {
+            assert!(loader.contains(token), "opaque loader missing {token}");
+        }
+        assert_generated_smali_registers_fit(&loader, "opaque-loader");
+        assert_generated_smali_invoke_arity(&loader, "opaque-loader");
     }
 
     /// Regression test (round 4): `.registers` is the TOTAL register
@@ -6779,6 +7008,7 @@ mod tests {
             loader_profile: crate::ProtectionProfile::Standard,
             require_hardware_keystore: false,
             strong_gate: false,
+            asset_name_key: None,
         };
         let line = on_disk.evidence_line();
         assert!(
@@ -6805,6 +7035,7 @@ mod tests {
             loader_profile: crate::ProtectionProfile::Hardened,
             require_hardware_keystore: true,
             strong_gate: false,
+            asset_name_key: None,
         };
         let line = in_memory.evidence_line();
         assert!(

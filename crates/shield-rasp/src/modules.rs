@@ -57,6 +57,7 @@
 //! not in [`RaspModule`]: it has its own evidence and throttle
 //! in `shield-native::r6`.
 
+use crate::behavior::evaluate_behavioral;
 use crate::container::{VirtualContainerEvaluator, VirtualContainerObservation};
 use crate::corruption::CorruptionGate;
 use crate::debug::{DebugEvaluator, DebugObservation};
@@ -308,13 +309,24 @@ pub const DEBUGGER_TOOL_MAP_MARKERS: &[&str] = &[
 ];
 
 /// Frida server file paths the collector probes (R2). The
-/// default install location is `/data/local/tmp/frida-server`;
-/// renamed servers evade this probe (the maps/port checks are
-/// the other channels). Update with Frida releases.
+/// default install location is `/data/local/tmp/frida-server`.
+/// A renamed server evades these exact paths; the behavioral
+/// vectors (`crate::behavior`: temp-artifact scan when the
+/// directory is listable, D-Bus protocol probe on any port,
+/// instrumentation threads/processes, temp/deleted/memfd
+/// mappings, shell/root-owned listeners) are the channels that
+/// catch it. Update with Frida releases.
 pub const FRIDA_SERVER_PATHS: &[&str] = &[
     "/data/local/tmp/frida-server",
     "/data/local/tmp/frida-server-64",
+    "/data/local/tmp/frida-server-32",
+    "/data/local/tmp/frida-agent-64.so",
+    "/data/local/tmp/frida-agent-32.so",
+    "/data/local/tmp/frida-gadget-64.so",
+    "/data/local/tmp/frida-gadget-32.so",
     "/data/local/tmp/re.frida.server",
+    "/data/local/tmp/re.frida.agent",
+    "/data/local/tmp/linjector",
 ];
 
 /// Xposed / LSPosed artifact paths the collector probes (R2).
@@ -664,6 +676,16 @@ fn evaluate_r2(observation: &ModuleObservation) -> Vec<RaspSignal> {
             .iter()
             .cloned(),
     );
+    // Behavioral anti-Frida: renamed server/agent and custom
+    // ports (temp staging, D-Bus protocol listener, agent
+    // threads, temp/deleted/memfd mappings, shell/root-owned
+    // listeners, instrumentation processes/fds/sockets). The
+    // signed-library list exempts the app's own sealed memfd
+    // libraries.
+    signals.extend(evaluate_behavioral(
+        &observation.procfs,
+        &observation.signed_libraries,
+    ));
     signals
 }
 
@@ -1336,5 +1358,121 @@ mod tests {
         assert_eq!(on.evidence.signals[0].code, "overlay.window_present");
         assert!(on.decision.deny_operation);
         assert!(!on.decision.poison_key);
+    }
+
+    #[test]
+    fn maximum_denies_renamed_frida_by_behavior_alone() {
+        // Pedro's rule: a renamed server/agent on a custom port,
+        // with no known name anywhere, still denies in Maximum
+        // (R2 close) through each behavioral channel on its own.
+        let maximum = config(&[(RaspModule::R2, ModuleResponse::Close)]);
+        let channels: Vec<(&str, FridaObservation)> = vec![
+            (
+                "hook.temp_executable_present",
+                FridaObservation {
+                    temp_artifacts: vec![crate::behavior::TempArtifact {
+                        name: "update-service".to_owned(),
+                        is_dir: false,
+                        executable: true,
+                        elf_magic: true,
+                    }],
+                    ..FridaObservation::default()
+                },
+            ),
+            (
+                "hook.frida_protocol_listening",
+                FridaObservation {
+                    dbus_listener_ports: vec![31337],
+                    ..FridaObservation::default()
+                },
+            ),
+            (
+                "hook.instrumentation_thread_present",
+                FridaObservation {
+                    thread_names: vec!["main".to_owned(), "gum-js-loop".to_owned()],
+                    ..FridaObservation::default()
+                },
+            ),
+            (
+                "hook.temp_library_mapped",
+                FridaObservation {
+                    maps_text:
+                        "7f100000-7f200000 r-xp 00000000 00:00 0 /data/local/tmp/libhelper.so\n"
+                            .to_owned(),
+                    ..FridaObservation::default()
+                },
+            ),
+            (
+                "hook.shell_owned_listener",
+                FridaObservation {
+                    tcp_text: " 0: 0100007F:7A69 00000000:0000 0A 00000000:00000000 00:00000000 00000000 2000 0 1 1 0 10 0\n"
+                        .to_owned(),
+                    ..FridaObservation::default()
+                },
+            ),
+        ];
+        for (code, procfs) in channels {
+            let observation = ModuleObservation {
+                procfs,
+                ..ModuleObservation::default()
+            };
+            let outcome = evaluate_modules(&maximum, &policy(), &observation);
+            assert!(
+                outcome
+                    .evidence
+                    .signals
+                    .iter()
+                    .any(|signal| signal.code == code),
+                "{code}: {:?}",
+                outcome.evidence.signals
+            );
+            assert!(
+                outcome.decision.deny_operation,
+                "{code} must deny in Maximum"
+            );
+            assert!(outcome.decision.poison_key, "{code} must poison in Maximum");
+        }
+        // The same evidence under a notify profile only records.
+        let observation = ModuleObservation {
+            procfs: FridaObservation {
+                dbus_listener_ports: vec![31337],
+                ..FridaObservation::default()
+            },
+            ..ModuleObservation::default()
+        };
+        let notify = evaluate_modules(
+            &config(&[(RaspModule::R2, ModuleResponse::Notify)]),
+            &policy(),
+            &observation,
+        );
+        assert!(!notify.decision.deny_operation);
+        assert_eq!(notify.evidence.signals.len(), 1);
+    }
+
+    #[test]
+    fn behavioral_record_only_signal_never_closes() {
+        // Anonymous-exec volume is Low/Weak: recorded in Maximum,
+        // never a denial on its own (JIT false positives).
+        let mut maps = String::new();
+        for index in 0..crate::behavior::ANON_EXEC_RECORD_THRESHOLD {
+            maps.push_str(&format!(
+                "7f{index:06x}000-7f{index:06x}fff r-xp 00000000 00:00 0 [anon]\n"
+            ));
+        }
+        let observation = ModuleObservation {
+            procfs: FridaObservation {
+                maps_text: maps,
+                ..FridaObservation::default()
+            },
+            ..ModuleObservation::default()
+        };
+        let outcome = evaluate_modules(
+            &config(&[(RaspModule::R2, ModuleResponse::Close)]),
+            &policy(),
+            &observation,
+        );
+        assert_eq!(outcome.evidence.signals.len(), 1);
+        assert!(!outcome.decision.deny_operation);
+        assert!(!outcome.decision.poison_key);
     }
 }

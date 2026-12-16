@@ -1370,7 +1370,14 @@ impl AndroidRuntimePlan {
                     record.suggested_classification = decision.suggested_classification.clone();
                     record.load_order_index = decision.load_order_index;
                     if decision.protected {
-                        record.container_entry = Some(native_container_asset_name(&record.abi));
+                        record.container_entry = Some(
+                            self.packing
+                                .as_ref()
+                                .and_then(|packing| {
+                                    packing.native_container_path_opaque(&record.abi)
+                                })
+                                .unwrap_or_else(|| native_container_asset_name(&record.abi)),
+                        );
                     }
                 }
             }
@@ -1652,7 +1659,9 @@ impl AndroidRuntimePlan {
                         packing.white_box_tables.as_ref(),
                     )
                     .map_err(|error| refuse(&error.to_string()))?;
-                    let asset = native_container_asset_name(abi);
+                    let asset = packing
+                        .native_container_path_opaque(abi)
+                        .unwrap_or_else(|| native_container_asset_name(abi));
                     additions.insert(asset.clone(), packed.bytes);
                     for info in &packed.entries {
                         deletions.insert(info.entry.clone());
@@ -2210,11 +2219,10 @@ fn verify_runtime_output(
         {
             // Native containers aggregate many libraries and can
             // exceed the single-entry 64 MiB bound (round 11 B1).
-            let cap = if is_native_container_asset(&entry.name) {
-                512 * 1024 * 1024
-            } else {
-                64 * 1024 * 1024
-            };
+            // Cap by the expected payload itself (containers
+            // aggregate libraries and exceed the single-entry
+            // bound; opaque names carry no marker to key on).
+            let cap = expected.len().max(64 * 1024 * 1024);
             let actual = read_decoded_entry(output, entry, cap)?;
             if &actual != expected {
                 return Err(refuse("final runtime payload differs from verified input"));
@@ -2709,6 +2717,7 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
 /// Rejects an unreadable APK, a structurally invalid foreign
 /// library or container, and any difference from the expected
 /// inventory.
+#[allow(clippy::too_many_lines)] // one coherent evidence comparison
 pub fn verify_foreign_libraries(apk: &Path, expected: &[ForeignNativeLibrary]) -> Result<()> {
     let mismatch = "foreign native libraries in the final APK differ from the staged evidence; a third-party library was dropped, added or changed after staging";
     let actual = foreign_native_libraries(apk)?;
@@ -2753,30 +2762,49 @@ pub fn verify_foreign_libraries(apk: &Path, expected: &[ForeignNativeLibrary]) -
             .or_default()
             .push(record);
     }
-    if protected_by_abi.is_empty() {
-        // No encryption this run: also refuse stray containers.
-        let directory = read_zip_directory(apk)?;
-        if directory
-            .entries
-            .iter()
-            .any(|entry| is_native_container_asset(&entry.name))
-        {
+    // Container asset names come from the staged evidence
+    // records themselves (opaque per-build names in production;
+    // the records are the authority, not a name recipe).
+    let expected_assets: BTreeSet<String> = expected
+        .iter()
+        .filter(|record| record.protected)
+        .filter_map(|record| record.container_entry.clone())
+        .collect();
+    // Stray-container sweep by content, not name: opaque names
+    // carry no marker, so any asset whose header is a native
+    // container must be an expected one (legacy revealing names
+    // are refused outright when unexpected).
+    let directory = read_zip_directory(apk)?;
+    for entry in &directory.entries {
+        if expected_assets.contains(&entry.name) {
+            continue;
+        }
+        if is_native_container_asset(&entry.name) {
             return Err(refuse(mismatch));
         }
+        if nexora_shield_crypto::is_opaque_asset_path(&entry.name)
+            && (18..=512 * 1024 * 1024).contains(&u64::from(entry.uncompressed_size))
+        {
+            // Header probe on opaque-shaped assets only (a stray
+            // production container is opaque-shaped; legacy names
+            // are refused above; anything else is pinned by the
+            // guard inventory). A packed DEX unit or the sealed
+            // guard cannot match the section magic (see
+            // `is_native_container_bytes`).
+            let bytes = read_decoded_entry(apk, entry, 512 * 1024 * 1024)?;
+            if crate::native_container::is_native_container_bytes(&bytes) {
+                return Err(refuse(mismatch));
+            }
+        }
+    }
+    if protected_by_abi.is_empty() {
         return Ok(());
     }
-    let directory = read_zip_directory(apk)?;
-    let expected_assets: BTreeSet<String> = protected_by_abi
-        .keys()
-        .map(|abi| native_container_asset_name(abi))
-        .collect();
-    for entry in &directory.entries {
-        if is_native_container_asset(&entry.name) && !expected_assets.contains(&entry.name) {
-            return Err(refuse(mismatch));
-        }
-    }
     for (abi, records) in &protected_by_abi {
-        let asset = native_container_asset_name(abi);
+        let asset = records[0]
+            .container_entry
+            .clone()
+            .ok_or_else(|| refuse(mismatch))?;
         let entry = directory
             .entries
             .iter()

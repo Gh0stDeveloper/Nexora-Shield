@@ -388,3 +388,104 @@ fn packed_assets_accept_shuffled_dat_order() {
     );
     let _ = fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn opaque_packed_delivery_and_verify_use_tokens_not_revealing_names() {
+    // Production wiring: with an asset-name key on the schedule,
+    // packed units ship as `assets/<32 hex>`, the loader stub
+    // carries only tokens, and final verify expects exactly the
+    // opaque set (a legacy revealing asset is unexpected).
+    use nexora_shield_core::packer::{PackedDexLoaderKind, PackingSchedule};
+    use nexora_shield_core::ResolvedSigningCert;
+    use nexora_shield_crypto::{
+        derive_asset_name_key, derive_content_root, is_opaque_asset_path, BuildIdentity,
+        KeySchedule,
+    };
+
+    let identity = BuildIdentity::new("com.example.opaque", "build-1").expect("identity");
+    let constants = b"per-build constants for opaque test";
+    let root = derive_content_root(&[0x42_u8; 32], constants, &identity).expect("root");
+    let schedule = KeySchedule::new(root.as_ref(), identity.clone()).expect("schedule");
+    let packing = PackingSchedule {
+        schedule,
+        white_box_tables: None,
+        binding: ResolvedSigningCert {
+            certificate_sha256: [0x42_u8; 32],
+            source_label: "test",
+            warnings: Vec::new(),
+            generated_keystore: None,
+        },
+        format: 2,
+        sealed_image_entries: 0,
+        constants_source: "test",
+        loader: PackedDexLoaderKind::InMemory,
+        loader_min_sdk: 26,
+        loader_profile: ProtectionProfile::Maximum,
+        require_hardware_keystore: true,
+        strong_gate: false,
+        asset_name_key: Some(derive_asset_name_key(constants, &identity).expect("name key")),
+    };
+    let mut units = BTreeMap::new();
+    units.insert(
+        "classes.dex".to_owned(),
+        common::build_test_dex("Lcom/test/A;", "run"),
+    );
+    units.insert(
+        "classes2.dex".to_owned(),
+        common::build_test_dex("Lcom/test/B;", "work"),
+    );
+    let delivery = AndroidRuntimePlan::pack_transformed_dex(&units, None, Some(&packing), true)
+        .expect("opaque delivery");
+    assert_eq!(delivery.assets.len(), 2);
+    for asset in &delivery.assets {
+        assert!(
+            is_opaque_asset_path(&asset.asset_name),
+            "packed asset must be opaque: {}",
+            asset.asset_name
+        );
+        // Round-trip under the token unit id.
+        let token = asset.asset_name.rsplit('/').next().expect("token");
+        let unpacked = packing
+            .unpack_unit(&asset.packed_bytes, token)
+            .expect("unpack opaque unit");
+        assert_eq!(unpacked, units[&asset.dex_name]);
+    }
+    for revealing in [
+        "nexora-shield/packed",
+        "classes.dat",
+        "classes2.dat",
+        "native-",
+        "classes.rw",
+        "runtime-image.rw",
+    ] {
+        assert!(
+            !delivery.loader_smali.contains(revealing),
+            "opaque loader leaks {revealing}"
+        );
+    }
+    // Assemble a protected APK from the opaque assets and verify.
+    let directory = test_directory("opaque-pack");
+    let manifest = read_entry(&executor_fixture_apk(), "AndroidManifest.xml");
+    let stub = common::build_test_dex("Lcom/test/Stub;", "run");
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("AndroidManifest.xml".to_owned(), manifest),
+        ("classes.dex".to_owned(), stub),
+    ];
+    for asset in &delivery.assets {
+        entries.push((asset.asset_name.clone(), asset.packed_bytes.clone()));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let protected = directory.join("protected.apk");
+    write_stored_zip(&protected, &refs);
+    let load_order = verify_packed_dex_assets(&protected, 2, Some(&packing))
+        .expect("opaque packed APK must verify");
+    assert_eq!(load_order.len(), 2);
+    assert!(load_order.iter().all(|name| is_opaque_asset_path(name)));
+    // Without the schedule the opaque set cannot verify (no
+    // legacy-name fallback).
+    assert!(verify_packed_dex_assets(&protected, 2, None).is_err());
+    let _ = fs::remove_dir_all(&directory);
+}

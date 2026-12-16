@@ -762,3 +762,140 @@ fn verify_with_streaming_matches_verify_all_and_pulls_one_entry_at_a_time() {
     assert_eq!(starved.checks_total, expected.checks_total);
     assert!(starved.checks_passed < starved.checks_total);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn encrypted_guard_round_trips_hides_manifest_and_fails_closed() {
+    use ed25519_dalek::SigningKey;
+    use nexora_shield_crypto::{
+        derive_asset_name_key, is_opaque_asset_path, BuildIdentity, KeySchedule,
+    };
+    use nexora_shield_integrity::{
+        apk_guard_path, apk_guard_path_opaque, is_encrypted_guard, ApkGuardPayload,
+        GuardEnvelopePolicy, SignedApkGuard,
+    };
+    let (manifest, _) = manifest_and_evidence();
+    let payload = ApkGuardPayload {
+        schema: 1,
+        manifest,
+        runtime_policy: b"bound policy".to_vec(),
+    };
+    let signing = SigningKey::from_bytes(&[71; 32]);
+    let pinned = signing.verifying_key().to_bytes();
+    let identity = BuildIdentity::new("dev.nexora.integrity", "phase-d-build").expect("identity");
+    let name_key =
+        derive_asset_name_key(b"per-build constants, phase-d", &identity).expect("name key");
+    let guard_path = apk_guard_path_opaque(&name_key, &identity);
+    assert!(is_opaque_asset_path(&guard_path));
+    assert_ne!(guard_path, apk_guard_path());
+    for revealing in ["guard", "nexora", "shield", "dex", "class"] {
+        assert!(
+            !guard_path.contains(revealing),
+            "{guard_path} reveals {revealing}"
+        );
+    }
+    // Root as the server would deliver it (crypto contract only;
+    // transport/attestation are the server's scope).
+    let schedule =
+        KeySchedule::from_delivered_root(&zeroize::Zeroizing::new([0x42_u8; 32]), identity.clone())
+            .expect("schedule");
+
+    let sealed = SignedApkGuard::sign_encrypted(&payload, &signing, &schedule, &guard_path)
+        .expect("sign encrypted");
+    assert!(is_encrypted_guard(&sealed));
+    // Nothing of the manifest is readable in the stored bytes.
+    for needle in [
+        b"dev.nexora.integrity".as_slice(),
+        b"phase-d-build",
+        b"classes.dex",
+        b"assets/config.json",
+        b"applied_modules",
+        b"bound policy",
+        guard_path.as_bytes(),
+    ] {
+        assert!(
+            !sealed.windows(needle.len()).any(|w| w == needle),
+            "encrypted guard leaks {needle:?}"
+        );
+    }
+    assert_eq!(
+        SignedApkGuard::verify_encrypted(&sealed, &pinned, &schedule, &guard_path)
+            .expect("verify encrypted"),
+        payload
+    );
+    assert_eq!(
+        SignedApkGuard::verify_with_policy(
+            &sealed,
+            &pinned,
+            Some(&schedule),
+            &guard_path,
+            GuardEnvelopePolicy::EncryptedOnly,
+        )
+        .expect("policy verify"),
+        payload
+    );
+
+    // Fail closed: tamper, wrong root, wrong build, wrong signing
+    // key, missing schedule, legacy verifier on encrypted bytes.
+    let mut tampered = sealed.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(SignedApkGuard::verify_encrypted(&tampered, &pinned, &schedule, &guard_path).is_err());
+    let wrong_root =
+        KeySchedule::from_delivered_root(&zeroize::Zeroizing::new([0x43_u8; 32]), identity.clone())
+            .expect("wrong root schedule");
+    assert!(SignedApkGuard::verify_encrypted(&sealed, &pinned, &wrong_root, &guard_path).is_err());
+    let wrong_build = KeySchedule::from_delivered_root(
+        &zeroize::Zeroizing::new([0x42_u8; 32]),
+        BuildIdentity::new("dev.nexora.integrity", "other-build").expect("identity"),
+    )
+    .expect("wrong build schedule");
+    assert!(SignedApkGuard::verify_encrypted(&sealed, &pinned, &wrong_build, &guard_path).is_err());
+    let wrong_signing = SigningKey::from_bytes(&[72; 32]);
+    assert!(SignedApkGuard::verify_encrypted(
+        &sealed,
+        &wrong_signing.verifying_key().to_bytes(),
+        &schedule,
+        &guard_path
+    )
+    .is_err());
+    assert!(SignedApkGuard::verify_with_policy(
+        &sealed,
+        &pinned,
+        None,
+        &guard_path,
+        GuardEnvelopePolicy::AllowLegacyPlaintext,
+    )
+    .is_err());
+    assert!(SignedApkGuard::verify(&sealed, &pinned).is_err());
+
+    // No downgrade: a validly signed plaintext guard is rejected
+    // under EncryptedOnly and accepted only under the explicit
+    // migration policy (compat for already-shipped builds).
+    let legacy = SignedApkGuard::sign(&payload, &signing).expect("legacy sign");
+    assert!(!is_encrypted_guard(&legacy));
+    assert!(SignedApkGuard::verify_with_policy(
+        &legacy,
+        &pinned,
+        Some(&schedule),
+        &apk_guard_path(),
+        GuardEnvelopePolicy::EncryptedOnly,
+    )
+    .is_err());
+    assert_eq!(
+        SignedApkGuard::verify_with_policy(
+            &legacy,
+            &pinned,
+            None,
+            &apk_guard_path(),
+            GuardEnvelopePolicy::AllowLegacyPlaintext,
+        )
+        .expect("legacy compat"),
+        payload
+    );
+
+    // The guard never guards itself, under its opaque name either.
+    let mut circular = payload.clone();
+    circular.manifest.artifacts[0].path = guard_path.clone();
+    assert!(SignedApkGuard::sign_encrypted(&circular, &signing, &schedule, &guard_path).is_err());
+}

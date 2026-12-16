@@ -151,6 +151,18 @@ pub enum KeyDomain {
     /// `lib/arm64-v8a/libfoo.so`), so the key of one library never
     /// opens another and never collides with a DEX unit key.
     NativeLibrary = 8,
+    /// The encrypted guard envelope (`shield-integrity`): the
+    /// signed guard payload sealed with real AEAD instead of
+    /// shipping as signed plaintext JSON. The label is deliberately
+    /// neutral — domain labels are HKDF inputs, not secrets, but
+    /// there is no reason for the shipped library to spell out what
+    /// each domain protects.
+    Guard = 9,
+    /// A root secret wrapped for server delivery
+    /// (`sealed::wrap_delivered_root`): the server seals the
+    /// per-build root under an attested-session schedule and only
+    /// that session unwraps it.
+    KeyDelivery = 10,
     Generic = 255,
 }
 
@@ -166,6 +178,8 @@ impl KeyDomain {
             Self::RuntimeImage => b"runtime-image",
             Self::WhiteBoxWrap => b"whitebox-wrap",
             Self::NativeLibrary => b"native-library",
+            Self::Guard => b"envelope-9",
+            Self::KeyDelivery => b"envelope-10",
             Self::Generic => b"generic",
         }
     }
@@ -210,6 +224,30 @@ impl KeySchedule {
             identity,
             context_hash,
         })
+    }
+
+    /// Build a schedule from a root secret delivered by the server
+    /// (after attestation; transport is the server's job, the AEAD
+    /// delivery envelope is `sealed::wrap_delivered_root`). Same
+    /// derivation as a locally derived root from here on — every
+    /// domain key, nonce and opaque id is identical in shape — but
+    /// the root itself never ships in the APK, so extracting the
+    /// per-build constants no longer suffices to open sealed
+    /// content. Fail-closed: an all-zero root (uninitialised
+    /// buffer, failed delivery parsed as zeros) is refused instead
+    /// of silently deriving predictable keys.
+    /// # Errors
+    /// Rejects an all-zero root.
+    pub fn from_delivered_root(
+        root: &Zeroizing<[u8; ROOT_SECRET_LEN]>,
+        identity: BuildIdentity,
+    ) -> Result<Self> {
+        if root.iter().all(|byte| *byte == 0) {
+            return Err(DataProtectionError::KeyDerivation(
+                "delivered root must not be all zero".into(),
+            ));
+        }
+        Self::new(root.as_ref(), identity)
     }
 
     /// Grupo 3 (M3): wipe the root secret in place. Callers

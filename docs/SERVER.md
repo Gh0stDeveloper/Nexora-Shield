@@ -1,4 +1,4 @@
-# Servidor (Fase 3: Grupo 1 núcleo + Grupo 2 validación en línea + Grupo 3 cierre)
+# Servidor (Fase 3: Grupo 1 núcleo + Grupo 2 validación en línea + Grupo 3 cierre + grupo de endurecimiento para despliegue)
 
 ## 1. Qué es y qué no es
 
@@ -17,27 +17,34 @@ es JSON de forma fija, enums como strings estables y campos
 simples, igual que `docs/CLIENT-CATALOG.md`.
 
 **No es un despliegue.** Nada de esto se ha desplegado a
-ningún servidor/VPS. El transporte es HTTP/1.1 mínimo sobre
-`std` (no hay framework HTTP en `Cargo.lock` y el Grupo 1 no
-añade dependencias pesadas): sin TLS, sin autenticación de
-transporte, sin chunked, sin keep-alive. Por eso el bind es
-**solo loopback**: un bind no-loopback se rechaza con ese
-motivo exacto en vez de servir keystores en claro. Exponerlo
-fuera de loopback espera al grupo que añada TLS/autenticación.
+ningún servidor/VPS: el grupo de endurecimiento (§7) deja el
+servidor listo para desplegar —TLS nativo o reverse proxy,
+autenticación por token, rate limits, persistencia y llave
+entregada por servidor— y el bundle en
+`crates/shield-server/deploy/` está preparado, **no
+ejecutado**. Dónde y con qué dominio se despliega es decisión
+explícita de Pedro (§8). El transporte sigue siendo HTTP/1.1
+mínimo (sin chunked, sin keep-alive, una petición por
+conexión) y el texto plano sigue siendo **solo loopback**:
+fuera de loopback solo se sirve con TLS y token de operador,
+o no se sirve.
 
 Límites honestos del Grupo 1, sin fingir:
 
-- Cola y registros **en memoria**, un trabajo cada vez (proteger
-  es pesado y las contraseñas de la opción A viajan por
-  variables de entorno por trabajo, que no deben competir con
-  otro firmado). Sin base de datos ni persistencia: un reinicio
-  pierde la cola y los estados.
+- Un trabajo cada vez (proteger es pesado y las contraseñas de
+  la opción A viajan por variables de entorno por trabajo, que
+  no deben competir con otro firmado). Registros, registro
+  paquete→correo, alertas y registro de llaves **persisten**
+  en snapshot atómico (§7.3); los payloads pendientes y la
+  custodia del keystore siguen solo en memoria, así que un
+  trabajo en cola/en curso al reiniciar falla exacto como
+  `server_restarted` en vez de reanudarse.
 - Grupo 2 añade el lado servidor de la validación en línea
   (§6): transporte de veredicto A1 detrás de una costura de
   verificador de Google, ingesta A2 con esquema estricto,
   registro paquete→correo y panel de alertas (datos/API).
-  Sigue sin llave entregada por servidor y sin nombres
-  finales de licencia.
+  La llave entregada por servidor llega en §7.4; los nombres
+  finales de licencia siguen sin decidir.
 - **Sin precios ni planes horneados**: la autorización/cuota es
   un gancho (`Authorizer`) cuyo implementador del Grupo 1
   permite todo. Cuando el modelo de cobro se decida, se enchufa
@@ -154,12 +161,18 @@ documento.
 | `POST /v1/attestation/verify` | veredicto A1 (§6); `503` no-configurado exacto |
 | `POST /v1/threat-reports` | `202` lote A2 aceptado; rechazo exacto si viola el esquema |
 | `GET /v1/alerts?owner_email=…[&package_name=…][&limit=…]` | panel de alertas del dueño (§6) |
+| `POST /v1/keys/apps` | registrar app para llave por servidor / política (§7.4, operador) |
+| `GET /v1/keys/apps/{paquete}` | política + versiones, sin material de llave (operador) |
+| `POST /v1/keys/apps/{paquete}/rotate` | nueva versión maestra (operador) |
+| `POST /v1/keys/apps/{paquete}/revoke-version` | revocar una versión (operador) |
+| `POST /v1/keys/devices/revoke` / `unrevoke` | revocar/liberar pin de dispositivo (operador) |
+| `POST /v1/keys/deliver` | llave por dispositivo envuelta, gate de atestación (§7.4, dispositivo) |
 
-El id de trabajo son 128 bits aleatorios en hex: en el Grupo 1
-(sin autenticación de transporte, solo loopback) actúa como
-capacidad, así que es inadivinable; si no se puede leer
-aleatoriedad del SO, el submit se rechaza en vez de acuñar un
-id predecible.
+El id de trabajo son 128 bits aleatorios en hex e inadivinable;
+si no se puede leer aleatoriedad del SO, el submit se rechaza en
+vez de acuñar un id predecible. Ya no actúa como única
+capacidad: con tokens configurados, cada ruta exige su scope
+(§7.2).
 
 ### Submit (`POST /v1/jobs`)
 
@@ -236,6 +249,12 @@ nexora-shield-server --work-root <dir> [--bind 127.0.0.1:8787]
   [--zipalign <path>] [--apksigner <path>]
   [--protector-keystore <file> --protector-alias <name>
    --protector-ks-pass-env <var> [--protector-key-pass-env <var>]]
+  [--cloud-project-number <n>]
+  [--tls-cert <pem> --tls-key <pem> | --behind-reverse-proxy]
+  [--operator-token-env <var>] [--device-token-env <var>]
+  [--require-auth] [--key-master-env <var>] [--no-persistence]
+nexora-shield-server gen-token       # token de 256 bits
+nexora-shield-server gen-master-key  # KEK de 256 bits (base64)
 ```
 
 El protector de producción necesita el mismo entorno de
@@ -382,13 +401,11 @@ la Fase 3.
 
 ### Límites honestos del Grupo 2
 
-- Registro y alertas **en memoria**, como la cola del Grupo
-  1: un reinicio los pierde. Persistencia = grupo posterior.
-- Todo detrás de la misma superficie loopback, **sin TLS ni
-  autenticación todavía**: el correo del dueño en las
-  respuestas del panel es tan privado como la interfaz
-  loopback; exponerlo fuera espera al grupo TLS/auth. No se
-  expone bind no-loopback.
+- Registro y alertas **persisten** desde el grupo de
+  endurecimiento (§7.3); antes eran solo en memoria.
+- La superficie ya tiene TLS/auth (§7.1–7.2): el panel y el
+  registro exigen scope operador; atestación, reportes y
+  entrega de llave, scope dispositivo.
 - Sin cliente real de Google ni proveedor de correo (arriba);
   sin precios horneados; `guard.v1` sigue manifiesto firmado
   en texto plano; Bloqueo 3 (multiproceso con guard por
@@ -396,3 +413,186 @@ la Fase 3.
   aviso por componente), passthrough API
   24–25, cifrado .so API 26+, STRONG y Maximum estricto
   intactos.
+
+## 7. Endurecimiento para despliegue (preparado, no desplegado)
+
+### 7.1 TLS: dos modos, texto plano nunca fuera de loopback
+
+- **Reverse proxy (recomendado)**: `--behind-reverse-proxy`,
+  bind loopback obligatorio, token de operador obligatorio.
+  Caddy/nginx terminan TLS (plantillas en `deploy/`); un hop
+  que se declara no-HTTPS (`X-Forwarded-Proto: http`) se
+  rechaza `403 insecure_proxy_hop`. Ventaja: certificados
+  automáticos (Let's Encrypt) sin tocar el binario.
+- **TLS nativo**: `--tls-cert/--tls-key` con build
+  `--features tls` (rustls, proveedor ring, TLS 1.2+,
+  ALPN `http/1.1`, cadena PEM + llave PKCS#8/EC/RSA). Bind
+  cualquiera, token de operador obligatorio: TLS cifra el
+  cable, no autentica a nadie. Sin la feature, el binario lo
+  dice exacto y no sirve. Límite honesto: ring no ofrece
+  grupos post-cuánticos; cambiar a aws-lc-rs es un swap de
+  proveedor en `http.rs` cuando se quieran.
+- **Texto plano**: solo loopback (desarrollo/tests). Un bind
+  no-loopback en claro se rechaza con ese motivo exacto.
+
+### 7.2 Autenticación por token con scopes
+
+Bearer token, dos scopes: **operador** (trabajos, paquetes,
+panel, registro/rotación/revocación de llaves) y
+**dispositivo** (atestación, reportes A2, entrega de llave;
+un token filtrado de un APK no puede enviar trabajos ni leer
+paneles ajenos). Públicos: solo `GET /v1/health` y
+`/v1/catalog`. Respuestas exactas: `401 unauthorized`
+(+ `WWW-Authenticate`) sin token válido cuando auth es
+requerida, `403 forbidden_scope` con scope débil, y un token
+presentado pero inválido se rechaza siempre (nunca degrada
+a anónimo en silencio).
+
+Los tokens viven solo en variables de entorno nombradas por
+el operador (`--operator-token-env`, `--device-token-env`;
+varios separados por coma para rotación con solape). En
+memoria quedan solo hashes SHA-256 y la comparación es en
+tiempo constante. Token < 32 bytes o variable nombrada pero
+ausente = el servidor no arranca, exacto. Configurar un
+token implica exigirlo (`--require-auth` lo fuerza también
+sin tokens, p. ej. loopback tras proxy propio). Sin tokens
+y sin `--require-auth` solo se sirve en loopback de
+desarrollo, y el arranque lo imprime en claro.
+
+### 7.3 Rate limits y persistencia
+
+Rate limits (configuración, `429 rate_limited` +
+`Retry-After`, token bucket con ráfaga = límite): por IP
+600/min general (antes de auth: adivinar tokens también se
+frena), 10/min submits de trabajo, 120/min rutas de
+dispositivo, y 20/hora entregas de llave por
+paquete+dispositivo (dentro del servicio de llaves, por
+identidad, así que aguanta tras proxy). Tras reverse proxy
+el peer del servidor es el proxy: el límite por cliente lo
+pone el proxy (plantillas incluidas) y estos quedan como
+techo bruto + límites por identidad. Conexiones concurrentes
+con techo (256; exceso `503 server_busy`). El estado de
+buckets es en memoria: reiniciar resetea allowances (son
+techos anti-abuso, no facturación).
+
+Persistencia por defecto (`--no-persistence` la apaga):
+snapshot JSON atómico en `<work-root>/state/state.json`
+(0600, temp+fsync+rename+fsync-dir) con registros de
+trabajo, registro paquete→correo, alertas y registro de
+llaves (maestras solo envueltas bajo la KEK, §7.4). Un
+trabajo `ready` sigue descargable tras reiniciar hasta su
+TTL; uno en cola/en curso falla `server_restarted` y su
+directorio (APK original incluido) se borra y verifica al
+arrancar, porque payload y custodia de keystore son solo
+memoria y no sobrevivieron. Snapshot corrupto o de otra
+versión = no arranca, con el motivo exacto; nunca arranca
+vacío perdiendo el registro en silencio. `GET /v1/health`
+reporta `auth_required`, `key_delivery_configured` y
+`persistence` (`ok`/`error`/`disabled`); un fallo de
+snapshot se registra y se ve en health, no se calla. Es un
+store de un solo proceso (coherente con la cola de un
+worker); multi-proceso necesitaría base de datos real y no
+se finge.
+
+### 7.4 Llave entregada por servidor (por app, por dispositivo)
+
+Diseño (`crates/shield-server/src/keys.rs`):
+
+- El APK protegido **no lleva** la llave de la app. El
+  operador registra el paquete (debe estar ligado a un
+  dueño primero; si no, `404 unknown_package`) y el servidor
+  acuña una maestra aleatoria por app, guardada solo
+  envuelta (ChaCha20-Poly1305) bajo una KEK del operador
+  (`--key-master-env`, base64 32 bytes, `gen-master-key`).
+  Sin KEK todo endpoint de llaves responde
+  `503 key_delivery_not_configured`: ninguna llave se acuña
+  bajo un secreto inventado. Filtración del state file sola
+  no da llaves; de la KEK sola, tampoco.
+- El dispositivo nunca recibe la maestra: recibe
+  `HKDF-SHA256(maestra, paquete|dispositivo|versión)`. Una
+  llave extraída de un teléfono rooteado compromete solo
+  ese dispositivo; revocarlo o rotar la versión lo corta de
+  entregas futuras. El runtime debe consumir llave por
+  dispositivo: ese cableado cliente es Fase 4/runtime
+  (fuera de este grupo); el contrato servidor y el unwrap de
+  referencia (`unwrap_delivered_key`) quedan aquí probados.
+- Entrega envuelta a la llave pública X25519 que genera el
+  dispositivo: par efímero del servidor por entrega, HKDF
+  sobre el secreto compartido con el nonce del cliente como
+  salt, ChaCha20-Poly1305 con AAD
+  `paquete|dispositivo|versión|expiración|nonce`. Así la
+  llave va protegida incluso si TLS termina en el proxy.
+  Puntos X25519 de orden pequeño se rechazan. La pública se
+  **fija** (pin) en la primera entrega: mismo `device_id`
+  con otra pública = `403 device_key_mismatch` hasta que el
+  operador revoque/libere el dispositivo.
+  `device_id` es hash SHA-256 hex calculado en el
+  dispositivo; el id estable crudo nunca llega (misma forma
+  de privacidad que A2).
+- **Gate de atestación** por política de app
+  (`attestation_required`, defecto `true`;
+  `require_strong`, defecto `false`). Con gate activo la
+  petición lleva `integrity_token` y solo un veredicto A1
+  `verified` para ese paquete entrega; manipulación,
+  rechazo, caducidad, no-aplicado o no-configurado entregan
+  nada, fail-closed, con el motivo A1 exacto
+  (`attestation_required` / `attestation_failed` /
+  `attestation_not_configured` / `strong_integrity_required`).
+  Apps fuera de Play pueden registrarse con el gate apagado
+  explícitamente; queda registrado en el record, nunca en
+  silencio. Ojo: con gate activo y sin transporte Google
+  real enchufado (§6), la entrega responde no-configurado:
+  es el comportamiento honesto hasta que exista ese cliente.
+- Rotación (`rotate`) acuña versión+1; las viejas siguen
+  entregables solo hasta revocarlas (`revoke-version`), la
+  gracia es decisión explícita del operador, no un timer
+  que deja bricks offline. `expires_at_unix` (defecto 7
+  días) es el plazo de re-fetch que el cliente debe honrar:
+  una vez desenvuelta, el servidor no puede borrar la llave
+  del dispositivo a distancia, y no se finge lo contrario.
+  El corte criptográfico es rotación/revocación + runtime
+  rechazando versiones viejas.
+
+### 7.5 Bundle de despliegue (preparado, no ejecutado)
+
+`crates/shield-server/deploy/`: unit systemd endurecida
+(usuario dedicado, `ProtectSystem=strict`, secretos solo en
+`/etc/nexora-shield/server.env` 0600), `Caddyfile.example`,
+`nginx.conf.example`, `server.env.example` e `install.sh`
+(dry-run por defecto; `--apply` instala pero **no arranca**
+nada: deja los pasos impresos). Build:
+`cargo build --release -p nexora-shield-server --features tls`.
+El host debe tener swap apagado para que la custodia
+solo-memoria del keystore (§3) se sostenga, y el entorno de
+herramientas del pipeline (JDK/SDK/NDK) si protege de verdad.
+
+## 8. Decisiones que faltan (de Pedro, antes de desplegar)
+
+Nada de esto se despliega sin su sí explícito a cada punto:
+
+1. **Dónde**: ¿qué VPS/host? (¿el de 12 GB, el de 4 GB, otro?)
+   Disco/RAM para work-root + artefactos, swap apagado,
+   backups del state file y del work-root.
+2. **Dominio**: nombre exacto para el servidor (¿subdominio
+   de un dominio existente o nuevo?) y DNS.
+3. **Modo TLS**: reverse proxy (Caddy recomendado, certs
+   automáticos) o TLS nativo con certificados propios.
+4. **Secretos**: quién genera y custodia token operador,
+   token dispositivo y KEK; dónde se guarda la copia de
+   respaldo de la KEK (perderla = llaves maestras
+   irrecuperables; rotarla exige re-envolver, no implementado
+   como comando todavía).
+5. **A1 real**: número de proyecto Cloud del usuario que
+   protege + transporte verificador de Google (cliente HTTPS
+   y credenciales) — sin eso, el gate de atestación de
+   llaves responde no-configurado y A1 sigue no-aplicado.
+6. **Política de llaves por app**: ¿atestación requerida
+   siempre? ¿STRONG? ¿TTL de re-fetch? ¿gracia al rotar?
+7. **Cliente Fase 4/runtime**: cableado que consume la llave
+   por dispositivo (genera par X25519 en el dispositivo,
+   pide, desenvuelve, honra expiración/versión). Sin eso la
+   entrega existe pero ningún APK la usa todavía.
+8. **Firma B**: ¿se ofrece certificado del protector en ese
+   host? (keystore + contraseñas por entorno).
+9. **Límites operativos**: tamaños/rate limits por defecto
+   (§7.3) y retención de resultados (24 h) según el host.

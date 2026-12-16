@@ -16,19 +16,24 @@
 //!
 //! Jobs run one at a time: protecting is heavy, and option A
 //! passwords travel through per-job environment variables,
-//! which must never race another job's signing. The queue
-//! and records are in memory in Grupo 1 (no database);
-//! persistence and multi-worker operation are later groups,
-//! documented as such in `docs/SERVER.md`.
+//! which must never race another job's signing. Records,
+//! the registry, alerts and the key registry persist to an
+//! atomic snapshot (see [`crate::persist`]); pending job
+//! payloads never do, so a job interrupted by a restart
+//! fails exactly as `server_restarted`. Multi-worker /
+//! multi-process operation is not faked.
 
+use crate::auth::Authenticator;
 use crate::config::ServerConfig;
 use crate::error::{Result, ServerError};
 use crate::job::{now_unix, IssueRecord, JobFailure, JobRecord, JobState, JobStatus};
+use crate::keys::{AppKeyRecord, KeyDelivery, KeyDeliveryRequest, KeyService};
 use crate::online::{
     AttestationAnswer, BindRequest, GoogleVerdictKind, GoogleVerifyRequest, NoEmailProvider,
     OnlineRegistry, OnlineServices, OnlineValidationMode, PackageBinding, PackageBindingRequest,
     ThreatEventRecord, NO_CLOUD_PROJECT_REASON, NO_GOOGLE_VERIFIER_REASON,
 };
+use crate::persist::{PersistedJob, PersistedState, StateStore, STATE_SCHEMA_VERSION};
 use crate::protector::{ProtectJob, Protector};
 use crate::signing::{resolve_signing, SigningOption};
 use nexora_shield_core::{
@@ -159,6 +164,10 @@ pub struct JobServer {
     authorizer: Arc<dyn Authorizer>,
     online: OnlineServices,
     registry: OnlineRegistry,
+    authenticator: Authenticator,
+    keys: KeyService,
+    store: Option<StateStore>,
+    persistence_healthy: std::sync::atomic::AtomicBool,
     inner: Mutex<Inner>,
     wake: Condvar,
 }
@@ -210,15 +219,41 @@ impl JobServer {
                 config.work_root.display()
             ))
         })?;
-        Ok(Self {
+        // Auth tokens and the key-encryption key are read
+        // once from the operator-named environment
+        // variables; a named-but-missing variable is a
+        // startup error, never auth silently off.
+        let authenticator = Authenticator::from_env(
+            config.operator_token_env.as_deref(),
+            config.device_token_env.as_deref(),
+            config.require_auth,
+        )?;
+        let kek = load_key_master(config.key_master_env.as_deref())?;
+        let keys = KeyService::new(
+            kek,
+            config.limits.max_key_deliveries_per_hour_per_device,
+            config.limits.key_delivery_ttl_seconds,
+        );
+        let store = if config.persistence {
+            Some(StateStore::new(&config.work_root)?)
+        } else {
+            None
+        };
+        let server = Self {
             config,
             protector,
             authorizer,
             online,
             registry: OnlineRegistry::default(),
+            authenticator,
+            keys,
+            store,
+            persistence_healthy: std::sync::atomic::AtomicBool::new(true),
             inner: Mutex::new(Inner::default()),
             wake: Condvar::new(),
-        })
+        };
+        server.restore_state()?;
+        Ok(server)
     }
 
     /// The configuration this server runs with.
@@ -384,6 +419,7 @@ impl JobServer {
         );
         inner.queue.push_back(job_id.clone());
         drop(inner);
+        self.persist_snapshot();
         self.wake.notify_one();
         Ok(job_id)
     }
@@ -470,6 +506,357 @@ impl JobServer {
         self.config.cloud_project_number.is_some()
     }
 
+    /// Transport authenticator (hashes only).
+    #[must_use]
+    pub const fn authenticator(&self) -> &Authenticator {
+        &self.authenticator
+    }
+
+    /// Server-delivered key service.
+    #[must_use]
+    pub const fn keys(&self) -> &KeyService {
+        &self.keys
+    }
+
+    /// `disabled` / `ok` / `error` for the health answer:
+    /// a snapshot write failure is surfaced, never silent.
+    #[must_use]
+    pub fn persistence_status(&self) -> &'static str {
+        if self.store.is_none() {
+            "disabled"
+        } else if self
+            .persistence_healthy
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            "ok"
+        } else {
+            "error"
+        }
+    }
+
+    /// Write the atomic state snapshot (no-op when
+    /// persistence is disabled). Failures are logged with
+    /// the exact reason and flip the health status; they
+    /// never fail a job whose custody promises held.
+    pub fn persist_snapshot(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let jobs = {
+            let inner = self.lock();
+            inner
+                .jobs
+                .values()
+                .map(|record| PersistedJob {
+                    job_id: record.id.clone(),
+                    state: record.state.as_str().to_owned(),
+                    preset: record.preset.clone(),
+                    validation_mode: record.validation_mode.clone(),
+                    signing_option: record.signing_option.to_owned(),
+                    signing_note: record.signing_note.clone(),
+                    signed: record.signed,
+                    apk_bytes: record.apk_bytes,
+                    created_at_unix: record.created_at_unix,
+                    updated_at_unix: record.updated_at_unix,
+                    history: record
+                        .history
+                        .iter()
+                        .map(|entry| (entry.state.as_str().to_owned(), entry.at_unix))
+                        .collect(),
+                    failure_code: record.failure.as_ref().map(|f| f.code.clone()),
+                    failure_message: record.failure.as_ref().map(|f| f.message.clone()),
+                    failure_validation_errors: record
+                        .failure
+                        .as_ref()
+                        .map(|f| {
+                            f.validation_errors
+                                .iter()
+                                .map(|issue| {
+                                    (
+                                        issue.code.clone(),
+                                        issue.module.clone(),
+                                        issue.message.clone(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    result_available: record.result_available,
+                    result_expired: record.result_expired,
+                })
+                .collect()
+        };
+        let (bindings, alerts, next_alert_id) = self.registry.export_state();
+        let state = PersistedState {
+            schema_version: STATE_SCHEMA_VERSION,
+            jobs,
+            bindings,
+            alerts,
+            next_alert_id,
+            keys: self.keys.export_state(),
+        };
+        match store.save(&state) {
+            Ok(()) => self
+                .persistence_healthy
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(error) => {
+                self.persistence_healthy
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("nexora-shield-server: state snapshot failed: {error}");
+            }
+        }
+    }
+
+    /// Restore the snapshot at startup. Non-terminal jobs
+    /// fail exactly as `server_restarted` (payloads and
+    /// keystore custody are memory-only and did not
+    /// survive) and their directories are deleted and
+    /// verified; ready jobs keep downloadable artifacts
+    /// until TTL, or fail exactly when the artifacts are
+    /// gone.
+    #[allow(clippy::too_many_lines)]
+    fn restore_state(&self) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let Some(state) = store.load()? else {
+            return Ok(());
+        };
+        self.registry
+            .import_state(state.bindings, state.alerts, state.next_alert_id)?;
+        self.keys.import_state(state.keys);
+        let now = now_unix();
+        let mut changed = false;
+        {
+            let mut inner = self.lock();
+            for job in state.jobs {
+                let Some(job_state) = JobState::parse(&job.state) else {
+                    return Err(ServerError::invalid_config(format!(
+                        "persisted job {} has unknown state '{}'",
+                        job.job_id, job.state
+                    )));
+                };
+                let signing_option: &'static str = match job.signing_option.as_str() {
+                    "client_keystore" => "client_keystore",
+                    "protector_certificate" => "protector_certificate",
+                    "unsigned" => "unsigned",
+                    other => {
+                        return Err(ServerError::invalid_config(format!(
+                            "persisted job {} has unknown signing option '{other}'",
+                            job.job_id
+                        )))
+                    }
+                };
+                let dir = self.config.work_root.join("jobs").join(&job.job_id);
+                let mut record = JobRecord {
+                    id: job.job_id.clone(),
+                    state: job_state,
+                    preset: job.preset,
+                    validation_mode: job.validation_mode,
+                    signing_option,
+                    signing_note: job.signing_note,
+                    signed: job.signed,
+                    apk_bytes: job.apk_bytes,
+                    created_at_unix: job.created_at_unix,
+                    updated_at_unix: job.updated_at_unix,
+                    history: job
+                        .history
+                        .iter()
+                        .filter_map(|(state, at)| {
+                            JobState::parse(state).map(|state| crate::job::StateTransition {
+                                state,
+                                at_unix: *at,
+                            })
+                        })
+                        .collect(),
+                    failure: job.failure_code.map(|code| JobFailure {
+                        code,
+                        message: job.failure_message.unwrap_or_default(),
+                        validation_errors: job
+                            .failure_validation_errors
+                            .into_iter()
+                            .map(|(code, module, message)| IssueRecord {
+                                code,
+                                module,
+                                message,
+                            })
+                            .collect(),
+                    }),
+                    result_available: job.result_available,
+                    result_expired: job.result_expired,
+                    dir: dir.clone(),
+                };
+                if !job_state.is_terminal() {
+                    // Custody did not survive the restart:
+                    // fail exactly, delete the whole job
+                    // directory (input APK included) and
+                    // verify, before serving anything.
+                    if dir.exists() {
+                        remove_dir_and_verify(&dir)?;
+                    }
+                    record.state = JobState::Failed;
+                    record.result_available = false;
+                    record.updated_at_unix = now;
+                    record.history.push(crate::job::StateTransition {
+                        state: JobState::Failed,
+                        at_unix: now,
+                    });
+                    record.failure = Some(JobFailure {
+                        code: "server_restarted".to_owned(),
+                        message: "the server restarted while this job was queued or running; job payloads and client keystore custody are memory-only and did not survive, so the job was failed exactly instead of resumed — submit it again".to_owned(),
+                        validation_errors: Vec::new(),
+                    });
+                    changed = true;
+                } else if job_state == JobState::Ready
+                    && record.result_available
+                    && !dir.join("output.apk").is_file()
+                {
+                    record.state = JobState::Failed;
+                    record.result_available = false;
+                    record.updated_at_unix = now;
+                    record.failure = Some(JobFailure {
+                        code: "result_missing_after_restart".to_owned(),
+                        message: "the protected APK for this ready job is missing after a server restart; the result cannot be delivered — submit the job again".to_owned(),
+                        validation_errors: Vec::new(),
+                    });
+                    changed = true;
+                }
+                inner.jobs.insert(job.job_id, record);
+            }
+        }
+        if changed {
+            self.persist_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Register/update a server-delivered key app
+    /// (operator). Persists before answering.
+    ///
+    /// # Errors
+    /// Exact key-service refusal.
+    pub fn register_key_app(
+        &self,
+        package_name: &str,
+        attestation_required: bool,
+        require_strong: bool,
+    ) -> Result<AppKeyRecord> {
+        // The package must be bound to an owner first: a
+        // key for an unbound package would resolve to
+        // nobody and could be claimed by the first binder.
+        self.registry.binding(package_name)?;
+        let record = self
+            .keys
+            .register_app(package_name, attestation_required, require_strong)?;
+        self.persist_snapshot();
+        Ok(record)
+    }
+
+    /// Rotate an app master key (operator).
+    ///
+    /// # Errors
+    /// Exact key-service refusal.
+    pub fn rotate_key_app(&self, package_name: &str) -> Result<AppKeyRecord> {
+        let record = self.keys.rotate_app(package_name)?;
+        self.persist_snapshot();
+        Ok(record)
+    }
+
+    /// Revoke one app key version (operator).
+    ///
+    /// # Errors
+    /// Exact key-service refusal.
+    pub fn revoke_key_version(&self, package_name: &str, version: u32) -> Result<AppKeyRecord> {
+        let record = self.keys.revoke_version(package_name, version)?;
+        self.persist_snapshot();
+        Ok(record)
+    }
+
+    /// Revoke (ban) one device pin (operator).
+    ///
+    /// # Errors
+    /// Exact key-service refusal.
+    pub fn revoke_key_device(&self, package_name: &str, device_id: &str) -> Result<()> {
+        self.keys.revoke_device(package_name, device_id)?;
+        self.persist_snapshot();
+        Ok(())
+    }
+
+    /// Clear a device revocation (operator).
+    ///
+    /// # Errors
+    /// Exact key-service refusal.
+    pub fn unrevoke_key_device(&self, package_name: &str, device_id: &str) -> Result<()> {
+        self.keys.unrevoke_device(package_name, device_id)?;
+        self.persist_snapshot();
+        Ok(())
+    }
+
+    /// Deliver a per-device key, enforcing the app's
+    /// attestation policy against the A1 exchange first.
+    /// Fail-closed: required-but-unverified attestation
+    /// (manipulation, rejected, expired, not applied, not
+    /// configured) delivers nothing, with the exact reason.
+    ///
+    /// # Errors
+    /// Exact refusal; see [`crate::keys`].
+    pub fn deliver_key(
+        &self,
+        request: &KeyDeliveryRequest,
+        integrity_token: Option<&str>,
+    ) -> Result<KeyDelivery> {
+        // Bound package + registered key app, both exact.
+        self.registry.binding(&request.package_name)?;
+        let app = self.keys.app_record(&request.package_name)?;
+        if app.attestation_required {
+            let Some(token) = integrity_token.filter(|token| !token.is_empty()) else {
+                return Err(ServerError::new(
+                    "attestation_required",
+                    403,
+                    format!(
+                        "package {} requires a verified Play Integrity verdict before key delivery; no integrity token was sent",
+                        request.package_name
+                    ),
+                ));
+            };
+            let answer = self.verify_attestation(&request.package_name, token)?;
+            match answer.outcome {
+                "verified" => {
+                    if app.require_strong && answer.strong_integrity != Some(true) {
+                        return Err(ServerError::new(
+                            "strong_integrity_required",
+                            403,
+                            format!(
+                                "package {} requires STRONG device integrity before key delivery; the verified verdict did not reach it",
+                                request.package_name
+                            ),
+                        ));
+                    }
+                }
+                "not_configured" => {
+                    return Err(ServerError::new(
+                        "attestation_not_configured",
+                        503,
+                        answer.message,
+                    ));
+                }
+                outcome => {
+                    return Err(ServerError::new(
+                        "attestation_failed",
+                        403,
+                        format!(
+                            "attestation outcome '{outcome}' for package {}: {} — no key was delivered",
+                            request.package_name, answer.message
+                        ),
+                    ));
+                }
+            }
+        }
+        let delivery = self.keys.deliver(request)?;
+        self.persist_snapshot();
+        Ok(delivery)
+    }
+
     /// Bind a package to its owner email through the email
     /// hook. See [`OnlineRegistry::bind`] for the exact
     /// ownership-collision rule (open transfer decision,
@@ -478,10 +865,12 @@ impl JobServer {
     /// # Errors
     /// Exact malformed/collision reason; nothing overwritten.
     pub fn bind_package(&self, request: &BindRequest) -> Result<(PackageBinding, bool)> {
-        match &self.online.email_verifier {
+        let bound = match &self.online.email_verifier {
             Some(verifier) => self.registry.bind(request, verifier.as_ref()),
             None => self.registry.bind(request, &NoEmailProvider),
-        }
+        }?;
+        self.persist_snapshot();
+        Ok(bound)
     }
 
     /// A1: verify one Play Integrity token for a bound
@@ -663,8 +1052,13 @@ impl JobServer {
         package_name: &str,
         events: Vec<ThreatEventRecord>,
     ) -> Result<Vec<u64>> {
-        self.registry
-            .store_alerts(package_name, events, self.config.limits.max_alerts_stored)
+        let ids = self.registry.store_alerts(
+            package_name,
+            events,
+            self.config.limits.max_alerts_stored,
+        )?;
+        self.persist_snapshot();
+        Ok(ids)
     }
 
     /// Delete ready artifacts past their TTL and mark them
@@ -691,6 +1085,9 @@ impl JobServer {
         let count = expired_dirs.len();
         for dir in expired_dirs {
             let _ = fs::remove_dir_all(&dir);
+        }
+        if count > 0 {
+            self.persist_snapshot();
         }
         count
     }
@@ -928,12 +1325,15 @@ impl JobServer {
                         return;
                     }
                 }
-                let mut inner = self.lock();
-                if let Some(record) = inner.jobs.get_mut(job_id) {
-                    record.signed = Some(outcome.signed);
-                    record.result_available = true;
-                    record.transition(JobState::Ready, now_unix());
+                {
+                    let mut inner = self.lock();
+                    if let Some(record) = inner.jobs.get_mut(job_id) {
+                        record.signed = Some(outcome.signed);
+                        record.result_available = true;
+                        record.transition(JobState::Ready, now_unix());
+                    }
                 }
+                self.persist_snapshot();
             }
             (Ok(_), Err(custody_error)) => {
                 // Protected, but custody cleanup could not be
@@ -989,19 +1389,25 @@ impl JobServer {
                 }
             }
         }
-        let mut inner = self.lock();
-        if let Some(record) = inner.jobs.get_mut(job_id) {
-            record.failure = Some(failure);
-            record.result_available = false;
-            record.transition(JobState::Failed, now_unix());
+        {
+            let mut inner = self.lock();
+            if let Some(record) = inner.jobs.get_mut(job_id) {
+                record.failure = Some(failure);
+                record.result_available = false;
+                record.transition(JobState::Failed, now_unix());
+            }
         }
+        self.persist_snapshot();
     }
 
     fn transition(&self, job_id: &str, next: JobState) {
-        let mut inner = self.lock();
-        if let Some(record) = inner.jobs.get_mut(job_id) {
-            record.transition(next, now_unix());
+        {
+            let mut inner = self.lock();
+            if let Some(record) = inner.jobs.get_mut(job_id) {
+                record.transition(next, now_unix());
+            }
         }
+        self.persist_snapshot();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1086,4 +1492,31 @@ fn set_private_dir(dir: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_private_dir(_dir: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Read the key-encryption key from the operator-named
+/// environment variable: base64, exactly 32 bytes. A named
+/// but missing/malformed variable refuses startup exactly;
+/// the value is never logged or returned.
+fn load_key_master(name: Option<&str>) -> Result<Option<[u8; 32]>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let value = std::env::var(name).map_err(|_| {
+        ServerError::invalid_config(format!(
+            "key-encryption key environment variable '{name}' is not set; refusing to start with key delivery silently unconfigured"
+        ))
+    })?;
+    let bytes = crate::api::decode_base64(value.trim()).map_err(|reason| {
+        ServerError::invalid_config(format!(
+            "key-encryption key in environment variable '{name}' is not valid base64: {reason} (mint one with `nexora-shield-server gen-master-key`)"
+        ))
+    })?;
+    let key: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        ServerError::invalid_config(format!(
+            "key-encryption key in environment variable '{name}' decodes to {} bytes; exactly 32 are required",
+            bytes.len()
+        ))
+    })?;
+    Ok(Some(key))
 }
