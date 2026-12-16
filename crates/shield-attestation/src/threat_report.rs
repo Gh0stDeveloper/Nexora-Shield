@@ -32,6 +32,7 @@
 //! meaningfully delay the close the wipe exists to make safe.
 
 use crate::client::TransportError;
+use nexora_shield_crypto::ObfuscatedStr;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -114,6 +115,20 @@ pub fn threat_kind_for_signal(module: &str, code: &str) -> Option<ThreatKind> {
     }
 }
 
+/// The fingerprint domain label, seeded-obfuscated like every
+/// runtime literal (the Phase F strings-check rejects any
+/// plaintext `nexora-shield` in the `.so`); decodes
+/// byte-identically, trailing NUL included, so fingerprints
+/// are unchanged.
+const DEVICE_DOMAIN: ObfuscatedStr = ObfuscatedStr::new(
+    &[
+        0xbc, 0x49, 0x7a, 0x81, 0xb4, 0xdd, 0x3c, 0xc2, 0xa0, 0x4f, 0xc1, 0xb6, 0x37, 0x94, 0x69,
+        0x34, 0xa9, 0xba, 0x76, 0x2f, 0xab, 0x5c, 0xb5, 0xc0, 0x46, 0x93, 0xba, 0x65, 0x96, 0x95,
+        0x41, 0x81, 0x69, 0x48, 0x49, 0x53, 0x55, 0x4c,
+    ],
+    0x5eed_0000_0000_0127,
+);
+
 /// Anonymous device fingerprint: SHA-256 over a domain label,
 /// the application id and the raw device id (ANDROID_ID). The
 /// raw id is hashed at collection and never stored or sent;
@@ -129,7 +144,7 @@ pub fn anonymous_device_fingerprint(android_id: &str, application_id: &str) -> O
         return None;
     }
     let mut hasher = Sha256::new();
-    hasher.update(b"nexora-shield/threat-report/device/v1\0");
+    hasher.update(DEVICE_DOMAIN.decode());
     hasher.update(application_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(android_id.as_bytes());

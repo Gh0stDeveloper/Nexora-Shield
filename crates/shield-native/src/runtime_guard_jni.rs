@@ -1535,7 +1535,7 @@ fn sweep_open_loopback_ports() -> Vec<u16> {
             break;
         }
         match std::thread::Builder::new()
-            .name("nexora-rasp-sweep".to_owned())
+            .name("rasp-sweep".to_owned())
             .spawn(move || {
                 let mut open = Vec::new();
                 for port in start..=end {

@@ -928,3 +928,21 @@ pub(crate) const MSG_LIVE_INTEGRITY_CHECK_DENIED_THE_PROTECTED_OPERATION: Obfusc
         ],
         0x5eed_0000_0000_0125,
     );
+
+/// "Nexora runtime rejected the operation"
+/// (The generic `SecurityException` text every JNI reject site
+/// throws. It was the documented by-design plaintext remainder
+/// pinned at exactly 2 `nexora` strings by the Phase F Android
+/// strings-check; a third reject site plus the detail variant
+/// drifted that pin, so it joins the obfuscated table like every
+/// other runtime message and the pin tightens to 0. Decodes
+/// byte-identically; next free seed 0x128, single addition, same
+/// generator caveat as the entry above.)
+pub(crate) const MSG_RUNTIME_REJECTED: ObfuscatedStr = ObfuscatedStr::new(
+    &[
+        0x93, 0x0f, 0x08, 0x6d, 0x3f, 0x13, 0x17, 0xf2, 0x3a, 0x42, 0x94, 0xd7, 0x3a, 0x02, 0x95,
+        0xa0, 0xb0, 0xca, 0xf0, 0xc0, 0x3c, 0x87, 0xf2, 0x1c, 0xf5, 0xfd, 0x5a, 0x87, 0xf4, 0x8e,
+        0xe5, 0x6f, 0xe0, 0x1b, 0x66, 0xc1, 0x96,
+    ],
+    0x5eed_0000_0000_0128,
+);

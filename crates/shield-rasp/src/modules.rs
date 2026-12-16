@@ -854,6 +854,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
     use crate::policy::PolicySpec;
+    use std::fmt::Write as _;
 
     fn policy() -> CompiledPolicy {
         CompiledPolicy::compile(PolicySpec::default()).expect("default policy compiles")
@@ -1455,9 +1456,10 @@ mod tests {
         // never a denial on its own (JIT false positives).
         let mut maps = String::new();
         for index in 0..crate::behavior::ANON_EXEC_RECORD_THRESHOLD {
-            maps.push_str(&format!(
-                "7f{index:06x}000-7f{index:06x}fff r-xp 00000000 00:00 0 [anon]\n"
-            ));
+            let _ = writeln!(
+                maps,
+                "7f{index:06x}000-7f{index:06x}fff r-xp 00000000 00:00 0 [anon]"
+            );
         }
         let observation = ModuleObservation {
             procfs: FridaObservation {

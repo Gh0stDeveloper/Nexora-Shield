@@ -2,7 +2,6 @@
 use crate::content_decrypt;
 use crate::jni_onload::Registration;
 use crate::native_load;
-use crate::obfuscated_messages::MSG_NATIVE_LIBRARY_PRELOAD_FAILED;
 use crate::obfuscated_messages::{
     MSG_INVALID_CONSTANT_SLOT, MSG_INVALID_RUNTIME_SLOT, MSG_INVALID_VM_ARGUMENTS,
     MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE, MSG_REWRAPPED_RUNTIME_IMAGE_IS_MALFORMED,
@@ -10,6 +9,7 @@ use crate::obfuscated_messages::{
     MSG_RUNTIME_IMAGE_IS_ALREADY_INSTALLED, MSG_RUNTIME_IMAGE_IS_NOT_CONFIGURED,
     MSG_TOO_MANY_VM_ARGUMENTS, MSG_VM_EXECUTION_BOUNDARY_REJECTED,
 };
+use crate::obfuscated_messages::{MSG_NATIVE_LIBRARY_PRELOAD_FAILED, MSG_RUNTIME_REJECTED};
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
@@ -291,7 +291,7 @@ fn reject(env: &mut JNIEnv<'_>) {
     }
     let _ = env.throw_new(
         "java/lang/SecurityException",
-        "Nexora runtime rejected the operation",
+        MSG_RUNTIME_REJECTED.decode_str(),
     );
 }
 
@@ -308,7 +308,7 @@ fn reject_with_detail(env: &mut JNIEnv<'_>, detail: &str) {
     if env.exception_check().unwrap_or(true) {
         return;
     }
-    let message = format!("Nexora runtime rejected the operation [{detail}]");
+    let message = format!("{} [{detail}]", MSG_RUNTIME_REJECTED.decode_str());
     let _ = env.throw_new("java/lang/SecurityException", message);
 }
 

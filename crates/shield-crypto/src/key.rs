@@ -67,10 +67,19 @@ const HKDF_LENGTH_ERROR_SEED: u64 = 0x5eed_0000_0000_0067;
 /// derives gated only when it holds verified STRONG evidence (D3
 /// supplies it). A gate-on build seals under a different root than
 /// a gate-off build with the same certificate, constants and
-/// identity. Plain (not obfuscated): the label names the gate, and
-/// hiding it would add nothing — the root is what must stay secret,
-/// and it never leaves a `Zeroizing` buffer.
-pub const STRONG_GATE_LABEL: &[u8] = b"nexora-shield/strong-gate/v1";
+/// identity. Stored seeded-obfuscated like every other label in
+/// this file (the Phase F strings-check rejects any plaintext
+/// `nexora-shield` literal in the runtime `.so`); it decodes to
+/// the byte-identical label, so gated roots are unchanged — the
+/// root is what must stay secret, and it never leaves a
+/// `Zeroizing` buffer.
+pub const STRONG_GATE_LABEL: crate::ObfuscatedStr = crate::ObfuscatedStr::new(
+    &[
+        0xa7, 0x62, 0xf1, 0x67, 0x09, 0x23, 0x47, 0xb1, 0x64, 0xda, 0xe7, 0x51, 0x3d, 0x9f, 0x2a,
+        0xc8, 0x8c, 0xf4, 0x96, 0xc9, 0x15, 0xe9, 0x9f, 0xba, 0x75, 0x6e, 0x4c, 0x78,
+    ],
+    0x5eed_0000_0000_0126,
+);
 
 /// Whether the content-root derivation carries the STRONG-gate
 /// domain ingredient (round 11 Fase D, tarea 2).
@@ -543,7 +552,7 @@ pub fn derive_content_root_gated(
             + identity.build_id.len()
             + 24
             + if gate == ContentKeyGate::StrongGate {
-                STRONG_GATE_LABEL.len() + 8
+                STRONG_GATE_LABEL.bytes.len() + 8
             } else {
                 0
             },
@@ -555,7 +564,7 @@ pub fn derive_content_root_gated(
     append_component(&mut info, identity.application_id.as_bytes());
     append_component(&mut info, identity.build_id.as_bytes());
     if gate == ContentKeyGate::StrongGate {
-        append_component(&mut info, STRONG_GATE_LABEL);
+        append_component(&mut info, &STRONG_GATE_LABEL.decode());
     }
 
     let root: [u8; ROOT_SECRET_LEN] =

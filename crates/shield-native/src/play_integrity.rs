@@ -406,7 +406,7 @@ fn reject(env: &mut JNIEnv<'_>) {
     }
     let _ = env.throw_new(
         "java/lang/SecurityException",
-        "Nexora runtime rejected the operation",
+        crate::obfuscated_messages::MSG_RUNTIME_REJECTED.decode_str(),
     );
 }
 

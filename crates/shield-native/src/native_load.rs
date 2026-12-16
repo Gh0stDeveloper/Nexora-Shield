@@ -990,9 +990,9 @@ mod android_load {
         };
         // Tag "NSLoad", deliberately without the substring the
         // Android strings-check counts in this .so (the imageless
-        // build carries exactly 2 "nexora" strings by design —
-        // the generic rejection text at two call sites; a third
-        // would trip the pin, ci.yml Phase F Android step 9).
+        // build carries no "nexora" strings at all — the generic
+        // rejection text is seeded-obfuscated too; any plaintext
+        // one would trip the pin, ci.yml Phase F Android step 9).
         let Ok(c_tag) = CString::new("NSLoad") else {
             return;
         };

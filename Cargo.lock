@@ -379,6 +379,7 @@ name = "nexora-shield-attestation"
 version = "1.0.0"
 dependencies = [
  "hmac",
+ "nexora-shield-crypto",
  "nexora-shield-rasp",
  "serde",
  "serde_json",

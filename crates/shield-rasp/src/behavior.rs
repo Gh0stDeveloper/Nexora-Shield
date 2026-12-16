@@ -562,6 +562,7 @@ fn evaluate_processes(observation: &FridaObservation, signals: &mut Vec<RaspSign
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     use super::*;
+    use std::fmt::Write as _;
 
     fn codes(observation: &FridaObservation) -> Vec<String> {
         evaluate_behavioral(observation, &[])
@@ -655,7 +656,7 @@ mod tests {
             tcp_text: " 1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10123 0 2 1 0 10 0\n".to_owned(),
             ..FridaObservation::default()
         };
-        assert!(codes(&clean).is_empty());
+        assert_eq!(codes(&clean), Vec::<String>::new());
     }
 
     #[test]
@@ -712,7 +713,7 @@ mod tests {
             ],
             ..FridaObservation::default()
         };
-        assert!(codes(&alone).is_empty());
+        assert_eq!(codes(&alone), Vec::<String>::new());
     }
 
     #[test]
@@ -753,23 +754,27 @@ mod tests {
                 .to_owned(),
             ..FridaObservation::default()
         };
-        assert!(evaluate_behavioral(&sealed, &["libsealed.so".to_owned()]).is_empty());
+        assert_eq!(
+            evaluate_behavioral(&sealed, &["libsealed.so".to_owned()]),
+            Vec::<RaspSignal>::new()
+        );
         // ART JIT cache never fires.
         let jit = FridaObservation {
             maps_text: "7f100000-7f200000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]\n"
                 .to_owned(),
             ..FridaObservation::default()
         };
-        assert!(codes(&jit).is_empty());
+        assert_eq!(codes(&jit), Vec::<String>::new());
     }
 
     #[test]
     fn anon_exec_is_record_only_at_volume() {
         let mut maps = String::new();
         for index in 0..ANON_EXEC_RECORD_THRESHOLD {
-            maps.push_str(&format!(
-                "7f{index:06x}000-7f{index:06x}fff r-xp 00000000 00:00 0 [anon]\n"
-            ));
+            let _ = writeln!(
+                maps,
+                "7f{index:06x}000-7f{index:06x}fff r-xp 00000000 00:00 0 [anon]"
+            );
         }
         let observation = FridaObservation {
             maps_text: maps,
@@ -794,7 +799,7 @@ mod tests {
             ],
             ..FridaObservation::default()
         };
-        assert!(codes(&clean_fd).is_empty());
+        assert_eq!(codes(&clean_fd), Vec::<String>::new());
 
         let unix = FridaObservation {
             unix_sockets_text: "ffff: 00000002 00000000 00010000 0001 01 123 @/frida-1234\n"
@@ -821,7 +826,7 @@ mod tests {
             }],
             ..FridaObservation::default()
         };
-        assert!(codes(&app).is_empty());
+        assert_eq!(codes(&app), Vec::<String>::new());
     }
 
     #[test]
