@@ -350,7 +350,7 @@ impl ModuleKind {
 
 /// A configurable periodic interval a module reads from the
 /// profile (M1 watchdog, M2 region re-hash). The bounds are the
-/// exact ones [`validate_selection`] enforces: outside them the
+/// exact ones `validate_selection` enforces: outside them the
 /// profile is rejected, never silently clamped at protect time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntervalRequirement {
@@ -1206,7 +1206,7 @@ pub struct ResolvedModuleSelection {
     /// runtime default (15 s). Recorded signed in guard.v1.
     pub region_interval_seconds: u64,
     /// Non-fatal notes from validation (see
-    /// [`validate_selection`]): the user was warned, the run was
+    /// `validate_selection`): the user was warned, the run was
     /// not refused. Messages only; the same findings with
     /// their stable codes are in `warning_issues`.
     pub warnings: Vec<String>,
