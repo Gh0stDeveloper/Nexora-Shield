@@ -16,26 +16,28 @@ mod guard;
 use crate::{
     android_binary_xml::{
         resolve_xml_class_name, runtime_manifest_component_factory, runtime_manifest_contract,
-        runtime_manifest_launcher_activities, set_app_component_factory, set_application_name,
+        runtime_manifest_launcher_activities, set_app_component_factory_named,
+        set_application_name_named,
     },
     dex_selection::DexSelectorPolicy,
     input_snapshot::InputSnapshot,
     native_container::{
         effective_soname, elf_dynamic_info, is_native_container_asset, native_container_asset_name,
-        native_load_order, pack_native_container, parse_native_container, suggest_classification,
-        validate_selection_against, NativeLibraryNode, NativeLibrarySealInput,
-        NativeLibrarySelection,
+        native_load_order, pack_native_container, parse_native_container_skeleton,
+        suggest_classification, validate_selection_against, NativeLibraryNode,
+        NativeLibrarySealInput, NativeLibrarySelection,
     },
     packer::{
-        pack_dex, packed_asset_file_name, unpack_dex, PackedDexDelivery, PackingSchedule,
-        CORE_COMPONENT_FACTORY_BINARY_NAME, CORE_COMPONENT_FACTORY_CLASS,
-        STUB_APPLICATION_BINARY_NAME, STUB_COMPONENT_FACTORY_BINARY_NAME,
+        pack_dex, packed_asset_file_name, rename_stub_smali, unpack_dex, PackedDexDelivery,
+        PackingSchedule, CORE_COMPONENT_FACTORY_BINARY_NAME, CORE_COMPONENT_FACTORY_CLASS,
     },
     runtime_smali::{self, refuse, HELPER},
     ProductionBuildContext, Result, MAX_DEX_BYTES, MAX_TOTAL_DEX_BYTES,
 };
 pub use guard::GuardKeySource;
-use nexora_shield_crypto::{hex_lower, sha256, BuildIdentity};
+use nexora_shield_crypto::{
+    derive_asset_name_key, hex_lower, sha256, stub_class_names, BuildIdentity, StubClassNames,
+};
 use nexora_shield_dex::{
     canonical_dex_index, canonical_dex_name, DexInput, MultiDexSet, ReferenceKind, Selection,
     Selector, SelectorKind,
@@ -1383,6 +1385,12 @@ impl AndroidRuntimePlan {
             }
         }
         let mut native_containers: Vec<NativeContainerEvidence> = Vec::new();
+        // SONAMEs + basenames of libraries sealed into native
+        // containers: the guard's signed-library list needs them,
+        // and the sealed directory no longer gives them up to a
+        // keyless parse — staging, which sealed them, supplies
+        // them to `add_guard` directly.
+        let mut sealed_library_names: Vec<String> = Vec::new();
         let root = source
             .parent()
             .ok_or_else(|| refuse("invalid runtime workspace"))?;
@@ -1424,30 +1432,73 @@ impl AndroidRuntimePlan {
             Some((_, min_sdk, roots)) if *min_sdk < 28 => roots.clone(),
             _ => BTreeSet::new(),
         };
+        // Per-build renamed stub classes: derived from the same
+        // local build material as the opaque asset names
+        // (derivation constants + build identity), so manifest,
+        // stub Smali and guard provider agree without any name
+        // table shipping. `NativeShield` stays the fixed JNI
+        // anchor (see `StubClassNames` docs).
+        let stub_names = {
+            let identity = BuildIdentity::new(&self.image.application_id, &self.image.build_id)
+                .map_err(|_| refuse("invalid runtime build identity"))?;
+            let constants = zeroize::Zeroizing::new(self.derivation_build_constants()?);
+            let name_key = derive_asset_name_key(&constants, &identity)
+                .map_err(|_| refuse("stub class name derivation failed"))?;
+            stub_class_names(&name_key, &identity)
+        };
+        // A renamed descriptor already present in the input DEX
+        // set would collide with an app class: refuse, never
+        // silently shadow it (56-bit package, so this is a
+        // fail-closed formality, not an expected path).
+        for (_, descriptor) in stub_names.descriptor_renames() {
+            if self.units.iter().any(|unit| {
+                unit.bytes
+                    .windows(descriptor.len())
+                    .any(|window| window == descriptor.as_bytes())
+            }) {
+                return Err(refuse(
+                    "renamed stub class collides with a class in the input DEX set",
+                ));
+            }
+        }
         let (mut replacements, exempt_smali, exempt_descriptors) =
             self.rewrite_units(tools, root, &launcher_roots)?;
         let helper = root.join("runtime-helper");
         fs::create_dir_all(helper.join("dev/nexora/shield"))?;
+        // Write one renamed stub class: legacy-authored Smali
+        // renamed to the per-build names, laid out by the
+        // renamed package path the assembler expects.
+        let write_stub = |binary_name: &str, source: &str| -> Result<()> {
+            let path = helper.join(StubClassNames::smali_path(binary_name));
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(
+                path,
+                rename_stub_smali(&runtime_smali::ordered_methods(source), &stub_names),
+            )?;
+            Ok(())
+        };
         fs::write(
             helper.join("dev/nexora/shield/NativeShield.smali"),
-            runtime_smali::ordered_methods(&runtime_smali::helper(&fingerprint)),
+            rename_stub_smali(
+                &runtime_smali::ordered_methods(&runtime_smali::helper(&fingerprint)),
+                &stub_names,
+            ),
         )?;
         if self.packed.is_some() {
             // Mechanism A: the factory lives in the stub DEX, next
             // to the provider, and the manifest names it below.
-            fs::write(
-                helper.join("dev/nexora/shield/PackedComponentFactory.smali"),
-                runtime_smali::ordered_methods(&runtime_smali::component_factory()),
+            write_stub(
+                &stub_names.component_factory,
+                &runtime_smali::component_factory(),
             )?;
             // Round 11 Fase E, crash-catcher (Pedro's Redmi 14C,
             // 2026-12-10): the catcher lives in the stub DEX next
             // to the factory, so it can be installed before the
             // load runs and record an uncaught boot exception
             // that no diagnostic file would otherwise capture.
-            fs::write(
-                helper.join("dev/nexora/shield/CrashCatcher.smali"),
-                runtime_smali::ordered_methods(&runtime_smali::crash_catcher()),
-            )?;
+            write_stub(&stub_names.crash_catcher, &runtime_smali::crash_catcher())?;
             // Mechanism D: the exempted classes assemble into the
             // stub DEX with the helper, in the clear — their code is
             // not protected on 24–27, and the evidence says so.
@@ -1460,23 +1511,17 @@ impl AndroidRuntimePlan {
             }
         }
         if self.guard.is_some() {
-            fs::write(
-                helper.join("dev/nexora/shield/NexoraProvider.smali"),
-                runtime_smali::ordered_methods(&runtime_smali::provider()),
-            )?;
+            write_stub(&stub_names.provider, &runtime_smali::provider())?;
             // Fase 1 Grupo 2, R7: the secure-window callbacks
             // live in the stub DEX next to the provider;
             // NativeShield.install registers them only when the
             // verified manifest records R7 as applied.
-            fs::write(
-                helper.join("dev/nexora/shield/SecureWindowCallbacks.smali"),
-                runtime_smali::ordered_methods(&runtime_smali::secure_window()),
-            )?;
+            write_stub(&stub_names.secure_window, &runtime_smali::secure_window())?;
         }
         if !self.assets.is_empty() {
-            fs::write(
-                helper.join("dev/nexora/shield/ResourceInputStream.smali"),
-                runtime_smali::ordered_methods(include_str!("runtime_resource_stream.smali")),
+            write_stub(
+                &stub_names.resource_stream,
+                include_str!("runtime_resource_stream.smali"),
             )?;
         }
         // Packed lane (round 4, data-protection): every transformed DEX
@@ -1496,8 +1541,11 @@ impl AndroidRuntimePlan {
                 .as_ref()
                 .map(|(bytes, _, _)| bytes)
                 .ok_or_else(|| refuse("missing Android manifest"))?;
-            let staged_manifest =
-                set_application_name(manifest_bytes, STUB_APPLICATION_BINARY_NAME)?;
+            let staged_manifest = set_application_name_named(
+                manifest_bytes,
+                &stub_names.application,
+                &stub_names.delegate_application_meta_key,
+            )?;
             // Round 11 Paso 0, mechanism A: the manifest names the
             // stub component factory, so the system instantiates the
             // manifest's components from the packed DEX on API 28+.
@@ -1521,10 +1569,11 @@ impl AndroidRuntimePlan {
                 }
                 None | Some(_) => None,
             };
-            let staged_manifest = set_app_component_factory(
+            let staged_manifest = set_app_component_factory_named(
                 &staged_manifest,
-                STUB_COMPONENT_FACTORY_BINARY_NAME,
+                &stub_names.component_factory,
                 delegate.as_deref(),
+                &stub_names.delegate_component_factory_meta_key,
             )?;
             component_factory_delegate = delegate;
             replacements.insert("AndroidManifest.xml".into(), staged_manifest);
@@ -1577,14 +1626,8 @@ impl AndroidRuntimePlan {
                 }
                 packed_units += 1;
             }
-            fs::write(
-                helper.join("dev/nexora/shield/PackedApplication.smali"),
-                delivery.stub_application_smali.as_bytes(),
-            )?;
-            fs::write(
-                helper.join("dev/nexora/shield/PackedDexLoader.smali"),
-                delivery.loader_smali.as_bytes(),
-            )?;
+            write_stub(&stub_names.application, &delivery.stub_application_smali)?;
+            write_stub(&stub_names.loader, &delivery.loader_smali)?;
         }
         let helper_bytes = assemble_verified(
             tools,
@@ -1664,6 +1707,10 @@ impl AndroidRuntimePlan {
                         .unwrap_or_else(|| native_container_asset_name(abi));
                     additions.insert(asset.clone(), packed.bytes);
                     for info in &packed.entries {
+                        sealed_library_names.push(info.soname.clone());
+                        if let Some(base) = info.entry.rsplit('/').next() {
+                            sealed_library_names.push(base.to_owned());
+                        }
                         deletions.insert(info.entry.clone());
                         if let Some(record) = foreign_libraries
                             .iter_mut()
@@ -1680,7 +1727,13 @@ impl AndroidRuntimePlan {
                 }
             }
         }
-        self.add_guard(&mut replacements, &mut additions, &deletions)?;
+        self.add_guard(
+            &mut replacements,
+            &mut additions,
+            &deletions,
+            &stub_names,
+            &sealed_library_names,
+        )?;
         self.context.verify_input_unchanged()?;
         rewrite_with_additions_and_deletions(
             &source,
@@ -2705,9 +2758,11 @@ pub fn foreign_native_libraries(path: &Path) -> Result<Vec<ForeignNativeLibrary>
 /// plaintext digest and size, ELF class/machine, SONAME,
 /// `DT_NEEDED`); selected (protected) libraries must be ABSENT from
 /// `lib/` and present, in load order, in their per-ABI native
-/// container, whose cleartext directory must match the evidence
-/// record for record — plaintext digest and size, ciphertext
-/// digest, SONAME, `DT_NEEDED`. The selection reason, the suggested
+/// container, whose cleartext skeleton (blob count, lengths and
+/// ciphertext digests in load order) must match the evidence
+/// record for record; the directory itself is sealed and its
+/// plaintext digest/SONAME/`DT_NEEDED` truth is verified at pack
+/// time and at runtime, not here. The selection reason, the suggested
 /// classification and the full-graph load-order index are
 /// evidence-only fields (they describe the protect-time decision,
 /// not bytes in the final APK) and are not compared against the
@@ -2814,34 +2869,38 @@ pub fn verify_foreign_libraries(apk: &Path, expected: &[ForeignNativeLibrary]) -
         // (each ≤ 64 MiB by the inventory cap); the cap only
         // bounds the host read, the digests below do the proving.
         let bytes = read_decoded_entry(apk, entry, 512 * 1024 * 1024)?;
-        let parsed = parse_native_container(&bytes)
+        // The directory is sealed: host verification pins the
+        // cleartext skeleton (entry count, blob ranges and
+        // ciphertext digests in load order) against the staged
+        // evidence. The digests pin the exact sealed blobs
+        // staging produced for this ABI; entry/SONAME/plaintext
+        // truth is inside the sealed directory, opened at pack
+        // time (round-trip proof) and at runtime before loading.
+        let skeleton = parse_native_container_skeleton(&bytes)
             .map_err(|error| refuse(&format!("{mismatch} ({error})")))?;
-        if parsed.abi != *abi || parsed.entries.len() != records.len() {
+        if skeleton.blob_ranges.len() != records.len() {
             return Err(refuse(mismatch));
         }
-        // The directory order must be the expected selected
+        // The skeleton order must be the expected selected
         // subsequence of the full-graph load order.
         let mut ordered: Vec<&ForeignNativeLibrary> = records.clone();
         ordered.sort_by_key(|record| record.load_order_index.unwrap_or(u32::MAX));
-        for ((info, expected_record), (start, end)) in
-            parsed.entries.iter().zip(&ordered).zip(&parsed.blob_ranges)
+        for ((digest, expected_record), (start, end)) in skeleton
+            .ciphertext_sha256
+            .iter()
+            .zip(&ordered)
+            .zip(&skeleton.blob_ranges)
         {
             // The ciphertext digest is recomputed over the blob
             // bytes themselves — hashing ciphertext is not
             // decrypting, and it is what pins the sealed bytes to
             // the evidence (a flipped ciphertext byte fails here
-            // even though the directory still parses).
-            if sha256(&bytes[*start..*end]) != info.ciphertext_sha256 {
+            // even though the skeleton still parses).
+            if sha256(&bytes[*start..*end]) != *digest {
                 return Err(refuse(mismatch));
             }
-            if info.entry != expected_record.entry
-                || info.abi != expected_record.abi
-                || info.soname != expected_record.soname
-                || hex_lower(&info.plaintext_sha256) != expected_record.sha256
-                || info.plaintext_len != expected_record.size_bytes
-                || expected_record.ciphertext_sha256.as_deref()
-                    != Some(hex_lower(&info.ciphertext_sha256).as_str())
-                || info.dt_needed != expected_record.dt_needed
+            if expected_record.abi != *abi
+                || expected_record.ciphertext_sha256.as_deref() != Some(hex_lower(digest).as_str())
                 || expected_record.container_entry.as_deref() != Some(asset.as_str())
             {
                 return Err(refuse(mismatch));
@@ -3658,6 +3717,10 @@ fn v1_refusal_reason(
             EligibilityReason::WideValueUnsupported { block_start } => format!(
                 "method uses wide (64-bit) values from block {block_start} (long/double are outside the VM contract)"
             ),
+            EligibilityReason::FloatValueUnsupported => {
+                "method uses float/double values (no float value type in the VM contract)"
+                    .to_owned()
+            }
             EligibilityReason::MalformedIr(detail) => {
                 format!("method IR construction failed: {detail}")
             }

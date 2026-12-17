@@ -65,7 +65,6 @@ const FIXTURE_LITERALS: [&str; 3] = [
     "Welcome to the Nexora Shield fixture",
     "fixture-token",
 ];
-const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 const KEY_MARKERS: [&[u8]; 4] = [b"key_share", b"share_a", b"share_b", b"root_key"];
 /// Generous per-entry decode budget for the key-material sweep.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
@@ -172,14 +171,58 @@ fn launcher_exempt_classes(report: &Path) -> Vec<String> {
 /// except the classes the run's evidence records as launcher-exempt
 /// (mechanism D, see `launcher_exempt_classes`): those ship unpacked
 /// in the stub DEX by design on minSdk < 28, and only exactly those
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 /// are permitted.
 fn assert_stub_dex(stub_dex: &[u8], exempt_classes: &[String]) {
-    assert!(
-        stub_dex
-            .windows(STUB_CLASS.len())
-            .any(|window| window == STUB_CLASS.as_bytes()),
-        "stub PackedApplication missing from output classes.dex"
-    );
+    let _stub_application = renamed_stub_application(stub_dex);
     for class in FIXTURE_CLASSES {
         if exempt_classes.iter().any(|exempt| exempt == class) {
             continue;

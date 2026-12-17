@@ -530,10 +530,12 @@ dependencies = [
 name = "nexora-shield-vm"
 version = "1.0.0"
 dependencies = [
+ "nexora-shield-crypto",
  "nexora-shield-dex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]

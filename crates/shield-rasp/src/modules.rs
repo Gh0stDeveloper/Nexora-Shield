@@ -67,6 +67,7 @@ use crate::frida::{
     detect_writable_executable_mapping, parse_tracer_pid, FridaObservation,
 };
 use crate::hook::{HookInjectionEvaluator, HookInjectionObservation};
+use crate::memory_scan::evaluate_memory_scan;
 use crate::modified_system::{ModifiedSystemEvaluator, ModifiedSystemObservation};
 use crate::policy::{CompiledPolicy, PolicyMode};
 use crate::ptrace::{SelfPtraceEvaluator, SelfPtraceObservation};
@@ -219,6 +220,12 @@ pub struct ModuleObservation {
     pub signed_libraries: Vec<String>,
     /// Overlay observation (R7).
     pub overlay: OverlayObservation,
+    /// Temporal behavior signals from the collector's
+    /// [`crate::BehaviorTracker`] (late tracer, late unknown
+    /// executable mapping, anonymous-exec growth), attributed
+    /// to R2. Empty at the startup baseline and whenever the
+    /// collector does not track behavior.
+    pub behavioral_delta: Vec<RaspSignal>,
 }
 
 /// One fired signal in the local evidence record: which module
@@ -686,6 +693,13 @@ fn evaluate_r2(observation: &ModuleObservation) -> Vec<RaspSignal> {
         &observation.procfs,
         &observation.signed_libraries,
     ));
+    // Anti memory-scanning: foreign /proc/<pid>/mem fds, known
+    // memory-editor processes/libraries, executable code from
+    // shared storage, preload environment.
+    signals.extend(evaluate_memory_scan(&observation.procfs));
+    // Temporal behavior: what changed since the startup
+    // baseline (collector-tracked), under the same R2 response.
+    signals.extend(observation.behavioral_delta.iter().cloned());
     signals
 }
 
@@ -921,6 +935,58 @@ mod tests {
             Some(ModuleResponse::Notify)
         );
         assert_eq!(config.response_for(RaspModule::R3), None);
+    }
+
+    #[test]
+    fn r2_memory_scan_and_behavioral_delta_deny_under_close() {
+        // A memory scanner's foreign /proc/<pid>/mem fd plus a
+        // temporal late-tracer delta, both attributed to R2.
+        let observation = ModuleObservation {
+            procfs: FridaObservation {
+                maps_text: "7f000000-7f001000 r-xp 00000000 00:00 0 /system/lib64/libc.so\n"
+                    .to_owned(),
+                status_text: "TracerPid:\t0\n".to_owned(),
+                fd_targets: vec!["/proc/4242/mem".to_owned()],
+                ..FridaObservation::default()
+            },
+            behavioral_delta: vec![RaspSignal::new(
+                "behavior.late_tracer_attached",
+                SignalCategory::HookInjection,
+                SignalSeverity::Critical,
+                EvidenceStrength::Definitive,
+                SignalSource::LinuxProcfs,
+                "a tracer attached after the startup baseline",
+            )],
+            ..ModuleObservation::default()
+        };
+        let close = evaluate_modules(
+            &config(&[(RaspModule::R2, ModuleResponse::Close)]),
+            &policy(),
+            &observation,
+        );
+        let codes: Vec<&str> = close
+            .evidence
+            .signals
+            .iter()
+            .map(|signal| signal.code.as_str())
+            .collect();
+        assert!(codes.contains(&"memory.foreign_mem_fd_open"), "{codes:?}");
+        assert!(
+            codes.contains(&"behavior.late_tracer_attached"),
+            "{codes:?}"
+        );
+        assert!(close
+            .evidence
+            .signals
+            .iter()
+            .all(|signal| signal.module == "r2"));
+        assert!(close.decision.poison_key);
+        assert!(close.decision.deny_operation);
+
+        // Without R2 selected neither vector runs.
+        let off = evaluate_modules(&config(&[]), &policy(), &observation);
+        assert!(off.signals.is_empty());
+        assert!(!off.decision.deny_operation);
     }
 
     #[test]

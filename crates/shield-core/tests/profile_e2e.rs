@@ -299,6 +299,55 @@ fn entry_names(apk: &Path) -> Vec<String> {
     zip.entries.iter().map(|entry| entry.name.clone()).collect()
 }
 
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 fn read_entry(apk: &Path, name: &str) -> Vec<u8> {
     let zip = read_zip_directory(apk).expect("read ZIP directory");
     let entry = zip
@@ -856,10 +905,7 @@ fn profile_e2e_hardened_packed_lane() {
         );
     }
     let stub_dex = read_entry(&output, "classes.dex");
-    assert!(
-        contains(&stub_dex, "Ldev/nexora/shield/PackedApplication;"),
-        "stub PackedApplication missing from the Hardened output classes.dex"
-    );
+    let stub_application = renamed_stub_application(&stub_dex);
 
     // 2. The runtime `.so` is present for the input ABI, and the
     // manifest names the stub. (PINNED: the `.so` ships even though
@@ -872,8 +918,12 @@ fn profile_e2e_hardened_packed_lane() {
     );
     let manifest = read_entry(&output, "AndroidManifest.xml");
     assert!(
-        manifest_contains(&manifest, STUB_BINARY_NAME),
-        "Hardened output manifest does not name the stub PackedApplication"
+        manifest_contains(&manifest, &stub_application),
+        "Hardened output manifest does not name the renamed stub Application"
+    );
+    assert!(
+        !manifest_contains(&manifest, STUB_BINARY_NAME),
+        "Hardened output manifest still names the legacy stub PackedApplication"
     );
 
     // 3. Evidence: the profile asked for is the profile applied —

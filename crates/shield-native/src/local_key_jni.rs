@@ -19,12 +19,14 @@ use jni::{
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn reject(env: &mut JNIEnv<'_>) {
+    // The one opaque runtime error; any pending platform
+    // exception is cleared so its message cannot name a cause.
     if env.exception_check().unwrap_or(true) {
-        return;
+        let _ = env.exception_clear();
     }
     let _ = env.throw_new(
         "java/lang/SecurityException",
-        crate::obfuscated_messages::MSG_RUNTIME_REJECTED.decode_str(),
+        crate::error::OPAQUE_RUNTIME_ERROR,
     );
 }
 

@@ -1,4 +1,4 @@
-use super::{image, reject, reject_with_detail};
+use super::{image, reject};
 use crate::memory_guard::{
     decide_capture, grave_signal, heartbeat_degraded, parse_executable_regions, terminate_process,
     watchdog_collection_failed, watchdog_tick, CaptureAction, Heartbeat, MemoryEvidence,
@@ -26,10 +26,10 @@ use nexora_shield_integrity::{
     CertificateObservation, ModuleResponse, PackageObservation, Sha256Digest, ValidationMode,
 };
 use nexora_shield_rasp::{
-    is_dbus_auth_rejection, parse_listening_sockets, DebugObservation, EmulatorObservation,
-    FridaObservation, HookInjectionObservation, ModuleEvidence, ModuleObservation, PolicyMode,
-    ProcessObservation, RaspModule, RiskLevel, TempArtifact, FRIDA_CLUSTER_PORT,
-    FRIDA_DEFAULT_PORT, FRIDA_SERVER_PATHS, XPOSED_ARTIFACT_PATHS,
+    is_dbus_auth_rejection, parse_listening_sockets, BehaviorTracker, DebugObservation,
+    EmulatorObservation, FridaObservation, HookInjectionObservation, ModuleEvidence,
+    ModuleObservation, PolicyMode, ProcessObservation, RaspModule, RiskLevel, TempArtifact,
+    FRIDA_CLUSTER_PORT, FRIDA_DEFAULT_PORT, FRIDA_SERVER_PATHS, XPOSED_ARTIFACT_PATHS,
 };
 use std::{
     io::{Read, Write},
@@ -251,6 +251,10 @@ pub(super) fn check(env: &mut JNIEnv<'_>) -> Result<()> {
         }
     }
     let outcome = decision(env, guard)?;
+    harden_against_memory_scan(
+        guard,
+        outcome.evidence.policy_mode == PolicyMode::ReportOnly,
+    );
     let decision = &outcome.decision;
     // Fase 1 Grupo 2 response semantics: a module `Close`
     // poisons the derivation AND denies the operation; a
@@ -810,6 +814,9 @@ fn watchdog_tick_once(index: usize) {
         }
         Err(_) => watchdog_collection_failed(tick),
     };
+    // Re-assert the non-dumpable hardening: injected code that
+    // set it back buys at most one tick of scannability.
+    harden_against_memory_scan(active, false);
     apply_memory_tick(active, outcome);
     beat(active, index);
 }
@@ -941,24 +948,34 @@ fn collect_modified_system() -> nexora_shield_rasp::ModifiedSystemObservation {
     )
 }
 
-/// Signal codes of the last startup RASP denial, for the
-/// diagnostic startup exception (see `reject_with_detail`).
-/// Codes only — never mapping lines or paths. Cleared when
-/// `nx_start` consumes it, so a later generic failure never
-/// inherits a stale denial's codes.
-static STARTUP_DENY_CODES: Mutex<Option<String>> = Mutex::new(None);
+/// Temporal behavior tracker (R2): baseline at the first
+/// collection (startup), deltas on every later collection —
+/// watchdog ticks and protected uses alike. Process-lifetime
+/// state, like the guard itself.
+static BEHAVIOR_TRACKER: Mutex<BehaviorTracker> = Mutex::new(BehaviorTracker::new());
 
-fn record_startup_deny_codes(outcome: &nexora_shield_rasp::ModuleOutcome) {
-    let mut codes: Vec<&str> = Vec::new();
-    for signal in &outcome.evidence.signals {
-        if !codes.contains(&signal.code.as_str()) {
-            codes.push(signal.code.as_str());
-        }
+/// Anti-memory-scanning hardening: mark this process
+/// non-dumpable (`PR_SET_DUMPABLE = 0`). The kernel then denies
+/// `/proc/<pid>/mem`, `/proc/<pid>/maps` and ptrace attach to
+/// every non-root process — including same-uid scanners and
+/// memory editors — while this process's own `/proc/self`
+/// reads (maps, status, fds, the region hasher's
+/// `/proc/self/mem`) keep working. Honest limits: root ignores
+/// it, injected in-process code can set it back (hence the
+/// re-assertion on watchdog ticks and protected uses), the
+/// self-ptrace double-attach probe becomes inconclusive once
+/// set (it already treats non-dumpable as no-evidence), and
+/// crash dumps / `run-as` debugging stop working — which is
+/// why it is gated on a Grupo 3 memory module being applied
+/// and never runs in report-only mode. Applied only after the
+/// startup decision, so the startup probes run unhardened.
+#[allow(unsafe_code)]
+fn harden_against_memory_scan(active: &ActiveGuard, report_only: bool) {
+    if report_only || !active.memory.config.any_enabled() {
+        return;
     }
-    let detail = codes.join(",");
-    *STARTUP_DENY_CODES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
+    // PR_SET_DUMPABLE = 4.
+    let _ = unsafe { libc_prctl(4, 0) };
 }
 
 #[allow(unsafe_code)]
@@ -972,14 +989,10 @@ pub(crate) extern "system" fn nx_start(
     if let Ok(Ok(status)) = result {
         status
     } else {
-        let detail = STARTUP_DENY_CODES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match detail {
-            Some(detail) if !detail.is_empty() => reject_with_detail(&mut env, &detail),
-            _ => reject(&mut env),
-        }
+        // Startup denial is the one opaque error, like every
+        // other runtime failure: which check fired is evidence
+        // for the in-process record, never exception text.
+        reject(&mut env);
         -1
     }
 }
@@ -1018,7 +1031,6 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     );
     let _ = capture;
     if result.deny_operation {
-        record_startup_deny_codes(&outcome);
         return Err(RuntimeError::obfuscated(
             MSG_RASP_REQUIRES_REVERIFICATION_OR_DENIAL,
         ));
@@ -1028,6 +1040,10 @@ fn start(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<i32> {
     // mode without a server verdict does not boot
     // (fail-closed). A1 not applied asks nothing.
     a1_check(&active)?;
+    harden_against_memory_scan(
+        &active,
+        outcome.evidence.policy_mode == PolicyMode::ReportOnly,
+    );
     let watchdog = active.memory.config.watchdog_enabled();
     let level = match result.risk_level {
         RiskLevel::Clean => 0,
@@ -1246,6 +1262,7 @@ fn apply_capture(active: &ActiveGuard, grave: bool, report_only: bool) -> Captur
 /// agent in maps, and the `Debug` flags are still read at
 /// every protected use. That is the honest limit of the
 /// tick's debug view, not a second detector.
+#[allow(clippy::too_many_lines)] // one linear collection sequence, like collect_and_verify
 fn collect_observation(
     active: &ActiveGuard,
     connected: bool,
@@ -1353,6 +1370,31 @@ fn collect_observation(
             Vec::new()
         },
         signed_libraries: active.guard.signed_libraries.clone(),
+        // Anti memory-scanning (R2): the initial environment,
+        // for the LD_PRELOAD / LD_LIBRARY_PATH vectors.
+        // Fail-open like the rest of the behavioral collection.
+        environ_text: if r2_enabled {
+            std::fs::read("/proc/self/environ")
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(64 * 1024)]).into_owned()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
+    };
+    // Temporal behavior (R2): the first collection (startup)
+    // establishes the baseline; later collections report what
+    // changed — a tracer that attached mid-run, executable code
+    // mapped late from an unknown location, anonymous-exec
+    // growth. Builds without R2 track nothing.
+    let behavioral_delta = if r2_enabled {
+        BEHAVIOR_TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(&procfs, &active.guard.signed_libraries)
+    } else {
+        Vec::new()
     };
     Ok(ModuleObservation {
         debug,
@@ -1361,6 +1403,7 @@ fn collect_observation(
         procfs,
         modified_system: active.modified_system,
         signed_libraries: active.guard.signed_libraries.clone(),
+        behavioral_delta,
         ..ModuleObservation::default()
     })
 }

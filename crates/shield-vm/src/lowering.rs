@@ -1,17 +1,25 @@
 use crate::constant_pool::{ConstantPool, VmConstant};
 use crate::eligibility::{EligibilityAnalyzer, EligibilityPolicy};
 use crate::error::{Result, VmError};
-use crate::ir::{BranchCondition, VmExceptionHandler, VmInstruction, VmMethod, VmRegister};
-use nexora_shield_dex::{CodeItem, DexFile, Instruction, IrMethod, ReferenceKind};
+use crate::ir::{
+    ArrayKind, BinaryConstOp, BranchCondition, ConvertOp, LongOp, ShiftOp, VmExceptionHandler,
+    VmInstruction, VmMethod, VmRegister,
+};
+use nexora_shield_dex::{CodeItem, DexFile, Instruction, IrMethod, ReferenceKind, ACC_STATIC};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Lower DEX bytecode to the VM IR, gated by an eligibility policy.
 ///
-/// Use [`EligibilityPolicy::option_b`] for the expanded option-B
-/// envelope (calls, fields, exceptions, up to 256 registers) and
+/// Use [`EligibilityPolicy::v1_expanded`] for the expanded envelope
+/// (boolean/long/String values, arrays, objects, calls, fields,
+/// handlers, up to 256 registers) and
 /// [`EligibilityPolicy::o1_narrow`] to reproduce the O1 experimental
 /// recipe. Lowering itself never consults key material: the output is
-/// plaintext VM IR.
+/// plaintext VM IR (seal it with `EncryptedVmProgram` to ship it
+/// encrypted). Wide (`long`) values occupy one VM register: the
+/// second DEX register of a wide pair is never read, parameter
+/// registers skip it, and call/filled-array argument lists are
+/// compressed to one register per wide argument.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DexLowerer;
 
@@ -77,11 +85,14 @@ impl DexLowerer {
             )?);
         }
 
-        let handlers = lower_handlers(dex, code, &offset_to_pc)?;
-        let parameter_start = code.registers_size.saturating_sub(code.ins_size);
-        let parameter_registers = (parameter_start..code.registers_size)
-            .map(VmRegister)
-            .collect::<Vec<_>>();
+        let mut handlers = lower_handlers(dex, code, &offset_to_pc)?;
+        let parameter_registers = parameter_registers(dex, method_idx, code);
+        // A `boolean`-returning method keeps its result in an int
+        // register in DEX; convert in place before each return so
+        // callers receive a real `VmValue::Bool`.
+        if return_descriptor(dex, method_idx) == Some("Z") {
+            convert_boolean_returns(&mut instructions, &mut handlers);
+        }
 
         let method = VmMethod {
             method_idx,
@@ -108,21 +119,15 @@ fn collect_compound_instruction_metadata(
             metadata.skip_offsets.insert(instruction.offset);
         }
 
-        if !matches!(instruction.opcode, 0x6e..=0x72 | 0x74..=0x78) {
+        if !matches!(instruction.opcode, 0x24 | 0x25 | 0x6e..=0x72 | 0x74..=0x78) {
             continue;
         }
 
         let next = executable.get(index + 1).copied();
         let destination = match next {
-            Some(next) if matches!(next.opcode, 0x0a | 0x0c) => {
+            Some(next) if matches!(next.opcode, 0x0a..=0x0c) => {
                 metadata.skip_offsets.insert(next.offset);
                 Some(VmRegister(register_a8(code, next.offset)?))
-            }
-            Some(next) if next.opcode == 0x0b => {
-                return Err(VmError::UnsupportedDexOpcode {
-                    offset: next.offset,
-                    opcode: next.opcode,
-                });
             }
             _ => None,
         };
@@ -149,17 +154,20 @@ fn lower_instruction(
 
     match instruction.opcode {
         0x00 => Ok(VmInstruction::Nop),
-        0x01 | 0x07 => Ok(VmInstruction::Move { dst: a4, src: b4 }),
-        0x02 | 0x08 => Ok(VmInstruction::Move {
+        // move / move-wide / move-object: one VM register holds the
+        // whole value, wide pairs included.
+        0x01 | 0x04 | 0x07 => Ok(VmInstruction::Move { dst: a4, src: b4 }),
+        0x02 | 0x05 | 0x08 => Ok(VmInstruction::Move {
             dst: a8,
             src: VmRegister(code_unit(code, instruction.offset + 1)?),
         }),
-        0x03 | 0x09 => Ok(VmInstruction::Move {
+        0x03 | 0x06 | 0x09 => Ok(VmInstruction::Move {
             dst: VmRegister(code_unit(code, instruction.offset + 1)?),
             src: VmRegister(code_unit(code, instruction.offset + 2)?),
         }),
         0x0e => Ok(VmInstruction::ReturnVoid),
-        0x0f | 0x11 => Ok(VmInstruction::Return { src: a8 }),
+        // return / return-wide / return-object
+        0x0f..=0x11 => Ok(VmInstruction::Return { src: a8 }),
         0x12..=0x15 => {
             let value = decode_int_constant(code, instruction)?;
             let constant = constants.intern(VmConstant::Int(value))?;
@@ -167,6 +175,11 @@ fn lower_instruction(
                 dst: a8_or_a4(instruction.opcode, a8, a4),
                 constant,
             })
+        }
+        0x16..=0x19 => {
+            let value = decode_long_constant(code, instruction)?;
+            let constant = constants.intern(VmConstant::Long(value))?;
+            Ok(VmInstruction::LoadConst { dst: a8, constant })
         }
         0x1a | 0x1b => {
             let index = reference_index(instruction, ReferenceKind::String, "string")?;
@@ -188,7 +201,63 @@ fn lower_instruction(
             let constant = constants.intern(VmConstant::Type(value.to_owned()))?;
             Ok(VmInstruction::LoadConst { dst: a8, constant })
         }
+        0x1f => Ok(VmInstruction::CheckCast {
+            src: a8,
+            type_const: type_const(dex, instruction, constants)?,
+        }),
+        0x20 => Ok(VmInstruction::InstanceOf {
+            dst: a4,
+            src: b4,
+            type_const: type_const(dex, instruction, constants)?,
+        }),
+        0x21 => Ok(VmInstruction::ArrayLength { dst: a4, array: b4 }),
+        0x22 => Ok(VmInstruction::NewInstance {
+            dst: a8,
+            type_const: type_const(dex, instruction, constants)?,
+        }),
+        0x23 => Ok(VmInstruction::NewArray {
+            dst: a4,
+            size: b4,
+            type_const: type_const(dex, instruction, constants)?,
+        }),
+        0x24 | 0x25 => {
+            let type_const = type_const(dex, instruction, constants)?;
+            let registers = if instruction.opcode == 0x24 {
+                invoke_35c_registers(code, instruction.offset)?
+            } else {
+                invoke_range_registers(code, instruction.offset)?
+            };
+            let descriptor = match constants.get(type_const) {
+                Ok(VmConstant::Type(name)) => name.clone(),
+                _ => String::new(),
+            };
+            let args = if descriptor == "[J" {
+                compress_wide_registers(&registers)
+            } else {
+                registers
+            };
+            Ok(VmInstruction::FilledNewArray {
+                dst: call_destinations
+                    .get(&instruction.offset)
+                    .copied()
+                    .flatten()
+                    .ok_or(VmError::UnsupportedDexOpcode {
+                        offset: instruction.offset,
+                        opcode: instruction.opcode,
+                    })?,
+                type_const,
+                args,
+            })
+        }
         0x27 => Ok(VmInstruction::Throw { src: a8 }),
+        0x31 => {
+            let second = code_unit(code, instruction.offset + 1)?;
+            Ok(VmInstruction::CompareLong {
+                dst: a8,
+                left: VmRegister(second & 0x00ff),
+                right: VmRegister(second >> 8),
+            })
+        }
         0x28..=0x2a => Ok(VmInstruction::Jump {
             target: branch_target(instruction, offset_to_pc)?,
         }),
@@ -204,6 +273,24 @@ fn lower_instruction(
             right: None,
             target: branch_target(instruction, offset_to_pc)?,
         }),
+        0x44..=0x4a => {
+            let second = code_unit(code, instruction.offset + 1)?;
+            Ok(VmInstruction::ArrayLoad {
+                dst: a8,
+                array: VmRegister(second & 0x00ff),
+                index: VmRegister(second >> 8),
+                kind: array_kind(instruction.opcode - 0x44),
+            })
+        }
+        0x4b..=0x51 => {
+            let second = code_unit(code, instruction.offset + 1)?;
+            Ok(VmInstruction::ArrayStore {
+                src: a8,
+                array: VmRegister(second & 0x00ff),
+                index: VmRegister(second >> 8),
+                kind: array_kind(instruction.opcode - 0x4b),
+            })
+        }
         0x52..=0x58 => Ok(VmInstruction::LoadField {
             dst: a4,
             object: Some(b4),
@@ -230,7 +317,11 @@ fn lower_instruction(
                 .copied()
                 .flatten(),
             method: reference_index(instruction, ReferenceKind::Method, "method")?,
-            args: invoke_35c_registers(code, instruction.offset)?,
+            args: call_args(
+                dex,
+                instruction,
+                invoke_35c_registers(code, instruction.offset)?,
+            ),
         }),
         0x74..=0x78 => Ok(VmInstruction::Call {
             dst: call_destinations
@@ -238,16 +329,57 @@ fn lower_instruction(
                 .copied()
                 .flatten(),
             method: reference_index(instruction, ReferenceKind::Method, "method")?,
-            args: invoke_range_registers(code, instruction.offset)?,
+            args: call_args(
+                dex,
+                instruction,
+                invoke_range_registers(code, instruction.offset)?,
+            ),
         }),
         0x7b => Ok(VmInstruction::Neg { dst: a4, src: b4 }),
-        0x90..=0x97 => {
+        0x7c => Ok(VmInstruction::LongNeg { dst: a4, src: b4 }),
+        0x7d | 0x7e => Ok(VmInstruction::Not { dst: a4, src: b4 }),
+        0x81 => Ok(VmInstruction::Convert {
+            operation: ConvertOp::LongToInt,
+            dst: a4,
+            src: b4,
+        }),
+        0x8c..=0x8f => Ok(VmInstruction::Convert {
+            operation: match instruction.opcode {
+                0x8c => ConvertOp::IntToLong,
+                0x8d => ConvertOp::IntToByte,
+                0x8e => ConvertOp::IntToChar,
+                _ => ConvertOp::IntToShort,
+            },
+            dst: a4,
+            src: b4,
+        }),
+        0x90..=0xa5 => {
             let second = code_unit(code, instruction.offset + 1)?;
             let left = VmRegister(second & 0x00ff);
             let right = VmRegister(second >> 8);
             lower_binary(instruction.opcode, a8, left, right)
         }
-        0xb0..=0xb7 => lower_binary(instruction.opcode, a4, a4, b4),
+        0xb0..=0xc5 => lower_binary(instruction.opcode, a4, a4, b4),
+        0xd0..=0xd7 => {
+            // binop/lit16: A dst, B src, literal i16 in next unit.
+            let literal = code_unit(code, instruction.offset + 1)?;
+            Ok(VmInstruction::BinaryConst {
+                operation: binary_const_op(instruction.opcode - 0xd0),
+                dst: a4,
+                src: b4,
+                constant: i32::from(i16::from_le_bytes(literal.to_le_bytes())),
+            })
+        }
+        0xd8..=0xe2 => {
+            // binop/lit8: AA dst, BB src, CC literal i8.
+            let second = code_unit(code, instruction.offset + 1)?;
+            Ok(VmInstruction::BinaryConst {
+                operation: binary_const_op(instruction.opcode - 0xd8),
+                dst: a8,
+                src: VmRegister(second & 0x00ff),
+                constant: i32::from(i8::from_le_bytes([(second >> 8) as u8])),
+            })
+        }
         opcode => Err(VmError::UnsupportedDexOpcode {
             offset: instruction.offset,
             opcode,
@@ -261,7 +393,7 @@ fn lower_binary(
     left: VmRegister,
     right: VmRegister,
 ) -> Result<VmInstruction> {
-    let normalized = if (0xb0..=0xb7).contains(&opcode) {
+    let normalized = if (0xb0..=0xc5).contains(&opcode) {
         opcode - 0x20
     } else {
         opcode
@@ -275,6 +407,34 @@ fn lower_binary(
         0x95 => VmInstruction::And { dst, left, right },
         0x96 => VmInstruction::Or { dst, left, right },
         0x97 => VmInstruction::Xor { dst, left, right },
+        0x98..=0x9a => VmInstruction::IntShift {
+            operation: match normalized {
+                0x98 => ShiftOp::Shl,
+                0x99 => ShiftOp::Shr,
+                _ => ShiftOp::Ushr,
+            },
+            dst,
+            left,
+            right,
+        },
+        0x9b..=0xa5 => VmInstruction::LongBinary {
+            operation: match normalized {
+                0x9b => LongOp::Add,
+                0x9c => LongOp::Sub,
+                0x9d => LongOp::Mul,
+                0x9e => LongOp::Div,
+                0x9f => LongOp::Rem,
+                0xa0 => LongOp::And,
+                0xa1 => LongOp::Or,
+                0xa2 => LongOp::Xor,
+                0xa3 => LongOp::Shl,
+                0xa4 => LongOp::Shr,
+                _ => LongOp::Ushr,
+            },
+            dst,
+            left,
+            right,
+        },
         _ => {
             return Err(VmError::UnsupportedDexOpcode { offset: 0, opcode });
         }
@@ -502,4 +662,227 @@ fn code_unit(code: &CodeItem, offset: u32) -> Result<u16> {
             offset,
             opcode: 0xff,
         })
+}
+
+fn type_const(
+    dex: &DexFile,
+    instruction: &Instruction,
+    constants: &mut ConstantPool,
+) -> Result<u16> {
+    let index = reference_index(instruction, ReferenceKind::Type, "type")?;
+    let descriptor = dex
+        .type_descriptor(index)
+        .ok_or(VmError::InvalidDexReference {
+            offset: instruction.offset,
+            expected: "valid type",
+        })?;
+    constants.intern(VmConstant::Type(descriptor.to_owned()))
+}
+
+const fn array_kind(offset: u8) -> ArrayKind {
+    match offset {
+        0 => ArrayKind::Int,
+        1 => ArrayKind::Long,
+        2 => ArrayKind::Object,
+        3 => ArrayKind::Bool,
+        4 => ArrayKind::Byte,
+        5 => ArrayKind::Char,
+        _ => ArrayKind::Short,
+    }
+}
+
+const fn binary_const_op(offset: u8) -> BinaryConstOp {
+    match offset {
+        0 => BinaryConstOp::Add,
+        1 => BinaryConstOp::Rsub,
+        2 => BinaryConstOp::Mul,
+        3 => BinaryConstOp::Div,
+        4 => BinaryConstOp::Rem,
+        5 => BinaryConstOp::And,
+        6 => BinaryConstOp::Or,
+        7 => BinaryConstOp::Xor,
+        8 => BinaryConstOp::Shl,
+        9 => BinaryConstOp::Shr,
+        _ => BinaryConstOp::Ushr,
+    }
+}
+
+fn decode_long_constant(code: &CodeItem, instruction: &Instruction) -> Result<i64> {
+    let unit = |delta: u32| code_unit(code, instruction.offset + delta).map(u64::from);
+    Ok(match instruction.opcode {
+        // const-wide/16: sign-extended i16.
+        0x16 => i64::from(i16::from_le_bytes(
+            code_unit(code, instruction.offset + 1)?.to_le_bytes(),
+        )),
+        // const-wide/32: sign-extended i32.
+        0x17 => {
+            let raw = unit(1)? | (unit(2)? << 16);
+            i64::from(i32::from_le_bytes(
+                u32::try_from(raw).unwrap_or(u32::MAX).to_le_bytes(),
+            ))
+        }
+        // const-wide: full i64.
+        0x18 => {
+            let raw = unit(1)? | (unit(2)? << 16) | (unit(3)? << 32) | (unit(4)? << 48);
+            i64::from_le_bytes(raw.to_le_bytes())
+        }
+        // const-wide/high16: i16 in the top bits.
+        0x19 => {
+            i64::from(i16::from_le_bytes(
+                code_unit(code, instruction.offset + 1)?.to_le_bytes(),
+            )) << 48
+        }
+        opcode => {
+            return Err(VmError::UnsupportedDexOpcode {
+                offset: instruction.offset,
+                opcode,
+            });
+        }
+    })
+}
+
+fn return_descriptor(dex: &DexFile, method_idx: u32) -> Option<&str> {
+    let method = dex.methods.get(method_idx as usize)?;
+    let proto = dex.protos.get(usize::from(method.proto_idx))?;
+    dex.type_descriptor(proto.return_type_idx)
+}
+
+/// Parameter registers with wide pairs compressed: a `long`
+/// parameter arrives in one VM register (its first DEX register);
+/// the second DEX register of the pair is skipped. `this` (instance
+/// methods) is included first. Falls back to the raw `ins_size`
+/// window when the proto does not account for it exactly.
+fn parameter_registers(dex: &DexFile, method_idx: u32, code: &CodeItem) -> Vec<VmRegister> {
+    let start = code.registers_size.saturating_sub(code.ins_size);
+    let raw = || {
+        (start..code.registers_size)
+            .map(VmRegister)
+            .collect::<Vec<_>>()
+    };
+    let Some(method) = dex.methods.get(method_idx as usize) else {
+        return raw();
+    };
+    let Some(proto) = dex.protos.get(usize::from(method.proto_idx)) else {
+        return raw();
+    };
+    let is_static = dex
+        .encoded_method(method_idx)
+        .is_some_and(|encoded| encoded.access_flags & ACC_STATIC != 0);
+    let mut registers = Vec::new();
+    let mut cursor = start;
+    if !is_static {
+        registers.push(VmRegister(cursor));
+        cursor = cursor.saturating_add(1);
+    }
+    for parameter in &proto.parameters {
+        registers.push(VmRegister(cursor));
+        let wide = matches!(dex.type_descriptor(u32::from(*parameter)), Some("J" | "D"));
+        cursor = cursor.saturating_add(if wide { 2 } else { 1 });
+    }
+    if cursor == code.registers_size {
+        registers
+    } else {
+        raw()
+    }
+}
+
+/// Compress a call argument register list: wide (`long`) arguments
+/// occupy two DEX registers but one VM value. The receiver of a
+/// non-static invoke is kept first. Unknown protos keep the raw
+/// list (the host then sees exactly the DEX registers).
+fn call_args(
+    dex: &DexFile,
+    instruction: &Instruction,
+    registers: Vec<VmRegister>,
+) -> Vec<VmRegister> {
+    let Some((ReferenceKind::Method, method_idx)) = instruction.reference else {
+        return registers;
+    };
+    let Some(method) = dex.methods.get(method_idx as usize) else {
+        return registers;
+    };
+    let Some(proto) = dex.protos.get(usize::from(method.proto_idx)) else {
+        return registers;
+    };
+    let is_static = matches!(instruction.opcode, 0x71 | 0x77);
+    let expected_slots = usize::from(!is_static)
+        + proto
+            .parameters
+            .iter()
+            .map(|parameter| {
+                usize::from(matches!(
+                    dex.type_descriptor(u32::from(*parameter)),
+                    Some("J" | "D")
+                )) + 1
+            })
+            .sum::<usize>();
+    if expected_slots != registers.len() {
+        return registers;
+    }
+    let mut args = Vec::with_capacity(proto.parameters.len() + usize::from(!is_static));
+    let mut cursor = 0_usize;
+    if !is_static {
+        args.push(registers[cursor]);
+        cursor += 1;
+    }
+    for parameter in &proto.parameters {
+        args.push(registers[cursor]);
+        cursor += if matches!(dex.type_descriptor(u32::from(*parameter)), Some("J" | "D")) {
+            2
+        } else {
+            1
+        };
+    }
+    args
+}
+
+/// Keep every second register (wide element pairs in
+/// `filled-new-array` of `[J`).
+fn compress_wide_registers(registers: &[VmRegister]) -> Vec<VmRegister> {
+    registers.iter().step_by(2).copied().collect()
+}
+
+/// Insert an in-place `IntToBool` conversion before every `Return`,
+/// remapping jump targets and handler ranges. A branch to a return
+/// lands on its conversion; handler ends move with their boundary.
+fn convert_boolean_returns(
+    instructions: &mut Vec<VmInstruction>,
+    handlers: &mut [crate::ir::VmExceptionHandler],
+) {
+    let mut new_pc = Vec::with_capacity(instructions.len() + 1);
+    let mut output = Vec::with_capacity(instructions.len() + 4);
+    for instruction in instructions.iter() {
+        new_pc.push(output.len());
+        if let VmInstruction::Return { src } = instruction {
+            output.push(VmInstruction::Convert {
+                operation: ConvertOp::IntToBool,
+                dst: *src,
+                src: *src,
+            });
+        }
+        output.push(instruction.clone());
+    }
+    new_pc.push(output.len());
+    for instruction in &mut output {
+        match instruction {
+            VmInstruction::Jump { target } | VmInstruction::Branch { target, .. } => {
+                if let Some(mapped) = new_pc.get(*target) {
+                    *target = *mapped;
+                }
+            }
+            _ => {}
+        }
+    }
+    for handler in handlers.iter_mut() {
+        if let Some(mapped) = new_pc.get(handler.start) {
+            handler.start = *mapped;
+        }
+        if let Some(mapped) = new_pc.get(handler.end) {
+            handler.end = *mapped;
+        }
+        if let Some(mapped) = new_pc.get(handler.target) {
+            handler.target = *mapped;
+        }
+    }
+    *instructions = output;
 }

@@ -122,8 +122,11 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     assert!(stub.contains("attachBaseContext"));
     assert!(stub.contains("PackedDexLoader;->loadPackedDex"));
     // `Class.forName` takes the binary name, never the descriptor:
-    // the descriptor form would never resolve at runtime.
-    assert!(stub.contains("com.example.MyApp"));
+    // the descriptor form would never resolve at runtime. The
+    // name ships reversed so the original package is not
+    // readable in the stub listing.
+    assert!(!stub.contains("com.example.MyApp"));
+    assert!(stub.contains("ppAyM.elpmaxe.moc"));
     assert!(
         !stub.contains("Lcom/example/MyApp;"),
         "the stub must not pass a descriptor to Class.forName"
@@ -146,7 +149,12 @@ fn stub_application_is_valid_and_loader_disk_path_is_gated() {
     assert!(loader.contains("InMemoryDexClassLoader"));
     assert!(loader.contains("ByteBuffer;->wrap"));
     assert!(loader.contains("loadPackedDex"));
-    assert!(loader.contains("packed DEX failed integrity check"));
+    // Runtime errors are opaque: every stub SecurityException
+    // carries 0000000000000 and no cause-naming message.
+    assert!(loader.contains("0000000000000"));
+    assert!(!loader.contains("packed DEX failed integrity check"));
+    assert!(!loader.contains("packed DEX has no signing certificates"));
+    assert!(!loader.contains("keystore unavailable"));
     // The disk path exists, is gated on SDK < 26, and is the only
     // place that writes — to the private code cache dir, under a
     // random name, deleted after install.
@@ -392,8 +400,10 @@ fn pack_transformed_dex_packs_units_and_round_trips() {
     assert!(delivery
         .stub_application_smali
         .contains("Ldev/nexora/shield/PackedApplication;"));
-    // `Class.forName` takes the binary name, never the descriptor.
-    assert!(delivery.stub_application_smali.contains("com.test.A"));
+    // `Class.forName` takes the binary name, never the
+    // descriptor; it ships reversed (see above).
+    assert!(!delivery.stub_application_smali.contains("com.test.A"));
+    assert!(delivery.stub_application_smali.contains("A.tset.moc"));
     assert!(
         !delivery.stub_application_smali.contains("Lcom/test/A;"),
         "the stub must not pass a descriptor to Class.forName"

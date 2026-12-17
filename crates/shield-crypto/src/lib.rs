@@ -67,8 +67,8 @@ pub use metadata::{
 };
 pub use obfuscated::{deobfuscate_seeded, deobfuscate_seeded_str, ObfuscatedStr};
 pub use opaque_name::{
-    derive_asset_name_key, is_opaque_asset_path, opaque_asset_path, OpaqueAssetKind,
-    OPAQUE_NAME_BYTES, OPAQUE_NAME_HEX_LEN,
+    derive_asset_name_key, descriptor_of, is_opaque_asset_path, opaque_asset_path,
+    stub_class_names, OpaqueAssetKind, StubClassNames, OPAQUE_NAME_BYTES, OPAQUE_NAME_HEX_LEN,
 };
 pub use resource::{
     build_resource_bundle, normalize_resource_path, ProtectedResourceRecord, ResourceBundle,

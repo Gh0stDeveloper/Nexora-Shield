@@ -1,5 +1,6 @@
 //! Bounded access to the actual encrypted asset supplied by Android AssetManager.
 use super::{guard, image, reject};
+use crate::error::OPAQUE_RUNTIME_ERROR;
 use crate::jni_onload::decode_obfuscated;
 use crate::obfuscated_messages::{
     MSG_ANDROID_ASSET_CLOSE_FAILED, MSG_ANDROID_ASSET_OPEN_FAILED, MSG_ANDROID_ASSET_READ_FAILED,
@@ -58,10 +59,7 @@ fn open_asset(
 ) -> Result<jobject, RuntimeError> {
     guard::check(env)?;
     if manager.is_null() || name.is_null() {
-        let _ = env.throw_new(
-            "java/lang/NullPointerException",
-            "asset manager and name are required",
-        );
+        let _ = env.throw_new("java/lang/NullPointerException", OPAQUE_RUNTIME_ERROR);
         return Err(RuntimeError::obfuscated(MSG_NULL_ASSET_ARGUMENT));
     }
     let filename: String = env
@@ -95,11 +93,13 @@ fn open_asset(
         None
     };
     let close = env.call_method(&stream, "close", "()V", &[]);
-    if let Some(exception) = pending {
+    if pending.is_some() {
+        // The pending platform exception is dropped, never
+        // rethrown: its type/message would name the cause. The
+        // caller reports the one opaque error instead.
         if env.exception_check().unwrap_or(true) {
             let _ = env.exception_clear();
         }
-        let _ = env.throw(exception);
     }
     let encoded = result?;
     close.map_err(|_| RuntimeError::obfuscated(MSG_ANDROID_ASSET_CLOSE_FAILED))?;

@@ -24,6 +24,78 @@ pub enum BranchCondition {
     LeZero,
 }
 
+/// 64-bit binary operation (`add-long` family, including shifts
+/// whose amount register holds an `int`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LongOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+/// 32-bit shift (`shl-int` / `shr-int` / `ushr-int`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftOp {
+    Shl,
+    Shr,
+    Ushr,
+}
+
+/// Primitive conversion with no host involvement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvertOp {
+    LongToInt,
+    IntToLong,
+    IntToByte,
+    IntToChar,
+    IntToShort,
+    IntToBool,
+    BoolToInt,
+}
+
+/// `int` operation against an immediate (`add-int/lit8` family).
+/// `Rsub` computes `constant - src` (DEX `rsub-int`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryConstOp {
+    Add,
+    Rsub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+/// Element kind of an array load/store, from the DEX `aget-*` /
+/// `aput-*` opcode. `Object` covers reference and `String` arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrayKind {
+    Int,
+    Long,
+    Bool,
+    Byte,
+    Char,
+    Short,
+    Object,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmException {
     pub type_name: Option<String>,
@@ -119,6 +191,92 @@ pub enum VmInstruction {
         method: u32,
         args: Vec<VmRegister>,
     },
+    BinaryConst {
+        operation: BinaryConstOp,
+        dst: VmRegister,
+        src: VmRegister,
+        constant: i32,
+    },
+    LongBinary {
+        operation: LongOp,
+        dst: VmRegister,
+        left: VmRegister,
+        right: VmRegister,
+    },
+    LongNeg {
+        dst: VmRegister,
+        src: VmRegister,
+    },
+    /// Bitwise not; polymorphic over `Int`, `Long` and `Bool`.
+    Not {
+        dst: VmRegister,
+        src: VmRegister,
+    },
+    IntShift {
+        operation: ShiftOp,
+        dst: VmRegister,
+        left: VmRegister,
+        right: VmRegister,
+    },
+    Convert {
+        operation: ConvertOp,
+        dst: VmRegister,
+        src: VmRegister,
+    },
+    /// `cmp-long`: writes -1/0/1 (`Int`) comparing two `Long`s.
+    CompareLong {
+        dst: VmRegister,
+        left: VmRegister,
+        right: VmRegister,
+    },
+    /// `new-instance`: host allocates; `type_const` indexes a
+    /// `VmConstant::Type` descriptor in the constant pool.
+    NewInstance {
+        dst: VmRegister,
+        type_const: u16,
+    },
+    /// `check-cast`: host verifies assignability, throwing
+    /// `ClassCastException` through the handler machinery.
+    CheckCast {
+        src: VmRegister,
+        type_const: u16,
+    },
+    /// `instance-of`: writes a `Bool`.
+    InstanceOf {
+        dst: VmRegister,
+        src: VmRegister,
+        type_const: u16,
+    },
+    /// `new-array`: host allocates `size` elements of the array
+    /// type named by `type_const` (e.g. `[I`, `[Ljava/lang/String;`).
+    NewArray {
+        dst: VmRegister,
+        size: VmRegister,
+        type_const: u16,
+    },
+    /// `filled-new-array`: host allocates and fills from `args`
+    /// (wide elements already compressed to one register each).
+    FilledNewArray {
+        dst: VmRegister,
+        type_const: u16,
+        args: Vec<VmRegister>,
+    },
+    ArrayLength {
+        dst: VmRegister,
+        array: VmRegister,
+    },
+    ArrayLoad {
+        dst: VmRegister,
+        array: VmRegister,
+        index: VmRegister,
+        kind: ArrayKind,
+    },
+    ArrayStore {
+        array: VmRegister,
+        index: VmRegister,
+        src: VmRegister,
+        kind: ArrayKind,
+    },
     Throw {
         src: VmRegister,
     },
@@ -152,6 +310,13 @@ impl VmMethod {
             match instruction {
                 VmInstruction::LoadConst { constant, .. } => {
                     self.constants.get(*constant)?;
+                }
+                VmInstruction::NewInstance { type_const, .. }
+                | VmInstruction::CheckCast { type_const, .. }
+                | VmInstruction::InstanceOf { type_const, .. }
+                | VmInstruction::NewArray { type_const, .. }
+                | VmInstruction::FilledNewArray { type_const, .. } => {
+                    self.constants.get(*type_const)?;
                 }
                 VmInstruction::Jump { target } | VmInstruction::Branch { target, .. }
                     if *target >= self.instructions.len() =>
@@ -193,6 +358,7 @@ impl VmMethod {
 
 impl VmInstruction {
     #[must_use]
+    #[allow(clippy::match_same_arms)] // register shapes grouped by instruction family
     pub fn registers(&self) -> Vec<VmRegister> {
         match self {
             Self::Nop | Self::Jump { .. } | Self::ReturnVoid => Vec::new(),
@@ -234,6 +400,33 @@ impl VmInstruction {
                 }
                 registers
             }
+            Self::BinaryConst { dst, src, .. } => vec![*dst, *src],
+            Self::LongBinary {
+                dst, left, right, ..
+            }
+            | Self::IntShift {
+                dst, left, right, ..
+            }
+            | Self::CompareLong { dst, left, right } => vec![*dst, *left, *right],
+            Self::LongNeg { dst, src }
+            | Self::Not { dst, src }
+            | Self::Convert { dst, src, .. }
+            | Self::ArrayLength { dst, array: src } => vec![*dst, *src],
+            Self::NewInstance { dst, .. } => vec![*dst],
+            Self::CheckCast { src, .. } => vec![*src],
+            Self::InstanceOf { dst, src, .. } => vec![*dst, *src],
+            Self::NewArray { dst, size, .. } => vec![*dst, *size],
+            Self::FilledNewArray { dst, args, .. } => {
+                let mut registers = args.clone();
+                registers.push(*dst);
+                registers
+            }
+            Self::ArrayLoad {
+                dst, array, index, ..
+            } => vec![*dst, *array, *index],
+            Self::ArrayStore {
+                array, index, src, ..
+            } => vec![*array, *index, *src],
             Self::Throw { src } | Self::Return { src } => vec![*src],
         }
     }

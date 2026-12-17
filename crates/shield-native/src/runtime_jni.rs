@@ -1,7 +1,9 @@
 //! JNI owns Android references; all cryptography and VM execution stay in safe Rust.
 use crate::content_decrypt;
+use crate::error::OPAQUE_RUNTIME_ERROR;
 use crate::jni_onload::Registration;
 use crate::native_load;
+use crate::obfuscated_messages::MSG_NATIVE_LIBRARY_PRELOAD_FAILED;
 use crate::obfuscated_messages::{
     MSG_INVALID_CONSTANT_SLOT, MSG_INVALID_RUNTIME_SLOT, MSG_INVALID_VM_ARGUMENTS,
     MSG_REVEALED_RUNTIME_IMAGE_FAILED_TO_SERIALIZE, MSG_REWRAPPED_RUNTIME_IMAGE_IS_MALFORMED,
@@ -9,7 +11,6 @@ use crate::obfuscated_messages::{
     MSG_RUNTIME_IMAGE_IS_ALREADY_INSTALLED, MSG_RUNTIME_IMAGE_IS_NOT_CONFIGURED,
     MSG_TOO_MANY_VM_ARGUMENTS, MSG_VM_EXECUTION_BOUNDARY_REJECTED,
 };
-use crate::obfuscated_messages::{MSG_NATIVE_LIBRARY_PRELOAD_FAILED, MSG_RUNTIME_REJECTED};
 use crate::{RuntimeError, RuntimeImage};
 #[path = "runtime_assets_jni.rs"]
 mod assets;
@@ -285,31 +286,17 @@ pub fn import_revealed_image(bytes: &[u8]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// Throw the one opaque runtime error. Any pending platform
+/// exception is cleared first: its type and message (a path, a
+/// missing asset, a keystore reason) would name the cause the
+/// opaque code exists to hide. Every JNI failure path in this
+/// module and its submodules funnels here — there is no
+/// detailed variant.
 fn reject(env: &mut JNIEnv<'_>) {
     if env.exception_check().unwrap_or(true) {
-        return;
+        let _ = env.exception_clear();
     }
-    let _ = env.throw_new(
-        "java/lang/SecurityException",
-        MSG_RUNTIME_REJECTED.decode_str(),
-    );
-}
-
-/// Startup-deny variant (Fase 1 Maximum phone-test fix,
-/// 2026-12-12): the `nStart` RASP denial names the signal
-/// **codes** that fired — codes only, never mapping lines,
-/// paths or other evidence detail. The same codes are already
-/// readable in-process through `nGetRaspEvidence`; naming them
-/// in the startup exception is what lets a crash report (the
-/// stub's crash file) say which check refused the start
-/// instead of an undiagnosable generic rejection. Every other
-/// rejection stays fully generic.
-fn reject_with_detail(env: &mut JNIEnv<'_>, detail: &str) {
-    if env.exception_check().unwrap_or(true) {
-        return;
-    }
-    let message = format!("{} [{detail}]", MSG_RUNTIME_REJECTED.decode_str());
-    let _ = env.throw_new("java/lang/SecurityException", message);
+    let _ = env.throw_new("java/lang/SecurityException", OPAQUE_RUNTIME_ERROR);
 }
 
 #[allow(unsafe_code)]
@@ -337,7 +324,7 @@ pub(crate) extern "system" fn nx_bind(
 /// BEFORE loading any of them, then preloads in recorded load
 /// order (memfd + `android_dlopen_ext` on API 26+, temp file +
 /// `dlopen` + unlink on API 24–25). Every failure throws the one
-/// generic preload `SecurityException`; no partial load happens
+/// opaque `SecurityException`; no partial load happens
 /// because loading starts only after the whole container opened.
 ///
 /// # Safety
@@ -353,7 +340,6 @@ pub(crate) unsafe extern "system" fn nx_preload_native(
     sdk_int: jint,
     code_cache_dir: JString<'_>,
 ) {
-    let generic = RuntimeError::obfuscated(MSG_NATIVE_LIBRARY_PRELOAD_FAILED);
     let result = catch_unwind(AssertUnwindSafe(|| {
         preload_native(
             &mut env,
@@ -366,16 +352,7 @@ pub(crate) unsafe extern "system" fn nx_preload_native(
     }));
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            if !env.exception_check().unwrap_or(true) {
-                let _ = env.throw_new("java/lang/SecurityException", &error.0);
-            }
-        }
-        Err(_) => {
-            if !env.exception_check().unwrap_or(true) {
-                let _ = env.throw_new("java/lang/SecurityException", &generic.0);
-            }
-        }
+        Ok(Err(_)) | Err(_) => reject(&mut env),
     }
 }
 
@@ -418,12 +395,10 @@ unsafe fn preload_native(
     }
     // Reveal the sealed image with the same lineage first (the
     // preload runs before the first packed-DEX open, which would
-    // otherwise be the reveal point); a reveal failure keeps its
-    // exact reason, as in the DEX open.
-    if let Err(error) = reveal_image(&lineage) {
-        let _ = env.throw_new("java/lang/SecurityException", &error.0);
-        return Err(error);
-    }
+    // otherwise be the reveal point). A reveal failure is
+    // reported by the caller through the one opaque error, like
+    // every other failure.
+    reveal_image(&lineage)?;
     let verified = native_load::open_native_container_for_preload(
         image()?,
         &lineage,
@@ -435,8 +410,8 @@ unsafe fn preload_native(
 
 /// JNI entry for the first-boot rewrap export (round 10 phase B):
 /// `NativeShield.nExportRevealedImage()[B` returns the serialized
-/// revealed image. A failure throws a `SecurityException` with the
-/// exact reason (the stub treats any failure as "skip the rewrap",
+/// revealed image. A failure throws the opaque
+/// `SecurityException` (the stub treats any failure as "skip the rewrap",
 /// never as a boot failure).
 #[allow(unsafe_code)]
 pub(crate) extern "system" fn nx_export_image(
@@ -444,30 +419,19 @@ pub(crate) extern "system" fn nx_export_image(
     _class: JClass<'_>,
 ) -> jbyteArray {
     let result = catch_unwind(AssertUnwindSafe(export_revealed_image));
-    match result {
-        Ok(Ok(bytes)) => {
-            if let Ok(array) = env.byte_array_from_slice(&bytes) {
-                array.into_raw()
-            } else {
-                reject(&mut env);
-                std::ptr::null_mut()
-            }
-        }
-        Ok(Err(error)) => {
-            let _ = env.throw_new("java/lang/SecurityException", &error.0);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            reject(&mut env);
-            std::ptr::null_mut()
+    if let Ok(Ok(bytes)) = result {
+        if let Ok(array) = env.byte_array_from_slice(&bytes) {
+            return array.into_raw();
         }
     }
+    reject(&mut env);
+    std::ptr::null_mut()
 }
 
 /// JNI entry for the later-boot rewrap import (round 10 phase B):
 /// `NativeShield.nImportRevealedImage([B)V` installs a
-/// previously exported revealed image. A failure throws a
-/// `SecurityException` with the exact reason (the stub treats any
+/// previously exported revealed image. A failure throws the
+/// opaque `SecurityException` (the stub treats any
 /// failure as "discard the rewrapped copies and recover from the
 /// boot copies").
 #[allow(unsafe_code)]
@@ -484,10 +448,7 @@ pub(crate) extern "system" fn nx_import_image(
     }));
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            let _ = env.throw_new("java/lang/SecurityException", &error.0);
-        }
-        Err(_) => reject(&mut env),
+        Ok(Err(_)) | Err(_) => reject(&mut env),
     }
 }
 

@@ -4,10 +4,12 @@
 use crate::{CoreError, Result};
 #[path = "android_manifest_guard.rs"]
 mod guard;
+#[allow(unused_imports)] // legacy-name lane re-exports, exercised by tests
 pub(crate) use guard::{
-    inject_guard_provider, runtime_manifest_application, runtime_manifest_component_factory,
-    runtime_manifest_launcher_activities, runtime_manifest_version, set_app_component_factory,
-    set_application_name, strip_manifest_hygiene_attributes,
+    inject_guard_provider, inject_guard_provider_named, runtime_manifest_application,
+    runtime_manifest_component_factory, runtime_manifest_launcher_activities,
+    runtime_manifest_version, set_app_component_factory_named, set_application_name,
+    set_application_name_named, strip_manifest_hygiene_attributes,
 };
 pub use guard::{manifest_process_facts, ManifestProcessFacts};
 

@@ -145,7 +145,6 @@ const FOREIGN_SO: &str = "lib/arm64-v8a/libreflect.so";
 const FIXTURE_ASSETS: [&str; 2] = ["assets/reflect/config.json", "assets/reflect/data.bin"];
 const LAYOUT_XML: &str = "res/layout/reflect_main.xml";
 const STRINGS_XML: &str = "res/values/strings.xml";
-const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 const STUB_BINARY_NAME: &str = "dev.nexora.shield.PackedApplication";
 /// Meta-data key under which the rewritten manifest records the
 /// original Application (`DELEGATE_APPLICATION_META_KEY`,
@@ -267,6 +266,55 @@ fn defined_methods(dex: &DexFile) -> usize {
         .sum::<usize>()
 }
 
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 /// The output classes.dex is the stub DEX: stub present, the delegate
 /// named, original classes and literals absent (they live only in the
 /// packed .dat files). Returns the delegate binary name the stub
@@ -274,21 +322,20 @@ fn defined_methods(dex: &DexFile) -> usize {
 /// (round 6: the stub names e.g. `dev.nexora.shield.multidex.psh`,
 /// not the original `App`); the caller verifies it resolves to the
 /// Application subclass in the unpacked DEXes.
-fn assert_stub_dex(stub_dex: &[u8]) -> String {
-    assert!(
-        contains(stub_dex, STUB_CLASS),
-        "stub PackedApplication missing from output classes.dex"
-    );
+fn assert_stub_dex(stub_dex: &[u8]) -> (String, String) {
+    let stub_application = renamed_stub_application(stub_dex);
     let set = MultiDexSet::parse(vec![DexInput {
         name: "classes.dex".to_owned(),
         bytes: stub_dex.to_owned(),
     }])
     .expect("stub DEX parses");
     let dex = &set.units[0].dex;
+    // The delegate name ships reversed in the stub (original
+    // package not readable in a listing); reverse it back.
     let mut delegates: Vec<String> = dex
         .strings
         .iter()
-        .map(|string| string.value.clone())
+        .map(|string| string.value.chars().rev().collect::<String>())
         .filter(|value| value.starts_with("dev.nexora.shield.reflect."))
         .collect();
     delegates.sort_unstable();
@@ -311,7 +358,7 @@ fn assert_stub_dex(stub_dex: &[u8]) -> String {
             "fixture literal {literal:?} leaked into the stub DEX"
         );
     }
-    delegate
+    (delegate, stub_application)
 }
 
 /// One packed `.dat`: v2 magic, fixture literals hidden from the
@@ -563,7 +610,7 @@ fn reflection_resources_e2e_fixture_full_cycle() {
     // 2. The output classes.dex is the delegating stub DEX.
     let stub_dex = read_decoded_entry(&output, entry("classes.dex"), MAX_DECODED_ENTRY_BYTES)
         .expect("decode stub DEX");
-    let delegate = assert_stub_dex(&stub_dex);
+    let (delegate, stub_application) = assert_stub_dex(&stub_dex);
 
     // 3. The manifest names the stub, records the real Application as
     // its delegate, and never names the original Activity or Service.
@@ -576,12 +623,16 @@ fn reflection_resources_e2e_fixture_full_cycle() {
     )
     .expect("decode output manifest");
     assert!(
-        manifest_contains(&manifest, STUB_BINARY_NAME),
-        "output manifest does not name the stub PackedApplication"
+        manifest_contains(&manifest, &stub_application),
+        "output manifest does not name the renamed stub Application {stub_application}"
     );
     assert!(
-        manifest_contains(&manifest, DELEGATE_META_KEY),
-        "output manifest carries no delegate record ({DELEGATE_META_KEY} missing)"
+        !manifest_contains(&manifest, STUB_BINARY_NAME),
+        "output manifest still names the legacy stub PackedApplication"
+    );
+    assert!(
+        !manifest_contains(&manifest, DELEGATE_META_KEY),
+        "output manifest still carries the legacy delegate meta key"
     );
     assert!(
         !manifest_contains(&manifest, DELEGATE_DESCRIPTOR),
@@ -594,15 +645,28 @@ fn reflection_resources_e2e_fixture_full_cycle() {
     let components = parse_manifest_components(&manifest);
     assert_eq!(
         components.application,
-        vec![STUB_BINARY_NAME.to_owned()],
+        vec![stub_application.clone()],
         "output manifest <application> must name exactly the stub: {:?}",
         components.application
     );
+    // The delegate record carries a per-build opaque meta key
+    // under the stub package; find it by its value.
     let delegate_meta: Vec<&(String, String)> = components
         .app_meta
         .iter()
-        .filter(|(name, _)| name == DELEGATE_META_KEY)
+        .filter(|(_, value)| value == &delegate)
         .collect();
+    assert!(
+        delegate_meta
+            .iter()
+            .all(|(name, _)| name != DELEGATE_META_KEY
+                && stub_application.starts_with(
+                    name.rsplit_once('.')
+                        .map_or(name.as_str(), |(package, _)| package)
+                )),
+        "delegate meta key is not the per-build opaque key: {:?}",
+        components.app_meta
+    );
     assert_eq!(
         delegate_meta.len(),
         1,

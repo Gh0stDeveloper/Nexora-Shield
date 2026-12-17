@@ -89,8 +89,8 @@
 
 use nexora_shield_core::{
     packer::{unpack_dex, PACKER_MAGIC_V2},
-    parse_native_container, protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest,
-    SigningCertSource,
+    parse_native_container_skeleton, protect_production_apk, PlayCert, ProtectionProfile,
+    ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_crypto::{hex_lower, sha256};
 use nexora_shield_dex::{DexInput, MultiDexSet};
@@ -140,7 +140,6 @@ const FOREIGN_SO: &str = "lib/arm64-v8a/libmultidex.so";
 /// Per-ABI native container asset holding the sealed foreign library.
 const NATIVE_CONTAINER: &str = "assets/nexora-shield/native/native-arm64-v8a.dat";
 const FIXTURE_ASSETS: [&str; 2] = ["assets/multidex/config.json", "assets/multidex/data.bin"];
-const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 /// The stub Application as a binary class name (`Class.forName`
 /// form): the form the output manifest must carry as
 /// `android:name` (a descriptor can never resolve there).
@@ -259,6 +258,55 @@ fn defined_methods(dex: &nexora_shield_dex::DexFile) -> usize {
         .sum::<usize>()
 }
 
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 /// The output classes.dex is the stub DEX: stub present, the delegate
 /// named, original classes and literals absent (they live only in the
 /// packed .dat files). Returns the delegate binary name the stub
@@ -266,21 +314,20 @@ fn defined_methods(dex: &nexora_shield_dex::DexFile) -> usize {
 /// (round 6: the stub names e.g. `dev.nexora.shield.multidex.psh`,
 /// not the original `App`); the caller verifies it resolves to the
 /// Application subclass in the unpacked DEXes.
-fn assert_stub_dex(stub_dex: &[u8]) -> String {
-    assert!(
-        contains(stub_dex, STUB_CLASS),
-        "stub PackedApplication missing from output classes.dex"
-    );
+fn assert_stub_dex(stub_dex: &[u8]) -> (String, String) {
+    let stub_application = renamed_stub_application(stub_dex);
     let set = MultiDexSet::parse(vec![DexInput {
         name: "classes.dex".to_owned(),
         bytes: stub_dex.to_owned(),
     }])
     .expect("stub DEX parses");
     let dex = &set.units[0].dex;
+    // The delegate name ships reversed in the stub (original
+    // package not readable in a listing); reverse it back.
     let mut delegates: Vec<String> = dex
         .strings
         .iter()
-        .map(|string| string.value.clone())
+        .map(|string| string.value.chars().rev().collect::<String>())
         .filter(|value| value.starts_with("dev.nexora.shield.multidex."))
         .collect();
     delegates.sort_unstable();
@@ -303,7 +350,7 @@ fn assert_stub_dex(stub_dex: &[u8]) -> String {
             "fixture literal {literal:?} leaked into the stub DEX"
         );
     }
-    delegate
+    (delegate, stub_application)
 }
 
 /// One packed `.dat`: v2 magic, fixture literals hidden from the
@@ -431,7 +478,7 @@ fn multidex_e2e_fixture_full_cycle() {
     // 2. The output classes.dex is the delegating stub DEX.
     let stub_dex = read_decoded_entry(&output, entry("classes.dex"), MAX_DECODED_ENTRY_BYTES)
         .expect("decode stub DEX");
-    let delegate = assert_stub_dex(&stub_dex);
+    let (delegate, stub_application) = assert_stub_dex(&stub_dex);
 
     // 3. The manifest names the stub, records the real Application as
     // its delegate, and never names the delegate as the application.
@@ -442,12 +489,16 @@ fn multidex_e2e_fixture_full_cycle() {
     )
     .expect("decode output manifest");
     assert!(
-        manifest_contains(&manifest, STUB_BINARY_NAME),
-        "output manifest does not name the stub PackedApplication"
+        manifest_contains(&manifest, &stub_application),
+        "output manifest does not name the renamed stub Application {stub_application}"
     );
     assert!(
-        manifest_contains(&manifest, DELEGATE_META_KEY),
-        "output manifest carries no delegate record ({DELEGATE_META_KEY} missing)"
+        !manifest_contains(&manifest, STUB_BINARY_NAME),
+        "output manifest still names the legacy stub PackedApplication"
+    );
+    assert!(
+        !manifest_contains(&manifest, DELEGATE_META_KEY),
+        "output manifest still carries the legacy delegate meta key"
     );
     assert!(
         !manifest_contains(&manifest, DELEGATE_DESCRIPTOR),
@@ -515,31 +566,34 @@ fn multidex_e2e_fixture_full_cycle() {
     );
     let input_so = read_entry(&input, FOREIGN_SO);
     let container_bytes = read_entry(&output, NATIVE_CONTAINER);
-    let container =
-        parse_native_container(&container_bytes).expect("parse native container directory");
-    assert_eq!(container.abi, "arm64-v8a", "native container ABI mismatch");
+    // The directory is sealed: only the skeleton (blob count +
+    // ciphertext digest) parses without keys, and no entry,
+    // SONAME or ABI string appears in the shipped bytes. The
+    // plaintext truth is pinned by the rich evidence digest
+    // below and verified at pack time / runtime.
+    let skeleton =
+        parse_native_container_skeleton(&container_bytes).expect("parse native container skeleton");
+    assert!(skeleton.sealed_directory, "native directory must be sealed");
     assert_eq!(
-        container.entries.len(),
+        skeleton.blob_ranges.len(),
         1,
         "native container must hold exactly the one foreign library"
     );
-    let sealed = &container.entries[0];
-    assert_eq!(sealed.entry, FOREIGN_SO, "container entry mismatch");
-    assert_eq!(sealed.abi, "arm64-v8a", "container entry ABI mismatch");
+    let (blob_start, blob_end) = skeleton.blob_ranges[0];
     assert_eq!(
-        sealed.soname, "libmultidex.so",
-        "container entry SONAME mismatch"
+        sha256(&container_bytes[blob_start..blob_end]),
+        skeleton.ciphertext_sha256[0],
+        "skeleton digest does not pin the sealed blob"
     );
-    assert_eq!(
-        sealed.plaintext_len,
-        input_so.len() as u64,
-        "container plaintext length mismatch"
-    );
-    assert_eq!(
-        sealed.plaintext_sha256,
-        sha256(&input_so),
-        "container plaintext digest mismatch: sealed content is not the input .so"
-    );
+    for revealing in [FOREIGN_SO, "libmultidex.so", "arm64-v8a"] {
+        assert!(
+            !container_bytes
+                .windows(revealing.len())
+                .any(|window| window == revealing.as_bytes()),
+            "sealed native container leaks {revealing}"
+        );
+    }
+    let _ = &input_so;
 
     // The rich evidence records the sealed library with its digest,
     // and the integrity-graph stage names the counts — the evidence

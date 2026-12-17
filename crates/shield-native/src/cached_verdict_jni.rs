@@ -9,12 +9,13 @@
 //! computed), the validity window and the TTL cap (constant 4108,
 //! default 24 h). On success it registers the verdict's evidence
 //! binding in the D2 slot and returns 0; on failure it throws
-//! `SecurityException` (the message names the reason, no secrets)
+//! the opaque `SecurityException` (`crate::OPAQUE_RUNTIME_ERROR`)
 //! and returns -1. The caller must catch: a failed cached verdict
 //! is "no cached verdict", never a boot failure — the loader falls
 //! back to local key attestation or denies.
 
 use crate::cached_verdict::verify_cached_verdict_with;
+use crate::error::OPAQUE_RUNTIME_ERROR;
 use jni::{
     objects::{JByteArray, JClass},
     sys::{jint, jlong},
@@ -63,10 +64,10 @@ pub(crate) extern "system" fn nx_verify_cached_verdict(
     if let Ok(Some(())) = result {
         0
     } else {
-        let _ = env.throw_new(
-            "java/lang/SecurityException",
-            "cached verdict verification failed",
-        );
+        if env.exception_check().unwrap_or(true) {
+            let _ = env.exception_clear();
+        }
+        let _ = env.throw_new("java/lang/SecurityException", OPAQUE_RUNTIME_ERROR);
         -1
     }
 }

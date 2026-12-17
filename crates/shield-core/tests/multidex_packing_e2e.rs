@@ -86,7 +86,7 @@ use nexora_shield_core::{
     packer::{unpack_dex, PACKER_MAGIC_V2},
     protect_production_apk, PlayCert, ProtectionProfile, ProtectionRequest, SigningCertSource,
 };
-use nexora_shield_dex::{DexFile, DexParser, DexValidator};
+use nexora_shield_dex::{DexFile, DexInput, DexParser, DexValidator, MultiDexSet};
 use nexora_shield_package::{
     read_decoded_entry, read_zip_directory, sha256_file, verify_apk_structure,
 };
@@ -135,7 +135,6 @@ const DEX_UNITS: [(&str, &str, &[&str], &[&str]); 3] = [
         &["Hello, ", "2.0-multidex"],
     ),
 ];
-const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 /// ABIs the runtime ships when the input has no native libraries:
 /// exactly the documented arm64-v8a default
 /// (`AndroidAbi::DEFAULT_WHEN_NO_NATIVE`).
@@ -234,13 +233,59 @@ fn assert_no_secrets_in_any_entry(path: &Path) {
     }
 }
 
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 /// The output classes.dex is the stub DEX: stub present, original
 /// classes and literals absent (they live only in the packed .dat).
 fn assert_stub_dex(stub_dex: &[u8]) {
-    assert!(
-        contains(stub_dex, STUB_CLASS.as_bytes()),
-        "stub PackedApplication missing from output classes.dex"
-    );
+    let _stub_application = renamed_stub_application(stub_dex);
     for (_, _, classes, literals) in DEX_UNITS {
         for class in classes {
             assert!(

@@ -44,13 +44,15 @@ pub fn orphan_move_result_dex() -> DexFile {
 }
 
 pub fn unsupported_dex() -> DexFile {
+    // add-float: float arithmetic has no VM value type (V1 expanded
+    // covers boolean/long/String/arrays/objects, not float/double).
     dex_with_code(
-        1,
-        0,
-        vec![0x0022, 0x0000, 0x000e],
+        3,
+        2,
+        vec![0x00a6, 0x0201, 0x000f],
         vec![
-            instruction(0, 0x22, 2, Vec::new()),
-            instruction(2, 0x0e, 1, Vec::new()),
+            instruction(0, 0xa6, 2, Vec::new()),
+            instruction(2, 0x0f, 1, Vec::new()),
         ],
     )
 }

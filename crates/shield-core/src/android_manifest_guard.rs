@@ -7,6 +7,7 @@ use crate::packer::{
     resolve_delegate_binary_name, STUB_APPLICATION_BINARY_NAME, STUB_COMPONENT_FACTORY_BINARY_NAME,
 };
 
+#[allow(dead_code)] // legacy-name lane, exercised by this module's tests
 const PROVIDER: &str = "dev.nexora.shield.NexoraProvider";
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
 /// Binary-XML typed value type of a boolean attribute
@@ -220,8 +221,31 @@ fn process_authority_hash(process: &str) -> u32 {
 /// A non-boolean encoding (e.g. a `@bool/…` reference) fails
 /// closed in the audit: it cannot be flipped in place
 /// without guessing what Android would resolve.
-#[allow(clippy::too_many_lines)] // one manifest rewrite: audit, providers, rebuild
+#[allow(dead_code)] // legacy-name lane, exercised by this module's tests
 pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec<u8>> {
+    inject_guard_provider_named(
+        bytes,
+        authority,
+        PROVIDER,
+        STUB_APPLICATION_BINARY_NAME,
+        STUB_COMPONENT_FACTORY_BINARY_NAME,
+    )
+}
+
+/// [`inject_guard_provider`] with per-build renamed stub class
+/// names: the injected provider class is `provider_class`, and
+/// the process-contract audit vouches for exactly
+/// `application_class` / `factory_class` as the stub entry
+/// points (the legacy fixed names are NOT accepted on a renamed
+/// build — a manifest naming them is foreign there).
+#[allow(clippy::too_many_lines)] // one manifest rewrite: audit, providers, rebuild
+pub(crate) fn inject_guard_provider_named(
+    bytes: &[u8],
+    authority: &str,
+    provider_class: &str,
+    application_class: &str,
+    factory_class: &str,
+) -> Result<Vec<u8>> {
     let facts = manifest_process_facts(bytes)?;
     if facts.secondary_processes.len() > MAX_SECONDARY_PROCESSES {
         return Err(reject(&format!(
@@ -245,10 +269,9 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
         process_authorities.push(candidate);
     }
     let mut strings = inspect_binary_xml(bytes)?;
-    if strings
-        .iter()
-        .any(|s| s == PROVIDER || s == authority || process_authorities.iter().any(|a| a == s))
-    {
+    if strings.iter().any(|s| {
+        s == provider_class || s == authority || process_authorities.iter().any(|a| a == s)
+    }) {
         return Err(reject("guard provider namespace collision"));
     }
     let original_count = strings.len();
@@ -282,7 +305,7 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
     } else {
         append(&mut strings, ANDROID)?
     };
-    let class = append(&mut strings, PROVIDER)?;
+    let class = append(&mut strings, provider_class)?;
     let authority_index = append(&mut strings, authority)?;
     // New attribute-name slots prevent changing any existing resource-map binding.
     let attrs = [
@@ -349,7 +372,7 @@ pub(crate) fn inject_guard_provider(bytes: &[u8], authority: &str) -> Result<Vec
             if name == "application" && stack.len() == 1 {
                 applications += 1;
             }
-            audit_process_contract(bytes, at, &strings)?;
+            audit_process_contract(bytes, at, &strings, application_class, factory_class)?;
             stack.push(name.as_str());
         } else if item.kind == ELEMENT_END {
             let name = &strings[usize32(bytes, at + 20)?];
@@ -540,8 +563,19 @@ const ATTR_VALUE_ID: u32 = 0x0101_0024;
 /// Refuses a manifest that already names the stub, styled string pools,
 /// conflicting `android:name` / `android:value` resource bindings, and
 /// any manifest the rewrite cannot verify afterwards.
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code)] // legacy-name lane, exercised by this module's tests
 pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec<u8>> {
+    set_application_name_named(bytes, stub_class, DELEGATE_APPLICATION_META_KEY)
+}
+
+/// [`set_application_name`] with a per-build delegate meta-data
+/// key (the legacy key spells out the protector and the role).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn set_application_name_named(
+    bytes: &[u8],
+    stub_class: &str,
+    delegate_meta_key: &str,
+) -> Result<Vec<u8>> {
     let original_application = runtime_manifest_application(bytes)?;
     // The package resolves the names below: the "already stub" check
     // compares binary names, so a manifest that already names the
@@ -682,7 +716,7 @@ pub(crate) fn set_application_name(bytes: &[u8], stub_class: &str) -> Result<Vec
                 return Err(reject("missing application end element"));
             }
             let tag = intern(&mut strings, "meta-data")?;
-            let key = intern(&mut strings, DELEGATE_APPLICATION_META_KEY)?;
+            let key = intern(&mut strings, delegate_meta_key)?;
             let value_index = if let Some(index) = strings.iter().position(|v| v == "value") {
                 let existing = map.get(index).copied().unwrap_or(0);
                 if existing != 0 && existing != ATTR_VALUE_ID {
@@ -940,11 +974,28 @@ pub(crate) fn runtime_manifest_launcher_activities(bytes: &[u8]) -> Result<Vec<S
 /// other than the verified delegate, styled string pools, a
 /// conflicting `android:appComponentFactory` resource binding, and
 /// any manifest the rewrite cannot verify afterwards.
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code)] // legacy-name lane, exercised by this module's tests
 pub(crate) fn set_app_component_factory(
     bytes: &[u8],
     factory_class: &str,
     delegate: Option<&str>,
+) -> Result<Vec<u8>> {
+    set_app_component_factory_named(
+        bytes,
+        factory_class,
+        delegate,
+        DELEGATE_COMPONENT_FACTORY_META_KEY,
+    )
+}
+
+/// [`set_app_component_factory`] with a per-build delegate
+/// meta-data key.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn set_app_component_factory_named(
+    bytes: &[u8],
+    factory_class: &str,
+    delegate: Option<&str>,
+    delegate_meta_key: &str,
 ) -> Result<Vec<u8>> {
     let existing = runtime_manifest_component_factory(bytes)?;
     // Repoint in place only for the caller-verified delegate; every
@@ -1105,7 +1156,7 @@ pub(crate) fn set_app_component_factory(
             return Err(reject("missing application end element"));
         }
         let tag = intern(&mut strings, "meta-data")?;
-        let key = intern(&mut strings, DELEGATE_COMPONENT_FACTORY_META_KEY)?;
+        let key = intern(&mut strings, delegate_meta_key)?;
         let name_index = if let Some(index) = strings.iter().position(|value| value == "name") {
             let existing_binding = map.get(index).copied().unwrap_or(0);
             if existing_binding != 0 && existing_binding != ATTR_NAME_ID {
@@ -1190,7 +1241,13 @@ fn attribute_string_value<'a>(bytes: &[u8], attr: usize, strings: &'a [String]) 
     }
 }
 
-fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result<()> {
+fn audit_process_contract(
+    bytes: &[u8],
+    at: usize,
+    strings: &[String],
+    application_class: &str,
+    factory_class: &str,
+) -> Result<()> {
     let tag = &strings[usize32(bytes, at + 20)?];
     if tag == "instrumentation" {
         return Err(reject(
@@ -1214,7 +1271,7 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
             // foreign startup class behind it.
             if u8_at(bytes, attr + 15)? == TYPE_STRING {
                 let value = usize32(bytes, attr + 16)?;
-                if strings.get(value).map(String::as_str) == Some(STUB_APPLICATION_BINARY_NAME) {
+                if strings.get(value).map(String::as_str) == Some(application_class) {
                     continue;
                 }
                 let foreign = strings.get(value).map_or("<unresolved>", String::as_str);
@@ -1241,9 +1298,7 @@ fn audit_process_contract(bytes: &[u8], at: usize, strings: &[String]) -> Result
         if tag == "application" && name == "appComponentFactory" {
             if u8_at(bytes, attr + 15)? == TYPE_STRING {
                 let value = usize32(bytes, attr + 16)?;
-                if strings.get(value).map(String::as_str)
-                    == Some(STUB_COMPONENT_FACTORY_BINARY_NAME)
-                {
+                if strings.get(value).map(String::as_str) == Some(factory_class) {
                     continue;
                 }
             }
@@ -2114,7 +2169,14 @@ mod tests {
         let android = 0u32;
         let application = 1u32;
         let stub = audit_start_chunk(application, &[(android, 4, TYPE_STRING, 5)]);
-        assert!(audit_process_contract(&stub, 0, &strings).is_ok());
+        assert!(audit_process_contract(
+            &stub,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME
+        )
+        .is_ok());
     }
 
     #[test]
@@ -2133,12 +2195,25 @@ mod tests {
         let application = 1u32;
         // The stub itself is accepted.
         let stub = audit_start_chunk(application, &[(android, 2, TYPE_STRING, 3)]);
-        assert!(audit_process_contract(&stub, 0, &strings).is_ok());
+        assert!(audit_process_contract(
+            &stub,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME
+        )
+        .is_ok());
         // A foreign Application is rejected as an Application, not as
         // a factory/backup problem.
         let foreign = audit_start_chunk(application, &[(android, 2, TYPE_STRING, 5)]);
-        let error = audit_process_contract(&foreign, 0, &strings)
-            .expect_err("a foreign Application must be refused");
+        let error = audit_process_contract(
+            &foreign,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("a foreign Application must be refused");
         assert!(
             error.to_string().contains("custom Application"),
             "unexpected error: {error}"
@@ -2150,8 +2225,14 @@ mod tests {
         // Each of factory/backupAgent is rejected with its own field
         // name and value — never one shared block message.
         let factory = audit_start_chunk(application, &[(android, 4, TYPE_STRING, 5)]);
-        let error = audit_process_contract(&factory, 0, &strings)
-            .expect_err("a custom appComponentFactory must be refused");
+        let error = audit_process_contract(
+            &factory,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("a custom appComponentFactory must be refused");
         assert!(
             error.to_string().contains("appComponentFactory")
                 && error.to_string().contains("com.example.Factory"),
@@ -2162,8 +2243,14 @@ mod tests {
             "factory rejection must not mention backupAgent: {error}"
         );
         let backup = audit_start_chunk(application, &[(android, 6, TYPE_STRING, 7)]);
-        let error = audit_process_contract(&backup, 0, &strings)
-            .expect_err("a custom backupAgent must be refused");
+        let error = audit_process_contract(
+            &backup,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("a custom backupAgent must be refused");
         assert!(
             error.to_string().contains("backupAgent")
                 && error.to_string().contains("com.example.Agent"),
@@ -2202,14 +2289,27 @@ mod tests {
         for tag in [1u32, 2, 3] {
             let chunk = audit_start_chunk(tag, &[(android, 6, TYPE_STRING, 7)]);
             assert!(
-                audit_process_contract(&chunk, 0, &strings).is_ok(),
+                audit_process_contract(
+                    &chunk,
+                    0,
+                    &strings,
+                    STUB_APPLICATION_BINARY_NAME,
+                    STUB_COMPONENT_FACTORY_BINARY_NAME
+                )
+                .is_ok(),
                 "component process must be allowed for tag {}",
                 strings[tag as usize]
             );
         }
         let application = audit_start_chunk(4, &[(android, 6, TYPE_STRING, 7)]);
-        let error = audit_process_contract(&application, 0, &strings)
-            .expect_err("application process must be refused");
+        let error = audit_process_contract(
+            &application,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("application process must be refused");
         assert!(
             error.to_string().contains("android:process=':vpn'")
                 && error.to_string().contains("<application>")
@@ -2217,8 +2317,14 @@ mod tests {
             "unexpected error: {error}"
         );
         let provider = audit_start_chunk(5, &[(android, 6, TYPE_STRING, 7)]);
-        let error = audit_process_contract(&provider, 0, &strings)
-            .expect_err("provider process must be refused");
+        let error = audit_process_contract(
+            &provider,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("provider process must be refused");
         assert!(
             error.to_string().contains("android:process=':vpn'")
                 && error.to_string().contains("<provider>")
@@ -2231,12 +2337,32 @@ mod tests {
         // reference, type 0x01) is refused fail-closed with
         // the pre-unlock reason, never flipped by guessing.
         let aware = audit_start_chunk(1, &[(android, 8, TYPE_BOOLEAN, u32::MAX)]);
-        assert!(audit_process_contract(&aware, 0, &strings).is_ok());
+        assert!(audit_process_contract(
+            &aware,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME
+        )
+        .is_ok());
         let unaware = audit_start_chunk(1, &[(android, 8, TYPE_BOOLEAN, 0)]);
-        assert!(audit_process_contract(&unaware, 0, &strings).is_ok());
+        assert!(audit_process_contract(
+            &unaware,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME
+        )
+        .is_ok());
         let reference = audit_start_chunk(1, &[(android, 8, 0x01, 0x7f01_0001)]);
-        let error = audit_process_contract(&reference, 0, &strings)
-            .expect_err("non-boolean directBootAware must be refused");
+        let error = audit_process_contract(
+            &reference,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME,
+        )
+        .expect_err("non-boolean directBootAware must be refused");
         assert!(
             error.to_string().contains("directBootAware")
                 && error.to_string().contains("not a boolean")
@@ -2254,7 +2380,14 @@ mod tests {
                 (android, 8, TYPE_BOOLEAN, u32::MAX),
             ],
         );
-        assert!(audit_process_contract(&both, 0, &strings).is_ok());
+        assert!(audit_process_contract(
+            &both,
+            0,
+            &strings,
+            STUB_APPLICATION_BINARY_NAME,
+            STUB_COMPONENT_FACTORY_BINARY_NAME
+        )
+        .is_ok());
     }
 
     /// Multiprocess fixture manifest (Bloqueo 3): a

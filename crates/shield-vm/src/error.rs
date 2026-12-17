@@ -6,24 +6,49 @@ pub type Result<T> = std::result::Result<T, VmError>;
 pub enum VmError {
     EmptyBuildId,
     EmptySeed,
-    IneligibleMethod { method_idx: u32, reason: String },
-    UnsupportedDexOpcode { offset: u32, opcode: u8 },
-    InvalidDexReference { offset: u32, expected: &'static str },
+    IneligibleMethod {
+        method_idx: u32,
+        reason: String,
+    },
+    UnsupportedDexOpcode {
+        offset: u32,
+        opcode: u8,
+    },
+    InvalidDexReference {
+        offset: u32,
+        expected: &'static str,
+    },
     InvalidRegister(u16),
     InvalidConstant(u16),
-    InvalidJump { from: usize, target: usize },
-    InvalidHandler { target: usize },
+    InvalidJump {
+        from: usize,
+        target: usize,
+    },
+    InvalidHandler {
+        target: usize,
+    },
     InvalidValueType(&'static str),
-    ArgumentCount { expected: usize, actual: usize },
+    ArgumentCount {
+        expected: usize,
+        actual: usize,
+    },
     DivisionByZero,
     Host(String),
-    UnhandledException { type_name: Option<String> },
-    StepLimitExceeded { limit: u64 },
+    UnhandledException {
+        type_name: Option<String>,
+    },
+    StepLimitExceeded {
+        limit: u64,
+    },
     MissingReturn,
     InvalidOpcode(u8),
     MalformedBytecode(String),
     MetadataSealMismatch,
     BytecodeDigestMismatch,
+    /// AEAD opening of an encrypted VM program failed: wrong key,
+    /// wrong nonce, or a tampered ciphertext/AAD. Fail-closed: no
+    /// plaintext is produced and nothing executes.
+    BytecodeAuthenticationFailed,
     OpcodeFingerprintMismatch,
     MetadataEncoding(String),
     InvalidSelector(String),
@@ -91,6 +116,9 @@ impl fmt::Display for VmError {
             Self::MetadataSealMismatch => formatter.write_str("VM metadata integrity check failed"),
             Self::BytecodeDigestMismatch => {
                 formatter.write_str("VM bytecode digest does not match sealed metadata")
+            }
+            Self::BytecodeAuthenticationFailed => {
+                formatter.write_str("encrypted VM bytecode authentication failed")
             }
             Self::OpcodeFingerprintMismatch => {
                 formatter.write_str("VM opcode allocation does not match sealed metadata")

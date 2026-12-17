@@ -128,6 +128,11 @@ pub struct FridaObservation {
     /// app's own sealed `memfd:` libraries from the behavioral
     /// memfd vector.
     pub signed_libraries: Vec<String>,
+    /// Contents of `/proc/self/environ` (NUL-separated initial
+    /// environment), for the memory-scan preload vectors
+    /// (`crate::memory_scan`). Empty when unreadable — no
+    /// evidence, never clean proof.
+    pub environ_text: String,
 }
 
 /// Read the current process's procfs observations on a Linux host. Returns

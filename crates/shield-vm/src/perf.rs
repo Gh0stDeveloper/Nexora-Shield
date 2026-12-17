@@ -36,6 +36,14 @@ impl PerformanceEstimator {
                     VmInstruction::LoadField { .. }
                         | VmInstruction::StoreField { .. }
                         | VmInstruction::Call { .. }
+                        | VmInstruction::NewInstance { .. }
+                        | VmInstruction::CheckCast { .. }
+                        | VmInstruction::InstanceOf { .. }
+                        | VmInstruction::NewArray { .. }
+                        | VmInstruction::FilledNewArray { .. }
+                        | VmInstruction::ArrayLength { .. }
+                        | VmInstruction::ArrayLoad { .. }
+                        | VmInstruction::ArrayStore { .. }
                 )
             })
             .count();
@@ -49,6 +57,7 @@ impl PerformanceEstimator {
     }
 }
 
+#[allow(clippy::match_same_arms)] // cost tiers grouped by instruction family
 const fn instruction_cost(instruction: &VmInstruction) -> u64 {
     match instruction {
         VmInstruction::Nop
@@ -64,7 +73,23 @@ const fn instruction_cost(instruction: &VmInstruction) -> u64 {
         | VmInstruction::ReturnVoid => 1,
         VmInstruction::Mul { .. } | VmInstruction::Jump { .. } | VmInstruction::Branch { .. } => 2,
         VmInstruction::Div { .. } | VmInstruction::Rem { .. } => 5,
-        VmInstruction::LoadField { .. } | VmInstruction::StoreField { .. } => 8,
+        VmInstruction::BinaryConst { .. }
+        | VmInstruction::LongBinary { .. }
+        | VmInstruction::LongNeg { .. }
+        | VmInstruction::Not { .. }
+        | VmInstruction::IntShift { .. }
+        | VmInstruction::Convert { .. }
+        | VmInstruction::CompareLong { .. } => 2,
+        VmInstruction::LoadField { .. }
+        | VmInstruction::StoreField { .. }
+        | VmInstruction::ArrayLength { .. }
+        | VmInstruction::ArrayLoad { .. }
+        | VmInstruction::ArrayStore { .. }
+        | VmInstruction::InstanceOf { .. }
+        | VmInstruction::CheckCast { .. } => 8,
+        VmInstruction::NewInstance { .. }
+        | VmInstruction::NewArray { .. }
+        | VmInstruction::FilledNewArray { .. } => 12,
         VmInstruction::Call { .. } => 16,
         VmInstruction::Throw { .. } => 4,
     }

@@ -25,6 +25,7 @@ mod hook;
 mod instrumentation;
 mod integrity_fusion;
 mod lab;
+mod memory_scan;
 mod modified_system;
 mod modules;
 mod policy;
@@ -36,8 +37,9 @@ mod xposed;
 
 pub use behavior::{
     evaluate_behavioral, is_active_temp_artifact, is_dbus_auth_rejection, parse_listening_sockets,
-    ListeningSocket, ProcessObservation, TempArtifact, ANON_EXEC_RECORD_THRESHOLD,
-    INSTRUMENTATION_THREAD_PREFIXES, SHELL_UID, TEMP_STAGING_PREFIXES,
+    BehaviorTracker, ListeningSocket, ProcessObservation, TempArtifact,
+    ANON_EXEC_GROWTH_RECORD_THRESHOLD, ANON_EXEC_RECORD_THRESHOLD, INSTRUMENTATION_THREAD_PREFIXES,
+    SHELL_UID, TEMP_STAGING_PREFIXES,
 };
 pub use container::{
     VirtualContainerEvaluator, VirtualContainerObservation, CONTAINER_MAP_MARKERS,
@@ -57,6 +59,7 @@ pub use integrity_fusion::IntegritySignalFusion;
 pub use lab::{
     FalsePositiveCase, FalsePositiveCaseResult, FalsePositiveLab, FalsePositiveLabReport,
 };
+pub use memory_scan::{evaluate_memory_scan, MEMORY_SCANNER_MARKERS, SHARED_STORAGE_PREFIXES};
 pub use modified_system::{
     classify_root_observation, ModifiedSystemEvaluator, ModifiedSystemObservation,
     ROOT_ARTIFACT_PATHS,

@@ -162,6 +162,15 @@ impl MemoryModuleConfig {
         }
     }
 
+    /// Whether any Grupo 3 memory module was applied. Gates
+    /// the anti-memory-scanning hardening (non-dumpable
+    /// process): a build that selected no memory module keeps
+    /// the platform defaults untouched.
+    #[must_use]
+    pub const fn any_enabled(&self) -> bool {
+        self.m1.is_some() || self.m2.is_some() || self.m4.is_some()
+    }
+
     /// Whether the watchdog runs for this build.
     #[must_use]
     pub const fn watchdog_enabled(&self) -> bool {

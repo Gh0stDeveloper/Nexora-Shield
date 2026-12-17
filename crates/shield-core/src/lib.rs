@@ -102,11 +102,14 @@ pub use modules::{
     MODULE_VERSION, PRESET_BASES, PRESET_CARDS,
 };
 pub use native_container::{
-    elf_dynamic_info, is_native_container_asset, is_system_library, native_container_asset_name,
-    native_load_order, open_native_container, pack_native_container, parse_native_container,
+    elf_dynamic_info, is_native_container_asset, is_native_container_bytes,
+    is_sealed_native_container_bytes, is_system_library, native_container_asset_name,
+    native_load_order, open_native_container, open_native_container_directory,
+    pack_native_container, parse_native_container, parse_native_container_skeleton,
     suggest_classification, validate_selection_against, ElfDynamicInfo, NativeContainerDirectory,
-    NativeContainerEntryInfo, NativeContainerError, NativeLibraryNode, NativeLibrarySealInput,
-    NativeLibrarySelection, OpenedNativeLibrary, PackedNativeContainer, SuggestedClassification,
+    NativeContainerEntryInfo, NativeContainerError, NativeContainerSkeleton, NativeLibraryNode,
+    NativeLibrarySealInput, NativeLibrarySelection, OpenedNativeLibrary, PackedNativeContainer,
+    SuggestedClassification,
 };
 pub use nexora_shield_integrity::{AppliedModule, ModuleResponse, ValidationMode};
 pub use obfuscation_inventory::{

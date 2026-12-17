@@ -1923,7 +1923,10 @@ fn promote_runtime_stages(
             runtime.output_sha256,
             encryption,
             if runtime.component_factory {
-                "dev.nexora.shield.PackedComponentFactory"
+                // Per-build renamed stub factory: the evidence
+                // records that it is wired, never a fixed name
+                // the shipped APK no longer carries.
+                "renamed-per-build"
             } else {
                 "none"
             },

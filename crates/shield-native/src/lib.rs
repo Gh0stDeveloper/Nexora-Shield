@@ -65,7 +65,7 @@ pub use content_decrypt::{
     PACKED_DEX_V2_SALT_LEN, PACKED_DEX_V2_TAG_LEN, PACKED_DEX_V2_VERSION,
     PACKED_DEX_V2_WRAPPED_KEY_LEN,
 };
-pub use error::{NativeError, Result};
+pub use error::{NativeError, Result, OPAQUE_RUNTIME_ERROR};
 pub use generated::{GeneratedNativeData, GENERATED_NATIVE_DATA_VERSION};
 pub use hardening::{HardeningFeature, HardeningProfile, PRODUCTION_LINKER_ARGS};
 pub use integrity::{NativeDigest, NativeIntegrityCheck, NativeRegion};

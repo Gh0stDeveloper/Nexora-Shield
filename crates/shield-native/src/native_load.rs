@@ -138,7 +138,10 @@
 
 //! The directory parser and the per-entry AAD below are a second
 //! implementation of the format `shield-core::native_container`
-//! seals (`NXPK0002` + section kind 1 + `NXSO0001`, directory in
+//! seals (`NXPK0002` + section kind 2 + `NXSO0002` with the
+//! directory AEAD-sealed under logical id `nxd/<abi>` and only
+//! a skeleton of blob lengths/digests in clear; legacy kind 1 +
+//! `NXSO0001` cleartext directories still open), directory in
 //! load order, per-entry v2 blobs under `KeyDomain::NativeLibrary`
 //! with the full entry name as logical id). The two implementations
 //! are kept byte-compatible by construction: the host-side tests in
@@ -213,6 +216,12 @@ pub const NATIVE_SECTION_KIND: u8 = 1;
 /// Section magic at container bytes 10..18 (must match
 /// `shield-core::native_container::NATIVE_SECTION_MAGIC`).
 pub const NATIVE_SECTION_MAGIC: &[u8; 8] = b"NXSO0001";
+/// Sealed-directory section kind (must match
+/// `shield-core::native_container::NATIVE_SECTION_KIND_SEALED_DIRECTORY`).
+pub const NATIVE_SECTION_KIND_SEALED_DIRECTORY: u8 = 2;
+/// Sealed-directory section magic (must match
+/// `shield-core::native_container::NATIVE_SECTION_MAGIC_SEALED`).
+pub const NATIVE_SECTION_MAGIC_SEALED: &[u8; 8] = b"NXSO0002";
 /// Maximum size of one foreign library accepted here (mirrors the
 /// host-side `MAX_NATIVE_LIBRARY_BYTES`).
 pub const MAX_NATIVE_LIBRARY_BYTES: usize = 64 * 1024 * 1024;
@@ -421,6 +430,193 @@ pub fn parse_native_directory(bytes: &[u8]) -> Result<NativeContainerDirectory, 
     })
 }
 
+/// Open the SEALED directory (kind 2) for `expected_abi`:
+/// skeleton parse, directory AEAD open under logical id
+/// `nxd/<abi>` (AAD binds the skeleton), salt/nonce against
+/// this schedule, records cross-checked against the skeleton.
+/// Byte-compatible with
+/// `shield-core::native_container::open_native_container_directory`
+/// (the runtime knows its ABI, so it derives directly instead
+/// of trying ABI slots). Any defect is the one generic error.
+#[allow(clippy::too_many_lines)] // one coherent sealed-directory open
+fn open_sealed_native_directory(
+    bytes: &[u8],
+    expected_abi: &str,
+    schedule: &KeySchedule,
+    tables: Option<&WhiteBoxTables>,
+) -> Result<NativeContainerDirectory, RuntimeError> {
+    if bytes.len() < CONTAINER_HEADER_PREFIX_LEN
+        || &bytes[0..8] != PACKED_DEX_V2_MAGIC
+        || bytes[8] != PACKED_DEX_V2_VERSION
+        || bytes[9] != NATIVE_SECTION_KIND_SEALED_DIRECTORY
+        || &bytes[10..18] != NATIVE_SECTION_MAGIC_SEALED
+    {
+        return Err(generic());
+    }
+    let mut cursor = Cursor {
+        bytes,
+        offset: CONTAINER_HEADER_PREFIX_LEN,
+    };
+    let wrapped_flag = match cursor.take(1)?[0] {
+        0 => false,
+        1 => true,
+        _ => return Err(generic()),
+    };
+    let entry_count = cursor.u32()?;
+    if entry_count == 0 {
+        return Err(generic());
+    }
+    let directory_len = usize::try_from(cursor.u32()?).map_err(|_| generic())?;
+    let mut skeleton: Vec<(u64, [u8; 32])> = Vec::new();
+    for _ in 0..entry_count {
+        let len = cursor.u64()?;
+        let digest = cursor.array32()?;
+        skeleton.push((len, digest));
+    }
+    let sealed = cursor.take(directory_len)?;
+    let header_len =
+        PACKED_DEX_V2_SALT_LEN + PACKED_DEX_V2_NONCE_LEN + if wrapped_flag { 32 } else { 0 };
+    if sealed.len() < header_len + PACKED_DEX_V2_TAG_LEN {
+        return Err(generic());
+    }
+    let mut salt = [0_u8; PACKED_DEX_V2_SALT_LEN];
+    salt.copy_from_slice(&sealed[..PACKED_DEX_V2_SALT_LEN]);
+    let mut nonce = [0_u8; PACKED_DEX_V2_NONCE_LEN];
+    nonce.copy_from_slice(
+        &sealed[PACKED_DEX_V2_SALT_LEN..PACKED_DEX_V2_SALT_LEN + PACKED_DEX_V2_NONCE_LEN],
+    );
+    let wrapped: Option<[u8; 32]> = if wrapped_flag {
+        let mut raw = [0_u8; 32];
+        raw.copy_from_slice(&sealed[PACKED_DEX_V2_SALT_LEN + PACKED_DEX_V2_NONCE_LEN..header_len]);
+        Some(raw)
+    } else {
+        None
+    };
+    let logical_id = format!("nxd/{expected_abi}");
+    if schedule
+        .salt_for(KeyDomain::NativeLibrary, &logical_id)
+        .map_err(|_| generic())?
+        != salt
+    {
+        return Err(generic());
+    }
+    // Directory AAD, mirrored from the host sealer.
+    #[allow(clippy::items_after_statements)]
+    fn push_field(aad: &mut Vec<u8>, field: &[u8]) {
+        aad.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        aad.extend_from_slice(field);
+    }
+    let mut aad = Vec::new();
+    aad.extend_from_slice(PACKED_DEX_V2_MAGIC);
+    aad.push(PACKED_DEX_V2_VERSION);
+    aad.push(NATIVE_SECTION_KIND_SEALED_DIRECTORY);
+    aad.extend_from_slice(NATIVE_SECTION_MAGIC_SEALED);
+    aad.extend_from_slice(&salt);
+    push_field(&mut aad, expected_abi.as_bytes());
+    aad.extend_from_slice(&(skeleton.len() as u64).to_le_bytes());
+    for (len, digest) in &skeleton {
+        aad.extend_from_slice(&len.to_le_bytes());
+        aad.extend_from_slice(digest);
+    }
+    if let Some(wrapped_key) = &wrapped {
+        push_field(&mut aad, wrapped_key);
+    }
+    let body = &sealed[header_len..];
+    let plain = match (&wrapped, tables) {
+        (Some(wrapped_key), Some(tables)) => {
+            let key: Zeroizing<[u8; 32]> = unwrap_wrapped_content_key(wrapped_key, tables);
+            open_aead(&key, &nonce, &aad, body)
+        }
+        (Some(_), None) => return Err(generic()),
+        (None, _) => {
+            let key = schedule
+                .content_key_for(KeyDomain::NativeLibrary, &logical_id)
+                .map_err(|_| generic())?;
+            open_aead(&key, &nonce, &aad, body)
+        }
+    }
+    .map_err(|_| generic())?;
+    if schedule
+        .nonce_for(KeyDomain::NativeLibrary, &logical_id, &sha256(&plain))
+        .map_err(|_| generic())?
+        != nonce
+    {
+        return Err(generic());
+    }
+    // Directory plaintext: legacy record layout.
+    let mut plain_cursor = Cursor {
+        bytes: &plain,
+        offset: 0,
+    };
+    let abi = plain_cursor.string()?;
+    if abi != expected_abi {
+        return Err(generic());
+    }
+    let plain_count = plain_cursor.u32()?;
+    let load_order_count = plain_cursor.u32()?;
+    if plain_count != entry_count || load_order_count != entry_count {
+        return Err(generic());
+    }
+    let mut entries = Vec::new();
+    for position in 0..entry_count {
+        let entry = plain_cursor.string()?;
+        let entry_abi = plain_cursor.string()?;
+        let soname = plain_cursor.string()?;
+        let load_index = plain_cursor.u32()?;
+        let plaintext_len = plain_cursor.u64()?;
+        let plaintext_sha256 = plain_cursor.array32()?;
+        let ciphertext_len = plain_cursor.u64()?;
+        let ciphertext_sha256 = plain_cursor.array32()?;
+        let needed_count = plain_cursor.u16()?;
+        let mut dt_needed = Vec::with_capacity(usize::from(needed_count));
+        for _ in 0..needed_count {
+            dt_needed.push(plain_cursor.string()?);
+        }
+        let (skeleton_len, skeleton_digest) = skeleton[position as usize];
+        if entry_abi != abi
+            || load_index != position
+            || ciphertext_len != skeleton_len
+            || ciphertext_sha256 != skeleton_digest
+        {
+            return Err(generic());
+        }
+        entries.push(NativeDirectoryEntry {
+            entry,
+            abi: entry_abi,
+            soname,
+            load_index,
+            plaintext_len,
+            plaintext_sha256,
+            ciphertext_len,
+            ciphertext_sha256,
+            dt_needed,
+        });
+    }
+    if plain_cursor.offset != plain.len() {
+        return Err(generic());
+    }
+    // Blobs tile the container tail after the sealed directory.
+    let mut blob_ranges = Vec::with_capacity(skeleton.len());
+    let mut blob_cursor = cursor.offset;
+    for (len, _) in &skeleton {
+        let blob_len = usize::try_from(*len).map_err(|_| generic())?;
+        let blob_end = blob_cursor.checked_add(blob_len).ok_or_else(generic)?;
+        if blob_end > bytes.len() {
+            return Err(generic());
+        }
+        blob_ranges.push((blob_cursor, blob_end));
+        blob_cursor = blob_end;
+    }
+    if blob_cursor != bytes.len() {
+        return Err(generic());
+    }
+    Ok(NativeContainerDirectory {
+        abi,
+        entries,
+        blob_ranges,
+    })
+}
+
 /// Verify one decrypted plaintext against its directory digest.
 /// This is the check the preload runs on every entry BEFORE any
 /// load; a mismatch refuses the whole preload.
@@ -580,7 +776,13 @@ pub fn open_native_container_with_schedule(
     if expected_abi.is_empty() || expected_abi.as_bytes().contains(&0) {
         return Err(generic());
     }
-    let directory = parse_native_directory(container)?;
+    let directory = if container.len() >= CONTAINER_HEADER_PREFIX_LEN
+        && container[9] == NATIVE_SECTION_KIND_SEALED_DIRECTORY
+    {
+        open_sealed_native_directory(container, expected_abi, schedule, tables)?
+    } else {
+        parse_native_directory(container)?
+    };
     if directory.abi != expected_abi {
         return Err(generic());
     }
@@ -1656,5 +1858,156 @@ mod tests {
         opened[0].wipe();
         assert_eq!(opened[0].plaintext.len(), len);
         assert!(opened[0].plaintext.iter().all(|byte| *byte == 0));
+    }
+    /// Build a SEALED-directory (kind 2) container with an
+    /// independently written directory seal (documented layout:
+    /// skeleton of blob len+digest, directory blob
+    /// salt+nonce[+wrapped]+AEAD over the legacy record layout,
+    /// logical id `nxd/<abi>`, AAD binding the skeleton). Pins
+    /// byte-compatibility with the host sealer.
+    fn build_sealed_container(
+        abi: &str,
+        specs: &[Spec],
+        schedule: &KeySchedule,
+        tables: Option<&WhiteBoxTables>,
+    ) -> Vec<u8> {
+        let blobs: Vec<Vec<u8>> = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| seal_entry_independent(spec, abi, index as u32, schedule, tables))
+            .collect();
+        let push_str = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        };
+        let mut directory = Vec::new();
+        push_str(&mut directory, abi);
+        directory.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        directory.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        for (index, spec) in specs.iter().enumerate() {
+            push_str(&mut directory, spec.entry);
+            push_str(&mut directory, abi);
+            push_str(&mut directory, spec.soname);
+            directory.extend_from_slice(&(index as u32).to_le_bytes());
+            directory.extend_from_slice(&(spec.plaintext.len() as u64).to_le_bytes());
+            directory.extend_from_slice(&sha256(&spec.plaintext));
+            directory.extend_from_slice(&(blobs[index].len() as u64).to_le_bytes());
+            directory.extend_from_slice(&sha256(&blobs[index]));
+            directory.extend_from_slice(&(spec.needed.len() as u16).to_le_bytes());
+            for needed in &spec.needed {
+                push_str(&mut directory, needed);
+            }
+        }
+        let logical_id = format!("nxd/{abi}");
+        let key = schedule
+            .content_key_for(KeyDomain::NativeLibrary, &logical_id)
+            .expect("directory key");
+        let salt = schedule
+            .salt_for(KeyDomain::NativeLibrary, &logical_id)
+            .expect("directory salt");
+        let nonce = schedule
+            .nonce_for(KeyDomain::NativeLibrary, &logical_id, &sha256(&directory))
+            .expect("directory nonce");
+        let wrapped = tables.map(|tables| {
+            schedule
+                .wrapped_content_key_for(KeyDomain::NativeLibrary, &logical_id, tables)
+                .expect("directory wrapped")
+        });
+        let mut aad = Vec::new();
+        aad.extend_from_slice(b"NXPK0002");
+        aad.push(2_u8);
+        aad.push(NATIVE_SECTION_KIND_SEALED_DIRECTORY);
+        aad.extend_from_slice(NATIVE_SECTION_MAGIC_SEALED);
+        aad.extend_from_slice(&salt);
+        aad.extend_from_slice(&(abi.len() as u64).to_le_bytes());
+        aad.extend_from_slice(abi.as_bytes());
+        aad.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        for blob in &blobs {
+            aad.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+            aad.extend_from_slice(&sha256(blob));
+        }
+        if let Some(wrapped) = &wrapped {
+            aad.extend_from_slice(&(wrapped.len() as u64).to_le_bytes());
+            aad.extend_from_slice(wrapped);
+        }
+        let body = seal_aead(&key, &nonce, &aad, &directory).expect("seal directory");
+        let mut sealed_directory = Vec::new();
+        sealed_directory.extend_from_slice(&salt);
+        sealed_directory.extend_from_slice(&nonce);
+        if let Some(wrapped) = &wrapped {
+            sealed_directory.extend_from_slice(wrapped);
+        }
+        sealed_directory.extend_from_slice(&body);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"NXPK0002");
+        out.push(2_u8);
+        out.push(NATIVE_SECTION_KIND_SEALED_DIRECTORY);
+        out.extend_from_slice(NATIVE_SECTION_MAGIC_SEALED);
+        out.push(u8::from(tables.is_some()));
+        out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(sealed_directory.len() as u32).to_le_bytes());
+        for blob in &blobs {
+            out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+            out.extend_from_slice(&sha256(blob));
+        }
+        out.extend_from_slice(&sealed_directory);
+        for blob in &blobs {
+            out.extend_from_slice(blob);
+        }
+        out
+    }
+
+    #[test]
+    fn sealed_directory_round_trip_and_tamper_refusal() {
+        let schedule = test_schedule();
+        let specs = two_specs();
+        let container = build_sealed_container("arm64-v8a", &specs, &schedule, None);
+        // No directory string leaks into the shipped bytes.
+        for revealing in ["libdep.so", "libmain.so", "arm64-v8a", "libc.so"] {
+            assert!(
+                !container
+                    .windows(revealing.len())
+                    .any(|window| window == revealing.as_bytes()),
+                "sealed container leaks {revealing}"
+            );
+        }
+        let opened = open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None)
+            .expect("open sealed");
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].soname, "libdep.so");
+        assert_eq!(
+            opened[1].plaintext.as_slice(),
+            specs[1].plaintext.as_slice()
+        );
+        // Wrong ABI, tampered skeleton digest and tampered
+        // sealed directory all refuse whole.
+        assert!(
+            open_native_container_with_schedule(&container, "x86_64", &schedule, None).is_err()
+        );
+        let mut tampered = container.clone();
+        tampered[18 + 9 + 8] ^= 0x01; // first skeleton digest byte
+        assert!(
+            open_native_container_with_schedule(&tampered, "arm64-v8a", &schedule, None).is_err()
+        );
+        let mut tampered = container;
+        let at = tampered.len() - specs[0].plaintext.len() - specs[1].plaintext.len() - 200;
+        tampered[at] ^= 0x01;
+        assert!(
+            open_native_container_with_schedule(&tampered, "arm64-v8a", &schedule, None).is_err()
+        );
+    }
+
+    #[test]
+    fn sealed_directory_wrapped_round_trip() {
+        let schedule = test_schedule();
+        let tables = schedule.white_box_tables(&[7_u8; 32]).expect("tables");
+        let container = build_sealed_container("arm64-v8a", &two_specs(), &schedule, Some(&tables));
+        let opened =
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, Some(&tables))
+                .expect("open wrapped sealed");
+        assert_eq!(opened.len(), 2);
+        assert!(
+            open_native_container_with_schedule(&container, "arm64-v8a", &schedule, None).is_err()
+        );
     }
 }

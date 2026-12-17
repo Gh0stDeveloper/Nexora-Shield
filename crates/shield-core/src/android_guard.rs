@@ -3,7 +3,7 @@ use crate::{runtime_smali::refuse, Result};
 use ed25519_dalek::SigningKey;
 use nexora_shield_crypto::{
     derive_asset_name_key, derive_content_root, derive_content_root_gated, hex_lower,
-    BuildIdentity, ContentKeyGate, KeySchedule,
+    BuildIdentity, ContentKeyGate, KeySchedule, StubClassNames,
 };
 use nexora_shield_dex::canonical_dex_index;
 use nexora_shield_integrity::{
@@ -213,9 +213,9 @@ impl AndroidRuntimePlan {
     ///
     /// Hooks injected for an arbitrary app when a guard is bound (in
     /// `stage_in_transaction` / `stage_for_executor`): the
-    /// `NexoraProvider` smali class, a `<provider>` element in the
-    /// manifest (`dev.nexora.shield.NexoraProvider`, authority
-    /// `<package>.nexora.guard`, `exported=false`, `initOrder` max), and
+    /// renamed guard-provider smali class, a `<provider>` element
+    /// in the manifest (per-build opaque class name and authority
+    /// suffix, `exported=false`, `initOrder` max), and
     /// the signed integrity-guard entry covering every final payload.
     /// Refused: an input that already carries the provider class or the
     /// guard authority, a manifest with no (or no exactly-one)
@@ -316,6 +316,8 @@ impl AndroidRuntimePlan {
         replacements: &mut RuntimePayloads,
         additions: &mut RuntimePayloads,
         deletions: &BTreeSet<String>,
+        stub_names: &StubClassNames,
+        sealed_library_names: &[String],
     ) -> Result<()> {
         let Some(guard) = &self.guard else {
             return Ok(());
@@ -355,8 +357,21 @@ impl AndroidRuntimePlan {
             None => read_decoded_entry(&source, entry, 16 * 1024 * 1024)?,
         };
         let version = crate::android_binary_xml::runtime_manifest_version(&original)?;
-        let authority = format!("{}.nexora.guard", self.image.application_id);
-        let manifest = crate::android_binary_xml::inject_guard_provider(&original, &authority)?;
+        // Opaque per-build authority suffix: `<package>.nexora.guard`
+        // announced the protector in every manifest listing. The
+        // package prefix stays — it is the app identity Android
+        // keys authorities on and cannot be hidden.
+        let authority = format!(
+            "{}.{}",
+            self.image.application_id, stub_names.authority_suffix
+        );
+        let manifest = crate::android_binary_xml::inject_guard_provider_named(
+            &original,
+            &authority,
+            &stub_names.provider,
+            &stub_names.application,
+            &stub_names.component_factory,
+        )?;
         replacements.insert("AndroidManifest.xml".into(), manifest);
         let original_names = directory
             .entries
@@ -383,7 +398,7 @@ impl AndroidRuntimePlan {
         // entry itself (added below, never self-hashed) do not
         // count. See `MAX_GUARD_DECODED_BYTES` for why the total
         // is a work bound, not a memory bound.
-        let mut guard_payload = GuardPayload::new(MAX_GUARD_DECODED_BYTES);
+        let mut guard_payload = GuardPayload::new(MAX_GUARD_DECODED_BYTES, sealed_library_names);
         for entry in &directory.entries {
             if is_legacy_signature_entry(&entry.name) || deletions.contains(&entry.name) {
                 continue;
@@ -488,16 +503,24 @@ struct GuardPayload {
     dex_files: Vec<DexIntegrity>,
     artifacts: Vec<ArtifactIntegrity>,
     signed_libraries: BTreeSet<String>,
+    /// Whether staging supplied sealed-container library names:
+    /// a sealed (kind-2) container in the payload is only
+    /// vouched for when staging sealed it and named its
+    /// libraries; otherwise its directory cannot be read
+    /// keylessly and the guard refuses rather than sign an
+    /// incomplete library list.
+    sealed_names_supplied: bool,
 }
 
 impl GuardPayload {
-    fn new(limit: u64) -> Self {
+    fn new(limit: u64, sealed_library_names: &[String]) -> Self {
         Self {
             limit,
             total: 0,
             dex_files: Vec::new(),
             artifacts: Vec::new(),
-            signed_libraries: BTreeSet::new(),
+            signed_libraries: sealed_library_names.iter().cloned().collect(),
+            sealed_names_supplied: !sealed_library_names.is_empty(),
         }
     }
 
@@ -549,8 +572,17 @@ impl GuardPayload {
         // Opaque container names carry no marker: detect the
         // container by its header magic (section kind + section
         // magic), with the legacy revealing name still recognised
-        // for hand-built fixtures.
-        if crate::native_container::is_native_container_bytes(bytes)
+        // for hand-built fixtures. A sealed-directory (kind-2)
+        // container gives up no names keylessly: staging supplied
+        // its libraries' SONAMEs/basenames at construction, and
+        // a sealed container staging did not seal refuses.
+        if crate::native_container::is_sealed_native_container_bytes(bytes) {
+            if !self.sealed_names_supplied {
+                return Err(refuse(
+                    "sealed native container in the guarded payload was not staged by this build; its library names cannot be signed",
+                ));
+            }
+        } else if crate::native_container::is_native_container_bytes(bytes)
             || crate::native_container::is_native_container_asset(name)
         {
             let directory = crate::native_container::parse_native_container(bytes)
@@ -611,7 +643,7 @@ mod tests {
         // 300-byte limit exactly, the next byte refuses. Deleted
         // and legacy-signature entries never reach `feed` (see
         // `add_guard`), so they cannot consume budget.
-        let mut payload = GuardPayload::new(300);
+        let mut payload = GuardPayload::new(300, &[]);
         payload.feed("assets/a.bin", &[1u8; 100])?;
         payload.feed("lib/arm64-v8a/libfoo.so", &[2u8; 100])?;
         payload.feed("lib/arm64-v8a/libnexora_runtime.so", &[3u8; 100])?;

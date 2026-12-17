@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum VmConstant {
     Int(i32),
+    Bool(bool),
+    Long(i64),
     String(String),
     Type(String),
 }

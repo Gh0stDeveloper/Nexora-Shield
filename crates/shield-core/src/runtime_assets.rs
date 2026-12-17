@@ -114,9 +114,11 @@ impl AndroidRuntimePlan {
     /// (the packed asset replaces it — coexisting with the original
     /// protects nothing), (2) add every returned asset at its
     /// `asset_name`, (3) assemble `stub_application_smali` +
-    /// `loader_smali` into the APK (the stub class is
-    /// `Ldev/nexora/shield/PackedApplication;`) and rewrite the
-    /// manifest's `android:name` to it, and (4) verify the rebuilt APK
+    /// `loader_smali` into the APK renamed to the per-build stub
+    /// class names (`rename_stub_smali` + `StubClassNames`; the
+    /// legacy fixed names in the generated Smali never ship)
+    /// and rewrite the manifest's `android:name` to the renamed
+    /// stub, and (4) verify the rebuilt APK
     /// (the loader is `InMemoryDexClassLoader` on API 26+, the on-disk
     /// loader on API 24–25 under Standard/Custom).
     /// `original_application` is the app's own `Application` class —

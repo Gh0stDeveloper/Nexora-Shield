@@ -225,7 +225,7 @@ fn is_loopback_or_any(addr_hex: &str, ipv6: bool) -> bool {
 }
 
 /// Split one `/proc/self/maps` line into permissions and pathname.
-fn mapping_perms_and_path(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn mapping_perms_and_path(line: &str) -> Option<(&str, &str)> {
     let mut fields = line.splitn(6, char::is_whitespace);
     let _address = fields.next()?;
     let perms = fields.next()?;
@@ -245,7 +245,7 @@ fn is_jit_cache(lower_path: &str) -> bool {
         || lower_path.contains("memfd:jit-cache")
 }
 
-fn is_system_or_app_path(path: &str) -> bool {
+pub(crate) fn is_system_or_app_path(path: &str) -> bool {
     SYSTEM_LIBRARY_PATH_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
@@ -558,6 +558,184 @@ fn evaluate_processes(observation: &FridaObservation, signals: &mut Vec<RaspSign
     }
 }
 
+/// Anonymous executable regions added after the baseline at or
+/// above this count record the Low/Weak growth signal. Record
+/// only (below the Medium escalation floor): JITs grow their
+/// code caches legitimately over a session, so growth alone
+/// never denies — it is evidence next to a real signal.
+pub const ANON_EXEC_GROWTH_RECORD_THRESHOLD: usize = 16;
+
+/// Temporal behavior tracker: the snapshot evaluators see one
+/// observation; this sees the *change* between the startup
+/// baseline and later observations (watchdog ticks and
+/// protected uses). An attacker who waits for the startup check
+/// to pass and injects afterwards is invisible to a snapshot
+/// that only re-asks "is a known marker present" — the delta is
+/// the evidence:
+///
+/// * **Late tracer** (`behavior.late_tracer_attached`,
+///   Critical/Definitive): `TracerPid` was 0 at baseline and is
+///   non-zero later — a debugger/scanner attached mid-run.
+/// * **Late executable mapping**
+///   (`behavior.late_executable_mapping`, High/Strong): an
+///   executable file mapping from an unknown location (not
+///   system, not `/data/app`, not a known provider, not signed
+///   in `guard.v1`, and not one of the locations the snapshot
+///   vectors already own: temp, shared storage, memfd, deleted)
+///   that was not mapped at baseline. Legitimate late loads —
+///   the app's own libraries, WebView/Play providers, system
+///   libraries — are exempt by location, so an on-demand
+///   `System.loadLibrary` on a clean phone does not fire. Each
+///   path fires once; it then joins the baseline.
+/// * **Anonymous-exec growth** (`behavior.anon_exec_growth`,
+///   Low/Weak): many new anonymous executable regions since the
+///   baseline (trampoline staging smell; also JIT growth, hence
+///   record-only).
+///
+/// The first observation only establishes the baseline and
+/// returns no signals — whatever was already present at startup
+/// is the snapshot evaluators' job, with their severities.
+#[derive(Debug, Default)]
+pub struct BehaviorTracker {
+    baseline_tracer: Option<u32>,
+    baseline_exec_paths: std::collections::BTreeSet<String>,
+    baseline_anon_exec: usize,
+    baselined: bool,
+}
+
+impl BehaviorTracker {
+    /// A tracker with no baseline yet (the first observation
+    /// establishes it). Const, so the native collector can keep
+    /// it in a `static Mutex`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            baseline_tracer: None,
+            baseline_exec_paths: std::collections::BTreeSet::new(),
+            baseline_anon_exec: 0,
+            baselined: false,
+        }
+    }
+
+    /// Feed one observation; returns the temporal signals for
+    /// the change since the baseline (empty for the baseline
+    /// observation itself). `signed_libraries` exempts the app's
+    /// own sealed libraries, as in [`evaluate_behavioral`].
+    pub fn observe(
+        &mut self,
+        observation: &FridaObservation,
+        signed_libraries: &[String],
+    ) -> Vec<RaspSignal> {
+        let tracer = crate::frida::parse_tracer_pid(&observation.status_text);
+        let (exec_paths, anon_exec) = exec_snapshot(&observation.maps_text);
+        if !self.baselined {
+            self.baselined = true;
+            self.baseline_tracer = tracer;
+            self.baseline_exec_paths = exec_paths;
+            self.baseline_anon_exec = anon_exec;
+            return Vec::new();
+        }
+        let mut signals = Vec::new();
+        if self.baseline_tracer == Some(0) && tracer.is_some_and(|pid| pid != 0) {
+            signals.push(signal(
+                "behavior.late_tracer_attached",
+                SignalSeverity::Critical,
+                EvidenceStrength::Definitive,
+                SignalSource::LinuxProcfs,
+                "a tracer attached after the startup baseline (mid-run debugging/scanning)",
+            ));
+        }
+        if tracer.is_some() {
+            self.baseline_tracer = tracer;
+        }
+        for path in &exec_paths {
+            if self.baseline_exec_paths.contains(path)
+                || !is_unknown_exec_location(path, signed_libraries)
+            {
+                continue;
+            }
+            signals.push(
+                signal(
+                    "behavior.late_executable_mapping",
+                    SignalSeverity::High,
+                    EvidenceStrength::Strong,
+                    SignalSource::LinuxProcfs,
+                    "executable code from an unknown location was mapped after the startup baseline",
+                )
+                .with_detail("path", path.clone()),
+            );
+            // One new unknown mapping is the evidence.
+            break;
+        }
+        self.baseline_exec_paths.extend(exec_paths);
+        if anon_exec >= self.baseline_anon_exec + ANON_EXEC_GROWTH_RECORD_THRESHOLD {
+            signals.push(
+                signal(
+                    "behavior.anon_exec_growth",
+                    SignalSeverity::Low,
+                    EvidenceStrength::Weak,
+                    SignalSource::LinuxProcfs,
+                    "many anonymous executable mappings appeared after the startup baseline",
+                )
+                .with_detail("count", anon_exec.to_string()),
+            );
+            self.baseline_anon_exec = anon_exec;
+        }
+        signals
+    }
+}
+
+/// Locations the snapshot vectors already own (temp staging,
+/// shared storage, memfd, deleted) plus the legitimate ones
+/// (system, `/data/app`, known providers, signed libraries):
+/// a late mapping from any of these is not *this* signal.
+fn is_unknown_exec_location(path: &str, signed_libraries: &[String]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if is_system_or_app_path(path)
+        || TEMP_STAGING_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        || crate::memory_scan::SHARED_STORAGE_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        || lower.starts_with("/memfd:")
+        || lower.starts_with("memfd:")
+        || lower.ends_with(" (deleted)")
+    {
+        return false;
+    }
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    !signed_libraries.iter().any(|signed| signed == basename)
+}
+
+/// Executable file-backed mapping paths (clean, `(deleted)`
+/// stripped) and the anonymous-executable region count of one
+/// maps snapshot, with the same JIT-cache exemption as the
+/// snapshot evaluator.
+fn exec_snapshot(maps_text: &str) -> (std::collections::BTreeSet<String>, usize) {
+    let mut paths = std::collections::BTreeSet::new();
+    let mut anon_exec = 0_usize;
+    for line in maps_text.lines() {
+        let Some((perms, path)) = mapping_perms_and_path(line) else {
+            continue;
+        };
+        if !perms.contains('x') {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        if is_jit_cache(&lower) {
+            continue;
+        }
+        let clean = path.strip_suffix(" (deleted)").unwrap_or(path);
+        if clean.starts_with('/') {
+            paths.insert(clean.to_owned());
+        } else if !lower.contains("dalvik") && !lower.contains("jit") {
+            anon_exec += 1;
+        }
+    }
+    (paths, anon_exec)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -845,5 +1023,111 @@ mod tests {
             ..FridaObservation::default()
         };
         assert!(codes(&observation).is_empty(), "{:?}", codes(&observation));
+    }
+
+    fn tracker_observation(status: &str, maps: &str) -> FridaObservation {
+        FridaObservation {
+            status_text: status.to_owned(),
+            maps_text: maps.to_owned(),
+            ..FridaObservation::default()
+        }
+    }
+
+    const BASELINE_MAPS: &str = "7f000000-7f001000 r-xp 00000000 00:00 0 /system/lib64/libc.so\n\
+         7f100000-7f200000 r-xp 00000000 00:00 0 /data/app/com.example.app/lib/arm64/libapp.so\n";
+
+    #[test]
+    fn tracker_baseline_is_silent_and_legitimate_late_loads_do_not_fire() {
+        let mut tracker = BehaviorTracker::default();
+        // Baseline: even a tracer already present is the snapshot
+        // evaluators' job, not a temporal signal.
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t99\n", BASELINE_MAPS), &[]),
+            Vec::new()
+        );
+        // Late loads from the app's own dir, the system and a
+        // known provider are legitimate on-demand loads.
+        let later = format!(
+            "{BASELINE_MAPS}\
+             7f200000-7f201000 r-xp 00000000 00:00 0 /data/app/com.example.app/lib/arm64/liblate.so\n\
+             7f300000-7f301000 r-xp 00000000 00:00 0 /system/lib64/liblate.so\n\
+             7f400000-7f401000 r-xp 00000000 00:00 0 /data/app/com.google.android.webview/lib/arm64/libmonochrome.so\n"
+        );
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t99\n", &later), &[]),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn tracker_late_tracer_and_unknown_mapping_fire_once() {
+        let mut tracker = BehaviorTracker::default();
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t0\n", BASELINE_MAPS), &[]),
+            Vec::new()
+        );
+        let injected = format!(
+            "{BASELINE_MAPS}\
+             7f500000-7f501000 r-xp 00000000 00:00 0 /data/data/com.example.app/files/payload.so\n"
+        );
+        let signals = tracker.observe(&tracker_observation("TracerPid:\t4242\n", &injected), &[]);
+        let found: Vec<&str> = signals.iter().map(|signal| signal.code.as_str()).collect();
+        assert_eq!(
+            found,
+            [
+                "behavior.late_tracer_attached",
+                "behavior.late_executable_mapping"
+            ]
+        );
+        assert_eq!(signals[0].severity, SignalSeverity::Critical);
+        assert_eq!(signals[1].severity, SignalSeverity::High);
+        // Same state again: each delta fired once, then joined
+        // the baseline.
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t4242\n", &injected), &[]),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn tracker_snapshot_owned_locations_are_not_double_counted() {
+        let mut tracker = BehaviorTracker::default();
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t0\n", BASELINE_MAPS), &[]),
+            Vec::new()
+        );
+        // Temp / shared-storage / memfd late mappings belong to
+        // the snapshot vectors, not the temporal one.
+        let later = format!(
+            "{BASELINE_MAPS}\
+             7f200000-7f201000 r-xp 00000000 00:00 0 /data/local/tmp/agent.so\n\
+             7f300000-7f301000 r-xp 00000000 00:00 0 /storage/emulated/0/Download/mod.so\n\
+             7f400000-7f401000 r-xp 00000000 00:00 0 /memfd:payload (deleted)\n"
+        );
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t0\n", &later), &[]),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn tracker_anon_exec_growth_is_record_only() {
+        let mut tracker = BehaviorTracker::default();
+        assert_eq!(
+            tracker.observe(&tracker_observation("TracerPid:\t0\n", BASELINE_MAPS), &[]),
+            Vec::new()
+        );
+        let mut maps = BASELINE_MAPS.to_owned();
+        for index in 0..ANON_EXEC_GROWTH_RECORD_THRESHOLD {
+            writeln!(
+                maps,
+                "7f{index:06x}000-7f{index:06x}1000 r-xp 00000000 00:00 0 [anon]"
+            )
+            .unwrap();
+        }
+        let signals = tracker.observe(&tracker_observation("TracerPid:\t0\n", &maps), &[]);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].code, "behavior.anon_exec_growth");
+        assert_eq!(signals[0].severity, SignalSeverity::Low);
     }
 }

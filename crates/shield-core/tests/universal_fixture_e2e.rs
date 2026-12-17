@@ -58,7 +58,7 @@
 
 use nexora_shield_core::{
     packer::{unpack_dex, PACKER_MAGIC_V2},
-    parse_native_container, protect_production_apk, NativeLibrarySelection, PlayCert,
+    parse_native_container_skeleton, protect_production_apk, NativeLibrarySelection, PlayCert,
     ProtectionProfile, ProtectionRequest, SigningCertSource,
 };
 use nexora_shield_crypto::{hex_lower, sha256};
@@ -92,7 +92,6 @@ const FOREIGN_SO: &str = "lib/arm64-v8a/libfixture.so";
 /// Per-ABI native container asset holding the sealed foreign library.
 const NATIVE_CONTAINER: &str = "assets/nexora-shield/native/native-arm64-v8a.dat";
 const FIXTURE_ASSETS: [&str; 2] = ["assets/universal/config.json", "assets/universal/data.bin"];
-const STUB_CLASS: &str = "Ldev/nexora/shield/PackedApplication;";
 const KEY_MARKERS: [&[u8]; 4] = [b"key_share", b"share_a", b"share_b", b"root_key"];
 /// Generous per-entry decode budget for the key-material sweep.
 const MAX_DECODED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
@@ -160,14 +159,58 @@ fn assert_no_key_material(path: &Path) {
 }
 
 /// The output classes.dex is the stub DEX: stub present, original
+/// The per-build renamed stub Application binary name, read
+/// from the stub DEX itself: the defined class whose superclass
+/// is `android.app.Application`. The legacy fixed name must be
+/// gone; the renamed name is opaque (no protector/role words).
+fn renamed_stub_application(stub_dex: &[u8]) -> String {
+    let legacy = b"Ldev/nexora/shield/PackedApplication;";
+    assert!(
+        !stub_dex
+            .windows(legacy.len())
+            .any(|window| window == legacy),
+        "legacy stub PackedApplication descriptor survived the per-build rename"
+    );
+    let set = MultiDexSet::parse(vec![DexInput {
+        name: "classes.dex".to_owned(),
+        bytes: stub_dex.to_vec(),
+    }])
+    .expect("stub DEX parses");
+    let dex = &set.units[0].dex;
+    let mut applications: Vec<String> = dex
+        .classes
+        .iter()
+        .filter(|class| {
+            dex.type_descriptor(class.superclass_idx) == Some("Landroid/app/Application;")
+        })
+        .filter_map(|class| dex.type_descriptor(class.class_idx))
+        .map(|descriptor| {
+            descriptor
+                .trim_start_matches('L')
+                .trim_end_matches(';')
+                .replace('/', ".")
+        })
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+    assert_eq!(
+        applications.len(),
+        1,
+        "stub DEX must define exactly one Application subclass: {applications:?}"
+    );
+    let application = applications.pop().expect("one stub Application");
+    for revealing in ["nexora", "shield", "Packed", "Application"] {
+        assert!(
+            !application.contains(revealing),
+            "renamed stub {application} reveals {revealing}"
+        );
+    }
+    application
+}
+
 /// classes and literals absent (they live only in the packed .dat).
 fn assert_stub_dex(stub_dex: &[u8]) {
-    assert!(
-        stub_dex
-            .windows(STUB_CLASS.len())
-            .any(|window| window == STUB_CLASS.as_bytes()),
-        "stub PackedApplication missing from output classes.dex"
-    );
+    let _stub_application = renamed_stub_application(stub_dex);
     for class in FIXTURE_CLASSES {
         assert!(
             !stub_dex
@@ -338,31 +381,34 @@ fn universal_e2e_fixture_full_cycle() {
     );
     let input_so = read_entry(&input, FOREIGN_SO);
     let container_bytes = read_entry(&output, NATIVE_CONTAINER);
-    let container =
-        parse_native_container(&container_bytes).expect("parse native container directory");
-    assert_eq!(container.abi, "arm64-v8a", "native container ABI mismatch");
+    // The directory is sealed: only the skeleton (blob count +
+    // ciphertext digest) parses without keys, and no entry,
+    // SONAME or ABI string appears in the shipped bytes. The
+    // plaintext truth is pinned by the rich evidence digest
+    // below and verified at pack time / runtime.
+    let skeleton =
+        parse_native_container_skeleton(&container_bytes).expect("parse native container skeleton");
+    assert!(skeleton.sealed_directory, "native directory must be sealed");
     assert_eq!(
-        container.entries.len(),
+        skeleton.blob_ranges.len(),
         1,
         "native container must hold exactly the one foreign library"
     );
-    let sealed = &container.entries[0];
-    assert_eq!(sealed.entry, FOREIGN_SO, "container entry mismatch");
-    assert_eq!(sealed.abi, "arm64-v8a", "container entry ABI mismatch");
+    let (blob_start, blob_end) = skeleton.blob_ranges[0];
     assert_eq!(
-        sealed.soname, "libfixture.so",
-        "container entry SONAME mismatch"
+        sha256(&container_bytes[blob_start..blob_end]),
+        skeleton.ciphertext_sha256[0],
+        "skeleton digest does not pin the sealed blob"
     );
-    assert_eq!(
-        sealed.plaintext_len,
-        input_so.len() as u64,
-        "container plaintext length mismatch"
-    );
-    assert_eq!(
-        sealed.plaintext_sha256,
-        sha256(&input_so),
-        "container plaintext digest mismatch: sealed content is not the input .so"
-    );
+    for revealing in [FOREIGN_SO, "libfixture.so", "arm64-v8a"] {
+        assert!(
+            !container_bytes
+                .windows(revealing.len())
+                .any(|window| window == revealing.as_bytes()),
+            "sealed native container leaks {revealing}"
+        );
+    }
+    let _ = &input_so;
 
     // The rich evidence records the sealed library with its digest,
     // and the integrity-graph stage names the counts — the evidence

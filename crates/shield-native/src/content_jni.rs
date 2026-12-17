@@ -6,8 +6,8 @@
 //! name — and returns the decrypted DEX bytes. The content key is
 //! derived inside the `.so` and never crosses to Java: only the
 //! decrypted DEX bytes cross, because the class loader needs them.
-//! Every failure throws one generic `SecurityException`
-//! (`"packed DEX failed to open"`), naming no internal cause.
+//! Every failure throws the one opaque `SecurityException`
+//! (`crate::OPAQUE_RUNTIME_ERROR`), naming no internal cause.
 use crate::content_decrypt::{
     self, MAX_LINEAGE_CERTIFICATES, MAX_PACKED_DEX_BYTES, PACKED_DEX_V2_HEADER_LEN,
     PACKED_DEX_V2_TAG_LEN,
@@ -21,14 +21,10 @@ use jni::{
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// Throw the one generic decryption failure, unless an exception
-/// is already pending (in which case the pending one stands).
+/// Throw the one opaque runtime error, clearing any pending
+/// platform exception first (see `super::reject`).
 fn fail(env: &mut JNIEnv<'_>) {
-    if env.exception_check().unwrap_or(true) {
-        return;
-    }
-    let failure = RuntimeError::obfuscated(MSG_PACKED_DEX_FAILED_TO_OPEN);
-    let _ = env.throw_new("java/lang/SecurityException", &failure.0);
+    super::reject(env);
 }
 
 #[allow(unsafe_code)]
@@ -89,14 +85,9 @@ fn open_packed(
     // that opens the DEX (round 10 phase C): the image key derives
     // from the same content root, and the packed DEXes always load
     // before any protected string or VM program is used. A reveal
-    // failure is an artifact-integrity failure and keeps its exact
-    // reason, so it is thrown here instead of through the generic
-    // DEX-open failure below — the pending exception makes `fail()`
-    // stand down.
-    if let Err(error) = super::reveal_image(&lineage) {
-        let _ = env.throw_new("java/lang/SecurityException", &error.0);
-        return Err(error);
-    }
+    // failure surfaces through the same opaque error as every
+    // other failure (`fail()` in the caller).
+    super::reveal_image(&lineage)?;
     // Grupo 3 (M3): the DEX plaintext must cross to Java
     // (the class loader consumes it), but the native copy
     // wipes the moment the Java array exists.

@@ -1,7 +1,10 @@
 use crate::constant_pool::VmConstant;
 use crate::error::{Result, VmError};
-use crate::host::VmHost;
-use crate::ir::{BranchCondition, VmException, VmInstruction, VmMethod, VmRegister};
+use crate::host::{type_descriptor, VmHost};
+use crate::ir::{
+    BinaryConstOp, BranchCondition, ConvertOp, LongOp, ShiftOp, VmException, VmInstruction,
+    VmMethod, VmRegister,
+};
 use crate::opcode::{OpcodeAllocation, OpcodeStream};
 use crate::seal::{MetadataSealer, SealedMetadata};
 use crate::value::VmValue;
@@ -157,15 +160,15 @@ impl Interpreter {
                     }
                 }
                 VmInstruction::And { dst, left, right } => {
-                    binary_int(&mut registers, *dst, *left, *right, |a, b| a & b)?;
+                    binary_logic(&mut registers, *dst, *left, *right, LogicOp::And)?;
                     pc += 1;
                 }
                 VmInstruction::Or { dst, left, right } => {
-                    binary_int(&mut registers, *dst, *left, *right, |a, b| a | b)?;
+                    binary_logic(&mut registers, *dst, *left, *right, LogicOp::Or)?;
                     pc += 1;
                 }
                 VmInstruction::Xor { dst, left, right } => {
-                    binary_int(&mut registers, *dst, *left, *right, |a, b| a ^ b)?;
+                    binary_logic(&mut registers, *dst, *left, *right, LogicOp::Xor)?;
                     pc += 1;
                 }
                 VmInstruction::Neg { dst, src } => {
@@ -228,6 +231,258 @@ impl Interpreter {
                             }
                             pc += 1;
                         }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::BinaryConst {
+                    operation: op,
+                    dst,
+                    src,
+                    constant,
+                } => {
+                    let value = registers[usize::from(src.0)].as_int()?;
+                    let constant = *constant;
+                    if matches!(op, BinaryConstOp::Div | BinaryConstOp::Rem) && constant == 0 {
+                        let exception = host
+                            .create_exception("Ljava/lang/ArithmeticException;", &method.constants);
+                        pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                    } else {
+                        registers[usize::from(dst.0)] = VmValue::Int(match op {
+                            BinaryConstOp::Add => value.wrapping_add(constant),
+                            BinaryConstOp::Rsub => constant.wrapping_sub(value),
+                            BinaryConstOp::Mul => value.wrapping_mul(constant),
+                            BinaryConstOp::Div => {
+                                if value == i32::MIN && constant == -1 {
+                                    i32::MIN
+                                } else {
+                                    value / constant
+                                }
+                            }
+                            BinaryConstOp::Rem => {
+                                if value == i32::MIN && constant == -1 {
+                                    0
+                                } else {
+                                    value % constant
+                                }
+                            }
+                            BinaryConstOp::And => value & constant,
+                            BinaryConstOp::Or => value | constant,
+                            BinaryConstOp::Xor => value ^ constant,
+                            BinaryConstOp::Shl => value << (constant & 31),
+                            BinaryConstOp::Shr => value >> (constant & 31),
+                            BinaryConstOp::Ushr => i32::from_le_bytes(
+                                (value.cast_unsigned() >> (constant & 31)).to_le_bytes(),
+                            ),
+                        });
+                        pc += 1;
+                    }
+                }
+                VmInstruction::LongBinary {
+                    operation: op,
+                    dst,
+                    left,
+                    right,
+                } => {
+                    match long_binary(
+                        &registers[usize::from(left.0)],
+                        &registers[usize::from(right.0)],
+                        *op,
+                    ) {
+                        Ok(value) => {
+                            registers[usize::from(dst.0)] = VmValue::Long(value);
+                            pc += 1;
+                        }
+                        Err(LongError::DivisionByZero) => {
+                            let exception = host.create_exception(
+                                "Ljava/lang/ArithmeticException;",
+                                &method.constants,
+                            );
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                        Err(LongError::Type(error)) => return Err(error),
+                    }
+                }
+                VmInstruction::LongNeg { dst, src } => {
+                    let value = registers[usize::from(src.0)].as_long()?;
+                    registers[usize::from(dst.0)] = VmValue::Long(value.wrapping_neg());
+                    pc += 1;
+                }
+                VmInstruction::Not { dst, src } => {
+                    registers[usize::from(dst.0)] = match &registers[usize::from(src.0)] {
+                        VmValue::Int(value) => VmValue::Int(!value),
+                        VmValue::Long(value) => VmValue::Long(!value),
+                        VmValue::Bool(value) => VmValue::Bool(!value),
+                        _ => return Err(VmError::InvalidValueType("int/long/boolean")),
+                    };
+                    pc += 1;
+                }
+                VmInstruction::IntShift {
+                    operation: op,
+                    dst,
+                    left,
+                    right,
+                } => {
+                    let value = registers[usize::from(left.0)].as_int()?;
+                    let amount = registers[usize::from(right.0)].as_int()? & 31;
+                    let shifted = match op {
+                        ShiftOp::Shl => value << amount,
+                        ShiftOp::Shr => value >> amount,
+                        ShiftOp::Ushr => {
+                            i32::from_le_bytes((value.cast_unsigned() >> amount).to_le_bytes())
+                        }
+                    };
+                    registers[usize::from(dst.0)] = VmValue::Int(shifted);
+                    pc += 1;
+                }
+                VmInstruction::Convert {
+                    operation: op,
+                    dst,
+                    src,
+                } => {
+                    registers[usize::from(dst.0)] = convert(&registers[usize::from(src.0)], *op)?;
+                    pc += 1;
+                }
+                VmInstruction::CompareLong { dst, left, right } => {
+                    let left_value = registers[usize::from(left.0)].as_long()?;
+                    let right_value = registers[usize::from(right.0)].as_long()?;
+                    registers[usize::from(dst.0)] =
+                        VmValue::Int(match left_value.cmp(&right_value) {
+                            std::cmp::Ordering::Less => -1,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        });
+                    pc += 1;
+                }
+                VmInstruction::NewInstance { dst, type_const } => {
+                    let outcome = type_descriptor(&method.constants, *type_const)
+                        .and_then(|name| host.new_instance(name, &method.constants));
+                    match outcome {
+                        Ok(value) => {
+                            registers[usize::from(dst.0)] = value;
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::CheckCast { src, type_const } => {
+                    let value = registers[usize::from(src.0)].clone();
+                    let outcome = type_descriptor(&method.constants, *type_const)
+                        .and_then(|name| host.check_cast(&value, name, &method.constants));
+                    match outcome {
+                        Ok(()) => pc += 1,
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::InstanceOf {
+                    dst,
+                    src,
+                    type_const,
+                } => {
+                    let value = registers[usize::from(src.0)].clone();
+                    let outcome = type_descriptor(&method.constants, *type_const)
+                        .and_then(|name| host.instance_of(&value, name, &method.constants));
+                    match outcome {
+                        Ok(result) => {
+                            registers[usize::from(dst.0)] = VmValue::Bool(result);
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::NewArray {
+                    dst,
+                    size,
+                    type_const,
+                } => {
+                    let size_value = registers[usize::from(size.0)].as_int()?;
+                    let outcome = type_descriptor(&method.constants, *type_const)
+                        .and_then(|name| host.new_array(name, size_value, &method.constants));
+                    match outcome {
+                        Ok(value) => {
+                            registers[usize::from(dst.0)] = value;
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::FilledNewArray {
+                    dst,
+                    type_const,
+                    args,
+                } => {
+                    let elements = args
+                        .iter()
+                        .map(|register| registers[usize::from(register.0)].clone())
+                        .collect::<Vec<_>>();
+                    let outcome = type_descriptor(&method.constants, *type_const)
+                        .and_then(|name| host.filled_new_array(name, &elements, &method.constants));
+                    match outcome {
+                        Ok(value) => {
+                            registers[usize::from(dst.0)] = value;
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::ArrayLength { dst, array } => {
+                    let value = registers[usize::from(array.0)].clone();
+                    match host.array_length(&value, &method.constants) {
+                        Ok(length) => {
+                            registers[usize::from(dst.0)] = VmValue::Int(length);
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::ArrayLoad {
+                    dst,
+                    array,
+                    index,
+                    kind,
+                } => {
+                    let array_value = registers[usize::from(array.0)].clone();
+                    let index_value = registers[usize::from(index.0)].as_int()?;
+                    match host.array_load(&array_value, index_value, *kind, &method.constants) {
+                        Ok(value) => {
+                            registers[usize::from(dst.0)] = value;
+                            pc += 1;
+                        }
+                        Err(exception) => {
+                            pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
+                        }
+                    }
+                }
+                VmInstruction::ArrayStore {
+                    array,
+                    index,
+                    src,
+                    kind,
+                } => {
+                    let array_value = registers[usize::from(array.0)].clone();
+                    let index_value = registers[usize::from(index.0)].as_int()?;
+                    let value = registers[usize::from(src.0)].clone();
+                    match host.array_store(
+                        &array_value,
+                        index_value,
+                        &value,
+                        *kind,
+                        &method.constants,
+                    ) {
+                        Ok(()) => pc += 1,
                         Err(exception) => {
                             pc = dispatch_exception(method, &mut registers, pc, exception, host)?;
                         }
@@ -307,8 +562,124 @@ impl Interpreter {
 fn constant_value(constant: &VmConstant, index: u16) -> VmValue {
     match constant {
         VmConstant::Int(value) => VmValue::Int(*value),
-        VmConstant::String(_) | VmConstant::Type(_) => VmValue::Const(index),
+        VmConstant::Bool(value) => VmValue::Bool(*value),
+        VmConstant::Long(value) => VmValue::Long(*value),
+        VmConstant::String(value) => VmValue::Text(value.clone()),
+        VmConstant::Type(_) => VmValue::Const(index),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LogicOp {
+    And,
+    Or,
+    Xor,
+}
+
+/// `and`/`or`/`xor` are polymorphic: Dalvik uses the same opcodes
+/// for `int`, `long` (via the long forms, handled separately) and
+/// `boolean`. Both operands must share a type; `Bool` with `Int`
+/// promotes to `Int` (the int-register representation).
+fn binary_logic(
+    registers: &mut [VmValue],
+    dst: VmRegister,
+    left: VmRegister,
+    right: VmRegister,
+    op: LogicOp,
+) -> Result<()> {
+    let left_value = registers[usize::from(left.0)].clone();
+    let right_value = registers[usize::from(right.0)].clone();
+    let result = match (&left_value, &right_value) {
+        (VmValue::Bool(a), VmValue::Bool(b)) => VmValue::Bool(match op {
+            LogicOp::And => *a && *b,
+            LogicOp::Or => *a || *b,
+            LogicOp::Xor => *a ^ *b,
+        }),
+        (VmValue::Long(a), VmValue::Long(b)) => VmValue::Long(match op {
+            LogicOp::And => a & b,
+            LogicOp::Or => a | b,
+            LogicOp::Xor => a ^ b,
+        }),
+        _ => {
+            let a = left_value.as_int()?;
+            let b = right_value.as_int()?;
+            VmValue::Int(match op {
+                LogicOp::And => a & b,
+                LogicOp::Or => a | b,
+                LogicOp::Xor => a ^ b,
+            })
+        }
+    };
+    registers[usize::from(dst.0)] = result;
+    Ok(())
+}
+
+enum LongError {
+    DivisionByZero,
+    Type(VmError),
+}
+
+fn long_binary(left: &VmValue, right: &VmValue, op: LongOp) -> std::result::Result<i64, LongError> {
+    let a = left.as_long().map_err(LongError::Type)?;
+    // Shift amounts are `int` registers in Dalvik.
+    if matches!(op, LongOp::Shl | LongOp::Shr | LongOp::Ushr) {
+        let amount = right.as_int().map_err(LongError::Type)? & 63;
+        return Ok(match op {
+            LongOp::Shl => a << amount,
+            LongOp::Shr => a >> amount,
+            _ => i64::from_le_bytes((a.cast_unsigned() >> amount).to_le_bytes()),
+        });
+    }
+    let b = right.as_long().map_err(LongError::Type)?;
+    Ok(match op {
+        LongOp::Add => a.wrapping_add(b),
+        LongOp::Sub => a.wrapping_sub(b),
+        LongOp::Mul => a.wrapping_mul(b),
+        LongOp::Div => {
+            if b == 0 {
+                return Err(LongError::DivisionByZero);
+            }
+            if a == i64::MIN && b == -1 {
+                i64::MIN
+            } else {
+                a / b
+            }
+        }
+        LongOp::Rem => {
+            if b == 0 {
+                return Err(LongError::DivisionByZero);
+            }
+            if a == i64::MIN && b == -1 {
+                0
+            } else {
+                a % b
+            }
+        }
+        LongOp::And => a & b,
+        LongOp::Or => a | b,
+        LongOp::Xor => a ^ b,
+        LongOp::Shl | LongOp::Shr | LongOp::Ushr => unreachable_shift(),
+    })
+}
+
+const fn unreachable_shift() -> i64 {
+    // Shifts return early above; this arm is unreachable by
+    // construction and yields a defined value instead of panicking.
+    0
+}
+
+/// Dalvik conversions truncate; the casts are the semantics.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn convert(value: &VmValue, op: ConvertOp) -> Result<VmValue> {
+    Ok(match op {
+        ConvertOp::LongToInt => VmValue::Int(value.as_long()? as i32),
+        ConvertOp::IntToLong => VmValue::Long(i64::from(value.as_int()?)),
+        ConvertOp::IntToByte => VmValue::Int(i32::from(value.as_int()? as i8)),
+        ConvertOp::IntToChar => VmValue::Int(i32::from(value.as_int()? as u16)),
+        ConvertOp::IntToShort => VmValue::Int(i32::from(value.as_int()? as i16)),
+        ConvertOp::IntToBool => VmValue::Bool(value.as_bool()?),
+        ConvertOp::BoolToInt => VmValue::Int(i32::from(value.as_bool()?)),
+    })
 }
 
 fn binary_int(
@@ -332,17 +703,44 @@ fn branch_matches(
     match condition {
         BranchCondition::Eq => Ok(left == required_right(right)?),
         BranchCondition::Ne => Ok(left != required_right(right)?),
-        BranchCondition::Lt => Ok(left.as_int()? < required_right(right)?.as_int()?),
-        BranchCondition::Ge => Ok(left.as_int()? >= required_right(right)?.as_int()?),
-        BranchCondition::Gt => Ok(left.as_int()? > required_right(right)?.as_int()?),
-        BranchCondition::Le => Ok(left.as_int()? <= required_right(right)?.as_int()?),
-        BranchCondition::EqZero => Ok(left.as_int()? == 0),
-        BranchCondition::NeZero => Ok(left.as_int()? != 0),
-        BranchCondition::LtZero => Ok(left.as_int()? < 0),
-        BranchCondition::GeZero => Ok(left.as_int()? >= 0),
-        BranchCondition::GtZero => Ok(left.as_int()? > 0),
-        BranchCondition::LeZero => Ok(left.as_int()? <= 0),
+        BranchCondition::Lt => Ok(ordered(left, required_right(right)?)? < 0),
+        BranchCondition::Ge => Ok(ordered(left, required_right(right)?)? >= 0),
+        BranchCondition::Gt => Ok(ordered(left, required_right(right)?)? > 0),
+        BranchCondition::Le => Ok(ordered(left, required_right(right)?)? <= 0),
+        BranchCondition::EqZero => Ok(sign(left)? == 0),
+        BranchCondition::NeZero => Ok(sign(left)? != 0),
+        BranchCondition::LtZero => Ok(sign(left)? < 0),
+        BranchCondition::GeZero => Ok(sign(left)? >= 0),
+        BranchCondition::GtZero => Ok(sign(left)? > 0),
+        BranchCondition::LeZero => Ok(sign(left)? <= 0),
     }
+}
+
+/// Sign of a value for `if-*z`: `int`/`boolean`/`long` by value,
+/// `null` is zero, any other reference is non-zero (Dalvik
+/// `if-eqz` on a reference is the null test).
+fn sign(value: &VmValue) -> Result<i32> {
+    Ok(match value {
+        VmValue::Int(v) => v.signum(),
+        VmValue::Bool(v) => i32::from(*v),
+        VmValue::Long(v) => v.signum() as i32,
+        VmValue::Null => 0,
+        VmValue::Ref(_) | VmValue::Text(_) | VmValue::Const(_) => 1,
+        VmValue::Void | VmValue::Uninitialized => {
+            return Err(VmError::InvalidValueType("branch operand"));
+        }
+    })
+}
+
+fn ordered(left: &VmValue, right: &VmValue) -> Result<i32> {
+    if let (VmValue::Long(a), VmValue::Long(b)) = (left, right) {
+        return Ok(match a.cmp(b) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        });
+    }
+    Ok(left.as_int()?.cmp(&right.as_int()?) as i32)
 }
 
 fn required_right(right: Option<&VmValue>) -> Result<&VmValue> {

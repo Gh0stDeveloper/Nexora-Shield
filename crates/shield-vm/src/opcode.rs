@@ -1,5 +1,8 @@
 use crate::error::{Result, VmError};
-use crate::ir::{BranchCondition, VmInstruction, VmRegister};
+use crate::ir::{
+    ArrayKind, BinaryConstOp, BranchCondition, ConvertOp, LongOp, ShiftOp, VmInstruction,
+    VmRegister,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -27,9 +30,28 @@ pub enum SemanticOpcode {
     Throw,
     Return,
     ReturnVoid,
+    // V1 expanded semantics, appended after the original twenty so
+    // the per-build allocation of the original opcodes is unchanged
+    // (the shuffle pool is fixed at 1..=255 and assignments zip in
+    // list order): old streams keep decoding under the same build id.
+    LongBinary,
+    LongNeg,
+    Not,
+    IntShift,
+    Convert,
+    CompareLong,
+    NewInstance,
+    CheckCast,
+    InstanceOf,
+    NewArray,
+    FilledNewArray,
+    ArrayLength,
+    ArrayLoad,
+    ArrayStore,
+    BinaryConst,
 }
 
-pub const ALL_SEMANTIC_OPCODES: [SemanticOpcode; 20] = [
+pub const ALL_SEMANTIC_OPCODES: [SemanticOpcode; 35] = [
     SemanticOpcode::Nop,
     SemanticOpcode::LoadConst,
     SemanticOpcode::Move,
@@ -50,6 +72,21 @@ pub const ALL_SEMANTIC_OPCODES: [SemanticOpcode; 20] = [
     SemanticOpcode::Throw,
     SemanticOpcode::Return,
     SemanticOpcode::ReturnVoid,
+    SemanticOpcode::LongBinary,
+    SemanticOpcode::LongNeg,
+    SemanticOpcode::Not,
+    SemanticOpcode::IntShift,
+    SemanticOpcode::Convert,
+    SemanticOpcode::CompareLong,
+    SemanticOpcode::NewInstance,
+    SemanticOpcode::CheckCast,
+    SemanticOpcode::InstanceOf,
+    SemanticOpcode::NewArray,
+    SemanticOpcode::FilledNewArray,
+    SemanticOpcode::ArrayLength,
+    SemanticOpcode::ArrayLoad,
+    SemanticOpcode::ArrayStore,
+    SemanticOpcode::BinaryConst,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +323,7 @@ impl<'a> BytecodeReader<'a> {
     }
 }
 
+#[allow(clippy::match_same_arms)] // operand shapes grouped by instruction family
 fn encode_operands(writer: &mut BytecodeWriter, instruction: &VmInstruction) -> Result<()> {
     match instruction {
         VmInstruction::Nop | VmInstruction::ReturnVoid => {}
@@ -342,6 +380,121 @@ fn encode_operands(writer: &mut BytecodeWriter, instruction: &VmInstruction) -> 
             }
         }
         VmInstruction::Throw { src } | VmInstruction::Return { src } => writer.register(*src),
+        VmInstruction::BinaryConst {
+            operation: op,
+            dst,
+            src,
+            constant,
+        } => {
+            writer.u8(binary_const_op_code(*op));
+            writer.register(*dst);
+            writer.register(*src);
+            writer.u32(constant.cast_unsigned());
+        }
+        VmInstruction::LongBinary {
+            operation: op,
+            dst,
+            left,
+            right,
+        } => {
+            writer.u8(long_op_code(*op));
+            writer.register(*dst);
+            writer.register(*left);
+            writer.register(*right);
+        }
+        VmInstruction::IntShift {
+            operation: op,
+            dst,
+            left,
+            right,
+        } => {
+            writer.u8(shift_op_code(*op));
+            writer.register(*dst);
+            writer.register(*left);
+            writer.register(*right);
+        }
+        VmInstruction::CompareLong { dst, left, right } => {
+            writer.register(*dst);
+            writer.register(*left);
+            writer.register(*right);
+        }
+        VmInstruction::LongNeg { dst, src }
+        | VmInstruction::Not { dst, src }
+        | VmInstruction::ArrayLength { dst, array: src } => {
+            writer.register(*dst);
+            writer.register(*src);
+        }
+        VmInstruction::Convert {
+            operation: op,
+            dst,
+            src,
+        } => {
+            writer.u8(convert_op_code(*op));
+            writer.register(*dst);
+            writer.register(*src);
+        }
+        VmInstruction::NewInstance { dst, type_const } => {
+            writer.register(*dst);
+            writer.u16(*type_const);
+        }
+        VmInstruction::CheckCast { src, type_const } => {
+            writer.register(*src);
+            writer.u16(*type_const);
+        }
+        VmInstruction::InstanceOf {
+            dst,
+            src,
+            type_const,
+        } => {
+            writer.register(*dst);
+            writer.register(*src);
+            writer.u16(*type_const);
+        }
+        VmInstruction::NewArray {
+            dst,
+            size,
+            type_const,
+        } => {
+            writer.register(*dst);
+            writer.register(*size);
+            writer.u16(*type_const);
+        }
+        VmInstruction::FilledNewArray {
+            dst,
+            type_const,
+            args,
+        } => {
+            writer.register(*dst);
+            writer.u16(*type_const);
+            writer.u16(u16::try_from(args.len()).map_err(|_| {
+                VmError::MalformedBytecode("filled array size exceeds u16".to_owned())
+            })?);
+            for argument in args {
+                writer.register(*argument);
+            }
+        }
+        VmInstruction::ArrayLoad {
+            dst,
+            array,
+            index,
+            kind,
+        } => {
+            writer.u8(array_kind_code(*kind));
+            writer.register(*dst);
+            writer.register(*array);
+            writer.register(*index);
+        }
+        VmInstruction::ArrayStore {
+            array,
+            index,
+            src,
+            kind,
+        } => {
+            writer.u8(array_kind_code(*kind));
+            writer.register(*array);
+            writer.register(*index);
+            writer.register(*src);
+        }
     }
     Ok(())
 }
@@ -408,6 +561,90 @@ fn decode_instruction(
             src: reader.register()?,
         },
         SemanticOpcode::ReturnVoid => VmInstruction::ReturnVoid,
+        SemanticOpcode::BinaryConst => VmInstruction::BinaryConst {
+            operation: decode_binary_const_op(reader.u8()?)?,
+            dst: reader.register()?,
+            src: reader.register()?,
+            constant: reader.u32()?.cast_signed(),
+        },
+        SemanticOpcode::LongBinary => VmInstruction::LongBinary {
+            operation: decode_long_op(reader.u8()?)?,
+            dst: reader.register()?,
+            left: reader.register()?,
+            right: reader.register()?,
+        },
+        SemanticOpcode::LongNeg => VmInstruction::LongNeg {
+            dst: reader.register()?,
+            src: reader.register()?,
+        },
+        SemanticOpcode::Not => VmInstruction::Not {
+            dst: reader.register()?,
+            src: reader.register()?,
+        },
+        SemanticOpcode::IntShift => VmInstruction::IntShift {
+            operation: decode_shift_op(reader.u8()?)?,
+            dst: reader.register()?,
+            left: reader.register()?,
+            right: reader.register()?,
+        },
+        SemanticOpcode::Convert => VmInstruction::Convert {
+            operation: decode_convert_op(reader.u8()?)?,
+            dst: reader.register()?,
+            src: reader.register()?,
+        },
+        SemanticOpcode::CompareLong => VmInstruction::CompareLong {
+            dst: reader.register()?,
+            left: reader.register()?,
+            right: reader.register()?,
+        },
+        SemanticOpcode::NewInstance => VmInstruction::NewInstance {
+            dst: reader.register()?,
+            type_const: reader.u16()?,
+        },
+        SemanticOpcode::CheckCast => VmInstruction::CheckCast {
+            src: reader.register()?,
+            type_const: reader.u16()?,
+        },
+        SemanticOpcode::InstanceOf => VmInstruction::InstanceOf {
+            dst: reader.register()?,
+            src: reader.register()?,
+            type_const: reader.u16()?,
+        },
+        SemanticOpcode::NewArray => VmInstruction::NewArray {
+            dst: reader.register()?,
+            size: reader.register()?,
+            type_const: reader.u16()?,
+        },
+        SemanticOpcode::FilledNewArray => {
+            let dst = reader.register()?;
+            let type_const = reader.u16()?;
+            let count = usize::from(reader.u16()?);
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                args.push(reader.register()?);
+            }
+            VmInstruction::FilledNewArray {
+                dst,
+                type_const,
+                args,
+            }
+        }
+        SemanticOpcode::ArrayLength => VmInstruction::ArrayLength {
+            dst: reader.register()?,
+            array: reader.register()?,
+        },
+        SemanticOpcode::ArrayLoad => VmInstruction::ArrayLoad {
+            kind: decode_array_kind(reader.u8()?)?,
+            dst: reader.register()?,
+            array: reader.register()?,
+            index: reader.register()?,
+        },
+        SemanticOpcode::ArrayStore => VmInstruction::ArrayStore {
+            kind: decode_array_kind(reader.u8()?)?,
+            array: reader.register()?,
+            index: reader.register()?,
+            src: reader.register()?,
+        },
     };
     Ok(instruction)
 }
@@ -500,7 +737,138 @@ pub fn semantic_opcode(instruction: &VmInstruction) -> SemanticOpcode {
         VmInstruction::Throw { .. } => SemanticOpcode::Throw,
         VmInstruction::Return { .. } => SemanticOpcode::Return,
         VmInstruction::ReturnVoid => SemanticOpcode::ReturnVoid,
+        VmInstruction::LongBinary { .. } => SemanticOpcode::LongBinary,
+        VmInstruction::LongNeg { .. } => SemanticOpcode::LongNeg,
+        VmInstruction::Not { .. } => SemanticOpcode::Not,
+        VmInstruction::IntShift { .. } => SemanticOpcode::IntShift,
+        VmInstruction::Convert { .. } => SemanticOpcode::Convert,
+        VmInstruction::CompareLong { .. } => SemanticOpcode::CompareLong,
+        VmInstruction::NewInstance { .. } => SemanticOpcode::NewInstance,
+        VmInstruction::CheckCast { .. } => SemanticOpcode::CheckCast,
+        VmInstruction::InstanceOf { .. } => SemanticOpcode::InstanceOf,
+        VmInstruction::NewArray { .. } => SemanticOpcode::NewArray,
+        VmInstruction::FilledNewArray { .. } => SemanticOpcode::FilledNewArray,
+        VmInstruction::ArrayLength { .. } => SemanticOpcode::ArrayLength,
+        VmInstruction::ArrayLoad { .. } => SemanticOpcode::ArrayLoad,
+        VmInstruction::ArrayStore { .. } => SemanticOpcode::ArrayStore,
+        VmInstruction::BinaryConst { .. } => SemanticOpcode::BinaryConst,
     }
+}
+
+const fn long_op_code(op: LongOp) -> u8 {
+    match op {
+        LongOp::Add => 0,
+        LongOp::Sub => 1,
+        LongOp::Mul => 2,
+        LongOp::Div => 3,
+        LongOp::Rem => 4,
+        LongOp::And => 5,
+        LongOp::Or => 6,
+        LongOp::Xor => 7,
+        LongOp::Shl => 8,
+        LongOp::Shr => 9,
+        LongOp::Ushr => 10,
+    }
+}
+
+fn decode_long_op(value: u8) -> Result<LongOp> {
+    Ok(match value {
+        0 => LongOp::Add,
+        1 => LongOp::Sub,
+        2 => LongOp::Mul,
+        3 => LongOp::Div,
+        4 => LongOp::Rem,
+        5 => LongOp::And,
+        6 => LongOp::Or,
+        7 => LongOp::Xor,
+        8 => LongOp::Shl,
+        9 => LongOp::Shr,
+        10 => LongOp::Ushr,
+        other => {
+            return Err(VmError::MalformedBytecode(format!(
+                "invalid long op {other}"
+            )));
+        }
+    })
+}
+
+const fn shift_op_code(op: ShiftOp) -> u8 {
+    match op {
+        ShiftOp::Shl => 0,
+        ShiftOp::Shr => 1,
+        ShiftOp::Ushr => 2,
+    }
+}
+
+fn decode_shift_op(value: u8) -> Result<ShiftOp> {
+    Ok(match value {
+        0 => ShiftOp::Shl,
+        1 => ShiftOp::Shr,
+        2 => ShiftOp::Ushr,
+        other => {
+            return Err(VmError::MalformedBytecode(format!(
+                "invalid shift op {other}"
+            )));
+        }
+    })
+}
+
+const fn convert_op_code(op: ConvertOp) -> u8 {
+    match op {
+        ConvertOp::LongToInt => 0,
+        ConvertOp::IntToLong => 1,
+        ConvertOp::IntToByte => 2,
+        ConvertOp::IntToChar => 3,
+        ConvertOp::IntToShort => 4,
+        ConvertOp::IntToBool => 5,
+        ConvertOp::BoolToInt => 6,
+    }
+}
+
+fn decode_convert_op(value: u8) -> Result<ConvertOp> {
+    Ok(match value {
+        0 => ConvertOp::LongToInt,
+        1 => ConvertOp::IntToLong,
+        2 => ConvertOp::IntToByte,
+        3 => ConvertOp::IntToChar,
+        4 => ConvertOp::IntToShort,
+        5 => ConvertOp::IntToBool,
+        6 => ConvertOp::BoolToInt,
+        other => {
+            return Err(VmError::MalformedBytecode(format!(
+                "invalid convert op {other}"
+            )));
+        }
+    })
+}
+
+const fn array_kind_code(kind: ArrayKind) -> u8 {
+    match kind {
+        ArrayKind::Int => 0,
+        ArrayKind::Long => 1,
+        ArrayKind::Bool => 2,
+        ArrayKind::Byte => 3,
+        ArrayKind::Char => 4,
+        ArrayKind::Short => 5,
+        ArrayKind::Object => 6,
+    }
+}
+
+fn decode_array_kind(value: u8) -> Result<ArrayKind> {
+    Ok(match value {
+        0 => ArrayKind::Int,
+        1 => ArrayKind::Long,
+        2 => ArrayKind::Bool,
+        3 => ArrayKind::Byte,
+        4 => ArrayKind::Char,
+        5 => ArrayKind::Short,
+        6 => ArrayKind::Object,
+        other => {
+            return Err(VmError::MalformedBytecode(format!(
+                "invalid array kind {other}"
+            )));
+        }
+    })
 }
 
 fn allocation_selector(build_id: &str, seed: &[u8], index: usize) -> u16 {
@@ -528,4 +896,41 @@ fn allocation_fingerprint(encode: &BTreeMap<SemanticOpcode, u8>) -> [u8; 32] {
         }
     }
     hasher.finalize().into()
+}
+
+const fn binary_const_op_code(op: BinaryConstOp) -> u8 {
+    match op {
+        BinaryConstOp::Add => 0,
+        BinaryConstOp::Rsub => 1,
+        BinaryConstOp::Mul => 2,
+        BinaryConstOp::Div => 3,
+        BinaryConstOp::Rem => 4,
+        BinaryConstOp::And => 5,
+        BinaryConstOp::Or => 6,
+        BinaryConstOp::Xor => 7,
+        BinaryConstOp::Shl => 8,
+        BinaryConstOp::Shr => 9,
+        BinaryConstOp::Ushr => 10,
+    }
+}
+
+fn decode_binary_const_op(value: u8) -> Result<BinaryConstOp> {
+    Ok(match value {
+        0 => BinaryConstOp::Add,
+        1 => BinaryConstOp::Rsub,
+        2 => BinaryConstOp::Mul,
+        3 => BinaryConstOp::Div,
+        4 => BinaryConstOp::Rem,
+        5 => BinaryConstOp::And,
+        6 => BinaryConstOp::Or,
+        7 => BinaryConstOp::Xor,
+        8 => BinaryConstOp::Shl,
+        9 => BinaryConstOp::Shr,
+        10 => BinaryConstOp::Ushr,
+        other => {
+            return Err(VmError::MalformedBytecode(format!(
+                "invalid binary-const op {other}"
+            )));
+        }
+    })
 }

@@ -13,26 +13,42 @@
 //! (`native_container_asset_name_opaque`); the legacy revealing
 //! `assets/nexora-shield/native/native-<abi>.dat` remains only for
 //! hand-built/test packings. Detection is by header magic
-//! (`is_native_container_bytes`), never by name. Honest limit:
-//! the directory below is still cleartext (entry/SONAME/digests)
-//! inside the opaque-named asset — sealing it is a format change
-//! (native loader + host verify) not yet done. The container
+//! (`is_native_container_bytes`), never by name. The directory
+//! (entry/SONAME/digests/`DT_NEEDED`) is AEAD-sealed: a listing
+//! of the asset reveals only the entry count and each sealed
+//! blob's length + ciphertext digest (the cleartext skeleton
+//! host verification pins against the staged evidence without
+//! any key). The legacy cleartext-directory layout (section
+//! kind 1) is still parsed/opened for already-protected
+//! artifacts; everything packed now is kind 2. The container
 //! reuses the `.dat` v2 magic and version — there is no format v3 —
 //! and adds a native-library section on top:
 //!
 //! ```text
-//! container header (cleartext, 18 + abi_len bytes):
+//! container header (cleartext skeleton, kind 2):
 //!   magic           "NXPK0002" (8 B, the v2 magic, PACKER_MAGIC_V2)
 //!   version         2 (1 B, PACKER_VERSION_V2)
-//!   section_kind    1 (1 B, NATIVE_SECTION_KIND: native-library section)
-//!   section_magic   "NXSO0001" (8 B, NATIVE_SECTION_MAGIC)
-//!   abi_len         u16 LE
-//!   abi             abi_len bytes (UTF-8, e.g. "arm64-v8a")
+//!   section_kind    2 (1 B, NATIVE_SECTION_KIND_SEALED_DIRECTORY)
+//!   section_magic   "NXSO0002" (8 B, NATIVE_SECTION_MAGIC_SEALED)
+//!   wrapped         1 B (1 = white-box-wrapped directory key)
 //!   entry_count     u32 LE
-//!   load_order_count u32 LE (== entry_count; the directory order IS
-//!                   the `DT_NEEDED` load order, dependencies first)
+//!   directory_len   u32 LE (sealed directory blob length)
+//!   skeleton, one record per entry, IN LOAD ORDER:
+//!     ciphertext_len    u64 LE
+//!     ciphertext_sha256 32 B
+//!   sealed directory blob: salt (16 B) + nonce (24 B)
+//!     [+ wrapped key (32 B) when wrapped] + XChaCha20-Poly1305
+//!     ciphertext || tag over the directory plaintext below,
+//!     under `KeyDomain::NativeLibrary` with logical id
+//!     `nxd/<abi>` (never an entry name, which starts `lib/`);
+//!     the AAD binds magic/version/kind/section magic, salt,
+//!     the ABI, the entry count and the whole skeleton, so a
+//!     directory transplanted onto other blobs fails AEAD.
 //!
-//! directory, one record per entry, IN LOAD ORDER:
+//! directory plaintext (sealed; the legacy kind-1 layout in
+//! clear): abi, entry_count, load_order_count (== entry_count;
+//! the directory order IS the `DT_NEEDED` load order,
+//! dependencies first), then one record per entry, IN LOAD ORDER:
 //!   entry_len           u16 LE + entry bytes (full APK entry name,
 //!                       e.g. "lib/arm64-v8a/libfoo.so")
 //!   abi_len             u16 LE + abi bytes (must equal the header ABI)
@@ -78,10 +94,14 @@
 //! even attempted, and flipping the stored digest fails it too.
 //!
 //! `final_verify` checks this container WITHOUT decrypting: it
-//! parses the directory (cleartext) and compares entry, ABI,
-//! plaintext digest/size, ciphertext digest, `DT_NEEDED` and load
-//! order against the staged evidence. The plaintext digest is
-//! re-verified at runtime in B2, after decryption, before loading.
+//! parses the cleartext skeleton (entry count, blob lengths and
+//! ciphertext digests) and compares it, in load order, against
+//! the staged evidence — the digests pin the exact sealed blobs
+//! staging produced for that ABI. Entry/SONAME/plaintext-digest
+//! truth lives inside the sealed directory and is re-verified
+//! at runtime in B2, after decryption, before loading; the
+//! builder additionally opens the sealed directory at pack time
+//! (round-trip proof on the exact shipped bytes).
 //!
 //! # `DT_NEEDED` load order and the reconciled dependency rule
 //!
@@ -151,6 +171,13 @@ use zeroize::Zeroizing;
 pub const NATIVE_SECTION_KIND: u8 = 1;
 /// Magic at bytes 10..18 of a native container header.
 pub const NATIVE_SECTION_MAGIC: &[u8; 8] = b"NXSO0001";
+/// Section discriminator for the sealed-directory layout
+/// (everything packed now). Kind 1 is the legacy
+/// cleartext-directory layout, still opened for
+/// already-protected artifacts.
+pub const NATIVE_SECTION_KIND_SEALED_DIRECTORY: u8 = 2;
+/// Magic at bytes 10..18 of a sealed-directory container.
+pub const NATIVE_SECTION_MAGIC_SEALED: &[u8; 8] = b"NXSO0002";
 /// Maximum size of one foreign library sealed into a container
 /// (mirrors the packer's 64 MiB DEX-unit limit and the inventory's
 /// 64 MiB decoded-entry cap).
@@ -219,8 +246,21 @@ pub fn is_native_container_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= CONTAINER_HEADER_PREFIX_LEN
         && &bytes[..8] == PACKER_MAGIC_V2
         && bytes[8] == PACKER_VERSION_V2
-        && bytes[9] == NATIVE_SECTION_KIND
-        && &bytes[10..18] == NATIVE_SECTION_MAGIC
+        && ((bytes[9] == NATIVE_SECTION_KIND && &bytes[10..18] == NATIVE_SECTION_MAGIC)
+            || (bytes[9] == NATIVE_SECTION_KIND_SEALED_DIRECTORY
+                && &bytes[10..18] == NATIVE_SECTION_MAGIC_SEALED))
+}
+
+/// Whether `bytes` carry the sealed-directory container header
+/// (kind 2): the directory needs the content schedule to open,
+/// only the skeleton parses without keys.
+#[must_use]
+pub fn is_sealed_native_container_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= CONTAINER_HEADER_PREFIX_LEN
+        && &bytes[..8] == PACKER_MAGIC_V2
+        && bytes[8] == PACKER_VERSION_V2
+        && bytes[9] == NATIVE_SECTION_KIND_SEALED_DIRECTORY
+        && &bytes[10..18] == NATIVE_SECTION_MAGIC_SEALED
 }
 
 /// Whether an APK entry name is a native container asset
@@ -275,8 +315,9 @@ pub struct NativeLibrarySealInput {
     pub plaintext: Vec<u8>,
 }
 
-/// Directory record of one sealed library (the cleartext section
-/// fields `final_verify` checks without decrypting).
+/// Directory record of one sealed library (inside the sealed
+/// directory; only ciphertext length/digest also appear in the
+/// cleartext skeleton).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeContainerEntryInfo {
     /// Full APK entry name.
@@ -309,7 +350,8 @@ pub struct PackedNativeContainer {
     pub entries: Vec<NativeContainerEntryInfo>,
 }
 
-/// A parsed native container directory (no decryption performed):
+/// A native container directory (legacy cleartext parse, or the
+/// opened sealed directory):
 /// the container ABI and its entries in load order, plus the byte
 /// range of each sealed blob inside the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,43 +541,442 @@ pub fn pack_native_container(
         });
         blobs.push(blob);
     }
+    // Directory plaintext: the legacy kind-1 layout, now sealed.
+    let mut directory = Vec::new();
+    push_u16_str(&mut directory, abi)?;
+    let entry_count = u32::try_from(entries.len())
+        .map_err(|_| NativeContainerError::Corrupt("too many native libraries"))?;
+    directory.extend_from_slice(&entry_count.to_le_bytes());
+    // load_order_count: the directory order IS the load order.
+    directory.extend_from_slice(&entry_count.to_le_bytes());
+    for entry in &entries {
+        push_u16_str(&mut directory, &entry.entry)?;
+        push_u16_str(&mut directory, &entry.abi)?;
+        push_u16_str(&mut directory, &entry.soname)?;
+        directory.extend_from_slice(&entry.load_index.to_le_bytes());
+        directory.extend_from_slice(&entry.plaintext_len.to_le_bytes());
+        directory.extend_from_slice(&entry.plaintext_sha256);
+        directory.extend_from_slice(&entry.ciphertext_len.to_le_bytes());
+        directory.extend_from_slice(&entry.ciphertext_sha256);
+        let count = u16::try_from(entry.dt_needed.len())
+            .map_err(|_| NativeContainerError::Corrupt("too many `DT_NEEDED` entries"))?;
+        directory.extend_from_slice(&count.to_le_bytes());
+        for needed in &entry.dt_needed {
+            push_u16_str(&mut directory, needed)?;
+        }
+    }
+    let sealed_directory = seal_native_directory(abi, &entries, &directory, schedule, tables)?;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(PACKER_MAGIC_V2);
     bytes.push(PACKER_VERSION_V2);
-    bytes.push(NATIVE_SECTION_KIND);
-    bytes.extend_from_slice(NATIVE_SECTION_MAGIC);
-    push_u16_str(&mut bytes, abi)?;
+    bytes.push(NATIVE_SECTION_KIND_SEALED_DIRECTORY);
+    bytes.extend_from_slice(NATIVE_SECTION_MAGIC_SEALED);
+    bytes.push(u8::from(tables.is_some()));
+    bytes.extend_from_slice(&entry_count.to_le_bytes());
     bytes.extend_from_slice(
-        &u32::try_from(entries.len())
-            .map_err(|_| NativeContainerError::Corrupt("too many native libraries"))?
+        &u32::try_from(sealed_directory.len())
+            .map_err(|_| NativeContainerError::Corrupt("native directory too large"))?
             .to_le_bytes(),
     );
-    // load_order_count: the directory order IS the load order.
-    bytes.extend_from_slice(
-        &u32::try_from(entries.len())
-            .map_err(|_| NativeContainerError::Corrupt("too many native libraries"))?
-            .to_le_bytes(),
-    );
+    // Cleartext skeleton: blob lengths + ciphertext digests only.
     for entry in &entries {
-        push_u16_str(&mut bytes, &entry.entry)?;
-        push_u16_str(&mut bytes, &entry.abi)?;
-        push_u16_str(&mut bytes, &entry.soname)?;
-        bytes.extend_from_slice(&entry.load_index.to_le_bytes());
-        bytes.extend_from_slice(&entry.plaintext_len.to_le_bytes());
-        bytes.extend_from_slice(&entry.plaintext_sha256);
         bytes.extend_from_slice(&entry.ciphertext_len.to_le_bytes());
         bytes.extend_from_slice(&entry.ciphertext_sha256);
-        let count = u16::try_from(entry.dt_needed.len())
-            .map_err(|_| NativeContainerError::Corrupt("too many `DT_NEEDED` entries"))?;
-        bytes.extend_from_slice(&count.to_le_bytes());
-        for needed in &entry.dt_needed {
-            push_u16_str(&mut bytes, needed)?;
-        }
     }
+    bytes.extend_from_slice(&sealed_directory);
     for blob in &blobs {
         bytes.extend_from_slice(blob);
     }
+    // Round-trip proof on the exact shipped bytes: the sealed
+    // directory must open under this schedule and reproduce the
+    // directory the packer computed, or nothing ships.
+    let reopened = open_native_container_directory(&bytes, schedule, tables)?;
+    if reopened.abi != abi || reopened.entries != entries {
+        return Err(NativeContainerError::Corrupt(
+            "sealed native directory round-trip mismatch",
+        ));
+    }
     Ok(PackedNativeContainer { bytes, entries })
+}
+
+/// Logical id of the sealed directory seal for one ABI. Entry
+/// logical ids are full APK entry names (`lib/<abi>/...`), so
+/// this can never collide with a library seal. The string also
+/// ships in the runtime `.so`, so it stays neutral.
+fn native_directory_logical_id(abi: &str) -> String {
+    format!("nxd/{abi}")
+}
+
+/// AAD for the sealed directory: magic/version/kind/section
+/// magic, salt, ABI (length-prefixed), entry count, the whole
+/// cleartext skeleton (per entry ciphertext length + digest),
+/// and — wrapped layout — the wrapped key (length-prefixed).
+/// Mirrored byte-for-byte in `shield-native::native_load`.
+fn native_directory_aad(
+    salt: &[u8; PACKER_SALT_LEN_V2],
+    abi: &str,
+    entries: &[NativeContainerEntryInfo],
+    wrapped_key: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    fn push_field(aad: &mut Vec<u8>, bytes: &[u8]) {
+        aad.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        aad.extend_from_slice(bytes);
+    }
+    let mut aad = Vec::new();
+    aad.extend_from_slice(PACKER_MAGIC_V2);
+    aad.push(PACKER_VERSION_V2);
+    aad.push(NATIVE_SECTION_KIND_SEALED_DIRECTORY);
+    aad.extend_from_slice(NATIVE_SECTION_MAGIC_SEALED);
+    aad.extend_from_slice(salt);
+    push_field(&mut aad, abi.as_bytes());
+    aad.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for entry in entries {
+        aad.extend_from_slice(&entry.ciphertext_len.to_le_bytes());
+        aad.extend_from_slice(&entry.ciphertext_sha256);
+    }
+    if let Some(wrapped) = wrapped_key {
+        push_field(&mut aad, wrapped);
+    }
+    aad
+}
+
+/// Seal the directory plaintext: salt + nonce [+ wrapped key] +
+/// AEAD body, the same per-unit discipline as the entry blobs.
+fn seal_native_directory(
+    abi: &str,
+    entries: &[NativeContainerEntryInfo],
+    directory: &[u8],
+    schedule: &KeySchedule,
+    tables: Option<&WhiteBoxTables>,
+) -> Result<Vec<u8>, NativeContainerError> {
+    let logical_id = native_directory_logical_id(abi);
+    let key: Zeroizing<[u8; 32]> = schedule
+        .content_key_for(KeyDomain::NativeLibrary, &logical_id)
+        .map_err(|_| NativeContainerError::Corrupt("directory key derivation failed"))?;
+    let salt = schedule
+        .salt_for(KeyDomain::NativeLibrary, &logical_id)
+        .map_err(|_| NativeContainerError::Corrupt("directory salt derivation failed"))?;
+    let nonce = schedule
+        .nonce_for(KeyDomain::NativeLibrary, &logical_id, &sha256(directory))
+        .map_err(|_| NativeContainerError::Corrupt("directory nonce derivation failed"))?;
+    let wrapped = match tables {
+        Some(tables) => Some(
+            schedule
+                .wrapped_content_key_for(KeyDomain::NativeLibrary, &logical_id, tables)
+                .map_err(|_| NativeContainerError::Corrupt("directory key wrapping failed"))?,
+        ),
+        None => None,
+    };
+    let aad = native_directory_aad(&salt, abi, entries, wrapped.as_ref());
+    let body = seal_aead(&key, &nonce, &aad, directory)
+        .map_err(|_| NativeContainerError::Corrupt("directory AEAD sealing failed"))?;
+    drop(key);
+    let mut out = Vec::with_capacity(PACKER_SALT_LEN_V2 + PACKER_NONCE_LEN_V2 + 32 + body.len());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    if let Some(wrapped) = &wrapped {
+        out.extend_from_slice(wrapped);
+    }
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// The cleartext skeleton of a native container: what host
+/// verification can check without any key — entry count, each
+/// sealed blob's byte range and ciphertext digest, in load
+/// order. For the legacy kind-1 layout the skeleton is read
+/// from the cleartext directory; for kind 2 from the skeleton
+/// records. Names, SONAMEs and plaintext digests are NOT here:
+/// they live inside the sealed directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeContainerSkeleton {
+    /// Whether the directory is sealed (kind 2).
+    pub sealed_directory: bool,
+    /// `(start, end)` byte range of each sealed blob, load order.
+    pub blob_ranges: Vec<(usize, usize)>,
+    /// SHA-256 of each sealed blob, load order.
+    pub ciphertext_sha256: Vec<[u8; 32]>,
+}
+
+/// Parse the cleartext skeleton WITHOUT decrypting: structural
+/// rules (magic/version/kind, counts, blob ranges exactly tile
+/// the container tail) fail closed. This is the parse
+/// `final_verify` runs on the finished APK.
+/// # Errors
+/// Fails closed on any structural defect.
+pub fn parse_native_container_skeleton(
+    bytes: &[u8],
+) -> Result<NativeContainerSkeleton, NativeContainerError> {
+    let corrupt = NativeContainerError::Corrupt;
+    if bytes.len() < CONTAINER_HEADER_PREFIX_LEN || &bytes[0..8] != PACKER_MAGIC_V2 {
+        return Err(corrupt("bad native container magic"));
+    }
+    if bytes[8] != PACKER_VERSION_V2 {
+        return Err(corrupt("unsupported native container version"));
+    }
+    if bytes[9] == NATIVE_SECTION_KIND && &bytes[10..18] == NATIVE_SECTION_MAGIC {
+        let directory = parse_native_container(bytes)?;
+        return Ok(NativeContainerSkeleton {
+            sealed_directory: false,
+            ciphertext_sha256: directory
+                .entries
+                .iter()
+                .map(|entry| entry.ciphertext_sha256)
+                .collect(),
+            blob_ranges: directory.blob_ranges,
+        });
+    }
+    if !is_sealed_native_container_bytes(bytes) {
+        return Err(corrupt("bad native container section kind"));
+    }
+    let mut cursor = Cursor {
+        bytes,
+        offset: CONTAINER_HEADER_PREFIX_LEN,
+    };
+    let wrapped = cursor.take(1)?[0];
+    if wrapped > 1 {
+        return Err(corrupt("bad native directory wrapped flag"));
+    }
+    let entry_count = cursor.u32()?;
+    if entry_count == 0 {
+        return Err(corrupt("native container has no entries"));
+    }
+    let directory_len =
+        usize::try_from(cursor.u32()?).map_err(|_| corrupt("native directory length overflow"))?;
+    let mut blob_lengths = Vec::new();
+    let mut ciphertext_sha256 = Vec::new();
+    for _ in 0..entry_count {
+        blob_lengths.push(
+            usize::try_from(cursor.u64()?)
+                .map_err(|_| corrupt("native container ciphertext length overflow"))?,
+        );
+        ciphertext_sha256.push(cursor.array32()?);
+    }
+    // Sealed directory, then blobs exactly tiling the rest.
+    let directory_end = cursor
+        .offset
+        .checked_add(directory_len)
+        .ok_or(corrupt("native container offset overflow"))?;
+    if directory_end > bytes.len() {
+        return Err(corrupt("sealed native directory runs past the end"));
+    }
+    let mut blob_ranges = Vec::with_capacity(blob_lengths.len());
+    let mut blob_cursor = directory_end;
+    for blob_len in &blob_lengths {
+        let blob_end = blob_cursor
+            .checked_add(*blob_len)
+            .ok_or(corrupt("native container blob offset overflow"))?;
+        if blob_end > bytes.len() {
+            return Err(corrupt("native container blob runs past the end"));
+        }
+        blob_ranges.push((blob_cursor, blob_end));
+        blob_cursor = blob_end;
+    }
+    if blob_cursor != bytes.len() {
+        return Err(corrupt(
+            "native container blobs do not exactly tile the container",
+        ));
+    }
+    Ok(NativeContainerSkeleton {
+        sealed_directory: true,
+        blob_ranges,
+        ciphertext_sha256,
+    })
+}
+
+/// Open the sealed directory of a kind-2 container under
+/// `schedule` (legacy kind-1 containers return their cleartext
+/// directory): AEAD tag over the skeleton-bound AAD, salt and
+/// nonce against this schedule, and every directory record
+/// cross-checked against the cleartext skeleton, so a directory
+/// that disagrees with the shipped blobs refuses whole.
+/// # Errors
+/// Fails closed on any structural, salt, AEAD or skeleton
+/// mismatch; never yields a partial directory.
+#[allow(clippy::too_many_lines)] // one coherent sealed-directory open
+pub fn open_native_container_directory(
+    bytes: &[u8],
+    schedule: &KeySchedule,
+    tables: Option<&WhiteBoxTables>,
+) -> Result<NativeContainerDirectory, NativeContainerError> {
+    let corrupt = NativeContainerError::Corrupt;
+    if bytes.len() >= CONTAINER_HEADER_PREFIX_LEN
+        && bytes[9] == NATIVE_SECTION_KIND
+        && &bytes[10..18] == NATIVE_SECTION_MAGIC
+    {
+        return parse_native_container(bytes);
+    }
+    let skeleton = parse_native_container_skeleton(bytes)?;
+    // Re-walk the header to the sealed directory blob.
+    let mut cursor = Cursor {
+        bytes,
+        offset: CONTAINER_HEADER_PREFIX_LEN,
+    };
+    let wrapped_flag = cursor.take(1)?[0] == 1;
+    let entry_count = cursor.u32()?;
+    let directory_len =
+        usize::try_from(cursor.u32()?).map_err(|_| corrupt("native directory length overflow"))?;
+    for _ in 0..entry_count {
+        let _ = cursor.u64()?;
+        let _ = cursor.array32()?;
+    }
+    let sealed = cursor.take(directory_len)?;
+    let header_len = PACKER_SALT_LEN_V2 + PACKER_NONCE_LEN_V2 + if wrapped_flag { 32 } else { 0 };
+    if sealed.len() < header_len + PACKER_TAG_LEN_V2 {
+        return Err(corrupt("truncated sealed native directory"));
+    }
+    let mut salt = [0_u8; PACKER_SALT_LEN_V2];
+    salt.copy_from_slice(&sealed[..PACKER_SALT_LEN_V2]);
+    let mut nonce = [0_u8; PACKER_NONCE_LEN_V2];
+    nonce.copy_from_slice(&sealed[PACKER_SALT_LEN_V2..PACKER_SALT_LEN_V2 + PACKER_NONCE_LEN_V2]);
+    let wrapped: Option<[u8; 32]> = if wrapped_flag {
+        let mut raw = [0_u8; 32];
+        raw.copy_from_slice(&sealed[PACKER_SALT_LEN_V2 + PACKER_NONCE_LEN_V2..header_len]);
+        Some(raw)
+    } else {
+        None
+    };
+    // The ABI is inside the sealed directory; the directory key
+    // is derived per ABI, so try each known ABI slot — exactly
+    // one can authenticate (salt check first, cheap). The
+    // runtime knows its device ABI and derives directly.
+    for abi in ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"] {
+        let logical_id = native_directory_logical_id(abi);
+        let Ok(expected_salt) = schedule.salt_for(KeyDomain::NativeLibrary, &logical_id) else {
+            continue;
+        };
+        if salt != expected_salt {
+            continue;
+        }
+        // Skeleton records as directory-shaped entries for the AAD.
+        let skeleton_entries: Vec<NativeContainerEntryInfo> = skeleton
+            .blob_ranges
+            .iter()
+            .zip(&skeleton.ciphertext_sha256)
+            .enumerate()
+            .map(|(index, ((start, end), digest))| NativeContainerEntryInfo {
+                entry: String::new(),
+                abi: abi.to_owned(),
+                soname: String::new(),
+                load_index: u32::try_from(index).unwrap_or(u32::MAX),
+                plaintext_len: 0,
+                plaintext_sha256: [0_u8; 32],
+                ciphertext_len: u64::try_from(end - start).unwrap_or(u64::MAX),
+                ciphertext_sha256: *digest,
+                dt_needed: Vec::new(),
+            })
+            .collect();
+        let aad = native_directory_aad(&salt, abi, &skeleton_entries, wrapped.as_ref());
+        let body = &sealed[header_len..];
+        let plain = match (&wrapped, tables) {
+            (Some(wrapped_key), Some(tables)) => {
+                let key: Zeroizing<[u8; 32]> =
+                    nexora_shield_crypto::unwrap_wrapped_content_key(wrapped_key, tables);
+                open_aead(&key, &nonce, &aad, body)
+            }
+            (Some(_), None) => {
+                return Err(corrupt(
+                    "white-box-wrapped native directory requires white-box tables",
+                ));
+            }
+            (None, _) => {
+                let key = schedule
+                    .content_key_for(KeyDomain::NativeLibrary, &logical_id)
+                    .map_err(|_| corrupt("directory key derivation failed"))?;
+                open_aead(&key, &nonce, &aad, body)
+            }
+        }
+        .map_err(|_| corrupt("sealed native directory AEAD authentication failed"))?;
+        let expected_nonce = schedule
+            .nonce_for(KeyDomain::NativeLibrary, &logical_id, &sha256(&plain))
+            .map_err(|_| corrupt("directory nonce derivation failed"))?;
+        if nonce != expected_nonce {
+            return Err(corrupt(
+                "sealed native directory nonce does not match its plaintext",
+            ));
+        }
+        let directory = parse_directory_plaintext(&plain, skeleton.blob_ranges.clone())?;
+        if directory.abi != abi || directory.entries.len() != skeleton.blob_ranges.len() {
+            return Err(corrupt("sealed native directory ABI/count mismatch"));
+        }
+        for (entry, digest) in directory.entries.iter().zip(&skeleton.ciphertext_sha256) {
+            if &entry.ciphertext_sha256 != digest {
+                return Err(corrupt(
+                    "sealed native directory disagrees with the container skeleton",
+                ));
+            }
+        }
+        return Ok(directory);
+    }
+    Err(corrupt(
+        "sealed native directory salt does not match this build (another certificate or build)",
+    ))
+}
+
+/// Parse directory plaintext (the legacy kind-1 record layout)
+/// with the blob ranges the skeleton already tiled.
+fn parse_directory_plaintext(
+    plain: &[u8],
+    blob_ranges: Vec<(usize, usize)>,
+) -> Result<NativeContainerDirectory, NativeContainerError> {
+    let corrupt = NativeContainerError::Corrupt;
+    let mut cursor = Cursor {
+        bytes: plain,
+        offset: 0,
+    };
+    let abi = cursor.string()?;
+    let entry_count = cursor.u32()?;
+    let load_order_count = cursor.u32()?;
+    if entry_count == 0 || entry_count != load_order_count {
+        return Err(corrupt(
+            "native container entry count does not match its load order",
+        ));
+    }
+    let mut entries = Vec::new();
+    for position in 0..entry_count {
+        let entry = cursor.string()?;
+        let entry_abi = cursor.string()?;
+        let soname = cursor.string()?;
+        let load_index = cursor.u32()?;
+        let plaintext_len = cursor.u64()?;
+        let plaintext_sha256 = cursor.array32()?;
+        let ciphertext_len = cursor.u64()?;
+        let ciphertext_sha256 = cursor.array32()?;
+        let needed_count = cursor.u16()?;
+        let mut dt_needed = Vec::with_capacity(usize::from(needed_count));
+        for _ in 0..needed_count {
+            dt_needed.push(cursor.string()?);
+        }
+        if entry_abi != abi {
+            return Err(corrupt(
+                "native container entry ABI does not match the container ABI",
+            ));
+        }
+        if load_index != position {
+            return Err(corrupt(
+                "native container load index is not the directory position",
+            ));
+        }
+        entries.push(NativeContainerEntryInfo {
+            entry,
+            abi: entry_abi,
+            soname,
+            load_index,
+            plaintext_len,
+            plaintext_sha256,
+            ciphertext_len,
+            ciphertext_sha256,
+            dt_needed,
+        });
+    }
+    if cursor.offset != plain.len() {
+        return Err(corrupt("sealed native directory has trailing bytes"));
+    }
+    Ok(NativeContainerDirectory {
+        abi,
+        entries,
+        blob_ranges,
+    })
 }
 
 fn push_u16_str(out: &mut Vec<u8>, value: &str) -> Result<(), NativeContainerError> {
@@ -600,11 +1041,11 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Parse a native container's cleartext directory WITHOUT
-/// decrypting anything: header, per-entry fields (entry, ABI,
-/// SONAME, load index, plaintext/ciphertext lengths and digests,
-/// `DT_NEEDED`) and the byte range of every sealed blob. This is
-/// the parse `final_verify` runs on the finished APK.
+/// Parse a LEGACY (kind 1) native container's cleartext
+/// directory WITHOUT decrypting anything. Kind-2 containers
+/// refuse here — their directory is sealed; use
+/// [`parse_native_container_skeleton`] (no keys) or
+/// [`open_native_container_directory`] (with the schedule).
 ///
 /// Structural rules enforced here: v2 magic/version, section kind
 /// and section magic, entry ABI == header ABI, load indices are
@@ -627,6 +1068,11 @@ pub fn parse_native_container(
     }
     if bytes[8] != PACKER_VERSION_V2 {
         return Err(corrupt("unsupported native container version"));
+    }
+    if is_sealed_native_container_bytes(bytes) {
+        return Err(corrupt(
+            "sealed native container directory requires the content schedule",
+        ));
     }
     if bytes[9] != NATIVE_SECTION_KIND {
         return Err(corrupt("bad native container section kind"));
@@ -731,7 +1177,7 @@ pub fn open_native_container(
     schedule: &KeySchedule,
     tables: Option<&WhiteBoxTables>,
 ) -> Result<Vec<OpenedNativeLibrary>, NativeContainerError> {
-    let directory = parse_native_container(bytes)?;
+    let directory = open_native_container_directory(bytes, schedule, tables)?;
     let mut opened = Vec::with_capacity(directory.entries.len());
     for (entry_info, &(start, end)) in directory.entries.iter().zip(&directory.blob_ranges) {
         let blob = &bytes[start..end];
@@ -1588,8 +2034,39 @@ mod tests {
         assert_eq!(packed.entries[1].load_index, 1);
         assert_eq!(packed.entries[0].plaintext_sha256, sha256(&elf_b));
         assert_eq!(packed.entries[0].plaintext_len, elf_b.len() as u64);
-        // The container parses without any key material.
-        let directory = parse_native_container(&packed.bytes).expect("parse directory");
+        // The directory is sealed: no entry/SONAME/DT_NEEDED
+        // string appears in the shipped bytes, the legacy
+        // cleartext parse refuses, and only the skeleton
+        // (count + blob digests) parses without keys.
+        for revealing in [
+            "lib/arm64-v8a/liba.so",
+            "lib/arm64-v8a/libb.so",
+            "liba.so",
+            "libb.so",
+            "arm64-v8a",
+        ] {
+            assert!(
+                !packed
+                    .bytes
+                    .windows(revealing.len())
+                    .any(|window| window == revealing.as_bytes()),
+                "sealed container leaks {revealing}"
+            );
+        }
+        assert!(parse_native_container(&packed.bytes).is_err());
+        let skeleton = parse_native_container_skeleton(&packed.bytes).expect("parse skeleton");
+        assert!(skeleton.sealed_directory);
+        assert_eq!(skeleton.blob_ranges.len(), 2);
+        assert_eq!(
+            skeleton.ciphertext_sha256,
+            packed
+                .entries
+                .iter()
+                .map(|entry| entry.ciphertext_sha256)
+                .collect::<Vec<_>>()
+        );
+        let directory = open_native_container_directory(&packed.bytes, &schedule, None)
+            .expect("open directory");
         assert_eq!(directory.abi, "arm64-v8a");
         assert_eq!(directory.entries, packed.entries);
         // Open recovers the exact plaintexts, in load order.
@@ -1644,32 +2121,29 @@ mod tests {
         )];
         let packed =
             pack_native_container("arm64-v8a", &inputs, &schedule, None).expect("pack container");
-        let directory = parse_native_container(&packed.bytes).expect("directory");
-        let (start, end) = directory.blob_ranges[0];
+        let skeleton = parse_native_container_skeleton(&packed.bytes).expect("skeleton");
+        let (start, end) = skeleton.blob_ranges[0];
 
         // Flip a ciphertext byte inside the blob.
         let mut tampered = packed.bytes.clone();
         tampered[end - 1] ^= 0x01;
         assert!(open_native_container(&tampered, &schedule, None).is_err());
 
-        // Flip a byte of the stored ciphertext digest (directory):
-        // locate it via the directory layout is brittle, so flip
-        // the byte just before the blob starts (last directory
-        // byte is the tail of ciphertext_sha256).
+        // Flip a byte of the sealed directory (the byte just
+        // before the first blob is its AEAD tag tail).
         let mut tampered = packed.bytes.clone();
         tampered[start - 1] ^= 0x01;
         assert!(open_native_container(&tampered, &schedule, None).is_err());
 
-        // Flip the plaintext digest in the directory: it sits
-        // before ciphertext_len; the AEAD AAD must reject it even
-        // though the blob itself is untouched.
+        // Flip a skeleton ciphertext digest: the directory AAD
+        // binds the skeleton, so the directory refuses even
+        // though the blobs are untouched. Skeleton starts after
+        // the 18-byte prefix + wrapped flag + counts (9 bytes):
+        // first record is ciphertext_len (8) + digest (32).
         let mut tampered = packed.bytes.clone();
-        // plaintext_sha256 is 32 bytes before ciphertext_len (8) +
-        // ciphertext_sha256 (32): offset start-40-32+8 from blob start.
-        let digest_at = start - 8 - 32 - 8 - 1;
-        tampered[digest_at] ^= 0x01;
+        tampered[18 + 9 + 8] ^= 0x01;
         let error = open_native_container(&tampered, &schedule, None)
-            .expect_err("tampered plaintext digest must fail");
+            .expect_err("tampered skeleton digest must fail");
         assert!(error.to_string().contains("native"), "{error}");
 
         // Truncation and trailing garbage both refuse.
@@ -1677,7 +2151,7 @@ mod tests {
         assert!(open_native_container(truncated, &schedule, None).is_err());
         let mut extended = packed.bytes.clone();
         extended.push(0);
-        assert!(parse_native_container(&extended).is_err());
+        assert!(parse_native_container_skeleton(&extended).is_err());
 
         // A different schedule (another build) refuses at the salt.
         let other = {

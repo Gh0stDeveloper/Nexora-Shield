@@ -159,8 +159,8 @@
 
 use crate::ProtectionProfile;
 use nexora_shield_crypto::{
-    opaque_asset_path, open_aead, seal_aead, sha256, unwrap_wrapped_content_key, KeyDomain,
-    KeySchedule, OpaqueAssetKind, WhiteBoxTables,
+    opaque_asset_path, open_aead, seal_aead, sha256, stub_class_names, unwrap_wrapped_content_key,
+    KeyDomain, KeySchedule, OpaqueAssetKind, StubClassNames, WhiteBoxTables,
 };
 use std::fmt;
 use std::fmt::Write as _;
@@ -236,6 +236,23 @@ pub const STUB_COMPONENT_FACTORY_BINARY_NAME: &str = "dev.nexora.shield.PackedCo
 pub const CORE_COMPONENT_FACTORY_BINARY_NAME: &str = "androidx.core.app.CoreComponentFactory";
 /// The same class as a DEX descriptor, for the identity proof.
 pub const CORE_COMPONENT_FACTORY_CLASS: &str = "Landroidx/core/app/CoreComponentFactory;";
+
+/// Rename every renamed stub class in generated Smali from its
+/// legacy fixed descriptor to the per-build opaque descriptor
+/// (`StubClassNames::descriptor_renames`). Generated Smali is
+/// authored against the legacy names; staging renames the text
+/// before assembly, so the shipped stub DEX carries only the
+/// per-build names — plus `NativeShield`, the fixed JNI anchor
+/// the runtime `.so` finds by name in `JNI_OnLoad` (see
+/// `StubClassNames` docs for why it cannot move yet).
+#[must_use]
+pub fn rename_stub_smali(source: &str, names: &StubClassNames) -> String {
+    let mut renamed = source.to_owned();
+    for (legacy, opaque) in names.descriptor_renames() {
+        renamed = renamed.replace(legacy, &opaque);
+    }
+    renamed
+}
 
 /// Which packed-DEX loader the generated stub uses on the device
 /// (round 10 phase E, PLAN §7.1): chosen at runtime from
@@ -960,6 +977,18 @@ impl PackingSchedule {
         )
     }
 
+    /// Per-build renamed stub class names for this schedule, or
+    /// `None` on a legacy-named packing (hand-built tests keep
+    /// the fixed legacy stub names). Production staging derives
+    /// the same names from the plan's derivation constants, so
+    /// manifest, Smali and provider always agree.
+    #[must_use]
+    pub fn stub_class_names(&self) -> Option<StubClassNames> {
+        self.asset_name_key
+            .as_ref()
+            .map(|key| stub_class_names(key, self.schedule.identity()))
+    }
+
     /// Whether this schedule emits `.dat` v2 units with the
     /// white-box-wrapped key field.
     #[must_use]
@@ -1343,7 +1372,17 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
     // first, then the load, then the delegate's attach, then
     // the delegate's `onCreate`: the delegate sees the
     // framework order (constructor → attach → onCreate).
-    let on_create = match &binary_name {
+    // The delegate binary name ships REVERSED and is reversed
+    // back at runtime (`StringBuilder.reverse`): the stub DEX
+    // must not carry the original Application class (and with
+    // it the original package) as a plain string a listing can
+    // read. This is naming hygiene, not encryption — the name
+    // is recoverable by running the stub — layered on the O1
+    // rename that already changed the class name itself.
+    let reversed_delegate = binary_name
+        .as_ref()
+        .map(|class| class.chars().rev().collect::<String>());
+    let on_create = match &reversed_delegate {
         Some(class) => format!(
             r#".method public onCreate()V
     .registers 8
@@ -1361,6 +1400,12 @@ pub fn stub_application_smali(original_application: Option<&str>) -> String {
     invoke-static {{}}, Ldev/nexora/shield/PackedDexLoader;->packedClassLoader()Ljava/lang/ClassLoader;
     move-result-object v0
     const-string v1, "{class}"
+    new-instance v3, Ljava/lang/StringBuilder;
+    invoke-direct {{v3, v1}}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+    invoke-virtual {{v3}}, Ljava/lang/StringBuilder;->reverse()Ljava/lang/StringBuilder;
+    move-result-object v3
+    invoke-virtual {{v3}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    move-result-object v1
     const/4 v2, 0x1
     invoke-static {{v1, v2, v0}}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
     move-result-object v0
@@ -1966,6 +2011,11 @@ fn packed_dex_loader_smali_inner(
     move-exception v0
     invoke-static {p0, v0}, Ldev/nexora/shield/PackedDexLoader;->recordLoadFailure(Landroid/content/Context;Ljava/lang/Throwable;)V
     invoke-static {}, Ldev/nexora/shield/PackedDexLoader;->releaseProcessLock()V
+    # Opaque runtime error: the recorded cause stays in the
+    # diagnostic channel, never in the thrown exception.
+    new-instance v0, Ljava/lang/SecurityException;
+    const-string v2, "0000000000000"
+    invoke-direct {v0, v2}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
 
@@ -2247,7 +2297,7 @@ fn packed_dex_loader_smali_inner(
     return-object v0
     :corrupt
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "packed DEX failed integrity check"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
@@ -2428,7 +2478,7 @@ fn packed_dex_loader_smali_inner(
     return-object v3
     :empty
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "packed DEX has no signing certificates"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
@@ -2603,6 +2653,9 @@ fn packed_dex_loader_smali_inner(
     invoke-virtual {v0}, Ljava/io/File;->delete()Z
     move-result v1
     :rethrow
+    new-instance v4, Ljava/lang/SecurityException;
+    const-string v1, "0000000000000"
+    invoke-direct {v4, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v4
 .end method
 
@@ -2663,10 +2716,13 @@ fn packed_dex_loader_smali_inner(
     move-exception v4
     invoke-virtual {v2}, Ljava/io/File;->delete()Z
     move-result v1
+    new-instance v4, Ljava/lang/SecurityException;
+    const-string v1, "0000000000000"
+    invoke-direct {v4, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v4
     :no_code_cache
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "packed DEX has no code cache directory"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
@@ -3680,8 +3736,9 @@ fn rewrap_loader_smali(
     // "keystore unavailable" carried no clue about which step
     // threw. `recordKeystoreFailure` keeps the exact failure
     // ("<stage>: <exception.toString()>") in the static field
-    // (so `rewrapFirstBoot` can append it to the refusal), logs
-    // it, and writes the diagnostic file. Best-effort throughout:
+    // (in-process only: the refusal exception itself is the one
+    // opaque runtime error, `0000000000000`, naming no cause),
+    // logs it, and writes the diagnostic file. Best-effort throughout:
     // the whole body is one try/catch that swallows everything,
     // so a diagnostic failure can never break the boot flow.
     // `writeKeystoreDiagnosticFile` writes the app's external
@@ -4358,7 +4415,7 @@ fn rewrap_loader_smali(
     move-result v4
     if-nez v4, :renamed
     new-instance v4, Ljava/lang/SecurityException;
-    const-string v6, "rewrapped copy rename failed"
+    const-string v6, "0000000000000"
     invoke-direct {v4, v6}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v4
     :renamed
@@ -4368,18 +4425,19 @@ fn rewrap_loader_smali(
     :write_failed
     move-exception v4
     invoke-virtual {v7}, Ljava/io/File;->delete()Z
-    # The delete result must NOT land in v4: v4 holds the caught
-    # exception, and throwing after the delete result overwrote it
-    # throws the boolean result instead (ART: "thrown value of
-    # non-reference type Boolean", round 11 Paso 0 attempt 2).
-    # v3 held the ciphertext (dead in the handler) and the result
-    # is discarded; only the tmp file is deleted, never the
-    # previous complete copy at v5.
+    # The delete result lands in v3 (dead in the handler, it held
+    # the ciphertext) and is discarded; only the tmp file is
+    # deleted, never the previous complete copy at v5. The caught
+    # exception in v4 is replaced by the opaque runtime error —
+    # its cause never reaches the caller.
     move-result v3
+    new-instance v4, Ljava/lang/SecurityException;
+    const-string v3, "0000000000000"
+    invoke-direct {v4, v3}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v4
     :no_key
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "keystore rewrap key is missing"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
@@ -4427,12 +4485,12 @@ fn rewrap_loader_smali(
     return-object v0
     :too_short
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "rewrapped copy is too short"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
     :no_key
     new-instance v0, Ljava/lang/SecurityException;
-    const-string v1, "keystore rewrap key is missing"
+    const-string v1, "0000000000000"
     invoke-direct {v0, v1}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v0
 .end method
@@ -4527,7 +4585,7 @@ fn rewrap_loader_smali(
     move-result v5
     if-nez v5, :marker_renamed
     new-instance v5, Ljava/lang/SecurityException;
-    const-string v3, "rewrap marker rename failed"
+    const-string v3, "0000000000000"
     invoke-direct {v5, v3}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v5
     :marker_renamed
@@ -4576,31 +4634,15 @@ fn rewrap_loader_smali(
     const-string v3, "NEXORA_REWRAP_HARDWARE_REQUIRED:backing=software"
     invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
     new-instance v2, Ljava/lang/SecurityException;
-    const-string v3, "keystore hardware required by profile but device provides only software-backed keystore"
+    const-string v3, "0000000000000"
     invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v2
     :no_keystore
     if-eqz v6, :degrade_no_keystore
     const-string v3, "NEXORA_REWRAP_HARDWARE_REQUIRED:backing=none"
     invoke-static {{v3}}, Ldev/nexora/shield/PackedDexLoader;->logRewrap(Ljava/lang/String;)V
-    sget-object v2, Ldev/nexora/shield/PackedDexLoader;->keystoreFailureDetail:Ljava/lang/String;
-    if-eqz v2, :throw_plain_reason
-    new-instance v2, Ljava/lang/StringBuilder;
-    invoke-direct {{v2}}, Ljava/lang/StringBuilder;-><init>()V
-    const-string v3, "keystore unavailable and profile requires hardware keystore: "
-    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    move-result-object v2
-    sget-object v3, Ldev/nexora/shield/PackedDexLoader;->keystoreFailureDetail:Ljava/lang/String;
-    invoke-virtual {{v2, v3}}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-    move-result-object v2
-    invoke-virtual {{v2}}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-    move-result-object v3
     new-instance v2, Ljava/lang/SecurityException;
-    invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
-    throw v2
-    :throw_plain_reason
-    new-instance v2, Ljava/lang/SecurityException;
-    const-string v3, "keystore unavailable and profile requires hardware keystore"
+    const-string v3, "0000000000000"
     invoke-direct {{v2, v3}}, Ljava/lang/SecurityException;-><init>(Ljava/lang/String;)V
     throw v2
     :degrade_no_keystore
@@ -5938,6 +5980,43 @@ mod tests {
     }
 
     #[test]
+    fn rename_stub_smali_moves_every_stub_class_but_the_jni_anchor() {
+        let identity =
+            nexora_shield_crypto::BuildIdentity::new("com.example.app", "build-1").expect("id");
+        let key =
+            nexora_shield_crypto::derive_asset_name_key(b"constants", &identity).expect("name key");
+        let names = stub_class_names(&key, &identity);
+        let source = format!(
+            "{}\n{}\nLdev/nexora/shield/NativeShield;->nBind(Ljava/lang/String;)V\n",
+            stub_application_smali(Some("Lcom/example/App;")),
+            packed_dex_loader_smali(1, false)
+        );
+        let renamed = rename_stub_smali(&source, &names);
+        for legacy in [
+            "PackedApplication",
+            "PackedDexLoader",
+            "PackedComponentFactory",
+            "CrashCatcher",
+            "NexoraProvider",
+            "SecureWindowCallbacks",
+            "ResourceInputStream",
+        ] {
+            assert!(
+                !renamed.contains(&format!("Ldev/nexora/shield/{legacy};")),
+                "legacy stub descriptor {legacy} survived the rename"
+            );
+        }
+        // The JNI anchor stays fixed by design.
+        assert!(renamed.contains("Ldev/nexora/shield/NativeShield;"));
+        assert!(renamed.contains(&format!(
+            ".class public L{};",
+            names.application.replace('.', "/")
+        )));
+        assert_generated_smali_registers_fit(&renamed, "renamed-stub");
+        assert_generated_smali_invoke_arity(&renamed, "renamed-stub");
+    }
+
+    #[test]
     fn resolve_delegate_binary_name_applies_manifest_rules() {
         assert_eq!(
             resolve_delegate_binary_name("com.example", ".App"),
@@ -5967,8 +6046,12 @@ mod tests {
         // The delegate is loaded by binary name (never the descriptor)
         // through the retained packed loader — the two-argument
         // `forName` would use the stub's own loader, which only sees
-        // the stub DEX.
-        assert!(stub.contains("com.example.App"));
+        // the stub DEX. The name ships reversed (original package
+        // not readable in a stub listing) and is reversed back
+        // before `forName`.
+        assert!(!stub.contains("com.example.App"));
+        assert!(stub.contains("ppA.elpmaxe.moc"));
+        assert!(stub.contains("Ljava/lang/StringBuilder;->reverse()"));
         assert!(!stub.contains("Lcom/example/App;"));
         assert!(stub.contains("packedClassLoader()Ljava/lang/ClassLoader;"));
         assert!(stub.contains(
@@ -7600,8 +7683,10 @@ mod tests {
 
     /// Round 10 phase B: the profile's hardware requirement is
     /// baked into the generated stub as a constant and as a
-    /// literal in the evidence, and the fail-closed reasons match
-    /// the host-side constants byte for byte.
+    /// literal in the evidence. The fail-closed refusal itself
+    /// is the one opaque runtime error (`0000000000000`): the
+    /// host-side reason constants never reach the stub, so the
+    /// exception cannot name which requirement refused.
     #[test]
     fn loader_rewrap_hardware_requirement_is_baked_in_and_fail_closed() {
         use crate::keystore_rewrap::{
@@ -7611,14 +7696,18 @@ mod tests {
             let loader = packed_dex_loader_smali(1, require);
             let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
                 .expect("loader must define rewrapFirstBoot");
-            // The exact refusal reasons, shared with the host model.
+            // The refusal is opaque; the host reasons stay host-side.
             assert!(
-                first_boot.contains(HARDWARE_REQUIRED_SOFTWARE_REASON),
-                "software refusal reason must match the host constant"
+                first_boot.contains("\"0000000000000\""),
+                "refusal must carry the opaque runtime error"
             );
             assert!(
-                first_boot.contains(HARDWARE_REQUIRED_NO_KEYSTORE_REASON),
-                "no-keystore refusal reason must match the host constant"
+                !first_boot.contains(HARDWARE_REQUIRED_SOFTWARE_REASON),
+                "software refusal reason must not reach the stub exception"
+            );
+            assert!(
+                !first_boot.contains(HARDWARE_REQUIRED_NO_KEYSTORE_REASON),
+                "no-keystore refusal reason must not reach the stub exception"
             );
             assert!(first_boot.contains("NEXORA_REWRAP_HARDWARE_REQUIRED:backing=software"));
             assert!(first_boot.contains("NEXORA_REWRAP_HARDWARE_REQUIRED:backing=none"));
@@ -7649,9 +7738,10 @@ mod tests {
     /// Round 11 keystore diagnostic (Pedro's Redmi 14C,
     /// 2026-12-10): when `ensureRewrapKey` fails, the loader
     /// records the stage and the exception instead of swallowing
-    /// it, writes it to the external diagnostic file, and the
-    /// fail-closed refusal carries the detail after the original
-    /// reason (which stays byte for byte as its prefix).
+    /// it and writes it to the external diagnostic file. The
+    /// fail-closed refusal itself is the opaque runtime error:
+    /// the detail lives only in the diagnostic channel, never
+    /// in the thrown exception.
     #[test]
     fn loader_records_keystore_failure_stage_and_detail() {
         for profile in ["standard", "hardened", "maximum", "unknown"] {
@@ -7661,7 +7751,8 @@ mod tests {
                 packed_dex_loader_smali_for_profile(1, true, profile)
             };
             // The failure detail is a static field on the loader
-            // class, set by the recorder and read by the refusal.
+            // class, set by the recorder for the diagnostic
+            // channel (the refusal never reads it).
             assert!(
                 loader.contains(".field private static keystoreFailureDetail:Ljava/lang/String;")
             );
@@ -7703,13 +7794,13 @@ mod tests {
             }
             assert!(ensure.contains("recordKeystoreFailure"));
             assert!(ensure.contains("move-exception v0"));
-            // The refusal keeps the original reason as a prefix
-            // and appends the recorded detail after it.
+            // The refusal is the opaque runtime error and does
+            // not read the recorded detail.
             let first_boot = generated_method_body(&loader, "rewrapFirstBoot")
                 .expect("loader must define rewrapFirstBoot");
-            assert!(first_boot
-                .contains("\"keystore unavailable and profile requires hardware keystore: \""));
-            assert!(first_boot.contains("keystoreFailureDetail"));
+            assert!(first_boot.contains("\"0000000000000\""));
+            assert!(!first_boot.contains("keystore unavailable"));
+            assert!(!first_boot.contains("keystoreFailureDetail"));
             assert_generated_smali_registers_fit(&loader, "loader-keystore-diagnostic");
             assert_generated_smali_invoke_arity(&loader, "loader-keystore-diagnostic");
         }
@@ -7727,7 +7818,7 @@ mod tests {
     /// must accept a `Throwable`, so any `Error` is recorded
     /// (stage + exact exception) and the profile decision still
     /// runs: Standard degrades to the boot key, Maximum fails
-    /// closed with the recorded detail in the refusal.
+    /// closed with the opaque runtime error (detail recorded).
     #[test]
     fn loader_rewrap_path_catches_throwable() {
         let loader = packed_dex_loader_smali(1, true);

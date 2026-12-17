@@ -141,3 +141,43 @@ VM Shield no se vende como "irrompible". Un analista puede estudiar el interpret
 - adaptive VM budget.
 
 Cada nueva variante debe pasar el mismo verifier y suite diferencial.
+
+## 13. V1 ampliada (implementada en `shield-vm`)
+
+Superficie ejecutable hoy en la capa VM (`EligibilityPolicy::v1_expanded`):
+
+- Valores de primera clase: `boolean`, `long` y `String`
+  (`VmValue::Bool`/`Long`/`Text`), además de `int`, referencias y null.
+- `long`: aritmética, shifts, `cmp-long`, `const-wide*`, moves/fields/
+  results wide, parámetros y argumentos wide comprimidos a un registro.
+- `boolean`: lógica and/or/xor/not, branch-on-zero, retorno `Z`
+  convertido a `Bool`, `aget/aput-boolean` e `iget/sget-boolean` vía host.
+- `String`: `const-string` carga el valor `Text`; igualdad por contenido.
+- Arrays: `new-array`, `filled-new-array`, `array-length`, `aget-*`/
+  `aput-*` (int/long/boolean/byte/char/short/objeto) vía contrato
+  `VmHost`, con excepciones Java (`NullPointerException`,
+  `ArrayIndexOutOfBoundsException`, `NegativeArraySizeException`)
+  despachadas a handlers.
+- Objetos: `new-instance`, `check-cast`, `instance-of` vía `VmHost`;
+  campos de instancia/estáticos y llamadas por el mismo contrato.
+  `MemoryHost` es el host de referencia en memoria (heap, campos,
+  handlers de llamada registrados, supertipos declarados).
+- Handlers tipados y catch-all para todas las operaciones nuevas.
+- Bytecode cifrado: `EncryptedVmProgram` sella programa completo
+  (stream de opcodes + constantes incl. Strings + handlers) con
+  XChaCha20-Poly1305; la clave la aporta el llamador desde el
+  `KeySchedule`/raíz entregada por servidor, nunca literal en el
+  artefacto. Apertura fail-closed ante clave/nonce/AAD incorrectos.
+
+Límites honestos:
+
+- `float`/`double` siguen fuera (firma `F`/`D` rechazada);
+  `invoke-dynamic`/polymorphic, payloads switch/fill-array-data y
+  monitores tampoco entran.
+- El tier nativo Android (`shield-native`, stub `run(I[I)I`) sigue
+  ejecutando solo métodos puros `int` sin host: la V1 ampliada aún
+  no está cableada al stub/JNI del APK ni a la selección del
+  protector; falta el host JNI (handles `Ref` <-> `jobject`,
+  llamadas/campos por JNI) y stubs por firma.
+- La identidad de `String` es por contenido; objetos/arrays usan
+  handles del host, cuya identidad/GC es contrato del host.
