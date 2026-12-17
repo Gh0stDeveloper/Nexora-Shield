@@ -2263,6 +2263,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one audit matrix: component processes allowed, application/provider refused
     fn audit_allows_component_processes_and_rejects_the_rest_separately() {
         // Bloqueo 3 (multiproceso): android:process on a
         // component is allowed (the guard provider is cloned

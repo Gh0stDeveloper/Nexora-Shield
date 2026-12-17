@@ -712,10 +712,11 @@ jobs:
 
       - name: Reject unsafe blocks in native runtime outside exact allowlist
         run: |
-          # Exact allowlist (Pedro, 2026-12-16): only these seven
+          # Exact allowlist (Pedro, 2026-12-16): only these eight
           # intentional, documented sites may use an unsafe block —
-          # six in the ptrace double-attach collector
-          # (runtime_guard_jni.rs) and the immediate _exit after
+          # six in the ptrace double-attach collector and the
+          # PR_SET_DUMPABLE memory-scan hardening
+          # (runtime_guard_jni.rs), plus the immediate _exit after
           # the wipe (memory_guard.rs). Any other unsafe block, or
           # any change to these exact lines, fails the gate.
           actual="$(grep -R -E 'unsafe[[:space:]]*\{' crates/shield-native/src | sed 's/:[[:space:]]*/:/' | sort)"
@@ -727,6 +728,7 @@ jobs:
           crates/shield-native/src/runtime_guard_jni.rs:unsafe {
           crates/shield-native/src/runtime_guard_jni.rs:let waited = unsafe { libc_waitpid(child, &raw mut status, 0) };
           crates/shield-native/src/runtime_guard_jni.rs:if waited < 0 && unsafe { *libc_errno_location() } != 4 {
+          crates/shield-native/src/runtime_guard_jni.rs:let _ = unsafe { libc_prctl(4, 0) };
           EOF
           )"
           if [ "$actual" != "$expected" ]; then
